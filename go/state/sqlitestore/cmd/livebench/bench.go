@@ -53,6 +53,10 @@ type report struct {
 	PeakHeap    uint64        // sampled HeapInuse
 	MaxRSS      uint64        // bytes, the whole process; 0 where unknown
 	Subscribers int
+
+	// loadEnd is load start to the moment every writer had returned: the
+	// delivery drain is timed from it, and every commit ended before it.
+	loadEnd time.Duration
 }
 
 type stats struct {
@@ -271,6 +275,7 @@ func run(ctx context.Context, c config) (*report, error) {
 		Reconnects: s.reconnects.summary(), Delivery: delivery,
 		Elapsed: max(last, c.Duration), PeakHeap: peak.Load(), MaxRSS: maxRSS(),
 		Subscribers: 2*c.Runs + c.Clients*c.Runs,
+		loadEnd:     loadEnd.Sub(base),
 	}
 	for i := range s.small {
 		rep.Small = append(rep.Small, s.small[i].summary())
