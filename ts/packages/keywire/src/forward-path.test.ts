@@ -1,5 +1,5 @@
 import { fromBinary } from "@bufbuild/protobuf";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { Conn, defaultLimits, dialPath, prologue, registerService } from "./conn.ts";
 import { dialVia, dialViaRelay, forwardError } from "./forward.ts";
 import { FramedStream } from "./framed-stream.ts";
@@ -112,24 +112,36 @@ describe.each(backends)("%s forwarding", (_name, backend) => {
 
   test("a silent forwarder times out and resets the stream", async () => {
     const [via, forwarder] = await carrier();
+    const asked = Promise.withResolvers<void>();
     const reset = Promise.withResolvers<unknown>();
     registerService(forwarder, 2, (stream) => {
       void (async () => {
         await stream.read();
+        asked.resolve();
         await stream.read();
       })().then(reset.resolve, reset.resolve);
     });
     const target = await generateKeypair();
-    await expect(
-      dialVia(via, {
+    // The timeout runs only once the forwarder holds the request. A stream
+    // reset before its OPEN is written is never sent, so a timer that beats
+    // the session's flush (a stalled runner) would leave no handler to see it.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const dialed = dialVia(via, {
         app: TEST_APP,
         network,
         keypair: target,
         remote: target.publicKey,
         limits: { ...defaultLimits, handshakeTimeoutMs: 50 },
-      }),
-    ).rejects.toThrow();
-    await expect(reset.promise).resolves.toMatchObject({ remote: true });
+      });
+      const failed = expect(dialed).rejects.toThrow();
+      await asked.promise;
+      await vi.advanceTimersByTimeAsync(50);
+      await failed;
+      await expect(reset.promise).resolves.toMatchObject({ remote: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("a relay's target is a 16-byte node id, the remote always a 32-byte key", async () => {
