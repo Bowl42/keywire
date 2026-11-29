@@ -24,6 +24,12 @@ updates:
     directory: /ts
     schedule:
       interval: monthly
+    # Playwright is held at 1.64.1 by an override in ts/pnpm-workspace.yaml
+    # (1.65.1's WebKit crashes on macOS storing a CryptoKey in IndexedDB),
+    # which these updates cannot lift: see there for how to update it.
+    ignore:
+      - dependency-name: playwright
+        versions: ["1.65.x"]
     groups:
       npm:
         patterns: ["*"]

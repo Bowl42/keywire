@@ -4,3 +4,13 @@ packages:
 allowBuilds:
   esbuild: false
   workerd: false
+# Playwright 1.65.1's WebKit (build 2388) crashes on macOS when a page
+# stores a CryptoKey in IndexedDB, which the sealed keypair tests do, so
+# make check hangs there; 1.64.1's WebKit does not, nor does WebKit on
+# Linux. Held at 1.64.1 until a newer Playwright fixes it. To update:
+# remove this override and the matching ignore in .github/dependabot.yml,
+# set playwright in packages/keywire/package.json to the new version, run
+# pnpm install, and on a Mac run the WebKit project of
+# src/noise/sealed.test.ts and src/nodekit/signing.test.ts, then make check.
+overrides:
+  playwright: 1.64.1
