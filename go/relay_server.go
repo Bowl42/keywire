@@ -32,6 +32,10 @@ type relaySession struct {
 	// registered is the session as RelayConfig.Services know it, for an
 	// owner registering its Node at a relay serving any.
 	registered *RelaySession
+	// told is closed once every service has been told of registered: the
+	// session serves streams from the moment it starts, and a Node may
+	// open a service before then.
+	told chan struct{}
 }
 
 // Relay admits roster credentials and forwards encrypted connections within
@@ -192,7 +196,7 @@ func (r *Relay) attachFrom(path msgPath, hs *noise.Handshake, network NetworkID,
 	if replacement != 0 {
 		delete(r.sessions, old)
 	}
-	session := &relaySession{path: path, network: network}
+	session := &relaySession{path: path, network: network, told: make(chan struct{})}
 	registers := peer.Role == RoleOwner && peer.Node != (NodeID{})
 	if registers && len(r.cfg.Services) != 0 && peer.claim != nil {
 		session.registered = &RelaySession{Network: network, Node: peer.Node, Key: peer.Key, Name: peer.Name, From: from, Since: time.Now(), credentials: peer.claim.records}
@@ -219,6 +223,7 @@ func (r *Relay) attachFrom(path msgPath, hs *noise.Handshake, network NetworkID,
 			svc.Registered(session.registered)
 		}
 	}
+	close(session.told)
 	if old != nil {
 		old.replace()
 	}

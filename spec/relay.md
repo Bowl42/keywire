@@ -227,7 +227,9 @@ copy of the map. Only an owner session registering its Node (with an
 owner-add claiming it) reaches a service: the service is told of it as it
 registers (`Registered` / `registered`) and once of its end (`Ended` /
 `ended`, a replaced session's too), and is handed each stream of its
-service the session opens (`Serve` / `serve`), which it owns. It sees the
+service the session opens (`Serve` / `serve`), which it owns, never before
+every service has been told the session registered, though the Node may
+open the stream first. It sees the
 session as a `RelaySession`: Network, Node, key, name, the client address
 the resolver gave its WebSocket (none without a resolver), registration
 time, whether a relay restored it under hibernation (TypeScript

@@ -75,6 +75,7 @@ func (r *Relay) serveRelayService(session *relaySession, svc RelayService) func(
 		r.mu.Unlock()
 		go func() {
 			defer r.workers.Done()
+			<-session.told
 			svc.Serve(session.registered, session.conn.stream(st))
 		}()
 	}
