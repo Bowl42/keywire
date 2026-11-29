@@ -276,25 +276,33 @@ func (r *Relay) Serve(rs *keywire.RelaySession, st *keywire.Stream) {
 		r.answer(rs, st, StatusBusy)
 		return
 	}
-	defer func() {
-		r.mu.Lock()
-		s.streaming = false
-		r.mu.Unlock()
-	}()
+	// The slot is free before the answer goes out: a Node that reads it
+	// and lists again at once finds no stream still open.
+	status, ok := r.take(rs, st, s, now)
+	r.mu.Lock()
+	s.streaming = false
+	r.mu.Unlock()
+	if !ok {
+		st.Reset(keywire.CodeCancel)
+		return
+	}
+	r.answer(rs, st, status)
+}
+
+// take reads one listing from st and puts it in force for s, giving the
+// answer it is owed, or false if st is to be reset unanswered.
+func (r *Relay) take(rs *keywire.RelaySession, st *keywire.Stream, s *session, now time.Time) (Status, bool) {
 	_ = st.SetReadDeadline(time.Now().Add(r.opts.Limits.ListingTimeout))
 	b, err := readFrame(st, maxListing)
 	if err != nil {
 		if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, errListing) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			r.answer(rs, st, StatusInvalid)
-			return
+			return StatusInvalid, true
 		}
-		st.Reset(keywire.CodeCancel)
-		return
+		return 0, false
 	}
 	l, err := decodeListing(b)
 	if err != nil {
-		r.answer(rs, st, StatusInvalid)
-		return
+		return StatusInvalid, true
 	}
 	h := &held{nearby: l.nearby, reach: l.reach, info: l.info}
 	if l.reach != "" {
@@ -303,12 +311,11 @@ func (r *Relay) Serve(rs *keywire.RelaySession, st *keywire.Stream) {
 	if len(l.nameRecords) != 0 {
 		name, ok := verifyName(rs, l.nameRecords, now, r.opts.Domain)
 		if !ok {
-			r.answer(rs, st, StatusInvalid)
-			return
+			return StatusInvalid, true
 		}
 		h.networkName = name
 	}
-	r.answer(rs, st, r.apply(s, h, l.empty(), now))
+	return r.apply(s, h, l.empty(), now), true
 }
 
 // apply puts h in force for s, whole or not at all.

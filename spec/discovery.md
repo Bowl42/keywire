@@ -44,7 +44,9 @@ then closes its write side. The relay:
   decoding them;
 - takes at most **1** listing stream per session at a time and at most
   **6** listings per session per minute (`Limits.ListingsPerMinute`),
-  both checked before any record is verified;
+  both checked before any record is verified; a stream stops counting
+  before its answer is sent, so a Node that lists again on reading it is
+  not answered `BUSY`;
 - answers every listing stream it serves with one framed
   `DiscoveryResult` (field 1, `status`; field 2, optional `page`), then closes. Reset code 1 is kept
   for a relay that does not serve service 6 at all.
