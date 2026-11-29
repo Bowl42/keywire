@@ -16,8 +16,8 @@ Discovery is a module, **off by default**. A relay or Node that does not
 enable it builds none of it and runs no watcher, timer or goroutine for it
 (`scripts/check-optional.sh` checks that the chat example links no
 discovery symbol, and that `keywire-relay`, which imports it, does; that
-the TypeScript main entry and `keywire/relay-server` bundle none of it, and
-`keywire/discovery` and `keywire/relay-server/discovery` do; tests check
+the TypeScript main entry and `@bowl42/keywire/relay-server` bundle none of it, and
+`@bowl42/keywire/discovery` and `@bowl42/keywire/relay-server/discovery` do; tests check
 that a Relay without it refuses service 6 and keeps no discovery state, in
 Go and TypeScript, and a Network starts nothing for it until a watch is
 opened). The core keeps only the seams named below. The page a person
@@ -240,7 +240,7 @@ enumeration is the rate limit and the reach code's space (30^8).
   serves the endpoints above: the application mounts it before the relay
   on its own mux, where it matches `/nearby` and `/reach` as the request
   reaches it (under a prefix, through `http.StripPrefix`).
-- **TypeScript relay.** The same seam in `keywire/relay-server`
+- **TypeScript relay.** The same seam in `@bowl42/keywire/relay-server`
   (relay.md): `RelayConfig.services`, a `ReadonlyMap` from service to
   `RelayService` (`registered(s)`, `ended(s)`, `serve(s, st)`), and
   `RelayConfig.clientAddr(req)`, resolving a `RelayRequest` the host gives
@@ -301,7 +301,7 @@ enumeration is the rate limit and the reach code's space (30^8).
   found, as for 404). 429 and 503 are `keywire.ErrBusy`; an answer past
   9169 bytes, not valid UTF-8, or of any other shape is `ErrAnswer`; a
   404 from `/nearby` is an error.
-- TypeScript relay: subpath `keywire/relay-server/discovery`, the
+- TypeScript relay: subpath `@bowl42/keywire/relay-server/discovery`, the
   relay side as package `go/discovery` serves it, on the wire alike (the
   same listing and result bytes, statuses, bounds, checks and their order,
   JSON answers byte for byte). `new DiscoveryService(opts)` checks every
@@ -378,7 +378,7 @@ enumeration is the rate limit and the reach code's space (30^8).
   the directory holds listings. The client address is `CF-Connecting-IP`. A Network object leaving
   memory loses only each session's listing count and open-stream flag,
   which start again when it comes back.
-- TypeScript: subpath `keywire/discovery` for browsers: `nearby(relay)`
+- TypeScript: subpath `@bowl42/keywire/discovery` for browsers: `nearby(relay)`
   and `reach(relay, typed)` take a relay's `wss` (or `ws`) URL, ask its
   `https` (or `http`) twin, and check every answer strictly (at most 16
   Nodes, ids and key 32/16/32 bytes of hex, `name` and `networkName`

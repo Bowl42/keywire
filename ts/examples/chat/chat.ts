@@ -14,7 +14,7 @@ import {
   pairRelay,
   Roster,
   type Stream,
-} from "keywire";
+} from "@bowl42/keywire";
 
 // APP must match the host's application identifier.
 const APP = "example.chat";

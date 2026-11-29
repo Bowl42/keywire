@@ -1,8 +1,8 @@
 import { request } from "node:http";
-import { type Bytes, dialGuestRelay, importKeypair, type Stream } from "keywire";
-import { dialRelay, dialViaRelay } from "keywire/dial";
-import { nearby, reach } from "keywire/discovery";
-import { SUBPROTOCOL } from "keywire/relay-server";
+import { type Bytes, dialGuestRelay, importKeypair, type Stream } from "@bowl42/keywire";
+import { dialRelay, dialViaRelay } from "@bowl42/keywire/dial";
+import { nearby, reach } from "@bowl42/keywire/discovery";
+import { SUBPROTOCOL } from "@bowl42/keywire/relay-server";
 import { afterAll, expect, inject, test } from "vitest";
 import { startWorker } from "./start-worker.ts";
 

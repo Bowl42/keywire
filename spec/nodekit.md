@@ -120,7 +120,7 @@ absent Network.
 
 <!-- Source: ts/packages/keywire/src/nodekit/ -->
 
-`keywire/nodekit` keeps a device of a Network and runs a `Client` as it.
+`@bowl42/keywire/nodekit` keeps a device of a Network and runs a `Client` as it.
 
 ```ts
 class KeptDevice {

@@ -24,7 +24,7 @@ when to disclose it.
 ## Scope
 
 In scope: the protocol as specified in `spec/` and both implementations,
-including the relays (`go/cmd/keywire-relay`, `keywire/relay-server`,
+including the relays (`go/cmd/keywire-relay`, `@bowl42/keywire/relay-server`,
 `ts/packages/relay-cloudflare`) and the optional modules.
 
 Relays are untrusted for what devices say to each other: the streams they

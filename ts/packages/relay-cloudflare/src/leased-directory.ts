@@ -5,7 +5,7 @@ import type {
   DiscoveryPut,
   MemoryDiscoveryDirectory,
   SameNetwork,
-} from "keywire/relay-server/discovery";
+} from "@bowl42/keywire/relay-server/discovery";
 
 // LEASE_MS is how long a listing lasts unless the Network object holding
 // its session renews it, which each object does at every sweep, a minute

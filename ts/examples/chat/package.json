@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "keywire": "workspace:*"
+    "@bowl42/keywire": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

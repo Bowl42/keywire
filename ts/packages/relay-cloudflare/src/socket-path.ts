@@ -1,5 +1,5 @@
-import type { Bytes } from "keywire";
-import type { RelayPath } from "keywire/relay-server";
+import type { Bytes } from "@bowl42/keywire";
+import type { RelayPath } from "@bowl42/keywire/relay-server";
 
 // maxBuffered bounds the bytes received and not yet read: the mux's
 // connection window and an allowance for control frames.

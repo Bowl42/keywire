@@ -5,7 +5,7 @@ Node: pairing, Noise channels, direct paths and relays. It speaks the same
 protocol as the Go implementation, `github.com/Bowl42/keywire/go`.
 
 ```ts
-import { Client, generateKeypair, pair, Roster } from "keywire";
+import { Client, generateKeypair, pair, Roster } from "@bowl42/keywire";
 
 const keypair = await generateKeypair();
 // Pairing gives the roster: who is admitted, and where each Node is.
@@ -45,7 +45,7 @@ its Nodes serve. Its limits are yours; devices of a Network should share
 them:
 
 ```ts
-import { indexedDBStore, State } from "keywire/state";
+import { indexedDBStore, State } from "@bowl42/keywire/state";
 
 const state = await State.open({
   store: indexedDBStore("state"),
@@ -67,7 +67,7 @@ your own, with the roster it holds; runs a Client as that device, which
 keeps the roster in the store as it syncs; and tells of its standing:
 
 ```ts
-import { indexedDBDeviceStore, KeptDevice, pairDevice } from "keywire/nodekit";
+import { indexedDBDeviceStore, KeptDevice, pairDevice } from "@bowl42/keywire/nodekit";
 
 const store = indexedDBDeviceStore();
 const device =
@@ -95,7 +95,7 @@ that does not use it carries none of it; a stream asks for compression
 when it is opened, and is compressed where both devices support it:
 
 ```ts
-import { deflate } from "keywire/compress";
+import { deflate } from "@bowl42/keywire/compress";
 
 const client = new Client({ ...options, compression: deflate });
 const stream = await client.openStream(remote, undefined, { compress: true });

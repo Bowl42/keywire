@@ -46,7 +46,7 @@ Where the features travel, by handshake (handshake.md, guest.md):
 - *Informative:* in Go, `Config.DisableCompression` has a device state no
   features, as an implementation without this section. In TypeScript a
   device states the feature only when the application registers the codec
-  from the separate entry point `keywire/compress` (the `compression`
+  from the separate entry point `@bowl42/keywire/compress` (the `compression`
   option); without it, it states none and its bundle carries no
   compression code.
 
@@ -342,7 +342,7 @@ also makes traffic analysis of content more precise.
   bytes, and recording the positions inside a match of at most 8 bytes:
   in 64 KiB blocks of JSON, about twice as fast for 7 to 12% more output.
 - TypeScript, where WebAssembly runs, encodes and decodes with zlib-rs
-  built to WebAssembly (`keywire/compress` carries it inline, about 50
+  built to WebAssembly (`@bowl42/keywire/compress` carries it inline, about 50
   KiB of the entry's 82 KiB gzipped): level 2 for the fast path, level 4
   otherwise, about the ratios of keywire's encoder, two to four times as
   fast; its decoder about five times as fast as the JS one. It writes

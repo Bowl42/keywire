@@ -81,8 +81,8 @@ go get github.com/Bowl42/keywire/go/state/sqlitestore@v0.3.0   # optional SQLite
 TypeScript, from npm:
 
 ```sh
-npm install keywire
-npm install keywire-relay-cloudflare   # optional: the relay as a Cloudflare Worker
+npm install @bowl42/keywire
+npm install @bowl42/keywire-relay-cloudflare   # optional: the relay as a Cloudflare Worker
 ```
 
 ## Try it
@@ -131,7 +131,7 @@ import "github.com/Bowl42/keywire/go" // package keywire
 ```
 
 ```ts
-import { Client, pair } from "keywire";
+import { Client, pair } from "@bowl42/keywire";
 ```
 
 ## Running a relay
@@ -197,7 +197,7 @@ Needs Go 1.27, Node 24 with pnpm, rustup, buf and golangci-lint. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for the rules a change follows.
 
 ```sh
-cd ts && pnpm install && pnpm --filter keywire exec playwright install
+cd ts && pnpm install && pnpm --filter @bowl42/keywire exec playwright install
 make check   # names, generated code, lint, tests
 make build   # the zlib WebAssembly module, then the TypeScript packages
 make gen     # regenerate Go and TypeScript code from proto/

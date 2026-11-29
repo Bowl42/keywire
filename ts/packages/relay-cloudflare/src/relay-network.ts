@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { type Bytes, importKeypair, type Keypair } from "keywire";
+import { type Bytes, importKeypair, type Keypair } from "@bowl42/keywire";
 import {
   CLOSE_INCOMPATIBLE,
   chooseSubprotocol,
@@ -10,8 +10,8 @@ import {
   type RelayService,
   type SavedRelaySession,
   SUBPROTOCOL,
-} from "keywire/relay-server";
-import { DiscoveryService } from "keywire/relay-server/discovery";
+} from "@bowl42/keywire/relay-server";
+import { DiscoveryService } from "@bowl42/keywire/relay-server/discovery";
 import { settings } from "./config.ts";
 import { DIRECTORY } from "./directory-object.ts";
 import type { Env } from "./env.ts";

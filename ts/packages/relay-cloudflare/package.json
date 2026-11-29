@@ -1,5 +1,5 @@
 {
-  "name": "keywire-relay-cloudflare",
+  "name": "@bowl42/keywire-relay-cloudflare",
   "version": "0.3.0",
   "type": "module",
   "sideEffects": false,
@@ -33,10 +33,10 @@
     "perf": "PERF=1 vitest run perf --silent=false"
   },
   "peerDependencies": {
-    "keywire": "workspace:^"
+    "@bowl42/keywire": "workspace:^"
   },
   "devDependencies": {
-    "keywire": "workspace:*",
+    "@bowl42/keywire": "workspace:*",
     "@types/node": "^26.6.6",
     "typescript": "^7.0.2",
     "wrangler": "^4.164.0"
