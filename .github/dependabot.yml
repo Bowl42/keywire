@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Dependencies change monthly, one pull request per module. The core
+  # module's own version in the SQLite store is set by scripts/release.sh.
+  - package-ecosystem: gomod
+    directories: [/go, /go/state/sqlitestore]
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: github.com/Bowl42/keywire/go
+    groups:
+      go:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /ts
+    schedule:
+      interval: monthly
+    groups:
+      npm:
+        patterns: ["*"]
