@@ -74,8 +74,8 @@ and keywire has not had an independent security audit (see
 Go (1.27 or later):
 
 ```sh
-go get github.com/Bowl42/keywire/go@v0.3.0
-go get github.com/Bowl42/keywire/go/state/sqlitestore@v0.3.0   # optional SQLite store
+go get github.com/Bowl42/keywire/go@v0.3.1
+go get github.com/Bowl42/keywire/go/state/sqlitestore@v0.3.1   # optional SQLite store
 ```
 
 TypeScript, from npm:
