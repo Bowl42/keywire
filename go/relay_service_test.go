@@ -3,6 +3,7 @@ package keywire
 import (
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -137,5 +138,84 @@ func TestRelayServicesChecked(t *testing.T) {
 	delete(services, DiscoveryService)
 	if r.cfg.Services[DiscoveryService] == nil {
 		t.Fatal("the Relay shares the caller's map")
+	}
+}
+
+// gatedDiscovery holds Registered until release is closed, and answers
+// each stream with whether Registered had returned when Serve began.
+type gatedDiscovery struct {
+	release chan struct{}
+	serving chan struct{}
+	done    chan struct{}
+}
+
+func (g *gatedDiscovery) Registered(*RelaySession) {
+	<-g.release
+	close(g.done)
+}
+func (g *gatedDiscovery) Ended(*RelaySession) {}
+func (g *gatedDiscovery) Serve(_ *RelaySession, st *Stream) {
+	close(g.serving)
+	answer := "unregistered"
+	select {
+	case <-g.done:
+		answer = "ok"
+	default:
+	}
+	_, _ = st.Write([]byte(answer))
+	_ = st.Close()
+}
+
+// A Node may open a service as soon as its handshake ends, while the relay
+// is still telling its services of the session: the stream is served only
+// once every service has been told.
+func TestRelayServesAfterRegistered(t *testing.T) {
+	g := &gatedDiscovery{release: make(chan struct{}), serving: make(chan struct{}), done: make(chan struct{})}
+	r := relayTestServer(t, RelayConfig{Services: map[byte]RelayService{DiscoveryService: g}})
+	f := newForwardFixture(t, nil)
+	a, b := net.Pipe()
+	local, remote := newFramedStream(a), newFramedStream(b)
+	t.Cleanup(func() { _ = local.Close(); _ = remote.Close() })
+	result := make(chan *relaySession, 1)
+	go func() {
+		hs, id, peer, err := handshakeAsDialed(testCtx(t), r, remote)
+		if err != nil {
+			_ = remote.Close()
+			result <- nil
+			return
+		}
+		result <- r.attach(remote, hs, id, peer)
+	}()
+	hs, err := dialRelayHandshake(testCtx(t), local, f.a.net.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newConn(local, hs, Peer{}, true, f.a.net.cfg.Limits, nil)
+	t.Cleanup(func() { _ = c.Close() })
+	st, err := c.openServiceStream(testCtx(t), DiscoveryService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Reset(CodeCancel)
+	if _, err := st.Write([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	// Serving before Registered returns would begin here; a relay that
+	// waits leaves this to the timer, which bounds only how long the test
+	// looks.
+	select {
+	case <-g.serving:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(g.release)
+	_ = st.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(st)
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("served %q, %v: want the service told of the session first", got, err)
+	}
+	if s := <-result; s == nil {
+		t.Fatal("relay refused session")
+	} else {
+		t.Cleanup(func() { r.remove(s) })
 	}
 }

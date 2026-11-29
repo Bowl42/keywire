@@ -225,8 +225,9 @@ enumeration is the rate limit and the reach code's space (30^8).
   alone, and any other key fails `NewRelay`) to a `RelayService`:
   `Registered(s)` and `Ended(s)`, which may not block, are told of each
   owner session registering its Node, and of its end, once; `Serve(s,
-  st)` is handed each stream of its service such a session opens, on a
-  goroutine of its own, and must return once `st` is reset, since
+  st)` is handed each stream of its service such a session opens, only
+  once every service has been told of the session, on a goroutine of its
+  own, and must return once `st` is reset, since
   `Relay.Close` waits for it. `s` is a `*RelaySession` (Network, Node,
   key, name, resolved address, registration time and, by
   `Credentials()`, a copy of the records it proved itself with), unique
