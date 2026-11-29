@@ -1644,7 +1644,9 @@ Shipped stores:
     `PRAGMA journal_mode` is `wal` and `PRAGMA synchronous` is `2` (FULL)
     (else the Update fails before writing, as a misconfigured pool), and
     runs `BEGIN IMMEDIATE`, the update, and `COMMIT` or `ROLLBACK` as
-    plain statements on that connection. Reads (`ReadRows`,
+    plain statements on that connection. The store's own statements are prepared
+    on that connection once per Update, however often it runs them, and
+    closed before the transaction ends, on every outcome. Reads (`ReadRows`,
     `Store.Outcome`) take their own connection and run in one read
     transaction (a WAL snapshot), never on the Update's connection. Open
     checks the schema version it wrote, 1 (another fails Open) and reads

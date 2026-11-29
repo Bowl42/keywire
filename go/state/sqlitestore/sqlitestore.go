@@ -405,6 +405,7 @@ func (s *Store) Update(ctx context.Context, fn func(state.StoreTx) error) error 
 	if err == nil {
 		err = t.save()
 	}
+	t.close()
 	// Ending the transaction must not be cut short by ctx: an abandoned
 	// one would hold the write lock.
 	end := context.WithoutCancel(ctx)
