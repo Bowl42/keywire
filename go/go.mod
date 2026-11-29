@@ -10,7 +10,7 @@ require (
 	github.com/hashicorp/mdns v1.0.7
 	github.com/pion/datachannel v1.6.4
 	github.com/pion/stun/v4 v4.0.1
-	github.com/pion/webrtc/v4 v4.2.27
+	github.com/pion/webrtc/v4 v4.2.29
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
