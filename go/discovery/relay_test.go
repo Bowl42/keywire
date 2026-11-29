@@ -314,3 +314,34 @@ func TestListingsPerSession(t *testing.T) {
 		t.Fatal("an ended session's listing taken")
 	}
 }
+
+// A listing's slot is free by the time its answer goes out, so a Node
+// that reads the answer and lists again at once is never told BUSY.
+func TestListingSlotFreeBeforeAnswer(t *testing.T) {
+	f := newFixture(t, Options{})
+	held := make(chan Status, 8)
+	answered := f.d.answered
+	f.d.answered = func(rs *keywire.RelaySession, s Status) {
+		f.d.mu.Lock()
+		streaming := f.d.sessions[rs] != nil && f.d.sessions[rs].streaming
+		f.d.mu.Unlock()
+		if s != StatusBusy && streaming {
+			held <- s
+		}
+		answered(rs, s)
+	}
+	a := newNode(t, f, "Synthetic A")
+	for i := range 3 {
+		if s := a.list(t, wireListing{info: []byte{byte(i)}}); s != StatusOK {
+			t.Fatalf("listing %d: %d", i, s)
+		}
+	}
+	if s, err := a.send(t, frame([]byte{0xff, 0xff})); err != nil || s != StatusInvalid {
+		t.Fatalf("malformed: %d %v", s, err)
+	}
+	select {
+	case s := <-held:
+		t.Fatalf("answered %d while the listing still held the session's slot", s)
+	default:
+	}
+}
