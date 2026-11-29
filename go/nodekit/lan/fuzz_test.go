@@ -1,0 +1,30 @@
+package lan
+
+import (
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+
+	keywire "github.com/Bowl42/keywire/go"
+	"github.com/hashicorp/mdns"
+)
+
+// Whatever TXT a host on the LAN sends, discovery finds a Node only with a
+// valid name and an endpoint on a local network address (see Local).
+func FuzzFound(f *testing.F) {
+	f.Add(strings.Join(entry(testAdvert()).InfoFields, "\n"), uint16(7878))
+	f.Add("v=1\nnet=\\999\naddrs=,", uint16(1))
+	local := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")}
+	f.Fuzz(func(t *testing.T, txt string, port uint16) {
+		e := &mdns.ServiceEntry{Name: "Node." + testService + ".local.", AddrV4: net.IPv4(192, 168, 1, 20), Port: int(port), InfoFields: strings.Split(txt, "\n")}
+		found, ok := found1(e, testService, local)
+		if !ok {
+			return
+		}
+		u, err := netip.ParseAddrPort(strings.SplitN(found.URL, "/", 4)[2])
+		if !keywire.ValidName(found.Name) || !keywire.ValidEndpoint(found.URL) || err != nil || !Local(u.Addr()) && !u.Addr().IsLoopback() || u.Port() != port {
+			t.Fatalf("%q found as %+v", txt, found)
+		}
+	})
+}

@@ -1,0 +1,623 @@
+# Roster
+
+A Network's membership is a set of signed **records**. Every device keeps
+the set, merges records it receives, and derives from it, deterministically,
+who is admitted. Two devices holding the same records compute the same
+state.
+
+## Envelope
+
+<!-- Source: go/internal/roster/envelope.go, go/internal/roster/sign.go, go/internal/roster/limits.go, proto/keywire/v1/roster.proto -->
+
+Records are not protobuf messages; each is an envelope of fixed layout:
+
+```
+version(1) = 0x01 | signer(32) | signature(64) | payload(1..1439)
+```
+
+- Total size 98 to **1536** bytes (header 97 bytes).
+- `signer` is the signing owner's Ed25519 public key; `signature` is over
+
+  ```
+  "<domain> roster v1" | 0x00 | 0x01 | network_id(32) | payload
+  ```
+
+  verified as in identity.md.
+- `payload` is a `RecordPayload`, kept byte for byte: envelopes are stored
+  and sent unchanged and never re-encoded.
+- The **record id** is `SHA-256(envelope)`, over all its bytes.
+
+## Canonical payload
+
+<!-- Source: go/internal/roster/scan.go -->
+
+A reader parses the payload itself rather than with a general protobuf
+decoder, and rejects any encoding but the canonical one:
+
+- Each tag is a minimal varint; field numbers 1 to 11 only; wire type 0
+  (varint) for fields 1, 2, 5, 11 and 2 (length-delimited) for the rest.
+- Fields appear in strictly ascending order. Only `endpoints` (7) and
+  `relays` (9) may repeat, consecutively.
+- Varints are minimal (no trailing `0x00` continuation), at most 10 bytes,
+  and the tenth byte at most `0x01`.
+- No field carries its default: varint values and lengths are non-zero.
+- `kind` is 1 to 6; `temporary` is exactly 1; `seq` and `expires_ms` are at
+  most `2^53 - 1`.
+- `subject_noise_key` and `subject_signing_key` are 32 bytes; the noise key
+  is not all zero; the signing key is a valid signing key (identity.md).
+- `name` is a valid record name (identity.md).
+- `meta` is **1 to 256** bytes, of any value: what the application says of
+  the device; keywire only bounds it and hands it back.
+- `endpoints`: at most **6**; `relays`: at most **2**; each a `ws` or
+  `wss` URL of at most **128** bytes in the URL grammar (README.md), none
+  repeated within its field.
+
+  *Informative:* a Node is commonly reachable several ways at once: a
+  public or tunnel name, and on each LAN a multicast DNS name plus an IPv4
+  and an IPv6 address, which matter where multicast DNS does not resolve.
+  Six covers a public name and a tunnel name with two LAN families, or a
+  dual-stack LAN of two interfaces, without leaving a dialer many dead
+  paths to race. 128 bytes fits a long tunnel or overlay host name with a
+  port and a path. The fullest node record under these bounds is 1481
+  bytes, under the 1536-byte envelope, and 2048 records of 1536 bytes are
+  the 3 MiB roster bound.
+
+  *Informative:* the fullest member record is `kind` 2, `seq` 9,
+  `subject_noise_key` 34, `subject_signing_key` 34, `expires_ms` 9,
+  `name` 66, `meta` 259 (tag 1, length 2) and `temporary` 2: a payload of
+  415 bytes and an envelope of **512**; without a signing key, 381 and 478.
+  The signing key adds 34 bytes to a record that carries one and none to
+  one that does not, within every bound.
+- `node_id` is 16 bytes, not all zero.
+- For a member, `expires_ms <= seq + 2678400000` (31 days).
+
+Fields each kind requires (R), allows (O) or forbids (-):
+
+| kind | seq | noise | signing | expires | name | endpoints | node_id | relays | meta | temporary |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 member | R | R | O | R | R | - | - | - | O | O |
+| 2 revoke | R | R | - | - | - | - | - | - | - | - |
+| 3 owner-add | R | R | R | - | R | - | R | - | - | - |
+| 4 owner-remove | R | - | R | - | - | - | - | - | - | - |
+| 5 node | R | - | - | - | R | O | - | O | O | - |
+| 6 network | R | - | - | - | R | - | - | - | - | - |
+
+Meaning: a **member** may connect until `expires_ms`, and if it carries
+`subject_signing_key`, sign statements with that key (Statements, below);
+a **revoke** bars a
+Noise key for good; an **owner-add** makes a signing key an owner, with
+its Noise key and NodeID; an **owner-remove** ends an owner's grants (its
+revocations keep counting); a **node** record is an owner's own name, direct
+`endpoints`, `relays` and `meta`; a **network** record names the Network.
+
+## Rejection codes and check order
+
+<!-- Source: go/internal/roster/errors.go, go/internal/roster/envelope.go (parse), go/internal/roster/scan.go, go/internal/roster/merge.go -->
+
+The vectors expect the first failing check's code, so the order matters:
+
+| # | Check | Code |
+|---|---|---|
+| 1 | envelope size outside 98..1536 | `size` |
+| 2 | version byte not `0x01` | `version` |
+| 3 | signer not a valid signing key | `signer_key` |
+| 4 | signature invalid | `signature` |
+| 5 | payload scanned field by field, in byte order: truncated tag, varint or length | `trailing` |
+| | non-minimal or overlong varint | `varint` |
+| | field number not 1..11 | `field_unknown` |
+| | wrong wire type | `wire_type` |
+| | repeated non-repeatable field | `field_duplicate` |
+| | field number lower than the previous | `field_order` |
+| | zero varint or empty bytes (fields other than 7, 9) | `default_encoded` |
+| | `kind` above 6 | `kind` |
+| | `temporary` not 1, `seq`/`expires_ms` above 2^53-1 | `range` |
+| | key length not 32 | `key` |
+| | bad name / meta longer than 256 bytes / endpoint or relay (count or form) / node_id | `name` / `meta` / `endpoint` / `node_id` |
+| 6 | a required field missing (checked by field number) | `field_missing` |
+| 7 | a forbidden field present | `field_forbidden` |
+| 8 | subject noise key all zero, or subject signing key invalid | `key` |
+| 9 | member `expires_ms` beyond `seq` + 31 days | `range` |
+| 10 | self-signed owner-add whose signer's NetworkID is not this Network; owner-remove of the genesis key | `genesis` |
+| 11 | member whose `expires_ms` is more than 7 days past | `expired` |
+| 12 | signer never an owner (and record not already held) | `not_owner` |
+| 13 | the merged state exceeds a limit | `limit` |
+
+A missing `kind` fails at step 6.
+
+## Ownership
+
+<!-- Source: go/internal/roster/ownership.go -->
+
+From the set of records:
+
+1. **Genesis**: among owner-adds whose signer equals `subject_signing_key`
+   (self-signed), the highest (below). Step 10 above ensures its signer is
+   the key the NetworkID was derived from.
+2. **Ever-owners**: the closure from the genesis signer over owner-adds
+   (signer to subject), ignoring removal.
+3. **Removed**: the `subject_signing_key` of every owner-remove signed by an
+   ever-owner.
+4. **Active owners**: the same closure from the genesis signer, not
+   entering removed keys (so owners added only through a removed owner lose
+   standing unless another chain reaches them).
+
+**Higher** orders two records: for members, greater `expires_ms` first;
+then greater `seq`; then the greater record id (bytewise).
+
+## Admission
+
+<!-- Source: go/internal/roster/admission.go, go/internal/roster/state.go -->
+
+- **Revoked keys**: subjects of revoke records signed by any *ever*-owner.
+- Only records signed by *active* owners count for owner-add, node and
+  member below.
+- **Blocked keys**: the `subject_noise_key` of every owner-add whose subject
+  signing key is removed.
+- **Members**: for each Noise key, its highest member record; admitted
+  unless revoked or blocked, while `expires_ms > now - 300000` (5 minutes of
+  grace for clock skew). A member's **signing key** is the
+  `subject_signing_key` of that same record, or none if it has none: a
+  lower record's key, even an unexpired one's, counts for nothing.
+- **Owners**: each active owner key with its highest owner-add (by `seq`,
+  then id) as subject. Its name, meta, endpoints and relays come from its own
+  highest node record if any, else the name from the owner-add. Owners
+  sharing a NodeID are in **conflict** and not admitted. A revoked owner
+  Noise key is not admitted. An admitted owner's Noise key is an owner even
+  if a member record also names it; that member record then gives the key
+  no member signing key.
+- **Network name**: of the network records signed by active owners, the
+  highest `seq`; on a tie the greater signer key (bytewise).
+
+Relays and guest admission check member expiry with no grace
+(`expires_ms > now`).
+
+## Retention
+
+<!-- Source: go/internal/roster/retain.go -->
+
+After each merge a device keeps only:
+
+- one record per key, the highest of each group except revoke and
+  owner-remove, which keep the **lowest** record id:
+
+  | kind | key |
+  |---|---|
+  | member | (signer, subject noise key) |
+  | owner-add | (signer, subject signing key) |
+  | node, network | signer |
+  | revoke | subject noise key |
+  | owner-remove | subject signing key |
+
+- not: member, node and network records signed by a removed owner;
+- not: members whose `expires_ms` is more than 7 days (604800000 ms) past;
+- not: revokes whose `seq` is at least 60 days (5184000000 ms) past, unless a
+  retained member or owner-add names the same Noise key.
+
+A Node's guest rosters (guest.md), which hold only revokes, owner-adds
+and owner-removes of another Network, are retained by exactly these
+rules; holding no member record, they drop an unreferenced revoke 60 days
+after its `seq`.
+
+A member's signing key is not a retention key: a member record is kept,
+replaced and dropped by (signer, subject noise key) alone, whatever key it
+carries, so the counts and bounds above hold whatever keys members carry.
+
+## Merge
+
+<!-- Source: go/internal/roster/merge.go, go/internal/roster/limits.go -->
+
+Merging a batch of at most **512** envelopes (a stored roster: 2048):
+
+1. An envelope identical to a held record (same id) is accepted with no
+   change. Every other envelope is parsed and checked (steps 1-11 above).
+2. Ownership is computed over held plus newly parsed records. A new record
+   whose signer is not an ever-owner is rejected `not_owner`; the rest are
+   accepted, even if retention then drops them. Records in one batch may
+   arrive before the owner-add of their signer.
+3. Retention and admission are recomputed over the result.
+4. If the result has more than **32** ever-owners, **2048** records,
+   **256** admitted members or **512** revokes, the whole merge is undone
+   and each newly accepted input reports `limit`.
+
+A merge reports, per input, whether it was accepted, its code, and whether
+it added a retained record; and whether the retained set changed.
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| Envelope | 98 to 1536 bytes |
+| Records per merge | 512 (2048 when restoring storage) |
+| Owners (ever) | 32 |
+| Retained records | 2048 |
+| Admitted members | 256 |
+| Retained revokes | 512 |
+| Credentials | 16 records |
+| Owner chain depth | 8 |
+| Member lifetime | 31 days from `seq` |
+| Member admission grace | 5 min |
+| Expired member retention | 7 days |
+| Unreferenced revoke retention | 60 days from `seq` |
+| Statement purpose | 1 to 64 bytes |
+| Statement data | 0 to 1024 bytes |
+| Statement | 99 to 1186 bytes |
+| Signer proof | 16 records |
+
+## Signing new records
+
+<!-- Source: go/internal/roster/sign.go (NextSeq), go/roster_grant.go, go/roster_remove.go -->
+
+- `seq = max(last_own_seq + 1, now_ms)`, where `last_own_seq` is the
+  highest seq the signer has used or holds. For a network record, the
+  highest seq of *any* signer is used instead, so the newest name wins.
+- The payload is encoded canonically (deterministic protobuf satisfies the
+  rules above) and must itself pass them.
+- *Informative:* when one owner removes another, it first re-signs, with
+  its own key, every admitted member and owner-add whose only chain runs
+  through the removed owner, then the owner-remove; all go in one merge.
+  An owner cannot remove itself or the genesis owner.
+- *Informative:* renewing a member is signing a new member record; nothing
+  in the protocol renews automatically.
+- Every record an owner signs in place of a member's (a renewal, nodekit's
+  `Renewal`, the re-signing before an owner-remove above) MUST carry the
+  member's current signing key forward: the same `subject_signing_key` as
+  the record that admits it, or none if that has none. Since the highest
+  member record alone gives the key, a member record without one, once
+  highest, **drops** the key, and one with another key **replaces** it;
+  either ends every statement of the old key (Statements, below). In Go a
+  `GrantMember` carries `Grant.Signing` (zero for none), and
+  `Roster.Members` reports the key as `Member.SigningKey`, which a renewal
+  copies; a grant built without it drops the key. That is the only way to
+  drop a key short of a revoke, and an application does it on purpose. A
+  record that changes or drops a key takes effect only once it is the
+  highest (greater `expires_ms` first), so a revoke, not a shorter grant,
+  ends a key at once. `Grant` checks a member's `Signing`, when not zero,
+  as a valid signing key.
+
+## Credentials
+
+<!-- Source: go/internal/roster/credentials.go, go/internal/roster/network.go, go/handshake.go, go/relay_handshake.go (relayRecords) -->
+
+A device's credentials let a party that has none of the roster admit it:
+its admitting record and the owner-adds linking that record's signer to the
+genesis owner, so that a fresh roster built from them alone admits it.
+
+1. The key must be admitted now; take its admitting record (its highest
+   member record, or for an owner its highest owner-add).
+2. If it is the genesis owner's self-signed owner-add, stop.
+3. Find the shortest chain of owner-adds from the genesis signer to the
+   record's signer over active owners (breadth first); at equal depth, use
+   the highest owner-add. Give none if the signer is deeper than **8**, or
+   for an owner, if the subject would be deeper than 8.
+4. Append, for the signer, the owner-add that made it owner, and move to
+   that record's signer; stop after appending the genesis self-signed
+   owner-add. Give none if the list would exceed **16** records.
+
+The list is ordered admitting record first, genesis last. Vector:
+`testdata/vectors/roster/credentials.json`.
+
+## Statements
+
+<!-- Source: go/statement.go, go/internal/roster/statement.go, ts/packages/keywire/src/roster/statement.ts -->
+
+A **statement** is a short message an application has a device sign, such
+as an approval of some content, which anyone holding the Network's roster,
+or a party outside the Network holding a signer proof (below), can check
+was signed by a device standing in the Network. keywire gives it no meaning
+beyond its purpose label and its bytes.
+
+### Encoding
+
+A statement is not protobuf; it is a fixed layout, kept byte for byte:
+
+```
+version(1) = 0x01 | signer(32) | signature(64) | purpose_len(1) | purpose(purpose_len) | data
+```
+
+- Total size 99 to **1186** bytes.
+- `signer` is the Ed25519 public key that signed it.
+- `purpose` is the application's label for what the statement says: 1 to
+  **64** bytes, each one of `a-z`, `0-9`, `.`, `-`, `_` (the grammar of the
+  application identifier, identity.md), for example `doc.approve`. It is
+  compared byte for byte, and length-prefixed in what is signed so that no
+  purpose and data split into another.
+- `data` is the rest of the bytes, 0 to **1024**, of any value.
+- `signature` is over
+
+  ```
+  "<domain> statement v1" | 0x00 | 0x01 | network_id(32) | purpose_len(1) | purpose | data
+  ```
+
+  verified as in identity.md, where `network_id` is the Network the verifier
+  checks it against and `<domain>` that Network's domain. Neither is
+  carried: a statement of one Network or domain fails the signature in any
+  other.
+- The **statement id** is `SHA-256(statement)`, over all its bytes, for an
+  application that refers to one (a receipt, below).
+
+A reader rejects, in this order, with these codes:
+
+| # | Check | Code |
+|---|---|---|
+| 1 | size outside 99..1186 | `size` |
+| 2 | version byte not `0x01` | `version` |
+| 3 | `purpose_len` 0 or above 64, or a purpose byte outside its set; when verifying, a purpose not byte for byte the one the verifier expects | `purpose` |
+| 4 | data above 1024 bytes | `data` |
+| 5 | signer not a valid signing key (identity.md) | `signer_key` |
+| 6 | signature invalid | `signature` |
+| 7 | a signer proof not taken whole (below) | `proof` |
+| 8 | the signer's key named in conflict (below) | `conflict` |
+| 9 | the signer's key standing for no one otherwise | `not_signer` |
+
+`Network.VerifyGuestStatement` adds one code between checks 6 and 7:
+`untracked`, for a Network the Node keeps no guest roster of (guest.md).
+
+*Why the data itself and not its hash:* a statement then says exactly what
+it says to anyone who holds it, with no preimage to fetch, and keywire
+chooses no hash for an application's content. Ed25519 hashes its message
+twice, so signing an unbounded message would mean holding all of it at
+once; at 1024 bytes (PairRequest.data's bound) a statement stays under a
+record's 1536. An application stating something larger signs its own
+digest of it and names the hash in its purpose (say `doc.approve.sha256`).
+
+### Standing
+
+A statement **verifies against a roster** at `now` when it reads as above
+and its signer **stands** in that roster at `now`:
+
+- as an **owner**: an admitted owner (Admission: active, not in NodeID
+  conflict, its Noise key not revoked) whose signing key is `signer`; or
+- as a **member**: a member admitted but for its expiry (not revoked or
+  blocked, not admitted as an owner) whose record is unexpired with **no
+  grace**, `expires_ms > now`, as relays and guest admission check it,
+  and whose signing key (Admission) is `signer`. The 5-minute grace is for
+  connections, whose two ends' clocks differ; a statement is checked
+  against one clock, the verifier's, and a lapsed grant signs nothing.
+
+A signing key stands for no one as a statement signer when it is the
+signing key of two or more admitted members (different Noise keys), or of
+an admitted member and also of any ever-owner, removed or not: a
+**conflict**, found over at most 256 members and 32 owners. A conflict
+touches nothing else: each Noise key is still admitted, and connects.
+Since pairing proves possession of a stated key (handshake.md), a conflict
+means two devices hold one key, or an application granted one out of band
+(`Grant`) without proof; the key then speaks for neither.
+
+Standing is a matter of the roster used, at its `now`; a statement carries
+no time. Whatever ends a signer's standing ends **every** statement it
+signed, earlier ones included: a revoke (it bars the Noise key, and with
+it the key's standing), expiry, an owner-remove that leaves a member no
+chain, a member record that drops or replaces the key, a conflict. There is
+no trusted time to tell a statement made before a revocation from one made
+after; a revoked signer can sign with any date it likes; and a roster keeps
+no history of who stood when.
+
+*Informative, recommended:* an application that needs a statement to
+outlast its signer's standing anchors it in time itself. The receiver, an
+owner Node for example, signs a **receipt** as soon as it has verified the
+statement: a statement of its own, with a purpose of the application's and
+data holding the statement id and the time it took it. The receipt
+verifies as long as its signer stands, and an owner's standing does not
+expire. keywire defines no receipt format.
+
+### Signer proof
+
+A **signer proof** lets a party outside the Network, holding only a
+NetworkID (and domain) it trusts, verify a statement offline. It is the
+signer's credentials (above): for a member, its admitting member record and
+the owner-adds from that record's signer to the genesis owner; for an
+owner, its owner-add and its chain to genesis. At most **16** records,
+under the same depth bound of 8; none when the key does not stand now or
+needs more.
+
+A proof verifies a statement at `now` when:
+
+1. the statement reads as above (checks 1 to 6);
+2. the proof has 1 to 16 records of at most 1536 bytes each, checked before
+   any is parsed, and a fresh roster of the NetworkID and domain accepts
+   every one of them in one merge (else `proof`): the chain is anchored at
+   the genesis key the NetworkID derives from;
+3. the signer stands in that fresh roster at `now`, as above.
+
+`now` is the verifier's own clock, and serves expiry only. A proof shows
+that the signer was granted its key, by a chain of owners to genesis, at
+some time; it cannot show that no revoke, owner-remove, replacing record or
+conflicting member exists, for a party holding only the proof has seen none
+of the rest of the roster. An owner's standing does not expire, so a proof
+of an owner's statement verifies until the verifier learns otherwise. A
+third party trusts a proof's freshness only as far as it trusts whoever
+handed it the proof; one that can ask a device of the Network verifies
+against that device's roster instead. A Node whose guests are devices of
+the Network keeps a **guest roster** of its revokes, owner-adds and
+owner-removes, which those devices push to it, and verifies with
+`Network.VerifyGuestStatement`, the proof merged into a copy of that
+guest roster: a revoke or owner-remove it holds then fails the statement
+(guest.md, Guest Network revocations). `VerifyStatementProof` is
+stateless.
+
+### API
+
+Go:
+
+```go
+const (
+	MaxPurpose       = 64
+	MaxStatementData = 1024
+	MaxStatementSize = 1186
+	MaxSignerProof   = 16
+)
+
+// Statement is a signed statement, as SignStatement makes it.
+type Statement struct {
+	Signer    [32]byte
+	Purpose   string
+	Data      []byte
+	Signature [64]byte
+}
+
+// StatementError says why a statement did not verify: Code is one of the
+// codes above.
+type StatementError struct{ Code string }
+
+func SignStatement(s Signer, network NetworkID, purpose string, data []byte, ds ...Domain) (Statement, error)
+func ParseStatement(b []byte) (Statement, error)
+func (st Statement) Bytes() ([]byte, error)
+func (st Statement) ID() ([32]byte, error)
+
+func (r *Roster) VerifyStatement(st Statement, purpose string) (Peer, error)
+func (r *Roster) SignerProof(signing [32]byte) [][]byte
+func VerifyStatementProof(d Domain, network NetworkID, st Statement, purpose string, proof [][]byte, now time.Time) (Peer, error)
+```
+
+- `SignStatement` refuses the zero Signer, a purpose outside its grammar
+  and data above 1024 bytes before signing, and copies `data`. As
+  elsewhere, omitting `ds` is the default domain.
+- `ParseStatement` applies checks 1 to 4 only; it does not verify.
+- `Bytes` and `ID` check, before allocating, that the purpose and data
+  are within their bounds, since a `Statement` is a value any caller may
+  build or change: one out of them fails with a `*StatementError`
+  (`purpose` or `data`). `encodeStatement` and `statementId` throw a
+  `StatementError` the same way, and also for a signer that is not 32
+  bytes (`signer_key`) or a signature that is not 64 (`signature`).
+- `VerifyStatement` checks a Statement however it was made (checks 2 to 6
+  on its fields, then standing) at the roster's clock and domain, and
+  returns the signer's `Peer`: its Noise key, role, name, and Node for an
+  owner. `purpose` is the one the caller acts on: a statement of any other
+  fails `purpose` at check 3, before its signer or signature is looked at,
+  so a statement made for one purpose is never taken for another.
+  `st.Purpose` stays readable, for a caller that dispatches on it first;
+  it then passes the purpose it chose. `VerifyStatementProof` takes
+  `purpose` the same way.
+- `SignerProof` gives the proof of the key, or nil when it does not stand
+  now; it allocates only the result. `VerifyStatementProof` builds its fresh
+  roster from the proof alone and keeps nothing; the zero Domain is
+  `keywire`.
+- A device signs with its `Config.Signer` (nodekit: `Identity.Signer()`),
+  the key it stated when it paired (handshake.md). nodekit's `Member`
+  has `Signer()` and `SignStatement(purpose, data)`.
+
+TypeScript mirrors it, with the same bounds and codes:
+
+```ts
+interface Signer { readonly publicKey: Uint8Array; sign(message: Uint8Array): Promise<Uint8Array> }
+function seedSigner(seed: Uint8Array): Signer;
+type Statement = { signer: Uint8Array; purpose: string; data: Uint8Array; signature: Uint8Array };
+function signStatement(s: Signer, network: Uint8Array, purpose: string, data: Uint8Array, domain?: string): Promise<Statement>;
+function parseStatement(b: Uint8Array): Statement;
+function encodeStatement(st: Statement): Uint8Array;
+function statementId(st: Statement): Uint8Array;
+// Roster
+verifyStatement(st: Statement, purpose: string, nowMs: number): { role: Role; noiseKey: Uint8Array; name: string; node?: Uint8Array };
+signerProof(signingKey: Uint8Array, nowMs: number): Uint8Array[];
+function verifyStatementProof(network: Uint8Array, st: Statement, purpose: string, proof: Uint8Array[], nowMs: number, domain?: string): { role: Role; noiseKey: Uint8Array; name: string; node?: Uint8Array };
+```
+
+Failures throw a `StatementError` whose `code` is the code, as Go's
+`*StatementError` (`KeywireError`'s codes are those of Go's sentinel
+errors, which statements have none of). A TypeScript device is a
+member, so it can sign. Signing and verifying use `@noble/curves`'
+`ed25519`, never WebCrypto's Ed25519, which not
+every runtime has; `seedSigner` holds a 32-byte seed. `PairOptions.signer`
+states its key when it pairs (handshake.md). `pairDevice` with
+`signing: true` draws a seed and keeps it with the device
+(`StoredDevice.signer`), sealed exactly as the device keypair is
+(`SealedKeypair`: `raw-v1`, or `wrapped-v1` under the same wrapping
+key); `KeptDevice.signer()` opens it, and
+`KeptDevice.signStatement(purpose, data)` signs with it.
+
+### Tests
+
+- Go↔TS vectors, `testdata/vectors/statement/statements.json`: statements
+  from fixed seeds (bytes, id, signature); every reader code; verification
+  against fixed rosters and fixed proofs at a fixed `now`, with the
+  expected signer or code.
+- Records: in `roster/envelopes.json`, a member record with a signing key
+  accepted, with a 31-byte or small-order key refused `key`, and the
+  fullest member record of 512 bytes; in `roster/merge.json`, the signing
+  key taken from the highest member record only (a lower record's key not
+  counting), and none for a Noise key admitted as an owner.
+- Conflicts: two admitted members with one key, and a member with an
+  ever-owner's key (active, then removed), standing for no one while each
+  Noise key stays admitted and connects; the conflict ending when one
+  member expires or is revoked.
+- Invalidation: a statement verifying, then failing `not_signer` after a
+  revoke, after expiry (at `expires_ms` exactly, against a roster and
+  against a proof alike, with no grace), after an owner-remove leaving the member
+  no chain, and after a record dropping or replacing the key.
+- Purpose: a valid statement verified with another expected purpose
+  failing `purpose`, also when its signature is invalid or its signer
+  stands for no one (the purpose is checked first).
+- Proofs: `SignerProof` of a member and of an owner verified by
+  `VerifyStatementProof` with no roster; refused `proof` with a byte of a
+  record flipped, a link of the chain removed, records of another Network
+  or domain, 17 records, or a record of 1537 bytes; `not_signer` for a
+  statement of another key and for a member expired at the verifier's
+  `now`; nil for a key that does not stand.
+- Renewal: nodekit's `Renewal` and the re-signing before an owner-remove
+  keeping the key; a `GrantMember` without `Signing` dropping it.
+- Pairing: as handshake.md lists.
+
+## Roster sync (service 1)
+
+<!-- Source: go/roster_sync.go, go/roster_sync_frame.go, go/roster_sync_state.go, go/roster_sync_apply.go, go/roster_sync_trigger.go, go/roster_revoke.go, go/internal/roster/digest.go, proto/keywire/v1/sync.proto -->
+
+Roster sync runs on a mux stream of service 1 (mux.md) on any connection
+between two roster devices (never a guest or relay connection; a Network
+guest instead pushes its revocation set to the Node on service 8,
+guest.md). Each
+message is framed as
+
+```
+length(4, big-endian) | protobuf message(length)
+```
+
+with `length` at most **65536**; a longer length aborts the exchange.
+
+A **summary** (`RosterSummary`) lists, for each signer of a retained
+record, `SignerDigest{signer, max_seq, digest}`, where `max_seq` is the
+highest seq of that signer's retained records and `digest` is
+`SHA-256(id_1 | id_2 | ...)` over the ids of the signer's retained records
+in ascending order. A reader refuses more than **32** signers.
+
+Records travel as `RosterRecords` batches: the sender puts at most **60**
+envelopes in a batch (fewer if the batch would exceed 65536 bytes) and sets
+`more` on every batch but the last; an empty transfer is one batch with no
+records and `more` unset. A reader refuses more than **2048** records in
+one transfer. The records sent are all retained records of every local
+signer whose `(signer, max_seq, digest)` does not appear exactly in the
+peer's summary.
+
+| Step | Opener | Responder |
+|---|---|---|
+| 1 | send own summary | read summary |
+| 2 | read records | send differing records |
+| 3 | read summary | send own summary |
+| 4 | send differing records | read records |
+| 5 | close write side, then read: the peer MUST close too, with no further bytes | same |
+
+Received records are merged in batches of 512; inputs rejected in the first
+pass are merged once more (their signer's owner-add may have come in a later
+batch). The exchange is bounded by **10 s**; on any error or timeout a side
+resets the stream with code 0. A device runs at most **2** exchanges per
+connection; it resets further incoming sync streams with code 0.
+
+When a device opens an exchange (informative but expected by peers):
+
+- the dialer of a connection, once established;
+- on every connection, **500 ms** after the roster last changed;
+- between two owners, every **10 min**.
+
+### Revocation on a live connection
+
+<!-- Source: go/network.go (rosterChanged, readmit), go/roster_revoke.go, go/internal/mux/service.go (RestrictToRoster) -->
+
+When the roster stops admitting the peer of a connection on which it had
+been admitted, a device:
+
+1. resets every open stream with code 1 (refused) and refuses every new
+   stream except service 1;
+2. opens one roster sync as opener, so the peer learns why;
+3. closes the connection after that exchange, or after **2 s** at most.
+
+A device checks this on every roster change and, as a member's grant lapses
+without any record changing, at least every **60 s**.

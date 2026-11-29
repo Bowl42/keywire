@@ -1,0 +1,49 @@
+{
+ "description": "Reach code normalisation (spec/discovery.md): ASCII upper-casing, spaces and '-' removed; anything not then 8 characters of the alphabet is no code.",
+ "alphabet": "23456789ABCDEFGHJKMNPQRSTVWXYZ",
+ "valid": [
+  {
+   "typed": "ABCD2345",
+   "code": "ABCD2345"
+  },
+  {
+   "typed": "abcd2345",
+   "code": "ABCD2345"
+  },
+  {
+   "typed": "abcd-2345",
+   "code": "ABCD2345"
+  },
+  {
+   "typed": " ab cd 23 45 ",
+   "code": "ABCD2345"
+  },
+  {
+   "typed": "--zz-zz-99-99--",
+   "code": "ZZZZ9999"
+  },
+  {
+   "typed": "XyZ2-3456",
+   "code": "XYZ23456"
+  }
+ ],
+ "invalid": [
+  "",
+  "ABCD234",
+  "ABCD23456",
+  "ABCD2340",
+  "ABCD2341",
+  "ABCDI345",
+  "ABCDL345",
+  "ABCDO345",
+  "ABCDU345",
+  "ABCD_345",
+  "ABCD\t2345",
+  "ABCD 2345",
+  "ßBCD2345",
+  "ＡBCD2345",
+  "ABCD2345\u0000",
+  "abcd.2345",
+  "ABCD—2345"
+ ]
+}

@@ -1,0 +1,75 @@
+{
+  "name": "keywire",
+  "version": "0.3.0",
+  "description": "End-to-end encrypted transport between your own devices: pairing, Noise channels, direct paths and relays.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Bowl42/keywire.git",
+    "directory": "ts/packages/keywire"
+  },
+  "homepage": "https://github.com/Bowl42/keywire#readme",
+  "bugs": "https://github.com/Bowl42/keywire/issues",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./dial": {
+      "types": "./dist/dial/index.d.ts",
+      "default": "./dist/dial/index.js"
+    },
+    "./nodekit": {
+      "types": "./dist/nodekit/index.d.ts",
+      "default": "./dist/nodekit/index.js"
+    },
+    "./discovery": {
+      "types": "./dist/discovery/index.d.ts",
+      "default": "./dist/discovery/index.js"
+    },
+    "./compress": {
+      "types": "./dist/compress/index.d.ts",
+      "default": "./dist/compress/index.js"
+    },
+    "./state": {
+      "types": "./dist/state/index.d.ts",
+      "default": "./dist/state/index.js"
+    },
+    "./relay-server": {
+      "types": "./dist/relay-server/index.d.ts",
+      "default": "./dist/relay-server/index.js"
+    },
+    "./relay-server/discovery": {
+      "types": "./dist/relay-server/discovery/index.d.ts",
+      "default": "./dist/relay-server/discovery/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "perf": "PERF=1 vitest run perf --silent=false"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "^2.16.0",
+    "@noble/ciphers": "^2.4.0",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0"
+  },
+  "devDependencies": {
+    "@bufbuild/protoc-gen-es": "^2.16.0",
+    "@types/ws": "^8.18.2",
+    "@vitest/browser-playwright": "^5.1.0",
+    "playwright": "1.64.1",
+    "ws": "^8.22.1",
+    "typescript": "^7.0.2"
+  }
+}

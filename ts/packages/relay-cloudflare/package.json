@@ -1,0 +1,44 @@
+{
+  "name": "keywire-relay-cloudflare",
+  "version": "0.3.0",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "description": "The keywire relay as a Cloudflare Worker.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Bowl42/keywire.git",
+    "directory": "ts/packages/relay-cloudflare"
+  },
+  "homepage": "https://github.com/Bowl42/keywire/tree/main/ts/packages/relay-cloudflare#readme",
+  "bugs": "https://github.com/Bowl42/keywire/issues",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "perf": "PERF=1 vitest run perf --silent=false"
+  },
+  "peerDependencies": {
+    "keywire": "workspace:^"
+  },
+  "devDependencies": {
+    "keywire": "workspace:*",
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.164.0"
+  }
+}

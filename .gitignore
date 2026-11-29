@@ -1,0 +1,27 @@
+node_modules/
+.vitest/
+dist/
+
+# Names checked by scripts/check-names.sh; never committed.
+.forbidden-names
+
+# Local settings of deploy templates.
+.env
+
+# The zlib WebAssembly module, built by scripts/build-wasm.sh (make wasm)
+# and checked against ts/packages/keywire/wasm/zlib-wasm.sha256.
+/ts/packages/keywire/src/compress/zlib-wasm.ts
+
+# Release packages, written by scripts/release.sh.
+/release/
+
+# Binaries go build leaves beside the sources.
+/go/keywire-relay
+/go/keywire-peer
+/go/chat
+/go/cmd/*/keywire-*
+/go/*.test
+/go/**/*.test
+
+# What cargo builds of the zlib WebAssembly module (scripts/build-wasm.sh).
+/ts/packages/keywire/wasm/target/

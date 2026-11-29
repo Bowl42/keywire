@@ -1,0 +1,31 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "keywire-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "vars": {
+    // NETWORKS, if set, are the only Networks served: hex ids, comma separated.
+    "NETWORKS": "",
+    // DISCOVERY, "on", serves discovery: Nodes' listings and the /nearby and
+    // /reach lookups. DISCOVERY_ORIGINS are the application's pages that may
+    // read them, comma separated; DISCOVERY_SAME_NETWORK is address (the
+    // default), address-or-ipv6-64 or private.
+    // Signature domain of the Networks served; "keywire" when empty.
+    "DOMAIN": "",
+    "DISCOVERY": "",
+    // Optional http(s) pairing page; its origin is allowed automatically.
+    "DISCOVERY_PAGE": "",
+    "DISCOVERY_ORIGINS": "",
+    "DISCOVERY_SAME_NETWORK": ""
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "RELAY_NETWORK", "class_name": "RelayNetwork" },
+      { "name": "DISCOVERY_DIRECTORY", "class_name": "DiscoveryDirectoryObject" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["RelayNetwork", "DiscoveryDirectoryObject"] }
+  ]
+}

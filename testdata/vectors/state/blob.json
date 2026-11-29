@@ -1,0 +1,72 @@
+{
+  "description": "Blob hash lists and digests (spec/state.md, 2.9): the blob of size bytes whose byte i is i mod 251, cut into chunks of chunkSize; hashes are each chunk's SHA-256, digest SHA-256 of them concatenated. Hex.",
+  "vectors": [
+    {
+      "why": "the empty blob: no chunk, the digest of nothing",
+      "size": 0,
+      "chunkSize": 65536,
+      "hashes": [],
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "why": "one byte",
+      "size": 1,
+      "chunkSize": 65536,
+      "hashes": [
+        "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+      ],
+      "digest": "1406e05881e299367766d313e26c05564ec91bf721d31726bd6e46e60689539a"
+    },
+    {
+      "why": "one byte short of a chunk",
+      "size": 65535,
+      "chunkSize": 65536,
+      "hashes": [
+        "dda402a2c028f0cbbdbc5c6ebae965eed9c75f71236e7022b0386d3455d5ae2f"
+      ],
+      "digest": "88f44eb280210885d300225265bf618dfb15daee217f13518251253b8773b2a1"
+    },
+    {
+      "why": "exactly one chunk",
+      "size": 65536,
+      "chunkSize": 65536,
+      "hashes": [
+        "4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2"
+      ],
+      "digest": "90df369a7383e1c6da72aa68c8f7fb6ab1ba311fad0f8bae602fee725c9f6596"
+    },
+    {
+      "why": "one chunk and a byte",
+      "size": 65537,
+      "chunkSize": 65536,
+      "hashes": [
+        "4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2",
+        "68aa2e2ee5dff96e3355e6c7ee373e3d6a4e17f75f9518d843709c0c9bc3e3d4"
+      ],
+      "digest": "3336dada1bbe58325af57f934fcdaf9f6e4b1ef05272dde5e177725364006842"
+    },
+    {
+      "why": "three chunks and five bytes",
+      "size": 196613,
+      "chunkSize": 65536,
+      "hashes": [
+        "4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2",
+        "fe89f108b4028dc360cbe69ce0ccbe4d9bc8af0123f731304b77327fd495a1f6",
+        "9f659266f8d678719fd7ac525722d312d41a69366fc5aa3345532e161369afe2",
+        "df40218814595b62ad14f196bdcfe7f7fed7499672c2f6542348771c0864c110"
+      ],
+      "digest": "8ecbc811cd2a8644421c906763e45c9646191a56bfe5f462745bae57bd93460b"
+    },
+    {
+      "why": "two chunks and a byte at the default chunk size",
+      "size": 2097153,
+      "chunkSize": 1048576,
+      "hashes": [
+        "631b84027d6b9e52b539c4e8373622d23032dfadc64d60af87339c9037e4f769",
+        "729b9155f00261a681000ccd0ff20e750ed3d525b5b1e6fc961837a3bb666fd6",
+        "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1"
+      ],
+      "digest": "925ee1b84627aa76944cdd3b91304dcab5cdc7a90a70832c07cbd0ad09eccc28"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package keywire.discovery.v1;
+
+option go_package = "github.com/Bowl42/keywire/go/internal/discoverypb";
+
+// Discovery is an optional relay module (spec/discovery.md). A registered
+// owner session opens service 6 on its relay session and writes one framed
+// DiscoveryListing (a 4-byte big-endian length, then the message, at most
+// 6284 bytes), then closes its write side; the relay answers with one
+// framed DiscoveryResult and closes. Both are decoded strictly, unknown
+// fields refused.
+
+message DiscoveryListing {
+  // nearby lets the relay list the Node to browsers on its network.
+  bool nearby = 1;
+  // reach is empty, or a reach code: 8 characters of
+  // 23456789ABCDEFGHJKMNPQRSTVWXYZ.
+  string reach = 2;
+  // reach_ttl_ms is how long the relay keeps reach: 1 to 600000 with it,
+  // 0 without.
+  uint32 reach_ttl_ms = 3;
+  // info is the application's, at most 64 bytes; the relay passes it on.
+  bytes info = 4;
+  // name_records are at most 4 roster records proving the Network's name.
+  repeated bytes name_records = 5;
+}
+
+enum DiscoveryStatus {
+  DISCOVERY_STATUS_UNSPECIFIED = 0;
+  // OK: the listing is in force (or withdrawn, if empty).
+  DISCOVERY_STATUS_OK = 1;
+  // COLLISION: reach is another session's live code; nothing changed.
+  DISCOVERY_STATUS_COLLISION = 2;
+  // BUSY: another listing stream is open, or past 6 a minute; retry later.
+  DISCOVERY_STATUS_BUSY = 3;
+  // INVALID: oversized, late, malformed or unverifiable; nothing changed.
+  DISCOVERY_STATUS_INVALID = 4;
+}
+
+message DiscoveryResult {
+  DiscoveryStatus status = 1;
+  // Optional http(s) pairing page, at most 128 bytes in the URL grammar.
+  string page = 2;
+}

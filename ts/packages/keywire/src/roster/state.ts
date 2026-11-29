@@ -1,0 +1,233 @@
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { resolveDomain } from "../domain.ts";
+import { RecordKind } from "../gen/keywire/v1/roster_pb.ts";
+import { type Projection, rebuild } from "./admission.ts";
+import { credentials, nameCredentials } from "./credentials.ts";
+import { digests } from "./digest.ts";
+import type { Record } from "./envelope.ts";
+import { fail } from "./errors.ts";
+import { maxBatch, maxRecords, maxRosterSize, memberGrace } from "./limits.ts";
+import { merge } from "./merge.ts";
+import { compare, fresh } from "./order.ts";
+import { revocationSet } from "./revocations.ts";
+import {
+  checkProof,
+  checkStatement,
+  MAX_SIGNER_PROOF,
+  type Signatory,
+  type Statement,
+  StatementError,
+  statementSigner,
+} from "./statement.ts";
+import type { ApplyResult, Member, Owner, Role, SignerDigest } from "./types.ts";
+
+// Owns its envelopes and returns copies. Admission caches are rebuilt on apply.
+// maxRosterWatchers bounds Roster.watch.
+const maxRosterWatchers = 64;
+
+export class Roster {
+  private held: Record[] = [];
+  private projection: Projection = rebuild([]);
+  readonly #watchers = new Set<{ f: () => void }>();
+
+  private constructor(
+    private readonly network: Uint8Array,
+    readonly domain: string,
+  ) {}
+
+  // Replays stored envelopes at nowMs in one merge bounded by storage limits.
+  // Members that expired while stored are dropped; any other rejection throws.
+  static open(
+    networkId: Uint8Array,
+    envelopes: Uint8Array[],
+    nowMs: number,
+    domain?: string,
+  ): Roster {
+    if (networkId.length !== 32) throw new Error("roster: bad network ID length");
+    if (envelopes.length > maxRecords) fail("limit");
+    let size = 0;
+    for (const env of envelopes) {
+      size += env.length;
+      if (size > maxRosterSize) fail("limit");
+    }
+    const roster = new Roster(networkId.slice(), resolveDomain(domain));
+    const { result, next } = merge([], roster.network, envelopes, nowMs, roster.domain);
+    if (result.error) fail(result.error);
+    for (const input of result.results) {
+      if (input.code && input.code !== "expired") fail(input.code);
+    }
+    roster.held = next!.records;
+    roster.projection = next!.projection;
+    return roster;
+  }
+
+  apply(envelopes: Uint8Array[], nowMs: number): ApplyResult {
+    if (envelopes.length > maxBatch) return { results: [], changed: false, error: "limit" };
+    const { result, next } = merge(this.held, this.network, envelopes, nowMs, this.domain);
+    if (next) {
+      this.held = next.records;
+      this.projection = next.projection;
+    }
+    if (result.changed) {
+      for (const w of [...this.#watchers]) {
+        try {
+          w.f();
+        } catch {
+          // A watcher's failure is its own: the others are still told.
+        }
+      }
+    }
+    return result;
+  }
+
+  // watch calls f after each apply that changes the retained records,
+  // until the returned function is called. At most 64 watch a roster at
+  // once; one more throws RangeError. Each guest connection that pushes
+  // the roster's revocations holds one while open (Go: Roster.Watch).
+  watch(f: () => void): () => void {
+    if (this.#watchers.size >= maxRosterWatchers)
+      throw new RangeError("keywire: at most 64 watch a roster at once");
+    const w = { f };
+    this.#watchers.add(w);
+    return () => this.#watchers.delete(w);
+  }
+
+  // revocations is the revocation set a Network guest pushes to the Node
+  // it is a guest of: every owner-add from genesis, owner-remove and
+  // revoke, in the order spec/guest.md gives (Go: State.Revocations).
+  revocations(): Uint8Array[] {
+    return revocationSet(this.held, this.projection.graph);
+  }
+
+  records(): Uint8Array[] {
+    return this.held.map((r) => r.envelope.slice());
+  }
+
+  networkName(): string | undefined {
+    return this.projection.networkName;
+  }
+
+  owners(): Owner[] {
+    return this.projection.owners.map((o) => ({
+      ...o,
+      signingKey: o.signingKey.slice(),
+      noiseKey: o.noiseKey.slice(),
+      meta: o.meta.slice(),
+      endpoints: o.endpoints.slice(),
+      relays: o.relays.slice(),
+    }));
+  }
+
+  members(nowMs: number): Member[] {
+    const members: Member[] = [];
+    for (const [noise, a] of [...this.projection.admitted].sort(([a], [b]) => compare(a, b))) {
+      if (a.role !== "member" || !fresh(a.expires, nowMs, memberGrace)) continue;
+      members.push({
+        noiseKey: hexToBytes(noise),
+        name: a.name,
+        meta: a.record.p.meta.slice(),
+        expiresMs: a.expires,
+        signer: hexToBytes(a.record.signer),
+        ...(a.record.signing && { signingKey: hexToBytes(a.record.signing) }),
+      });
+    }
+    return members;
+  }
+
+  admitted(noiseKey: Uint8Array, nowMs: number): { role: Role; name: string } | undefined {
+    const a = this.projection.admitted.get(bytesToHex(noiseKey));
+    if (!a || (a.role === "member" && !fresh(a.expires, nowMs, memberGrace))) return undefined;
+    return { role: a.role, name: a.name };
+  }
+
+  // ownerRank is the signing key of the owner noiseKey is admitted as, and
+  // the rank of the owner-add that admits it: of two owner-adds of one
+  // signing key, the one with the higher seq, then record id, is the
+  // roster's (Go: State.OwnerRank).
+  ownerRank(noiseKey: Uint8Array): { signing: string; seq: number; id: string } | undefined {
+    const a = this.projection.admitted.get(bytesToHex(noiseKey));
+    if (a?.role !== "owner") return undefined;
+    return {
+      signing: bytesToHex(a.record.p.subjectSigningKey),
+      seq: a.record.p.seq,
+      id: a.record.id,
+    };
+  }
+
+  credentials(noiseKey: Uint8Array, nowMs: number): Uint8Array[] {
+    if (!this.admitted(noiseKey, nowMs)) return [];
+    return credentials(this.projection.admitted.get(bytesToHex(noiseKey))!, this.projection.graph);
+  }
+
+  // nameProof returns the records that, beside credentials(noiseKey),
+  // prove the Network's name to one who knows none of the roster: at most
+  // maxRecords, or none if the name needs more, or there is none (Go:
+  // Roster.NameProof).
+  nameProof(noiseKey: Uint8Array, maxRecords: number, nowMs = Date.now()): Uint8Array[] {
+    const have = new Set(this.credentials(noiseKey, nowMs).map(bytesToHex));
+    if (have.size === 0) return [];
+    const out = nameCredentials(this.projection.network, this.projection.graph).filter(
+      (r) => !have.has(bytesToHex(r)),
+    );
+    return out.length > maxRecords ? [] : out;
+  }
+
+  // verifyStatement verifies st as a statement of purpose, and returns the
+  // device whose key signed it: an admitted owner, or an admitted member,
+  // unexpired with no grace, whose highest record names the key. Another
+  // purpose fails "purpose" before the signature is checked. It throws a
+  // StatementError (Go: Roster.VerifyStatement).
+  verifyStatement(st: Statement, purpose: string, nowMs: number): Signatory {
+    checkStatement(st, this.network, purpose, this.domain);
+    return statementSigner(this.projection.admitted, this.projection.graph, st.signer, nowMs);
+  }
+
+  // signerProof returns the records that let a party outside the Network
+  // verify statements of signingKey offline: its device's credentials, at
+  // most MAX_SIGNER_PROOF; none if the key stands for no device now.
+  signerProof(signingKey: Uint8Array, nowMs: number): Uint8Array[] {
+    let who: Signatory;
+    try {
+      who = statementSigner(this.projection.admitted, this.projection.graph, signingKey, nowMs);
+    } catch {
+      return [];
+    }
+    const records = this.credentials(who.noiseKey, nowMs);
+    return records.length > MAX_SIGNER_PROOF ? [] : records;
+  }
+
+  revoked(noiseKey: Uint8Array): boolean {
+    const noise = bytesToHex(noiseKey);
+    return this.held.some(
+      (r) =>
+        r.p.kind === RecordKind.REVOKE &&
+        r.noise === noise &&
+        this.projection.graph.ever.has(r.signer),
+    );
+  }
+
+  digests(): SignerDigest[] {
+    return digests(this.held);
+  }
+}
+
+// verifyStatementProof verifies st as a statement of purpose in network
+// from proof alone, at the verifier's clock nowMs, which serves expiry
+// only. A proof cannot show that no revocation exists. It throws a
+// StatementError (Go: VerifyStatementProof).
+export function verifyStatementProof(
+  network: Uint8Array,
+  st: Statement,
+  purpose: string,
+  proof: Uint8Array[],
+  nowMs: number,
+  domain?: string,
+): Signatory {
+  if (network.length !== 32) throw new RangeError("keywire: network id must be 32 bytes");
+  checkStatement(st, network, purpose, domain);
+  checkProof(proof);
+  const roster = Roster.open(network, [], nowMs, domain);
+  const result = roster.apply(proof, nowMs);
+  if (result.error || result.results.some((r) => !r.accepted)) throw new StatementError("proof");
+  return roster.verifyStatement(st, purpose, nowMs);
+}

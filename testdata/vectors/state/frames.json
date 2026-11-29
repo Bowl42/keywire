@@ -1,0 +1,334 @@
+{
+  "description": "Frame bounds of State limits (spec/state.md, 5.4): bound 0 where the limits derive none.",
+  "vectors": [
+    {
+      "why": "the defaults",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 524288,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 564579
+    },
+    {
+      "why": "the defaults, one shared collection",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 524288,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": [
+          128,
+          16384
+        ]
+      },
+      "bound": 564579
+    },
+    {
+      "why": "every limit at its least",
+      "limits": {
+        "maxName": 1,
+        "maxValue": 1,
+        "maxPayload": 1,
+        "pageEntries": 1,
+        "pageBytes": 1024,
+        "maxQueryArgs": 1,
+        "maxQueryResult": 1,
+        "maxChannelMessage": 1,
+        "maxCollections": 1,
+        "shared": [
+          1,
+          1
+        ]
+      },
+      "bound": 65553
+    },
+    {
+      "why": "every size at its most",
+      "limits": {
+        "maxName": 65535,
+        "maxValue": 16777216,
+        "maxPayload": 16777216,
+        "pageEntries": 1024,
+        "pageBytes": 16777216,
+        "maxQueryArgs": 16777216,
+        "maxQueryResult": 16777216,
+        "maxChannelMessage": 16777216,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 16885859
+    },
+    {
+      "why": "every limit at its most",
+      "limits": {
+        "maxName": 65535,
+        "maxValue": 16777216,
+        "maxPayload": 524288,
+        "pageEntries": 65536,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 1024,
+        "shared": []
+      },
+      "bound": 67691538
+    },
+    {
+      "why": "page entries at their most",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 524288,
+        "maxPayload": 524288,
+        "pageEntries": 65536,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 3080548
+    },
+    {
+      "why": "collections at their most",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 524288,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 1024,
+        "shared": []
+      },
+      "bound": 843793
+    },
+    {
+      "why": "a shared collection at its most",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 524288,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": [
+          256,
+          524288
+        ]
+      },
+      "bound": 564579
+    },
+    {
+      "why": "a value at a varint length change: 127",
+      "limits": {
+        "maxName": 1,
+        "maxValue": 127,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 524378
+    },
+    {
+      "why": "a page at a varint length change: 127",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 1,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 1024,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 524634
+    },
+    {
+      "why": "a value at a varint length change: 128",
+      "limits": {
+        "maxName": 1,
+        "maxValue": 128,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 524378
+    },
+    {
+      "why": "a page at a varint length change: 128",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 1,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 1024,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 524634
+    },
+    {
+      "why": "a value at a varint length change: 16383",
+      "limits": {
+        "maxName": 1,
+        "maxValue": 16383,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 524378
+    },
+    {
+      "why": "a page at a varint length change: 16383",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 1,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 16383,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 524634
+    },
+    {
+      "why": "a value at a varint length change: 16384",
+      "limits": {
+        "maxName": 1,
+        "maxValue": 16384,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 524378
+    },
+    {
+      "why": "a page at a varint length change: 16384",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 1,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 16384,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 524634
+    },
+    {
+      "why": "a value at a varint length change: 2097151",
+      "limits": {
+        "maxName": 1,
+        "maxValue": 2097151,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 2140260
+    },
+    {
+      "why": "a page at a varint length change: 2097151",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 1,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 2097151,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 2134115
+    },
+    {
+      "why": "a value at a varint length change: 2097152",
+      "limits": {
+        "maxName": 1,
+        "maxValue": 2097152,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 262144,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 2140261
+    },
+    {
+      "why": "a page at a varint length change: 2097152",
+      "limits": {
+        "maxName": 256,
+        "maxValue": 1,
+        "maxPayload": 524288,
+        "pageEntries": 1024,
+        "pageBytes": 2097152,
+        "maxQueryArgs": 65536,
+        "maxQueryResult": 524288,
+        "maxChannelMessage": 524288,
+        "maxCollections": 64,
+        "shared": []
+      },
+      "bound": 2134116
+    }
+  ]
+}

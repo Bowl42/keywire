@@ -1,0 +1,52 @@
+package state
+
+import (
+	"context"
+	"errors"
+
+	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/internal/statepb"
+)
+
+func (s *State) serveQuery(ctx context.Context, x *conv, peer keywire.Peer, role Access, req *statepb.Query) error {
+	reg := s.reg.queries[req.GetName()]
+	if reg == nil {
+		if role == Guests {
+			return errForbidden
+		}
+		return notFound("no query named " + req.GetName())
+	}
+	if reg.access&role == 0 {
+		return errForbidden
+	}
+	if len(req.GetArgs()) > s.limits.MaxQueryArgs {
+		return badRequest("the query's arguments are too large")
+	}
+	if err := s.authorize(ctx, peer, KindQuery, req.GetName()); err != nil {
+		return err
+	}
+	x.st.SetWriteCompression(reg.compress)
+	select {
+	case s.querying <- struct{}{}:
+		defer func() { <-s.querying }()
+	default:
+		return errBusy
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.opts.QueryTimeout)
+	defer cancel()
+	data, err := reg.src.Query(ctx, peer, req.GetArgs())
+	var rej *Rejection
+	if errors.As(err, &rej) && validCode(rej.Code) && validMessage(rej.Message) {
+		return &failure{code: rej.Code, msg: rej.Message}
+	}
+	if err == nil && len(data) > s.limits.MaxQueryResult {
+		err = errors.New("keywire: a query answer past MaxQueryResult")
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return &failure{code: "timeout", msg: "the query took too long"}
+		}
+		return failInternal(nil)
+	}
+	return x.send(&statepb.Envelope{Body: &statepb.Envelope_QueryResult{QueryResult: &statepb.QueryResult{Data: data}}})
+}

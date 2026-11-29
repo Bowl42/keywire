@@ -1,0 +1,45 @@
+{
+ "description": "A Node's info as a discovery answer carries it (spec/discovery.md): unpadded base64url in its one canonical form, at most 64 bytes. Clients take each valid string as the hex it decodes to and refuse each invalid one, whatever else the answer holds.",
+ "valid": [
+  {
+   "info": "",
+   "hex": ""
+  },
+  {
+   "info": "AQID",
+   "hex": "010203"
+  },
+  {
+   "info": "AQI",
+   "hex": "0102"
+  },
+  {
+   "info": "AQ",
+   "hex": "01"
+  },
+  {
+   "info": "-_8",
+   "hex": "fbff"
+  },
+  {
+   "info": "_____________________________________________________________________________________w",
+   "hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  }
+ ],
+ "invalid": [
+  "AQ\nID",
+  "AQ\rID",
+  "AQID\n",
+  "\r\nAQID",
+  "AQ ID",
+  "AQ==",
+  "AQI=",
+  "AQJ",
+  "AR",
+  "A",
+  "+/8",
+  "AQ\tID",
+  "AQ\u0000ID",
+  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+ ]
+}

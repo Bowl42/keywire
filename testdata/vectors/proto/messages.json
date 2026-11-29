@@ -1,0 +1,217 @@
+{
+  "description": "Protobuf messages as every implementation decodes them from peers: each valid one decodes, each refused one is malformed. Hex.",
+  "valid": [
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "0a0141",
+      "why": "a repeated bytes"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "0a00",
+      "why": "an empty entry in a repeated field"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "0a01410a0142",
+      "why": "two entries of a repeated field"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "2a01413001",
+      "why": "bytes and bool in order"
+    },
+    {
+      "message": "keywire.state.v1.SharedEntry",
+      "hex": "0a01412801",
+      "why": "a string and a uint32 in order"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "12030a0141",
+      "why": "a nested message"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "1200",
+      "why": "an empty nested message"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "30014001",
+      "why": "an unknown varint field, skipped"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "30014a0141",
+      "why": "an unknown length-delimited field, skipped"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "5501020304590102030405060708",
+      "why": "unknown fixed32 and fixed64 fields, skipped"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "",
+      "why": "the empty message"
+    },
+    {
+      "message": "keywire.v1.TokenPayload",
+      "hex": "08ffffffff07",
+      "why": "the largest enum value"
+    },
+    {
+      "message": "keywire.v1.TokenPayload",
+      "hex": "18ffffffffffffffff01",
+      "why": "a negative int64"
+    },
+    {
+      "message": "keywire.state.v1.SharedEntry",
+      "hex": "2801",
+      "why": "a uint32 of 1"
+    },
+    {
+      "message": "keywire.state.v1.SharedEntry",
+      "hex": "28ffffffff0f",
+      "why": "the largest uint32"
+    }
+  ],
+  "refuse": [
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "320141",
+      "why": "a bool sent length-delimited"
+    },
+    {
+      "message": "keywire.state.v1.SharedEntry",
+      "hex": "0801",
+      "why": "a string sent as a varint"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "3002",
+      "why": "a bool of 2"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "3000",
+      "why": "a bool sent with its default"
+    },
+    {
+      "message": "keywire.state.v1.SharedEntry",
+      "hex": "0a00",
+      "why": "a string sent with its default"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "2a00",
+      "why": "bytes sent with their default"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "30013001",
+      "why": "a bool twice"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "2a01412a0142",
+      "why": "bytes twice"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "30012a0141",
+      "why": "fields out of order"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "40013001",
+      "why": "an unknown field out of order"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "308100",
+      "why": "a value varint longer than it need be"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "b00001",
+      "why": "a tag longer than it need be"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "2a810041",
+      "why": "a length longer than it need be"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "2a0541",
+      "why": "a length beyond the message"
+    },
+    {
+      "message": "keywire.state.v1.SharedEntry",
+      "hex": "0a01ff",
+      "why": "a string that is not UTF-8"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "4b4c",
+      "why": "a group"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "4e",
+      "why": "wire type 6"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "0001",
+      "why": "field number 0"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "30",
+      "why": "a truncated varint"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "5501",
+      "why": "a truncated fixed32"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "12020a05",
+      "why": "a truncated nested message"
+    },
+    {
+      "message": "keywire.v1.RelayHello",
+      "hex": "12060a01410a0142",
+      "why": "a nested field twice"
+    },
+    {
+      "message": "keywire.v1.TokenPayload",
+      "hex": "08ffffffff0f",
+      "why": "an enum beyond 2^31-1"
+    },
+    {
+      "message": "keywire.v1.TokenPayload",
+      "hex": "0800",
+      "why": "an enum sent with its default"
+    },
+    {
+      "message": "keywire.v1.TokenPayload",
+      "hex": "18ffffffffffffffffff02",
+      "why": "a varint beyond 64 bits"
+    },
+    {
+      "message": "keywire.state.v1.SharedEntry",
+      "hex": "2800",
+      "why": "a uint32 at its default"
+    },
+    {
+      "message": "keywire.state.v1.SharedEntry",
+      "hex": "288080808010",
+      "why": "a uint32 past 2^32-1"
+    }
+  ]
+}

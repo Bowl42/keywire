@@ -1,0 +1,9 @@
+# The context is go/; only what the relay is built from.
+*
+!go.mod
+!go.sum
+!*.go
+!cmd
+!internal
+**/*_test.go
+**/testdata

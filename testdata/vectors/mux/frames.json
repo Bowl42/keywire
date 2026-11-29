@@ -1,0 +1,145 @@
+{
+  "description": "Mux frames, hex. Each valid input is one frame, decoding to the fields given; every malformed input, read as a sequence of frames, is refused.",
+  "valid": [
+    {
+      "hex": "0101",
+      "type": 1,
+      "stream": 1
+    },
+    {
+      "hex": "0301",
+      "type": 3,
+      "stream": 1
+    },
+    {
+      "hex": "000203616263",
+      "type": 0,
+      "stream": 2,
+      "data": "616263"
+    },
+    {
+      "hex": "000200",
+      "type": 0,
+      "stream": 2,
+      "data": ""
+    },
+    {
+      "hex": "02008080808080808001",
+      "type": 2,
+      "stream": 0,
+      "n": 562949953421312
+    },
+    {
+      "hex": "0201ffffffffffffff0f",
+      "type": 2,
+      "stream": 1,
+      "n": 9007199254740991
+    },
+    {
+      "hex": "0405ffffffffffffff0f",
+      "type": 4,
+      "stream": 5,
+      "n": 9007199254740991
+    },
+    {
+      "hex": "040500",
+      "type": 4,
+      "stream": 5,
+      "n": 0
+    },
+    {
+      "hex": "05000102030405060708",
+      "type": 5,
+      "stream": 0,
+      "data": "0102030405060708"
+    },
+    {
+      "hex": "01ffffffffffffff0f",
+      "type": 1,
+      "stream": 9007199254740991
+    },
+    {
+      "hex": "0700",
+      "type": 7,
+      "stream": 0
+    }
+  ],
+  "malformed": [
+    {
+      "hex": "01",
+      "why": "no stream id"
+    },
+    {
+      "hex": "018100",
+      "why": "non-minimal stream id"
+    },
+    {
+      "hex": "01ff",
+      "why": "truncated varint"
+    },
+    {
+      "hex": "0180808080808080800001",
+      "why": "stream id over 8 bytes"
+    },
+    {
+      "hex": "018080808080808010",
+      "why": "stream id 2^53"
+    },
+    {
+      "hex": "02018000",
+      "why": "non-minimal window"
+    },
+    {
+      "hex": "020100",
+      "why": "window of zero"
+    },
+    {
+      "hex": "0201ffffffffffffffff01",
+      "why": "window beyond 2^53-1"
+    },
+    {
+      "hex": "040000",
+      "why": "reset of stream 0"
+    },
+    {
+      "hex": "0100",
+      "why": "open of stream 0"
+    },
+    {
+      "hex": "0300",
+      "why": "close of stream 0"
+    },
+    {
+      "hex": "000003616263",
+      "why": "data on stream 0"
+    },
+    {
+      "hex": "00020461626364ff",
+      "why": "a frame followed by a byte that is no frame"
+    },
+    {
+      "hex": "0002056162",
+      "why": "data shorter than its length"
+    },
+    {
+      "hex": "00028003616263",
+      "why": "non-minimal data length"
+    },
+    {
+      "hex": "050101020304050607",
+      "why": "ping not on stream 0"
+    },
+    {
+      "hex": "0500010203",
+      "why": "short ping"
+    },
+    {
+      "hex": "0701",
+      "why": "unknown frame type"
+    },
+    {
+      "hex": "0701",
+      "why": "goaway on a stream"
+    }
+  ]
+}

@@ -1,0 +1,142 @@
+import { create, toBinary } from "@bufbuild/protobuf";
+import { hexToBytes } from "@noble/hashes/utils.js";
+import { describe, expect, test } from "vitest";
+import blobs from "../../../../../testdata/vectors/state/blob.json";
+import envelopes from "../../../../../testdata/vectors/state/envelope.json";
+import frames from "../../../../../testdata/vectors/state/frames.json";
+import vectors from "../../../../../testdata/vectors/state/shared.json";
+import { type SharedEntry, SharedEntrySchema } from "../gen/keywire/state/v1/state_pb.ts";
+import { decode } from "../strict-proto.ts";
+import { frameBoundOf, type SharedLimits, sharedLimits, stateLimits } from "./limits.ts";
+import { bucket, compare, compareNames, type Entry, hash, Index, validEntry } from "./shared.ts";
+import { hashList } from "./test-node.ts";
+import { closedForm, decodeEnvelope, encodeEnvelope } from "./wire.ts";
+
+const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+const limits: SharedLimits = sharedLimits({}, stateLimits());
+const now = vectors.nowMs;
+
+function entry(h: string, l: SharedLimits = limits): Entry {
+  const w: SharedEntry = decode(SharedEntrySchema, hexToBytes(h));
+  if (w.timeMs > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("time past 2^53-1");
+  const e = {
+    id: w.id,
+    value: w.value,
+    deleted: w.deleted,
+    timeMs: Number(w.timeMs),
+    counter: w.counter,
+    writer: w.writer,
+  };
+  if (!validEntry(e, l)) throw new Error("invalid");
+  return e;
+}
+
+const encode = (e: Entry) =>
+  hex(toBinary(SharedEntrySchema, create(SharedEntrySchema, { ...e, timeMs: BigInt(e.timeMs) })));
+
+describe("shared state vectors", () => {
+  test("reads, hashes and buckets entries as Go does", () => {
+    for (const v of vectors.entries) {
+      if (!v.valid) {
+        expect(() => entry(v.hex), v.why).toThrow();
+        continue;
+      }
+      const e = entry(v.hex);
+      expect(hex(hash(vectors.collection, e)), v.why).toBe(v.hash);
+      expect(bucket(vectors.collection, e.id), v.why).toBe(v.bucket);
+      expect(encode(e), v.why).toBe(v.hex);
+    }
+  });
+
+  test("orders writes as Go does", () => {
+    for (const o of vectors.order) {
+      expect(compare(entry(o.lower), entry(o.higher)), o.why).toBe(-1);
+      expect(compare(entry(o.higher), entry(o.lower)), o.why).toBe(1);
+    }
+  });
+
+  test("digests buckets as Go does", () => {
+    const x = new Index(vectors.collection);
+    const st = x.stage();
+    for (const h of vectors.digests.entries)
+      expect(st.merge(entry(h), now, limits, true)).toBe("applied");
+    st.commit(() => 1n);
+    expect(x.digests().map(hex)).toEqual(vectors.digests.buckets);
+  });
+
+  test("merges as Go does", () => {
+    const l = { ...limits, ...vectors.merge.limits };
+    const x = new Index(vectors.collection);
+    for (const s of vectors.merge.steps) {
+      const w = decode(SharedEntrySchema, hexToBytes(s.hex));
+      const e = { ...w, timeMs: Number(w.timeMs) };
+      const st = x.stage();
+      expect(st.merge(e, now, l, true), s.why).toBe(s.outcome);
+      st.commit(() => 1n);
+    }
+    expect(x.entries().map(encode)).toEqual(vectors.merge.ids);
+  });
+
+  test("clocks new writes as Go does", () => {
+    for (const n of vectors.next) {
+      const x = new Index(vectors.collection);
+      for (const h of n.entries) x.set(entry(h), 1n);
+      expect(x.stage().next(now), n.why).toEqual({ timeMs: n.timeMs, counter: n.counter });
+    }
+  });
+
+  test("orders Unicode ids by their bytes, as Go does", () => {
+    const ids = [...vectors.unicodeOrder].reverse().sort(compareNames);
+    expect(ids).toEqual(vectors.unicodeOrder);
+    expect(compareNames("\u{10000}", "￿")).toBeGreaterThan(0);
+    expect(compareNames("", "퟿")).toBeGreaterThan(0);
+  });
+});
+
+describe("state frames", () => {
+  test("bounds derive as Go derives them", () => {
+    for (const v of frames.vectors) {
+      const { shared, ...given } = v.limits;
+      const l = stateLimits(given);
+      const sl: SharedLimits[] = [];
+      for (let i = 0; i < shared.length; i += 2)
+        sl.push(sharedLimits({ maxID: shared[i]!, maxValue: shared[i + 1]! }, l));
+      expect(frameBoundOf(l, sl), v.why).toBe(v.bound);
+    }
+  });
+
+  test("envelopes decode as Go decodes them, and are refused as Go refuses them", () => {
+    const closed = closedForm({
+      pageEntries: envelopes.pageEntries,
+      maxCollections: envelopes.maxCollections,
+    });
+    const read = (h: string) => {
+      const b = hexToBytes(h);
+      const size = new DataView(b.buffer).getUint32(0);
+      if (size > envelopes.bound || size !== b.length - 4) throw new Error("bad length");
+      return decodeEnvelope(b.subarray(4), closed);
+    };
+    for (const v of envelopes.valid) {
+      const env = read(v.hex);
+      expect(hex(encodeEnvelope(env)), v.why).toBe(v.hex);
+    }
+    for (const v of envelopes.refused) expect(() => read(v.hex), v.why).toThrow();
+  });
+});
+
+describe("blob vectors", () => {
+  test("BlobVectors: chunk hashes and digests as Go computes them", async () => {
+    for (const v of blobs.vectors) {
+      const data = new Uint8Array(v.size).map((_, i) => i % 251);
+      const { hashes, digest } = await hashList(data, v.chunkSize);
+      const got = Array.from({ length: hashes.length / 32 }, (_, i) =>
+        hex(hashes.subarray(32 * i, 32 * i + 32)),
+      );
+      expect(got, v.why).toEqual(v.hashes);
+      expect(hex(digest), v.why).toBe(v.digest);
+    }
+    expect(blobs.vectors[0]!.digest).toBe(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+  });
+});

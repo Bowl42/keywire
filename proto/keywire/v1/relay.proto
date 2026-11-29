@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package keywire.v1;
+
+import "keywire/v1/guest.proto";
+
+option go_package = "github.com/Bowl42/keywire/go/internal/wirepb";
+
+// A Relay forwards between devices that cannot reach each other directly. It
+// keeps no state but its live sessions and sees only ciphertext of the
+// end-to-end connections it carries.
+//
+// A device opens a relay session over a WebSocket (subprotocol keywire.v1) to
+// the Relay's URL. The dialer's first message is version(1) = 0x01 |
+// pattern(1) = 0x04 | network id(32) | Noise_XX message 1, with the prologue
+// "keywire" 0x00 | version | pattern | network id. Unlike a handshake between
+// devices, it binds no application identifier: a Relay serves every
+// application. The third XX message carries a RelayHello. The Relay admits
+// the dialer when the hello's records, verified against the network id, make
+// its Noise key a member or an owner; anyone else gets no reply at all. After
+// the handshake the session carries the multiplexer, as a connection between
+// two devices does.
+//
+// An owner whose records name its Node (an owner-add with node_id) is
+// registered under that Node id for the session's lifetime. A newer session
+// replaces it only if it is of the same Noise key, or of the same owner by a
+// higher owner-add, its key rotated; another owner naming that Node is
+// refused. Any admitted device reaches a registered Node of its own Network
+// with a forward (service 2, as in forward.proto): the Relay opens service 3
+// on the Node's session and joins the two streams.
+// FORWARD_STATUS_UNREACHABLE answers a Node that is not registered.
+//
+// A guest (guest.proto) gives guest instead of records, with either its
+// share token or an invite token and invite_signature; records and guest
+// together are refused. The header's network id is then the Network being
+// entered, the token's: the token is verified against it, the guest's
+// records against guest.network. An anonymous guest gives no records; its
+// share token must name its Noise key. The Relay checks them as the Node
+// would, short of revocation, which only the Node knows, and lets the guest
+// forward only to the token's node_id in the token's Network, under bounds
+// of its own for guests: per Network entered and, within it, per guest
+// Network, every anonymous guest counting as one.
+//
+// A device not yet in the Network that knows a Node's id, as from an invite,
+// gives pair_node alone: no records, guest or invite. The Relay admits it
+// only while that Node is registered for the header's network id, under
+// bounds of its own for such devices (sessions in all, per Node, and new
+// sessions per Node in a minute) and for a few minutes. Its only use is one
+// forward at a time, to that Node: for it the Relay opens service 4, not 3,
+// on the Node's session, where the Node takes nothing but the invite pairing
+// pattern (0x02). The pairing secret and code are checked by the Node as on
+// any other path; the Relay sees ciphertext only.
+//
+// Such a device may set knock as well, to pair without an invite. The Relay
+// asks nothing more of it, and opens service 5 instead of 4, where the Node
+// takes nothing but the knock pattern (0x03), if it takes knocks through
+// relays at all: the person at the Node lets it in by typing the code it
+// shows.
+message RelayHello {
+  // The dialer's own records and their chain to the genesis owner, as in
+  // Credentials; empty for a guest, which gives guest instead.
+  repeated bytes records = 1;
+  GuestHello guest = 2;
+  Token invite = 3;
+  // invite_signature is the invite key's over "keywire invite relay v1" 0x00
+  // | the handshake hash after the second XX message of this relay session
+  // | the guest's Network id, or an anonymous guest's Noise key.
+  bytes invite_signature = 4;
+  // pair_node is the 16-byte id of the one Node a device not yet in the
+  // Network asks to pair with.
+  bytes pair_node = 5;
+  // knock, with pair_node, asks to pair without an invite.
+  bool knock = 6;
+}
+
+// RelayWelcome is the Relay's payload in the second XX message, before it
+// knows who dials.
+message RelayWelcome {}

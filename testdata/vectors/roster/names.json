@@ -1,0 +1,115 @@
+{
+  "description": "Names of devices, Networks and guests, as UTF-8 in hex: 1 to 64 bytes, no control, format, line or paragraph separator characters, no white space at either end.",
+  "valid": [
+    {
+      "hex": "4c6170746f70",
+      "name": "Laptop"
+    },
+    {
+      "hex": "53747564696f203c4d61633e",
+      "name": "Studio <Mac>"
+    },
+    {
+      "hex": "e697a5e69cace8aa9ee381aee5908de5898d",
+      "name": "日本語の名前"
+    },
+    {
+      "hex": "612062",
+      "name": "a b"
+    },
+    {
+      "hex": "78787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878",
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "hex": "c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9",
+      "name": "éééééééééééééééééééééééééééééééé"
+    },
+    {
+      "hex": "50686f6e6520f09f93b1",
+      "name": "Phone 📱"
+    }
+  ],
+  "invalid": [
+    {
+      "hex": "",
+      "why": "empty"
+    },
+    {
+      "hex": "204c6170746f70",
+      "why": "leading space"
+    },
+    {
+      "hex": "4c6170746f7020",
+      "why": "trailing space"
+    },
+    {
+      "hex": "2020",
+      "why": "only spaces"
+    },
+    {
+      "hex": "c2a078",
+      "why": "leading no-break space"
+    },
+    {
+      "hex": "78e38080",
+      "why": "trailing ideographic space"
+    },
+    {
+      "hex": "61e2808e62",
+      "why": "left-to-right mark"
+    },
+    {
+      "hex": "61e280ae62",
+      "why": "right-to-left override"
+    },
+    {
+      "hex": "61efbbbf62",
+      "why": "byte order mark"
+    },
+    {
+      "hex": "61c28562",
+      "why": "next line"
+    },
+    {
+      "hex": "61e280a862",
+      "why": "line separator"
+    },
+    {
+      "hex": "61e280a962",
+      "why": "paragraph separator"
+    },
+    {
+      "hex": "610962",
+      "why": "tab"
+    },
+    {
+      "hex": "610a62",
+      "why": "newline"
+    },
+    {
+      "hex": "7f",
+      "why": "delete"
+    },
+    {
+      "hex": "7878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878",
+      "why": "65 bytes"
+    },
+    {
+      "hex": "c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a978",
+      "why": "65 bytes of UTF-8"
+    },
+    {
+      "hex": "ff",
+      "why": "not UTF-8"
+    },
+    {
+      "hex": "eda080",
+      "why": "a surrogate"
+    },
+    {
+      "hex": "61c080",
+      "why": "overlong NUL"
+    }
+  ]
+}
