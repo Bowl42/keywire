@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package keywire.v1;
+
+option go_package = "github.com/Bowl42/keywire/go/internal/wirepb";
+
+// Forwarding needs no messages. On a stream of service 2 the client names
+// the target and reads one status byte (a ForwardStatus value): to a Node,
+// the target device's Noise key (32 bytes); to a relay, the target Node's id
+// (16 bytes, as in its owner-add). After OK the stream carries the
+// end-to-end connection as 4-byte big-endian length-prefixed messages.
+enum ForwardStatus {
+  FORWARD_STATUS_UNSPECIFIED = 0;
+  FORWARD_STATUS_OK = 1;
+  // The target is no device the forwarding Node admits (an owner not in
+  // conflict, or a member), or is the forwarder or the requester itself.
+  FORWARD_STATUS_NOT_ADMITTED = 2;
+  FORWARD_STATUS_UNREACHABLE = 3;
+  // Too many forwards on this connection or Node.
+  FORWARD_STATUS_BUSY = 4;
+  // The forwarder takes no forward from this connection: the requester is
+  // not admitted, the connection was itself forwarded by a Node (one hop
+  // only), or the device asked is no Node.
+  FORWARD_STATUS_REFUSED = 5;
+}

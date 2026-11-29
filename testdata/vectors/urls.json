@@ -1,0 +1,178 @@
+{
+  "description": "URLs devices exchange: ws or wss URLs of at most 128 bytes, in the grammar of spec/README.md.",
+  "endpoint": {
+    "valid": [
+      "ws://192.168.1.5:7700/",
+      "wss://relay.example.com/",
+      "wss://relay.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "wss://relay.example.com",
+      "ws://[fe80::1]:7700/",
+      "ws://[2001:db8::1]/",
+      "ws://[::1]:8443/",
+      "ws://localhost:7700/",
+      "wss://relay-1.example.com:443/keywire/v1",
+      "ws://10.0.0.1/a_b.c~d-e/",
+      "ws://[1:0:0:2::3]/",
+      "ws://[2001:db8::1:0:0:1]/",
+      "wss://relay.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "invalid": [
+      {
+        "url": "http://relay.example.com/",
+        "why": "wrong scheme"
+      },
+      {
+        "url": "WSS://relay.example.com/",
+        "why": "uppercase scheme"
+      },
+      {
+        "url": "wss://Relay.example.com/",
+        "why": "uppercase host"
+      },
+      {
+        "url": "wss://relay.example.com/?x=1",
+        "why": "query"
+      },
+      {
+        "url": "wss://relay.example.com/#x",
+        "why": "fragment"
+      },
+      {
+        "url": "wss://relay.example.com#",
+        "why": "empty fragment"
+      },
+      {
+        "url": "wss://user@relay.example.com/",
+        "why": "user info"
+      },
+      {
+        "url": "wss://relay.example.com:/",
+        "why": "empty port"
+      },
+      {
+        "url": "wss://relay.example.com:0/",
+        "why": "port 0"
+      },
+      {
+        "url": "wss://relay.example.com:65536/",
+        "why": "port beyond 65535"
+      },
+      {
+        "url": "wss://relay.example.com:0443/",
+        "why": "port with a leading zero"
+      },
+      {
+        "url": "wss://relay..example.com/",
+        "why": "empty label"
+      },
+      {
+        "url": "wss://-relay.example.com/",
+        "why": "label starting with a hyphen"
+      },
+      {
+        "url": "wss://relay-.example.com/",
+        "why": "label ending with a hyphen"
+      },
+      {
+        "url": "wss://relay.example.com./",
+        "why": "trailing dot"
+      },
+      {
+        "url": "wss://ü.example/",
+        "why": "non-ASCII host"
+      },
+      {
+        "url": "wss://x_y.example/",
+        "why": "underscore in host"
+      },
+      {
+        "url": "ws://999.1.1.1/",
+        "why": "octet beyond 255"
+      },
+      {
+        "url": "ws://1.2.3/",
+        "why": "three octets"
+      },
+      {
+        "url": "ws://01.2.3.4/",
+        "why": "octet with a leading zero"
+      },
+      {
+        "url": "ws://1.2.3.4.5/",
+        "why": "five octets"
+      },
+      {
+        "url": "ws://[FE80::1]/",
+        "why": "uppercase IPv6"
+      },
+      {
+        "url": "ws://[fe80:0:0:0:0:0:0:1]/",
+        "why": "IPv6 not shortened"
+      },
+      {
+        "url": "ws://[fe80::0001]/",
+        "why": "IPv6 leading zeros"
+      },
+      {
+        "url": "ws://[1::2:0:0:0:3]/",
+        "why": "IPv6 shortening the shorter run"
+      },
+      {
+        "url": "ws://[fe80::1%eth0]/",
+        "why": "IPv6 zone"
+      },
+      {
+        "url": "ws://[::ffff:1.2.3.4]/",
+        "why": "IPv4-mapped IPv6"
+      },
+      {
+        "url": "ws://fe80::1/",
+        "why": "IPv6 without brackets"
+      },
+      {
+        "url": "ws://[fe80::1/",
+        "why": "unclosed bracket"
+      },
+      {
+        "url": "ws://[2001:db8::]x/",
+        "why": "text after the bracket"
+      },
+      {
+        "url": "ws://[1:0:0:0:2:0:0:3]/",
+        "why": "IPv6 not shortened at all"
+      },
+      {
+        "url": "wss://relay.example.com/a b",
+        "why": "space in path"
+      },
+      {
+        "url": "wss://relay.example.com/a%20b",
+        "why": "percent in path"
+      },
+      {
+        "url": "wss://relay.example.com/a?",
+        "why": "empty query"
+      },
+      {
+        "url": "wss://",
+        "why": "no host"
+      },
+      {
+        "url": "wss:///path",
+        "why": "empty host"
+      },
+      {
+        "url": "wss:relay.example.com",
+        "why": "no slashes"
+      },
+      {
+        "url": " wss://relay.example.com/",
+        "why": "leading space"
+      },
+      {
+        "url": "wss://relay.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "why": "over 128 bytes"
+      }
+    ]
+  }
+}

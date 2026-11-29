@@ -1,0 +1,290 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+
+	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/internal/statepb"
+	"github.com/Bowl42/keywire/go/internal/statewire"
+)
+
+// Channel carries messages both ways between a client and a channel
+// handler.
+type Channel interface {
+	// Send sends one message of at most MaxChannelMessage bytes. A Send
+	// cancelled while blocked abandons the channel.
+	Send(ctx context.Context, data []byte) error
+	// Recv returns the next message; io.EOF once the other side ended
+	// cleanly, a *Failure if the Node ended it with one.
+	Recv(ctx context.Context) ([]byte, error)
+	// Close ends this side's sending.
+	Close() error
+}
+
+// ChannelHandler serves one opened channel. Its ctx ends when the peer
+// goes away. A *Rejection ends the channel with a Failure of its code,
+// another error with Failure "internal"; nil ends it cleanly.
+type ChannelHandler func(ctx context.Context, peer keywire.Peer, payload []byte, ch Channel) error
+
+var errChannelEnded = errors.New("keywire: state channel ended")
+
+// channel is one side of an open channel.
+type channel struct {
+	x       *conv
+	client  bool
+	max     int
+	in      chan []byte
+	done    chan struct{}
+	err     error // set before done closes
+	stop    chan struct{}
+	stopped sync.Once
+
+	mu     sync.Mutex
+	closed bool
+
+	// g, on the Node's side, holds back sending and handing received
+	// messages to the handler while the channel is unchecked.
+	g *guard
+	// held is a received message the handler has not been handed yet.
+	rmu  sync.Mutex
+	held []byte
+	has  bool
+}
+
+func newChannel(x *conv, client bool, max int) *channel {
+	return &channel{x: x, client: client, max: max, in: make(chan []byte), done: make(chan struct{}), stop: make(chan struct{})}
+}
+
+func (ch *channel) stopReading() { ch.stopped.Do(func() { close(ch.stop) }) }
+
+// read takes the other side's messages until it ends.
+func (ch *channel) read() {
+	defer close(ch.done)
+	for {
+		env, err := ch.x.recv(false)
+		if err != nil {
+			// Only a message breaking the protocol resets the stream; one
+			// that ended is left as it ended.
+			if errors.Is(err, errVersion) || errors.Is(err, statewire.ErrMalformed) || errors.Is(err, statewire.ErrFrame) {
+				ch.x.st.Reset(codeInvalid)
+				err = ErrInvalidExchange
+			}
+			ch.err = err
+			return
+		}
+		var data []byte
+		switch b := env.Body.(type) {
+		case *statepb.Envelope_ChannelMessage:
+			data = b.ChannelMessage.GetData()
+		case *statepb.Envelope_Failure:
+			if ch.client {
+				ch.err = &Failure{Code: b.Failure.GetCode(), Message: b.Failure.GetMessage()}
+				return
+			}
+		}
+		if data == nil && env.GetChannelMessage() == nil || len(data) > ch.max {
+			ch.x.st.Reset(codeInvalid)
+			ch.err = ErrInvalidExchange
+			return
+		}
+		if data == nil {
+			data = []byte{}
+		}
+		select {
+		case ch.in <- data:
+		case <-ch.stop:
+		}
+	}
+}
+
+func (ch *channel) Recv(ctx context.Context) ([]byte, error) {
+	if ch.g == nil {
+		return ch.recv(ctx)
+	}
+	ch.rmu.Lock()
+	defer ch.rmu.Unlock()
+	for {
+		if !ch.has {
+			data, err := ch.recv(ctx)
+			if err != nil {
+				return nil, err
+			}
+			ch.held, ch.has = data, true
+		}
+		// A message is handed over only under a check at the current
+		// pair; one held back waits for the next to pass.
+		at, err := ch.g.wait(ctx)
+		if err != nil {
+			return nil, channelRefused(err)
+		}
+		var data []byte
+		if ch.g.take(at, func() { data, ch.held, ch.has = ch.held, nil, false }) {
+			return data, nil
+		}
+	}
+}
+
+// channelRefused is the error a handler's call fails with once a check
+// refused the channel.
+func channelRefused(err error) error {
+	var f *failure
+	if errors.As(err, &f) {
+		return ErrForbidden
+	}
+	return err
+}
+
+// ended is err, or ErrForbidden if ctx ended because a check refused the
+// channel.
+func (ch *channel) ended(ctx context.Context, err error) error {
+	if ch.g != nil && refusedOrNil(ch.g.why(ctx)) != nil {
+		return ErrForbidden
+	}
+	return err
+}
+
+func (ch *channel) recv(ctx context.Context) ([]byte, error) {
+	select {
+	case data := <-ch.in:
+		return data, nil
+	case <-ch.done:
+		return nil, ch.err
+	case <-ctx.Done():
+		select {
+		case <-ch.done:
+			return nil, ch.err
+		default:
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (ch *channel) Send(ctx context.Context, data []byte) error {
+	if len(data) > ch.max {
+		return ErrFull
+	}
+	if err := ctx.Err(); err != nil {
+		return ch.ended(ctx, err)
+	}
+	stop := context.AfterFunc(ctx, func() { ch.x.st.Reset(codeRefused) })
+	defer stop()
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if ch.closed {
+		return errChannelEnded
+	}
+	if ch.client {
+		select {
+		case <-ch.done:
+			if !errors.Is(ch.err, io.EOF) {
+				return ch.err
+			}
+			return errChannelEnded
+		default:
+		}
+	}
+	send := func() error {
+		return ch.x.send(&statepb.Envelope{Body: &statepb.Envelope_ChannelMessage{ChannelMessage: &statepb.ChannelMessage{Data: data}}})
+	}
+	var err error
+	if ch.g != nil {
+		// Sent only under a check at the current revisions: an unchecked
+		// channel's Send waits for its check, which passes or refuses
+		// within AuthorizeTimeout.
+		var f *failure
+		if err = ch.g.pass(ctx, send); errors.As(err, &f) {
+			return channelRefused(err)
+		}
+	} else {
+		err = send()
+	}
+	if ctx.Err() != nil {
+		return ch.ended(ctx, ctx.Err())
+	}
+	return err
+}
+
+func (ch *channel) Close() error {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if ch.closed {
+		return nil
+	}
+	ch.closed = true
+	return ch.x.st.CloseWrite()
+}
+
+func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.OpenChannel) error {
+	reg := s.reg.channels[req.GetName()]
+	if reg == nil {
+		if role == Guests {
+			return errForbidden
+		}
+		return notFound("no channel named " + req.GetName())
+	}
+	if reg.access&role == 0 {
+		return errForbidden
+	}
+	if len(req.GetPayload()) > s.limits.MaxPayload {
+		return badRequest("the payload is too large")
+	}
+	cs := s.conn(c)
+	if cs == nil {
+		return errBusy
+	}
+	select {
+	case cs.channels <- struct{}{}:
+		defer func() { <-cs.channels }()
+	default:
+		return errBusy
+	}
+	g, ctx := s.guard(ctx, c, x.st, peer, KindOpenChannel, req.GetName(), func() Access { return reg.access })
+	defer g.end()
+	var f *failure
+	if err := g.pass(ctx, func() error {
+		return x.send(&statepb.Envelope{Body: &statepb.Envelope_ChannelOpened{ChannelOpened: &statepb.ChannelOpened{}}})
+	}); err != nil {
+		if errors.As(err, &f) {
+			return f
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	x.st.SetWriteCompression(reg.compress)
+	ch := newChannel(x, false, s.limits.MaxChannelMessage)
+	ch.g = g
+	defer ch.stopReading()
+	go func() {
+		// The peer ended its side, went away or broke the stream: the
+		// handler's work ends.
+		ch.read()
+		cancel()
+	}()
+	err := reg.h(ctx, peer, req.GetPayload(), ch)
+	if refused := refusedOrNil(g.why(ctx)); refused != nil {
+		return refused
+	}
+	var rej *Rejection
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &rej) && validCode(rej.Code) && validMessage(rej.Message):
+		ch.mu.Lock()
+		closed := ch.closed
+		ch.mu.Unlock()
+		if closed {
+			return nil
+		}
+		return &failure{code: rej.Code, msg: rej.Message, reason: rej}
+	case ctx.Err() != nil:
+		return errCancelled
+	}
+	return failInternal(nil)
+}
+
+// errCancelled ends a stream whose peer went away: nothing is told.
+var errCancelled = errors.New("keywire: state stream cancelled")

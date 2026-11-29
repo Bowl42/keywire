@@ -1,0 +1,277 @@
+syntax = "proto3";
+
+package keywire.state.v1;
+
+option go_package = "github.com/Bowl42/keywire/go/internal/statepb";
+
+// State runs on one extension service (16 unless the application names
+// another). Every stream carries one exchange; each message is a 4-byte
+// big-endian length and an Envelope, at most the receiver's frame bound.
+// spec/state.md specifies every rule.
+
+message Envelope {
+  // The first message of each side: 2; every later one: 0.
+  uint32 version = 1;
+  oneof body {
+    // Requests: the opener's first message.
+    InfoRequest info = 2;
+    Subscribe subscribe = 3;
+    SubscribeLog subscribe_log = 4;
+    ReadLog read_log = 5;
+    Command command = 6;
+    Query query = 7;
+    ReadBlob read_blob = 8;
+    WriteBlob write_blob = 9;
+    OpenChannel open_channel = 10;
+    // Shared anti-entropy.
+    SyncSummary sync_open = 11;
+    ReadOutcome read_outcome = 12;
+    // Answers and later messages.
+    Info info_result = 20;
+    RowBatch rows = 21;
+    LogBatch log = 22;
+    CommandResult command_result = 23;
+    QueryResult query_result = 24;
+    // Both ways: a page of a blob's chunk.
+    Blob blob = 25;
+    BlobReady blob_ready = 26;
+    BlobWritten blob_written = 27;
+    ChannelOpened channel_opened = 28;
+    // Both ways.
+    ChannelMessage channel_message = 29;
+    // Both ways.
+    SyncBatch sync_batch = 30;
+    // The responder's summary.
+    SyncSummary sync_summary = 31;
+    Failure failure = 32;
+    OutcomeResult outcome_result = 33;
+    BlobHead blob_head = 34;
+    // Both ways.
+    BlobHashes blob_hashes = 35;
+  }
+}
+
+message InfoRequest {}
+
+message Info {
+  // 1 to 16 versions.
+  repeated uint32 versions = 1 [packed = false];
+  uint64 frame_bound = 2;
+  // 16 bytes.
+  bytes outcome_epoch = 3;
+  uint64 outcome_age_ms = 4;
+  uint64 max_outcomes = 5;
+  uint64 max_name = 6;
+  uint64 max_value = 7;
+  uint64 max_payload = 8;
+  uint64 page_entries = 9;
+  uint64 page_bytes = 10;
+  uint64 max_query_args = 11;
+  uint64 max_query_result = 12;
+  uint64 max_channel_message = 13;
+  uint64 max_blob = 14;
+  uint64 chunk_size = 15;
+}
+
+// code: 1 to 64 bytes of [a-z0-9_]; message: at most 256 bytes; supported:
+// at most 16 versions.
+message Failure {
+  string code = 1;
+  string message = 2;
+  repeated uint32 supported = 3 [packed = false];
+}
+
+// epoch: 16 bytes.
+message Cursor {
+  bytes epoch = 1;
+  uint64 seq = 2;
+}
+
+// cursor: absent on a first subscription.
+message Subscribe {
+  string collection = 1;
+  Cursor cursor = 2;
+}
+
+message Row {
+  string id = 1;
+  uint64 version = 2;
+  bytes data = 3;
+  bool deleted = 4;
+}
+
+// rows: at most PageEntries.
+message RowBatch {
+  bool reset = 1;
+  repeated Row rows = 2;
+  Cursor cursor = 3;
+  bool synced = 4;
+  bool more = 5;
+}
+
+// epoch: empty or 16 bytes.
+message SubscribeLog {
+  string log = 1;
+  bytes epoch = 2;
+  uint64 offset = 3;
+  uint64 tail = 4;
+}
+
+// epoch: 16 bytes; limit: 1 to PageEntries.
+message ReadLog {
+  string log = 1;
+  bytes epoch = 2;
+  uint64 before = 3;
+  uint64 limit = 4;
+}
+
+// epoch: 16 bytes; entries: at most PageEntries, each at most MaxValue.
+// synced: a subscription's batch reaches the log's head as the Node read
+// it.
+message LogBatch {
+  bool reset = 1;
+  bytes epoch = 2;
+  uint64 offset = 3;
+  repeated bytes entries = 4;
+  bool synced = 5;
+}
+
+// id: 16 bytes; payload: at most MaxPayload.
+message Command {
+  bytes id = 1;
+  string name = 2;
+  bytes payload = 3;
+}
+
+message CommandResult {
+  oneof outcome {
+    Accepted accepted = 1;
+    Rejected rejected = 2;
+  }
+}
+
+message Accepted {}
+
+// As Failure's code and message.
+message Rejected {
+  string code = 1;
+  string message = 2;
+}
+
+// Reads back the outcome of the requester's own command id: 16 bytes.
+message ReadOutcome {
+  bytes id = 1;
+}
+
+message OutcomePending {}
+
+message OutcomeUnknown {}
+
+// outcome_epoch: 16 bytes; digest: 32 bytes with accepted or rejected,
+// else empty.
+message OutcomeResult {
+  bytes outcome_epoch = 1;
+  bytes digest = 2;
+  oneof outcome {
+    Accepted accepted = 3;
+    Rejected rejected = 4;
+    OutcomePending pending = 5;
+    OutcomeUnknown unknown = 6;
+  }
+}
+
+// args: at most MaxQueryArgs.
+message Query {
+  string name = 1;
+  bytes args = 2;
+}
+
+message QueryResult {
+  bytes data = 1;
+}
+
+// variant: at most MaxVariant (64) bytes, the application's: which form
+// of the blob to read; empty for the blob as kept. chunk_size: the
+// opener's ChunkSize, a power of two from 2^16 to 2^24; from: a multiple
+// of it; digest: empty or 32 bytes, 32 when from > 0.
+message ReadBlob {
+  string name = 1;
+  bytes variant = 2;
+  uint64 from = 3;
+  uint64 chunk_size = 4;
+  bytes digest = 5;
+}
+
+// size: 0 to MaxBlob; digest: 32 bytes, SHA-256 of the hash list.
+message BlobHead {
+  uint64 size = 1;
+  bytes digest = 2;
+}
+
+// prefix: may be empty; size: 0 to MaxBlob; chunk_size: the opener's
+// ChunkSize; digest: 32 bytes.
+message WriteBlob {
+  string prefix = 1;
+  uint64 size = 2;
+  uint64 chunk_size = 3;
+  bytes digest = 4;
+}
+
+// held: a chunk boundary, 0 to the size.
+message BlobReady {
+  uint64 held = 1;
+}
+
+// hashes: 1 to 1024 chunk hashes of 32 bytes each, concatenated.
+message BlobHashes {
+  bytes hashes = 1;
+}
+
+// data: 1 to PageBytes bytes, within one chunk.
+message Blob {
+  bytes data = 1;
+}
+
+message BlobWritten {
+  string name = 1;
+}
+
+// payload: at most MaxPayload.
+message OpenChannel {
+  string name = 1;
+  bytes payload = 2;
+}
+
+message ChannelOpened {}
+
+// data: at most MaxChannelMessage.
+message ChannelMessage {
+  bytes data = 1;
+}
+
+// One write of one id of a shared collection; writer: 32 bytes.
+message SharedEntry {
+  string id = 1;
+  bytes value = 2;
+  bool deleted = 3;
+  uint64 time_ms = 4;
+  uint32 counter = 5;
+  bytes writer = 6;
+}
+
+// buckets: exactly 16, of 32 bytes each.
+message CollectionDigests {
+  string collection = 1;
+  repeated bytes buckets = 2;
+}
+
+// collections: at most the receiver's MaxCollections, ascending, distinct.
+message SyncSummary {
+  repeated CollectionDigests collections = 1;
+}
+
+// entries: 1 to 60.
+message SyncBatch {
+  string collection = 1;
+  repeated SharedEntry entries = 2;
+}

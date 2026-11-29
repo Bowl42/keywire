@@ -1,0 +1,57 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            go/state/sqlitestore/go.sum
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install pnpm
+        run: corepack enable
+
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+          version: 1.75.0
+
+      - name: Install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+
+      - name: Install TypeScript dependencies
+        working-directory: ts
+        run: pnpm install --frozen-lockfile
+
+      - name: Install browsers
+        working-directory: ts/packages/keywire
+        run: pnpm exec playwright install --with-deps chromium firefox webkit
+
+      # The zlib WebAssembly module keywire/compress inlines is built, never
+      # committed (make wasm), with the toolchain rust-toolchain.toml pins.
+      - name: Install the Rust toolchain
+        working-directory: ts/packages/keywire/wasm
+        run: rustup toolchain install
+
+      # make check without its names step: the names it checks for are kept
+      # outside the repository.
+      - name: Check
+        run: make generated lint optional test

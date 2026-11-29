@@ -1,0 +1,192 @@
+package keywire
+
+import (
+	"errors"
+	"io"
+	"net"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/Bowl42/keywire/go/internal/mux"
+)
+
+func syncNetworks(t *testing.T) []*Network {
+	t.Helper()
+	keys := make([]Keypair, 3)
+	base := networkRoster(t, testNetwork)
+	for i := range keys {
+		keys[i], _ = GenerateKeypair()
+		admitKey(t, base, keys[i].Public)
+	}
+	networks := make([]*Network, len(keys))
+	for i, key := range keys {
+		r := networkRoster(t, testNetwork)
+		if _, err := r.Apply(base.Records()); err != nil {
+			t.Fatal(err)
+		}
+		n, err := New(Config{App: testApp, Network: testNetwork, Keypair: key, Roster: r, Limits: DefaultLimits()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = n.Close() })
+		networks[i] = n
+	}
+	return networks
+}
+
+func syncLink(t *testing.T, a, b *Network) (*Conn, *Conn) {
+	t.Helper()
+	path, acceptedPath, result := responderPath(t, b.cfg)
+	hs, err := dialHandshake(testCtx(t), path, testApp, a.cfg.Network, a.cfg.Keypair, b.cfg.Keypair.Public, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := <-result
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	remote := b.track(newConn(acceptedPath, got.hs, got.peer, false, b.cfg.Limits, b.cfg.Roster), true)
+	role, name, _ := a.cfg.Roster.Admit(b.cfg.Keypair.Public)
+	local := a.track(newConn(path, hs, Peer{Key: b.cfg.Keypair.Public, Role: role, Name: name}, true, a.cfg.Limits, a.cfg.Roster), false)
+	return local, remote
+}
+
+func waitRoster(t *testing.T, condition func() bool) {
+	t.Helper()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	ctx := testCtx(t)
+	for !condition() {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal("rosters did not converge")
+		}
+	}
+}
+
+func TestRosterSyncRing(t *testing.T) {
+	// Parallel: it spends its time waiting out timers.
+	t.Parallel()
+	n := syncNetworks(t)
+	syncLink(t, n[0], n[1])
+	syncLink(t, n[1], n[2])
+	syncLink(t, n[2], n[0])
+	admitKey(t, n[0].cfg.Roster, Key{17})
+	grantTest(t, n[0].cfg.Roster, testSigner, Grant{Kind: GrantNetwork, Name: "Taylor Example"})
+	waitRoster(t, func() bool {
+		return reflect.DeepEqual(n[0].cfg.Roster.Records(), n[1].cfg.Roster.Records()) &&
+			reflect.DeepEqual(n[0].cfg.Roster.Records(), n[2].cfg.Roster.Records())
+	})
+	for _, network := range n {
+		if name, ok := network.cfg.Roster.NetworkName(); !ok || name != "Taylor Example" {
+			t.Fatalf("synced name %q, %v", name, ok)
+		}
+	}
+}
+
+func TestRosterSyncMemberCouriersRevocation(t *testing.T) {
+	// Parallel: it spends its time waiting out timers.
+	t.Parallel()
+	n := syncNetworks(t)
+	for _, node := range n {
+		admitKey(t, node.cfg.Roster, Key{18})
+	}
+	syncLink(t, n[1], n[0])
+	syncLink(t, n[1], n[2])
+	grantTest(t, n[0].cfg.Roster, testSigner, Grant{Kind: GrantRevoke, Noise: Key{18}})
+	waitRoster(t, func() bool {
+		_, _, ok := n[2].cfg.Roster.Admit(Key{18})
+		return !ok
+	})
+}
+
+func rawSyncPair(t *testing.T) (*Conn, *Conn, *rosterSync) {
+	t.Helper()
+	a, b := net.Pipe()
+	local, remote := connPaths(t, testCtx(t), newFramedStream(a), newFramedStream(b))
+	s := newRosterSync(networkRoster(t, testNetwork))
+	remote.registerService(1, s.serve)
+	return local, remote, s
+}
+
+func requireReset(t *testing.T, st *mux.Stream) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { _, err := io.Copy(io.Discard, st); done <- err }()
+	select {
+	case err := <-done:
+		var reset *ResetError
+		if !errors.As(err, &reset) || !reset.Remote {
+			t.Fatalf("expected remote reset, got %v", err)
+		}
+	case <-testCtx(t).Done():
+		t.Fatal("stream was not reset")
+	}
+}
+
+func TestRosterSyncTimeout(t *testing.T) {
+	c, _, s := rawSyncPair(t)
+	s.timeout = 30 * time.Millisecond
+	st, err := c.openServiceStream(testCtx(t), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireReset(t, st)
+}
+
+func TestRosterSyncConcurrency(t *testing.T) {
+	c, _, s := rawSyncPair(t)
+	for range 2 {
+		if _, err := c.openServiceStream(testCtx(t), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitRoster(t, func() bool { return len(s.slots) == 2 })
+	st, err := c.openServiceStream(testCtx(t), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireReset(t, st)
+}
+
+func TestRosterSyncInitiatorSkipsThirdExchange(t *testing.T) {
+	c, remote, _ := rawSyncPair(t)
+	c.sync = newRosterSync(networkRoster(t, testNetwork))
+	c.registerService(1, c.sync.serve)
+	for range 2 {
+		if _, err := remote.openServiceStream(testCtx(t), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitRoster(t, func() bool { return len(c.sync.slots) == 2 })
+	c.sync.initiate(c)
+	st, err := c.OpenStream(testCtx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.st.ID() != 1 {
+		t.Fatal("initiator opened a third exchange")
+	}
+}
+
+func TestRosterSyncRevokedStream(t *testing.T) {
+	n := syncNetworks(t)
+	c, remote := syncLink(t, n[0], n[1])
+	st, err := c.openServiceStream(testCtx(t), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantTest(t, n[1].cfg.Roster, testSigner, Grant{Kind: GrantRevoke, Noise: n[0].cfg.Keypair.Public})
+	for _, conn := range []*Conn{c, remote} {
+		select {
+		case <-conn.Done():
+		case <-testCtx(t).Done():
+			t.Fatal("revoked connection stayed open")
+		}
+	}
+	if _, err := st.Read(make([]byte, 1)); err == nil {
+		t.Fatal("revoked stream stayed open")
+	}
+}

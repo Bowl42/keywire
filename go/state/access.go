@@ -1,0 +1,242 @@
+package state
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/internal/stateshared"
+)
+
+// QuerySource answers a query: a one-off read of something worked out
+// rather than kept.
+type QuerySource interface {
+	// Query answers args from peer, in at most MaxQueryResult bytes. A
+	// *Rejection refuses args.
+	Query(ctx context.Context, peer keywire.Peer, args []byte) ([]byte, error)
+}
+
+// LogSource serves logs whose entries live outside the Store. After
+// appending to a log, its owner calls State.LogChanged; when what a peer
+// may see of it changes otherwise, State.ViewsChanged.
+type LogSource interface {
+	// ReadLog returns entries of log from offset from for peer,
+	// contiguous, at most limit, stopping before their bytes exceed
+	// maxBytes but at least one if any; none if from is outside
+	// [Start, Head). It is asked for every page, so it may show each peer
+	// its own view; a *Rejection refuses peer.
+	ReadLog(ctx context.Context, peer keywire.Peer, log string, from uint64, limit, maxBytes int) (LogPage, error)
+}
+
+// LogPage is entries of a log from one read.
+type LogPage struct {
+	// Epoch names the log's history; offsets of another are meaningless.
+	Epoch [16]byte
+	// Start is the first retained offset; Head the next to be appended.
+	Start, Head uint64
+	Entries     [][]byte
+}
+
+// HandleOption sets how a registration is served.
+type HandleOption func(*handleOptions)
+
+type handleOptions struct {
+	compress bool
+}
+
+// Compressed has the answers of a log, blob, query or channel
+// registration compressed, as Collection.Compress does for rows: only
+// what this State sends, on connections that can compress
+// (spec/state.md, 5.5). Never use it where answers hold secrets beside
+// data a peer can influence.
+func Compressed() HandleOption {
+	return func(o *handleOptions) { o.compress = true }
+}
+
+func handleOpts(opts []HandleOption) handleOptions {
+	var o handleOptions
+	for _, f := range opts {
+		f(&o)
+	}
+	return o
+}
+
+type commandReg struct {
+	h      CommandHandler
+	access Access
+}
+
+type queryReg struct {
+	src      QuerySource
+	access   Access
+	compress bool
+}
+
+type channelReg struct {
+	h        ChannelHandler
+	access   Access
+	compress bool
+}
+
+type logReg struct {
+	src      LogSource
+	access   Access
+	compress bool
+}
+
+type blobReg struct {
+	src      BlobSource
+	access   Access
+	compress bool
+}
+
+type sinkReg struct {
+	sink   BlobSink
+	access Access
+}
+
+// registrations are what a State serves beside its collections, fixed
+// once its extension is made.
+type registrations struct {
+	mu       sync.Mutex
+	frozen   bool
+	commands map[string]*commandReg
+	queries  map[string]*queryReg
+	channels map[string]*channelReg
+	logs     map[string]*logReg
+	blobs    map[string]*blobReg
+	sinks    map[string]*sinkReg
+}
+
+func (r *registrations) init() {
+	r.commands, r.queries, r.channels = map[string]*commandReg{}, map[string]*queryReg{}, map[string]*channelReg{}
+	r.logs, r.blobs, r.sinks = map[string]*logReg{}, map[string]*blobReg{}, map[string]*sinkReg{}
+}
+
+// freeze ends registering, and reports whether any serves guests.
+func (r *registrations) freeze() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.frozen = true
+	guests := false
+	for _, l := range r.logs {
+		guests = guests || l.access&Guests != 0
+	}
+	for _, b := range r.blobs {
+		guests = guests || b.access&Guests != 0
+	}
+	for _, w := range r.sinks {
+		guests = guests || w.access&Guests != 0
+	}
+	for _, c := range r.commands {
+		guests = guests || c.access&Guests != 0
+	}
+	for _, q := range r.queries {
+		guests = guests || q.access&Guests != 0
+	}
+	for _, c := range r.channels {
+		guests = guests || c.access&Guests != 0
+	}
+	return guests
+}
+
+var errFrozen = errors.New("keywire: state registrations end once the extension is made")
+
+// add registers under name in m, once, before the extension is made.
+func add[T any](s *State, kind, name string, prefix bool, m map[string]T, v T, a Access) error {
+	r := &s.reg
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.frozen {
+		return errFrozen
+	}
+	if !prefix && !stateshared.ValidName(name, s.limits.MaxName) || prefix && name != "" && !stateshared.ValidName(name, s.limits.MaxName) {
+		return fmt.Errorf("keywire: a state %s name is 1 to %d bytes of UTF-8 with no control character", kind, s.limits.MaxName)
+	}
+	if err := checkAccess(a, false); err != nil {
+		return fmt.Errorf("keywire: state %s %q: %w", kind, name, err)
+	}
+	if _, dup := m[name]; dup {
+		return fmt.Errorf("keywire: state %s %q is registered twice", kind, name)
+	}
+	m[name] = v
+	return nil
+}
+
+// Handle registers the handler of command name, for the roles a admits.
+func (s *State) Handle(name string, h CommandHandler, a Access) error {
+	if h == nil {
+		return errors.New("keywire: a state command needs a handler")
+	}
+	return add(s, "command", name, false, s.reg.commands, &commandReg{h, a}, a)
+}
+
+// HandleQuery has src answer the queries named name, for the roles a
+// admits.
+func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error {
+	if src == nil {
+		return errors.New("keywire: a state query needs a source")
+	}
+	return add(s, "query", name, false, s.reg.queries, &queryReg{src, a, handleOpts(opts).compress}, a)
+}
+
+// HandleChannel registers the handler of channel name, for the roles a
+// admits.
+func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error {
+	if h == nil {
+		return errors.New("keywire: a state channel needs a handler")
+	}
+	return add(s, "channel", name, false, s.reg.channels, &channelReg{h, a, handleOpts(opts).compress}, a)
+}
+
+// HandleLogs serves the logs whose names start with prefix from src, for
+// the roles a admits; the longest matching prefix wins.
+func (s *State) HandleLogs(prefix string, src LogSource, a Access, opts ...HandleOption) error {
+	if src == nil {
+		return errors.New("keywire: state logs need a source")
+	}
+	return add(s, "log", prefix, true, s.reg.logs, &logReg{src, a, handleOpts(opts).compress}, a)
+}
+
+// HandleBlobs serves the blobs whose names start with prefix from src,
+// for the roles a admits; the longest matching prefix wins.
+func (s *State) HandleBlobs(prefix string, src BlobSource, a Access, opts ...HandleOption) error {
+	if src == nil {
+		return errors.New("keywire: state blobs need a source")
+	}
+	return add(s, "blob", prefix, true, s.reg.blobs, &blobReg{src, a, handleOpts(opts).compress}, a)
+}
+
+// HandleBlobWrites has sink keep the blobs the roles a admits write under
+// prefix, exactly.
+func (s *State) HandleBlobWrites(prefix string, sink BlobSink, a Access) error {
+	if sink == nil {
+		return errors.New("keywire: state blob writes need a sink")
+	}
+	return add(s, "blob write", prefix, true, s.reg.sinks, &sinkReg{sink, a}, a)
+}
+
+// rejection is the failure a source's *Rejection tells the client, or
+// nil if err is none.
+func rejection(err error) *failure {
+	var rej *Rejection
+	if errors.As(err, &rej) && validCode(rej.Code) && validMessage(rej.Message) {
+		return &failure{code: rej.Code, msg: rej.Message}
+	}
+	return nil
+}
+
+// longest returns the value of the longest key of m that name starts
+// with.
+func longest[T any](m map[string]T, name string) (T, bool) {
+	best, found := "", false
+	for p := range m {
+		if (!found || len(p) > len(best)) && strings.HasPrefix(name, p) {
+			best, found = p, true
+		}
+	}
+	return m[best], found
+}

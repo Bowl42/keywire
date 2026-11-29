@@ -1,0 +1,64 @@
+package roster
+
+import (
+	"bytes"
+	"slices"
+	"time"
+
+	"github.com/Bowl42/keywire/go/internal/wirepb"
+)
+
+type retentionKey struct {
+	kind    wirepb.RecordKind
+	subject [32]byte
+	signer  [32]byte
+}
+
+func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*record {
+	best := make(map[retentionKey]*record, len(records))
+	for _, r := range records {
+		kind := r.p.Kind
+		if removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK) {
+			continue
+		}
+		if kind == wirepb.RecordKind_RECORD_KIND_MEMBER && tooOld(r.p.ExpiresMs, now) {
+			continue
+		}
+		k := retentionKey{kind: kind}
+		switch kind {
+		case wirepb.RecordKind_RECORD_KIND_MEMBER, wirepb.RecordKind_RECORD_KIND_OWNER_ADD:
+			k.signer = r.signer
+			if kind == wirepb.RecordKind_RECORD_KIND_MEMBER {
+				k.subject = [32]byte(r.p.SubjectNoiseKey)
+			} else {
+				k.subject = [32]byte(r.p.SubjectSigningKey)
+			}
+		case wirepb.RecordKind_RECORD_KIND_NODE, wirepb.RecordKind_RECORD_KIND_NETWORK:
+			k.signer = r.signer
+		case wirepb.RecordKind_RECORD_KIND_REVOKE:
+			k.subject = [32]byte(r.p.SubjectNoiseKey)
+		case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE:
+			k.subject = [32]byte(r.p.SubjectSigningKey)
+		}
+		old := best[k]
+		lowest := kind == wirepb.RecordKind_RECORD_KIND_REVOKE || kind == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE
+		if old == nil || lowest && bytes.Compare(r.id[:], old.id[:]) < 0 || !lowest && higher(r, old, kind == wirepb.RecordKind_RECORD_KIND_MEMBER) {
+			best[k] = r
+		}
+	}
+	subjects := make(map[[32]byte]bool)
+	for _, r := range best {
+		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_MEMBER || r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD {
+			subjects[[32]byte(r.p.SubjectNoiseKey)] = true
+		}
+	}
+	retained := make([]*record, 0, len(best))
+	for k, r := range best {
+		if k.kind == wirepb.RecordKind_RECORD_KIND_REVOKE && !fresh(r.p.Seq, now, RevokeRetention) && !subjects[k.subject] {
+			continue
+		}
+		retained = append(retained, r)
+	}
+	slices.SortFunc(retained, func(a, b *record) int { return bytes.Compare(a.id[:], b.id[:]) })
+	return retained
+}

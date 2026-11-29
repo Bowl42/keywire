@@ -1,0 +1,100 @@
+package mux
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"time"
+)
+
+type ping struct {
+	payload [8]byte
+	sent    time.Time
+	queued  bool
+	done    chan struct{}
+	waiters int
+}
+
+// RTT returns the smoothed round-trip time, or zero before the first pong.
+func (s *Session) RTT() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rtt
+}
+
+// Silence is how long ago anything last arrived from the peer.
+func (s *Session) Silence() time.Duration {
+	return time.Since(time.Unix(0, s.lastRecv.Load()))
+}
+
+// Probe checks liveness now. Concurrent callers share one outstanding ping;
+// cancellation ends only the caller's wait, while a timeout fails the session.
+func (s *Session) Probe(ctx context.Context, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+		return err
+	}
+	if s.ping == nil || s.ping.waiters == 0 {
+		s.queuePingLocked()
+	}
+	p := s.ping
+	p.waiters++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		p.waiters--
+		s.mu.Unlock()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return s.Err()
+	case <-timer.C:
+		select {
+		case <-p.done:
+			return nil
+		default:
+		}
+		s.fail(ErrTimeout)
+		return ErrTimeout
+	}
+}
+
+func (s *Session) queuePingLocked() {
+	// Keep the shared completion when a heartbeat replaces a probe's ping.
+	if s.ping == nil || s.ping.waiters == 0 {
+		s.ping = &ping{done: make(chan struct{})}
+	}
+	_, _ = rand.Read(s.ping.payload[:])
+	s.ping.queued = true
+	s.wakeWriter()
+}
+
+func (s *Session) receivePongLocked(payload []byte) {
+	if s.ending && !s.endQueued && bytes.Equal(payload, s.endPing[:]) {
+		go s.fail(ErrDrained)
+		return
+	}
+	p := s.ping
+	if p == nil || p.queued || !bytes.Equal(p.payload[:], payload) {
+		return
+	}
+	sample := max(time.Nanosecond, time.Since(p.sent))
+	if s.rtt == 0 {
+		s.rtt = sample
+	} else {
+		s.rtt += (sample - s.rtt) / 8
+	}
+	close(p.done)
+	s.ping = nil
+}

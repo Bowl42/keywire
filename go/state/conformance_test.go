@@ -1,0 +1,41 @@
+package state_test
+
+import (
+	"testing"
+
+	. "github.com/Bowl42/keywire/go/state"
+	"github.com/Bowl42/keywire/go/state/storetest"
+)
+
+func TestMemStore(t *testing.T) {
+	storetest.Run(t, func(t *testing.T, reopen bool) Store {
+		if reopen {
+			return nil
+		}
+		s, err := NewMemStore(MemLimits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	})
+}
+
+func TestLiveStoreConforms(t *testing.T) {
+	storetest.Run(t, func(t *testing.T, reopen bool) Store {
+		if reopen {
+			return nil
+		}
+		return NewLiveAsStore()
+	})
+}
+
+func TestNativeStoreConforms(t *testing.T) {
+	open := func(t *testing.T, reopen bool) Store {
+		if reopen {
+			return nil
+		}
+		return NewNativeTestStore(t)
+	}
+	storetest.Run(t, open)
+	storetest.RunNative(t, open, NativeTestProbe{})
+}

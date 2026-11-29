@@ -1,0 +1,79 @@
+package keywire
+
+import (
+	"sync/atomic"
+
+	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/Bowl42/keywire/go/internal/wirepb"
+)
+
+const (
+	forwardsPerConn  = 8
+	forwardsPerNode  = 64
+	forwardedPerConn = 32
+)
+
+type forwarding struct {
+	active atomic.Int32
+	// observe is a test hook, set before tracking any connections.
+	observe func([]byte)
+}
+
+// nodeForwarded reports whether a Node carries the connection to p. Such
+// a connection neither asks for forwards nor carries them: forwarding is
+// one hop. One a relay carries may do both, so that a device that reaches
+// no Node directly reaches the others, and is reached, through the one it
+// relays to.
+func nodeForwarded(p Peer) bool { return p.Forwarded && !p.Relayed }
+
+func (n *Network) registerForwarding(c *Conn) {
+	forwards := make(chan struct{}, forwardsPerConn)
+	forwarded := make(chan struct{}, forwardedPerConn)
+	c.registerService(2, func(st *mux.Stream) {
+		// Only Nodes forward.
+		if _, _, ok := n.cfg.Roster.Admit(c.Peer().Key); !ok || nodeForwarded(c.Peer()) || !n.isOwner() {
+			st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_REFUSED))
+			return
+		}
+		select {
+		case forwards <- struct{}{}:
+		default:
+			st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_BUSY))
+			return
+		}
+		if n.forward.active.Add(1) > forwardsPerNode {
+			n.forward.active.Add(-1)
+			<-forwards
+			st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_BUSY))
+			return
+		}
+		go func() {
+			defer func() { <-forwards; n.forward.active.Add(-1) }()
+			n.serveForward(c, st)
+		}()
+	})
+	c.registerService(3, func(st *mux.Stream) {
+		role, _, admitted := n.cfg.Roster.Admit(c.Peer().Key)
+		if !admitted || role != RoleOwner || nodeForwarded(c.Peer()) {
+			st.Reset(CodeCancel)
+			return
+		}
+		select {
+		case forwarded <- struct{}{}:
+		default:
+			st.Reset(CodeCancel)
+			return
+		}
+		select {
+		case n.pending <- struct{}{}:
+		default:
+			<-forwarded
+			st.Reset(CodeCancel)
+			return
+		}
+		go func() {
+			defer func() { <-forwarded }()
+			n.acceptForward(c, st)
+		}()
+	})
+}

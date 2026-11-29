@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package keywire.v1;
+
+option go_package = "github.com/Bowl42/keywire/go/internal/wirepb";
+
+enum PairKind {
+  PAIR_KIND_UNSPECIFIED = 0;
+  // A phone, browser or app: becomes a member.
+  PAIR_KIND_DEVICE = 1;
+  // Another Node joining the Network: becomes an owner.
+  PAIR_KIND_NODE = 2;
+}
+
+// Sent in the third pairing handshake message.
+message PairRequest {
+  PairKind kind = 1;
+  // How the device calls itself, 1 to 64 bytes.
+  string name = 2;
+  // The Ed25519 key the dialer signs with: required for a Node, which
+  // signs records and tokens with it; optional for a device, which signs
+  // statements with it.
+  bytes signing_key = 3;
+  // What the application has the device bring, at most 1024 bytes: keywire
+  // only bounds it, and hands it to the application deciding the pairing.
+  bytes data = 4;
+  // Required exactly with signing_key, 64 bytes: its signature over
+  // "<domain> signing key v1" 0x00 | handshake hash after message 2 (32) |
+  // the dialer's static key (32), proving the dialer holds the key.
+  bytes signing_proof = 5;
+  // The dialer's features (spec/compression.md).
+  uint64 features = 6;
+}
+
+// The answer once a person allowed the pairing: the new grant and its chain
+// to the genesis owner.
+message PairAccepted {
+  repeated bytes credentials = 1;
+  // The responder's features, only when the request stated features
+  // (spec/compression.md).
+  uint64 features = 2;
+}

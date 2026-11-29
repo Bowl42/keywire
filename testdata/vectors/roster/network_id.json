@@ -1,0 +1,39 @@
+{
+  "keys": [
+    {
+      "name": "node-a",
+      "seed": "66570ff05a2074043084d4aca94293ef067530dde94ff4e92b8d8459253eb779",
+      "pub": "3e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde",
+      "noise": "c0757f2189c8503937cfea82cc3a5bec7391ac2531d14231bfba87cf5189adcc"
+    },
+    {
+      "name": "node-b",
+      "seed": "93ef37c6157138222b21a42be52183d08d75cd4fed49c1cbba571b06a69e39a4",
+      "pub": "86f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05",
+      "noise": "a3f9ece5f73914c6f0282cb3d30f4cf950782062b49d8585de3b4bd4713e5d9a"
+    },
+    {
+      "name": "node-c",
+      "seed": "092cd5e29db964781ac7520814627b0e5615fb9b04d4d2e8ce0eed8bdc97d318",
+      "pub": "cbe88a618ffb438746d3739c790264ae47fb4d6a3383d4e464459ae336dfdb11",
+      "noise": "7cc8e92c3bfd84db82aeaba8cff6e829e30e32035f4979c6fcf4885c9ccd4b59"
+    }
+  ],
+  "cases": [
+    {
+      "name": "node-a",
+      "genesis_pub": "3e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde",
+      "network_id": "aa59947a64bdcb8a40e085c6f2c9db5f7802931d5a4e1a15dafaefea1125d2c8"
+    },
+    {
+      "name": "node-b",
+      "genesis_pub": "86f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05",
+      "network_id": "1ab265a74dab4a532149797bdc8df74ef8e36b70118d912da30d462ef99f77bc"
+    },
+    {
+      "name": "node-c",
+      "genesis_pub": "cbe88a618ffb438746d3739c790264ae47fb4d6a3383d4e464459ae336dfdb11",
+      "network_id": "01bc3cfebbebc39a95a9eccb692ae33d9e3f812b8a4aeb4e50fc260d2e0b191d"
+    }
+  ]
+}

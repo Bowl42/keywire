@@ -1,0 +1,6 @@
+{$RELAY_DOMAIN} {
+	# Upgrades pass through; flush every write instead of buffering.
+	reverse_proxy relay:8443 {
+		flush_interval -1
+	}
+}

@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package keywire.v1;
+
+option go_package = "github.com/Bowl42/keywire/go/internal/wirepb";
+
+// Roster sync runs on a stream of service 1. Each message is a 4-byte
+// big-endian length and the message, at most 64 KiB. The opener sends its
+// Summary; the other side sends the records of every signer whose digest
+// differs, then its own Summary; the opener answers the same way.
+
+message SignerDigest {
+  // Ed25519 key, 32 bytes.
+  bytes signer = 1;
+  uint64 max_seq = 2;
+  // SHA-256 over the sorted ids of the signer's retained records.
+  bytes digest = 3;
+}
+
+// At most 32 signers.
+message RosterSummary {
+  repeated SignerDigest signers = 1;
+}
+
+// A batch of envelopes; more is set on every batch but the last.
+message RosterRecords {
+  repeated bytes records = 1;
+  bool more = 2;
+}

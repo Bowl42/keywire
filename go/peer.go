@@ -1,0 +1,559 @@
+package keywire
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/Bowl42/keywire/go/internal/compress"
+	"github.com/Bowl42/keywire/go/internal/mux"
+)
+
+// Stream is a reliable, ordered, flow-controlled byte stream to one peer.
+// Read and Write may run concurrently; concurrent Writes are serialized.
+// Write returns once the data is buffered within the flow-control windows,
+// like a socket's.
+type Stream struct {
+	st   *mux.Stream
+	peer Peer
+	// conn is the connection the stream runs on.
+	conn *Conn
+	// rd and wr decode and encode a compressed stream; nil on any other.
+	rd *compress.Reader
+	wr *compress.Queue
+	// rmu serializes reads of a compressed stream.
+	rmu sync.Mutex
+	// plainOnly is set on a compressed stream whose writes this side's
+	// Config.Compression has go plain.
+	plainOnly bool
+}
+
+// Peer is the device at the other end.
+func (s *Stream) Peer() Peer { return s.peer }
+
+// Read reads data from the peer. It returns io.EOF once the peer has
+// closed its side, a *ResetError once either side reset the stream,
+// ErrStreamClosed after Close, and os.ErrDeadlineExceeded past the read
+// deadline.
+func (s *Stream) Read(p []byte) (int, error) {
+	if s.rd == nil {
+		return s.st.Read(p)
+	}
+	return s.readCompressed(p)
+}
+
+// Write writes data to the peer, waiting for flow-control credit as
+// needed; on a compressed stream it returns once the data is queued for
+// the encoder, which holds at most 64 KiB. Past the write deadline it
+// returns os.ErrDeadlineExceeded, having written what it could.
+func (s *Stream) Write(p []byte) (int, error) {
+	if s.wr == nil {
+		return s.st.Write(p)
+	}
+	return s.writeCompressed(p)
+}
+
+// CloseWrite tells the peer no more data follows, after what was written;
+// reading carries on.
+func (s *Stream) CloseWrite() error {
+	if s.wr != nil {
+		// The end follows what is still queued for the encoder.
+		return s.wr.CloseWrite()
+	}
+	return s.st.CloseWrite()
+}
+
+// Close ends the stream gracefully: what was written still reaches the
+// peer, followed by the end of the stream, while data from the peer is
+// dropped until it closes too. It does not wait.
+func (s *Stream) Close() error {
+	if s.wr != nil {
+		// The end follows what is still queued for the encoder.
+		s.st.CloseRead()
+		err := s.wr.CloseWrite()
+		s.endRead()
+		return err
+	}
+	return s.st.Close()
+}
+
+// Reset aborts both directions at once, discarding what was not yet sent
+// or read; the peer's reads and writes fail with a *ResetError carrying
+// code, which is at most 2^53-1.
+func (s *Stream) Reset(code uint64) {
+	s.st.Reset(code)
+	s.endWrite()
+	s.endRead()
+}
+
+// SetDeadline sets the read and write deadlines, as net.Conn's.
+func (s *Stream) SetDeadline(t time.Time) error {
+	_ = s.SetReadDeadline(t)
+	return s.SetWriteDeadline(t)
+}
+
+// SetReadDeadline sets the read deadline; zero means none.
+func (s *Stream) SetReadDeadline(t time.Time) error { return s.st.SetReadDeadline(t) }
+
+// SetWriteDeadline sets the write deadline; zero means none.
+func (s *Stream) SetWriteDeadline(t time.Time) error {
+	if s.wr != nil {
+		s.wr.SetDeadline(t)
+	}
+	return s.st.SetWriteDeadline(t)
+}
+
+// inbox holds the streams peers opened until AcceptStream takes them: a
+// bounded queue for each peer, served in turn so that no peer starves the
+// others, within a bound for all of them.
+type inbox struct {
+	mu      sync.Mutex
+	queues  map[Key][]*Stream
+	turns   []Key // peers with streams queued, in the order they are served
+	total   int
+	perPeer int
+	max     int
+	ready   chan struct{}
+	closed  bool
+}
+
+func newInbox(perPeer, max int) *inbox {
+	return &inbox{queues: map[Key][]*Stream{}, perPeer: perPeer, max: max, ready: make(chan struct{}, 1)}
+}
+
+// push queues st, or reports false if its peer's queue or the inbox is
+// full, or the inbox closed.
+func (b *inbox) push(st *Stream) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := st.peer.Key
+	q := b.queues[key]
+	if b.closed || len(q) >= b.perPeer || b.total >= b.max {
+		return false
+	}
+	if len(q) == 0 {
+		b.turns = append(b.turns, key)
+	}
+	b.queues[key] = append(q, st)
+	b.total++
+	select {
+	case b.ready <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// pop takes the next peer's oldest stream, if any.
+func (b *inbox) pop() (*Stream, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil, false, ErrClosed
+	}
+	if len(b.turns) == 0 {
+		return nil, false, nil
+	}
+	key := b.turns[0]
+	b.turns = b.turns[1:]
+	q := b.queues[key]
+	st := q[0]
+	q[0] = nil
+	if q = q[1:]; len(q) == 0 {
+		delete(b.queues, key)
+	} else {
+		b.queues[key] = q
+		b.turns = append(b.turns, key)
+	}
+	b.total--
+	if len(b.turns) == 0 {
+		b.turns = nil
+	} else {
+		// Another waiter may take the rest.
+		select {
+		case b.ready <- struct{}{}:
+		default:
+		}
+	}
+	return st, true, nil
+}
+
+// drop removes the streams queued from c, which has closed.
+func (b *inbox) drop(c *Conn) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := c.peer.Key
+	q := b.queues[key]
+	kept := q[:0]
+	for _, st := range q {
+		if st.conn != c {
+			kept = append(kept, st)
+		}
+	}
+	b.total -= len(q) - len(kept)
+	clear(q[len(kept):])
+	if len(kept) > 0 {
+		b.queues[key] = kept
+		return
+	}
+	delete(b.queues, key)
+	for i, k := range b.turns {
+		if k == key {
+			b.turns = append(b.turns[:i], b.turns[i+1:]...)
+			break
+		}
+	}
+}
+
+// close refuses further streams and resets those queued.
+func (b *inbox) close() {
+	b.mu.Lock()
+	queues := b.queues
+	b.closed, b.queues, b.turns, b.total = true, nil, nil, 0
+	b.mu.Unlock()
+	for _, q := range queues {
+		for _, st := range q {
+			st.Reset(CodeCancel)
+		}
+	}
+	select {
+	case b.ready <- struct{}{}:
+	default:
+	}
+}
+
+// AcceptStream returns the next stream a peer opened to this device, from
+// any of the connections to it, taking each peer's in turn.
+func (n *Network) AcceptStream(ctx context.Context) (*Stream, error) {
+	for {
+		st, ok, err := n.inbox.pop()
+		if err != nil || ok {
+			return st, err
+		}
+		select {
+		case <-n.inbox.ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-n.done:
+			return nil, ErrClosed
+		}
+	}
+}
+
+// setupConn readies a connection of the Network to one of its peers.
+func (n *Network) setupConn(c *Conn, cfg *mux.Config) {
+	c.mode = n.cfg.Compression
+	n.serveStreams(c, cfg)
+	n.withExtensions(c, cfg)
+	// New streams to the peer now take another connection, or need one.
+	cfg.OnGoAway = func() {
+		n.peersMoved()
+		n.wakePeers()
+	}
+}
+
+// serveStreams routes the application streams c's peer opens to the inbox.
+func (n *Network) serveStreams(c *Conn, cfg *mux.Config) {
+	cfg.Services[0] = func(st *mux.Stream) {
+		if !n.inbox.push(c.stream(st)) {
+			st.Reset(mux.CodeRefused)
+		}
+	}
+}
+
+// OpenStream opens a stream to the device with key, over the best
+// connection to it, connecting first if there is none. Owner Nodes are
+// dialed at their endpoints, through other owners and through relays;
+// members through the owners this device is connected to, which reach
+// those connected to them; guests only while they are connected.
+// WithCompression asks for the stream to be compressed.
+func (n *Network) OpenStream(ctx context.Context, key Key, opts ...StreamOption) (*Stream, error) {
+	return n.openTo(ctx, key, func(c *Conn) (*Stream, error) {
+		st, err := c.openStreamWith(ctx, 0, opts)
+		if err != nil {
+			return nil, err
+		}
+		return c.stream(st), nil
+	})
+}
+
+// OpenExtensionStream opens a stream of an extension service to the
+// device with key, over the best connection to it, connecting first if
+// there is none, as OpenStream does. The rules of Conn.OpenExtensionStream
+// hold on the connection chosen: this Network must declare an extension
+// of service, and the device must be admitted (or a guest admitted with a
+// share, for an extension that serves guests). Each call chooses again, so
+// a caller that opens a stream per request follows the device across
+// path changes.
+func (n *Network) OpenExtensionStream(ctx context.Context, key Key, service byte, opts ...StreamOption) (*Stream, error) {
+	if service < FirstExtensionService {
+		return nil, ErrNotExtension
+	}
+	if n.extension(service) == nil {
+		return nil, ErrNotExtension
+	}
+	return n.openTo(ctx, key, func(c *Conn) (*Stream, error) {
+		return c.OpenExtensionStream(ctx, service, opts...)
+	})
+}
+
+// testOpenChosen, set only by tests, is called with each connection
+// openTo chooses, before it opens on it.
+var testOpenChosen func(*Conn)
+
+// openTo opens a stream with open on the best connection to key,
+// connecting first if there is none. A connection may go away between
+// choosing it and opening on it; the next choice is another.
+func (n *Network) openTo(ctx context.Context, key Key, open func(*Conn) (*Stream, error)) (*Stream, error) {
+	if key == n.cfg.Keypair.Public {
+		return nil, ErrSelf
+	}
+	for range 3 {
+		c := n.primary(key)
+		if c == nil {
+			var err error
+			if c, err = n.connect(ctx, key); err != nil {
+				return nil, err
+			}
+		}
+		if testOpenChosen != nil {
+			testOpenChosen(c)
+		}
+		st, err := open(c)
+		if err == nil {
+			return st, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !errors.Is(err, mux.ErrGoingAway) && !errors.Is(err, mux.ErrClosed) && !errors.Is(err, mux.ErrDrained) {
+			select {
+			case <-c.Done():
+			default:
+				return nil, err
+			}
+		}
+	}
+	return nil, ErrUnreachable
+}
+
+// pathClass ranks how a connection reaches its peer, as both ends see it:
+// direct over a path of its own, forwarded through another Node, or
+// through a relay.
+func pathClass(c *Conn) int {
+	switch {
+	case c.peer.Relayed:
+		return 1
+	case c.peer.Forwarded:
+		return 2
+	default:
+		return 3
+	}
+}
+
+// outranks reports whether a is the better of two connections to the same
+// peer. Both ends rank alike: by path class, then by handshake hash, which
+// they share. Round-trip times are not used, since each end measures its
+// own.
+func outranks(a, b *Conn) bool {
+	if ca, cb := pathClass(a), pathClass(b); ca != cb {
+		return ca > cb
+	}
+	return bytes.Compare(a.hash, b.hash) > 0
+}
+
+// peerConnLocked reports whether c is a connection to a device of the
+// Network, as opposed to a relay, a guest or a guest link, and still up.
+// Guests' connections carry their streams but are no path to a device.
+func (n *Network) peerConnLocked(c *Conn) bool {
+	if c.relay || c.guestLink || c.peer.Role == RoleGuest {
+		return false
+	}
+	if _, ok := n.conns[c]; !ok {
+		return false
+	}
+	select {
+	case <-c.Done():
+		return false
+	default:
+		return true
+	}
+}
+
+// primary is the connection new streams to key open on: of those neither
+// going away nor silent, the best path, and of equal paths the newest. It
+// is this end's choice alone; going away is what both ends agree on. A key
+// several processes share, such as browser tabs, is reached at the one
+// that connected last.
+func (n *Network) primary(key Key) *Conn {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.primaryLocked(key)
+}
+
+func (n *Network) primaryLocked(key Key) *Conn {
+	var best *Conn
+	for c := range n.conns {
+		if c.peer.Key != key || !n.peerConnLocked(c) || c.sess.GoingAway() || silent(c) {
+			continue
+		}
+		if best == nil || pathClass(c) > pathClass(best) || pathClass(c) == pathClass(best) && c.order > best.order {
+			best = c
+		}
+	}
+	return best
+}
+
+// maxDraining bounds the connections to one peer going away while they
+// still carry streams: past it a better connection waits, closed, rather
+// than cut what they carry. Idle ones end at once.
+const maxDraining = 2
+
+// retire has the connections to c's peer below the best go away. Between
+// owner Nodes, each one process with its key, both ends rank all their
+// connections alike and so keep the same one. Other devices may run as
+// several processes sharing a key, such as browser tabs, each with its own
+// connection: there only the side that dialed retires, and only the
+// connections it made itself, below the best of all.
+func (n *Network) retire(c *Conn) {
+	key := c.peer.Key
+	shared := c.peer.Role == RoleOwner && n.isOwner()
+	n.mu.Lock()
+	// A connection that has gone silent keeps nothing from going away: it
+	// is most likely dead, and its probe will close it.
+	var best, quiet *Conn
+	var mine []*Conn
+	busy := 0
+	for c := range n.conns {
+		if c.peer.Key != key || !n.peerConnLocked(c) {
+			continue
+		}
+		own := shared || c.dialer
+		switch {
+		case c.sess.GoingAway():
+			if own && c.sess.StreamCount() > 0 {
+				busy++
+			}
+		case silent(c):
+			if own {
+				mine = append(mine, c)
+			}
+			if quiet == nil || outranks(c, quiet) {
+				quiet = c
+			}
+		default:
+			if own {
+				mine = append(mine, c)
+			}
+			// A better connection the peer made, such as a peer-to-peer
+			// path it offered over this side's forwarded one, retires
+			// those this side made too.
+			if best == nil || outranks(c, best) {
+				best = c
+			}
+		}
+	}
+	n.mu.Unlock()
+	if best == nil {
+		best = quiet
+	}
+	if best != nil {
+		var retiring []*Conn
+		for _, other := range mine {
+			if other != best {
+				retiring = append(retiring, other)
+				if other.sess.StreamCount() > 0 {
+					busy++
+				}
+			}
+		}
+		if best == c && busy > maxDraining {
+			// Better, but taking it would leave too much going away. One
+			// the peer made is the peer's to close; this side's wait.
+			if shared || c.dialer {
+				_ = c.Close()
+			}
+		} else {
+			for _, other := range retiring {
+				other.sess.GoAway()
+			}
+			if len(retiring) > 0 {
+				n.peersMoved()
+			}
+		}
+	}
+}
+
+// capPeer closes, oldest first, the connections to key past PeerConns:
+// before a new one is probed or ranked, so that neither grows with them.
+func (n *Network) capPeer(key Key) {
+	n.mu.Lock()
+	var all []*Conn
+	for c := range n.conns {
+		if c.peer.Key == key && n.peerConnLocked(c) {
+			all = append(all, c)
+		}
+	}
+	n.mu.Unlock()
+	for len(all) > n.cfg.Limits.PeerConns {
+		oldest := 0
+		for i, c := range all {
+			if c.order < all[oldest].order {
+				oldest = i
+			}
+		}
+		_ = all[oldest].Close()
+		all = append(all[:oldest], all[oldest+1:]...)
+	}
+}
+
+// dialing is one connection attempt to a peer, shared by every caller
+// that needs it.
+type dialing struct {
+	done chan struct{}
+	c    *Conn
+	err  error
+}
+
+// connect makes a connection to key, or joins one being made. The attempt
+// runs to its own bounds, whatever happens to the caller that began it.
+func (n *Network) connect(ctx context.Context, key Key) (*Conn, error) {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return nil, ErrClosed
+	}
+	d := n.dialing[key]
+	if d == nil {
+		d = &dialing{done: make(chan struct{})}
+		n.dialing[key] = d
+		go func() {
+			d.c, d.err = n.dialPeer(key)
+			n.mu.Lock()
+			delete(n.dialing, key)
+			n.mu.Unlock()
+			close(d.done)
+		}()
+	}
+	n.mu.Unlock()
+	select {
+	case <-d.done:
+		return d.c, d.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-n.done:
+		return nil, ErrClosed
+	}
+}
+
+// Connect connects to the device with key at a WebSocket URL learned
+// outside the roster, such as on the local network, for OpenStream to use.
+// The connection stays only if it outranks those already there.
+func (n *Network) Connect(ctx context.Context, url string, key Key) error {
+	if key == n.cfg.Keypair.Public {
+		return ErrSelf
+	}
+	_, err := n.dial(ctx, url, key)
+	return err
+}
