@@ -10,12 +10,15 @@
 # wants the modules tagged, go/VERSION and go/state/sqlitestore/VERSION, and
 # VERSION for the release as a whole.
 #
-# Then, from a clean worktree of the tag, it builds the zlib WebAssembly
-# module (checked against its committed digest) and the TypeScript
-# packages, and packs @bowl42/keywire and @bowl42/keywire-relay-cloudflare into
-# release/VERSION/. Nothing built is committed.
+# Then, from a clean worktree of the tag, scripts/pack.sh builds the zlib
+# WebAssembly module (checked against its committed digest) and the
+# TypeScript packages, and packs @bowl42/keywire and
+# @bowl42/keywire-relay-cloudflare into release/VERSION/. Nothing built is
+# committed.
 #
-# It pushes and publishes nothing; it prints the commands that do.
+# It pushes and publishes nothing; it prints the commands that do. Pushing
+# the VERSION tag runs the release workflow, which packs the tag the same
+# way and publishes both packages with provenance.
 set -euo pipefail
 
 version=${1:-}
@@ -55,32 +58,11 @@ done
 work=$(mktemp -d)
 trap 'git worktree remove --force "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 git worktree add -q --detach "$work" "$version"
-mkdir -p "$out"
-(
-  cd "$work"
-  scripts/build-wasm.sh
-  cd ts
-  pnpm install --frozen-lockfile >/dev/null
-  pnpm -r build >/dev/null
-  for pkg in keywire relay-cloudflare; do
-    (cd "packages/$pkg" && pnpm pack --pack-destination "$out" >/dev/null)
-  done
-)
-for tgz in "$out"/*.tgz; do
-  if tar -xOf "$tgz" package/package.json | grep -q '"workspace:'; then
-    echo "release: $tgz still names a workspace: dependency" >&2
-    exit 1
-  fi
-  # The packages are published as @bowl42/keywire and
-  # @bowl42/keywire-relay-cloudflare; the bare name is not ours on npm.
-  if tar -xOf "$tgz" package/package.json | grep -q '"keywire"'; then
-    echo "release: $tgz names the bare package keywire" >&2
-    exit 1
-  fi
-done
+"$work/scripts/pack.sh" "$out"
 
 v=${version#v}
 echo "released $version at $(git rev-parse --short "$version^{commit}"), packed in $out; to publish:"
 echo "  git push origin main $version go/$version go/state/sqlitestore/$version"
+echo "the $version tag runs the release workflow, which publishes both packages to npm; or by hand:"
 echo "  npm publish --access public $out/bowl42-keywire-$v.tgz"
 echo "  npm publish --access public $out/bowl42-keywire-relay-cloudflare-$v.tgz"
