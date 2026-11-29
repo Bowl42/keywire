@@ -20,6 +20,11 @@ func TestForwardOverOutgoingCarrier(t *testing.T) {
 
 func TestForwardCredentialsAdmitUnknownMember(t *testing.T) {
 	f := newForwardFixture(t, nil)
+	// The owners a and b sync their rosters over their connection, at
+	// once and again on every change: b would learn the new member from a
+	// before its credential could show anything. Holding b's sync slots
+	// waits out any exchange in flight and refuses the rest.
+	holdRosterSync(t, f.ba)
 	fresh := newForwardDevice(t)
 	admitKey(t, f.a.net.cfg.Roster, fresh.kp.Public)
 	if _, err := fresh.net.cfg.Roster.Apply(f.a.net.cfg.Roster.Records()); err != nil {
@@ -42,6 +47,24 @@ func TestForwardCredentialsAdmitUnknownMember(t *testing.T) {
 	if _, _, ok := f.b.net.cfg.Roster.Admit(fresh.kp.Public); !ok {
 		t.Fatal("target did not retain the credential")
 	}
+}
+
+// holdRosterSync takes every roster sync slot of c until the test ends,
+// so c neither starts nor serves an exchange.
+func holdRosterSync(t *testing.T, c *Conn) {
+	t.Helper()
+	for range cap(c.sync.slots) {
+		select {
+		case c.sync.slots <- struct{}{}:
+		case <-testCtx(t).Done():
+			t.Fatal("roster sync did not finish")
+		}
+	}
+	t.Cleanup(func() {
+		for range cap(c.sync.slots) {
+			<-c.sync.slots
+		}
+	})
 }
 
 func TestForwardDialCancellation(t *testing.T) {
