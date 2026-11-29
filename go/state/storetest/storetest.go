@@ -536,17 +536,23 @@ func readersConverge(t *testing.T, open func(*testing.T, bool) state.Store) {
 			put(t, s, "c", row(id, fmt.Sprint(i)))
 		}
 	}()
-	// A reader resuming from each cursor, resetting when the floor passes
-	// it, as a subscription does.
+	// A reader resuming from each cursor, as a subscription does: it reads
+	// again from the start when the floor passes its cursor, unless the
+	// floor has not moved since it last started (what was purged before
+	// then held nothing it has read). Without that exception a reader that
+	// fell behind the floor would restart forever, its first page ending
+	// below the floor.
 	held := map[string]state.Row{}
-	var after uint64
+	var after, started uint64 // started: the floor when it last read from the start
 	read := func() {
 		p, err := s.ReadRows(ctx(t), "c", after, 3, 1<<20)
 		if err != nil {
 			t.Error(err)
 			return
 		}
-		if after != 0 && after < p.Floor {
+		if after == 0 {
+			started = p.Floor
+		} else if p.Floor > max(started, after) {
 			clear(held)
 			after = 0
 			return
