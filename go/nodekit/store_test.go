@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -28,7 +29,8 @@ func TestIdentityFileKeepsTheIdentityInOneForm(t *testing.T) {
 	if !got.Genesis() {
 		t.Fatal("a new identity's Network is not its own")
 	}
-	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+	// Windows has no POSIX modes: Go reports 0666 for any file it can write.
+	if st, err := os.Stat(path); err != nil || runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("permissions: %v %v", st, err)
 	}
 	written, _ := os.ReadFile(path)
