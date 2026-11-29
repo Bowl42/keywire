@@ -1,5 +1,9 @@
-import { resolveDomain } from "keywire";
-import { DiscoveryService, MAX_ORIGINS, type SameNetwork } from "keywire/relay-server/discovery";
+import { resolveDomain } from "@bowl42/keywire";
+import {
+  DiscoveryService,
+  MAX_ORIGINS,
+  type SameNetwork,
+} from "@bowl42/keywire/relay-server/discovery";
 import type { Env } from "./env.ts";
 
 export interface RelaySettings {

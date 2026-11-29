@@ -51,21 +51,21 @@ a relay; they add their Network's id to the URL themselves.
 
 ## In your own Worker
 
-The package, `keywire-relay-cloudflare` on npm, exports the Worker, its two
-Durable Object classes and the `Env` they take. `keywire` is a peer
+The package, `@bowl42/keywire-relay-cloudflare` on npm, exports the Worker, its two
+Durable Object classes and the `Env` they take. `@bowl42/keywire` is a peer
 dependency: the Worker uses the application's own copy.
 
 ```sh
-npm install keywire keywire-relay-cloudflare
+npm install @bowl42/keywire @bowl42/keywire-relay-cloudflare
 ```
 
 A Worker of its own serves the relay by re-exporting them, and binds the
 classes in its `wrangler.jsonc` as this directory's does:
 
 ```ts
-import relay, { type Env } from "keywire-relay-cloudflare";
+import relay, { type Env } from "@bowl42/keywire-relay-cloudflare";
 
-export { DiscoveryDirectoryObject, RelayNetwork } from "keywire-relay-cloudflare";
+export { DiscoveryDirectoryObject, RelayNetwork } from "@bowl42/keywire-relay-cloudflare";
 
 export default {
   fetch(req: Request, env: Env): Promise<Response> {

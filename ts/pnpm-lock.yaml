@@ -26,7 +26,7 @@ importers:
 
   examples/chat:
     dependencies:
-      keywire:
+      '@bowl42/keywire':
         specifier: workspace:*
         version: link:../../packages/keywire
     devDependencies:
@@ -73,12 +73,12 @@ importers:
 
   packages/relay-cloudflare:
     devDependencies:
+      '@bowl42/keywire':
+        specifier: workspace:*
+        version: link:../keywire
       '@types/node':
         specifier: ^26.6.6
         version: 26.6.6
-      keywire:
-        specifier: workspace:*
-        version: link:../keywire
       typescript:
         specifier: ^7.0.2
         version: 7.0.2

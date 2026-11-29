@@ -215,7 +215,7 @@ alone) only through a generic hook, and knows nothing of what they do:
 
 - Go: `RelayConfig.Services map[byte]RelayService` and
   `RelayConfig.ClientAddr func(*http.Request) (netip.Addr, bool)`.
-- TypeScript (`keywire/relay-server`): `RelayConfig.services`, a
+- TypeScript (`@bowl42/keywire/relay-server`): `RelayConfig.services`, a
   `ReadonlyMap<number, RelayService>`, and `RelayConfig.clientAddr(req:
   RelayRequest): string | undefined`, where a `RelayRequest` is the
   dial's peer address (`remoteAddress`, without a port) and its `headers`;
