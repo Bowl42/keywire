@@ -47,6 +47,12 @@ func TestSmoke(t *testing.T) {
 // take, so their last deliveries come after the last commit: the
 // scenario waits for them, counts them, and reports the wait apart from
 // the commit drain.
+//
+// The bounds hold on any runner, however slow its disk. Each run's last
+// write is planned at the load's end and commits after it, and every
+// subscription holds it only a delay after taking it, so the delivery
+// drain, timed from the load's end, is at least the delay less how late
+// the load ended. The commit drain ends before the load does.
 func TestDeliveryDrain(t *testing.T) {
 	const delay = 200 * time.Millisecond
 	c, err := parse(strings.Fields("-duration 1s -runs 2 -tick 20ms -cap 8 -grow 4 -small 50ms -clients 1 -reconnect 300ms"), io.Discard)
@@ -58,15 +64,16 @@ func TestDeliveryDrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	late := r.loadEnd - c.Duration
 	d := r.Delivery
-	if d.Missed != 0 || d.Fast < delay/2 || d.Clients < delay/2 {
-		t.Errorf("delivery drain %+v, want every subscription within the deadline, at least %v after the last commit", d, delay/2)
+	if d.Missed != 0 || d.Fast < delay-late || d.Clients < delay-late {
+		t.Errorf("delivery drain %+v, want every subscription within the deadline, at least %v after the load's end", d, delay-late)
 	}
 	if r.LocalDelivery.Max < delay || r.ClientDelivery.Max < delay {
 		t.Errorf("delivery max: local %v, clients %v; want at least %v", r.LocalDelivery.Max, r.ClientDelivery.Max, delay)
 	}
-	if r.Drain >= delay/2 {
-		t.Errorf("commit drain %v counts the delivery delay", r.Drain)
+	if r.Drain > late {
+		t.Errorf("commit drain %v counts the delivery delay: the load ended %v past its planned end", r.Drain, late)
 	}
 }
 
