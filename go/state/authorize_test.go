@@ -1121,11 +1121,12 @@ func TestRefusalAnswerBounded(t *testing.T) {
 	if err := <-sent; err != nil {
 		t.Fatal(err)
 	}
+	// The RequestTimeout that ends the channel starts within Reauthorize.
+	start := time.Now()
 	a.setDeny("fill", true)
 	if err := st.Reauthorize(testCtx(t)); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
 	waitFor(t, func() bool { return st.serving.Load() == 0 })
 	if d := time.Since(start); d < 500*time.Millisecond {
 		t.Fatalf("served out after %v: the Failure found room", d)

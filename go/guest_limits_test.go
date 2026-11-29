@@ -131,7 +131,9 @@ func TestGuestExpirySources(t *testing.T) {
 	for _, source := range []string{"member", "token", "application"} {
 		t.Run(source, func(t *testing.T) {
 			f := newGuestFixture(t, time.Now())
-			expires := f.now.Add(200 * time.Millisecond)
+			// Admission reads the real clock, so the guest must connect
+			// before this: a second leaves a slow runner its handshake.
+			expires := time.Now().Add(time.Second)
 			p := f.payload(TokenShare)
 			switch source {
 			case "member":

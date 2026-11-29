@@ -61,6 +61,9 @@ test.each([1, 2, 4, 7, 16, 255])(
 );
 
 test("pending service bytes and application streams share the accept backlog", async () => {
+  // The classification timers must not fire before the bytes are given,
+  // however slow the runner: they wait for a clock the test never moves.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const [a, b] = pair();
   const streams = Array.from({ length: 5 }, () => a.openStream());
   await expect(streams[4]!.read()).rejects.toMatchObject({ code: CODE_REFUSED });

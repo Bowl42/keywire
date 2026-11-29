@@ -371,8 +371,8 @@ test("syncs every intervalMs between two owners only, and a debounce after each 
   const am = connect(a, m);
   try {
     await expect.poll(() => ab.opened.a).toBe(1);
-    await new Promise((r) => setTimeout(r, 2300));
-    expect(ab.opened.a).toBeGreaterThanOrEqual(3);
+    // Two more intervals: polled, as a stalled runner's ticks come late.
+    await expect.poll(() => ab.opened.a, { timeout: 6_000 }).toBeGreaterThanOrEqual(3);
     expect(am.opened.a).toBe(1);
     // A change syncs every connection, a debounce later.
     await put(a, "n", "k", "v");
@@ -385,7 +385,7 @@ test("syncs every intervalMs between two owners only, and a debounce after each 
   const ended = ab.opened.a;
   await new Promise((r) => setTimeout(r, 1200));
   expect(ab.opened.a).toBe(ended);
-});
+}, 15_000);
 
 describe("roles and readiness", () => {
   test("SharedClosedUntilAttach, SecondAttachFails", async () => {

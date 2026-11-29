@@ -163,6 +163,8 @@ func mustListing(t *testing.T, l wireListing) []byte {
 func TestListingStalledSender(t *testing.T) {
 	f := newFixture(t, Options{})
 	a := newNode(t, f, "Synthetic A")
+	// The relay's timeout starts once it has the stream, never before this.
+	start := time.Now()
 	st, err := a.net.OpenRelayService(t.Context(), a.reg, keywire.DiscoveryService)
 	if err != nil {
 		t.Fatal(err)
@@ -171,13 +173,12 @@ func TestListingStalledSender(t *testing.T) {
 	if _, err := st.Write([]byte{0, 0}); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
 	_ = st.SetReadDeadline(time.Now().Add(5 * time.Second))
 	s, _, err := decodeResult(st)
 	if err != nil || s != StatusInvalid {
 		t.Fatalf("a stalled sender: %d %v", s, err)
 	}
-	if took := time.Since(start); took < defaultLimits.ListingTimeout/2 || took > 4*defaultLimits.ListingTimeout {
+	if took := time.Since(start); took < defaultLimits.ListingTimeout || took > 4*defaultLimits.ListingTimeout {
 		t.Fatalf("answered after %v, not at the exchange timeout %v", took, defaultLimits.ListingTimeout)
 	}
 }
