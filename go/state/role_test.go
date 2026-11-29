@@ -518,15 +518,17 @@ func TestOwnersSyncEveryInterval(t *testing.T) {
 	bs := openState(t, Options{Collections: []Collection{kvCol}, Debounce: time.Hour, Interval: time.Second})
 	a, b := w.start(ak, as), w.start(bk, bs)
 	put(t, as, "kv", "first", "1")
+	// The interval's timers start at connect, so no tick comes sooner than
+	// an Interval after this, however slow the connect.
+	start := time.Now()
 	connect(t, b, a)
 	waitFor(t, func() bool { return value(bs, "kv", "first") == "1" })
 	// The first exchange ran at connect; this write is pushed by nothing
 	// but the interval, Debounce being an hour.
 	put(t, as, "kv", "k", "1")
-	start := time.Now()
 	waitFor(t, func() bool { return value(bs, "kv", "k") == "1" })
-	if d := time.Since(start); d < 100*time.Millisecond {
-		t.Fatalf("synced after %v, not by the interval", d)
+	if d := time.Since(start); d < time.Second {
+		t.Fatalf("synced %v after connecting, not by the interval", d)
 	}
 }
 

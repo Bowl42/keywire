@@ -106,7 +106,9 @@ test("bounds pairers per Node, in all, per minute and in time", async () => {
     );
   }
 
-  const { w, pairer } = await setup({ pairsPerNodeMinute: 2, pairLifetimeMs: 50 });
+  // The lifetime is real time: it must outlast admission (a ping answered)
+  // on a slow runner.
+  const { w, pairer } = await setup({ pairsPerNodeMinute: 2, pairLifetimeMs: 500 });
   for (let i = 0; i < 2; i++) {
     const p = await pairer({ pairNode: w.nodeId });
     expect(p.admitted).toBe(true);

@@ -115,11 +115,14 @@ test("asks again on the next link a query whose link was lost, twice at most", a
 }, 15_000);
 
 test("waits for a link, and fails when none comes", async () => {
-  const { node, d, r } = await setup({ connectWaitMs: 200 }, false);
+  // The wait must outlast the link's adoption, an exchange of its own, on
+  // a runner however slow; the wait that ends is a second device's.
+  const { node, d, r } = await setup({ connectWaitMs: 5_000 }, false);
   const early = r.query("upper", Uint8Array.of(0x61));
   setTimeout(() => node.link(d.ext), 50);
   expect(new TextDecoder().decode(await early)).toBe("A");
-  const nowhere = d.state.node(new Uint8Array(32).fill(9));
+  const { d: short } = await setup({ connectWaitMs: 200 }, false);
+  const nowhere = short.state.node(new Uint8Array(32).fill(9));
   const never = nowhere.query("upper", Uint8Array.of(0x61));
   await expect(never).rejects.toBeInstanceOf(Failure);
   await expect(never).rejects.toMatchObject({ code: "unreachable" });

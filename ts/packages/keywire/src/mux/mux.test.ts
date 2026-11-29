@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Bytes } from "../noise/crypto.ts";
 import {
   GoingAway,
@@ -23,6 +23,7 @@ import {
   parseFrame,
   STREAM_WINDOW,
 } from "./frame.ts";
+import { nextTask } from "./nexttask.ts";
 import { type Records, Session, type SessionConfig } from "./session.ts";
 import type { Stream } from "./stream.ts";
 
@@ -268,11 +269,21 @@ test("keepalive detects a silent peer", async () => {
 });
 
 test("keepalive is answered", async () => {
-  // The timeout is far above the keepalive, so a loaded machine's late
-  // timers do not pass for a silent peer; the wait still spans three.
-  const [a] = sessions({ keepAliveMs: 10, timeoutMs: 200 }, { keepAliveMs: 10, timeoutMs: 200 });
-  await new Promise((r) => setTimeout(r, 600));
-  expect(a.err).toBeUndefined();
+  // The keepalive clock is faked and moved a tick at a time, each tick
+  // followed by the flushes that carry the ping's answer: a loaded
+  // runner's late timers cannot pass for a silent peer. The wait spans
+  // three timeouts.
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  try {
+    const [a] = sessions({ keepAliveMs: 10, timeoutMs: 200 }, { keepAliveMs: 10, timeoutMs: 200 });
+    for (let elapsed = 0; elapsed < 600; elapsed += 10) {
+      await vi.advanceTimersByTimeAsync(10);
+      for (let i = 0; i < 3; i++) await new Promise<void>((r) => nextTask(r));
+    }
+    expect(a.err).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 const open = (stream: number): Frame => ({ type: FrameType.Open, stream });

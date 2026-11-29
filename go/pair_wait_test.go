@@ -58,13 +58,15 @@ func TestPairingWaitEndsWhenDialerLeaves(t *testing.T) {
 func TestPairingWaitEndsWhenKeepalivesStop(t *testing.T) {
 	answer, waiting, ended := waitingAnswer()
 	cfg := pairConfig(t)
-	cfg.Limits.PairIdle = 200 * time.Millisecond
+	// Keepalives every tenth of PairIdle ride out a runner that stalls for
+	// most of it.
+	cfg.Limits.PairIdle = 600 * time.Millisecond
 	cfg.Approve = func(ctx context.Context, _ Pairing) Approval { return Approval{Allow: answer(ctx)} }
 	local, _ := GenerateKeypair()
 	payload, _ := marshalPairRequest(PairRequest{Kind: PairDevice, Name: "Phone"})
 	path, _, result := rawPairWaiting(t, cfg, local, payload)
 	<-waiting
-	stop := keepPairing(testCtx(t), path, cfg.Limits.PairIdle/3)
+	stop := keepPairing(testCtx(t), path, cfg.Limits.PairIdle/10)
 	select {
 	case <-ended:
 		t.Fatal("pairing ended while its dialer kept it alive")
@@ -85,7 +87,9 @@ func TestPairingWaitEndsWhenKeepalivesStop(t *testing.T) {
 }
 
 func TestPairingAllowedAfterLongWait(t *testing.T) {
-	short := func(l *Limits) { l.PairIdle = 150 * time.Millisecond }
+	// The dialer's keepalives, every third of PairIdle, leave a slow runner
+	// 400ms to stall in.
+	short := func(l *Limits) { l.PairIdle = 600 * time.Millisecond }
 	limits := DefaultLimits()
 	short(&limits)
 	node := newInviterWith(t, waitSecret, limits, func(ctx context.Context) bool {

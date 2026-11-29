@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -359,20 +360,24 @@ func TestKeepAliveTimeout(t *testing.T) {
 	}
 }
 
+// TestKeepAliveAnswered runs in a synctest bubble: a runner that stalls
+// for longer than the timeout must not count as a silent peer.
 func TestKeepAliveAnswered(t *testing.T) {
-	a, b := newPipe()
-	cfg := testConfig
-	cfg.KeepAlive, cfg.Timeout = 10*time.Millisecond, 50*time.Millisecond
-	da := cfg
-	da.Dialer = true
-	sa, sb := New(a, da), New(b, cfg)
-	defer sa.Close()
-	defer sb.Close()
-	select {
-	case <-sa.Done():
-		t.Fatalf("session closed: %v", sa.Err())
-	case <-time.After(200 * time.Millisecond):
-	}
+	synctest.Test(t, func(t *testing.T) {
+		a, b := newPipe()
+		cfg := testConfig
+		cfg.KeepAlive, cfg.Timeout = 10*time.Millisecond, 50*time.Millisecond
+		da := cfg
+		da.Dialer = true
+		sa, sb := New(a, da), New(b, cfg)
+		defer sa.Close()
+		defer sb.Close()
+		select {
+		case <-sa.Done():
+			t.Fatalf("session closed: %v", sa.Err())
+		case <-time.After(200 * time.Millisecond):
+		}
+	})
 }
 
 // writeStreams writes a full stream window on each of n new streams.
@@ -408,20 +413,31 @@ func TestStalledPeerCloses(t *testing.T) {
 	}
 }
 
+// TestSlowReaderNotStalled runs in a synctest bubble, so the stall timeout
+// measures the reader's pace and not the runner's.
 func TestSlowReaderNotStalled(t *testing.T) {
+	synctest.Test(t, testSlowReaderNotStalled)
+}
+
+func testSlowReaderNotStalled(t *testing.T) {
 	const streams = ConnWindow/StreamWindow + 2
 	cfg := testConfig
 	cfg.StallTimeout = 150 * time.Millisecond
 	peer := testConfig
 	peer.AcceptBacklog = streams
 	a, b := sessionsWith(t, cfg, peer)
+	// The readers end with the sessions, inside the bubble.
+	var readers sync.WaitGroup
+	defer readers.Wait()
+	defer a.Close()
+	defer b.Close()
 	errc := writeStreams(t, a, streams)
 	for range streams {
 		st, err := b.AcceptStream(ctx(t))
 		if err != nil {
 			t.Fatal(err)
 		}
-		go func() {
+		readers.Go(func() {
 			buf := make([]byte, 16<<10)
 			for {
 				time.Sleep(10 * time.Millisecond)
@@ -429,7 +445,7 @@ func TestSlowReaderNotStalled(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	// Writing past the connection window takes several stall periods at
 	// the reader's pace, but credit keeps arriving.
