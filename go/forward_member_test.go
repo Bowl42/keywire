@@ -178,8 +178,11 @@ func TestMemberDialUnreachable(t *testing.T) {
 	})
 	t.Run("revoked at the Node", func(t *testing.T) {
 		m := newMemberMesh(t, false)
-		connectForwardTest(t, m.a, m.x)
+		ax, _ := connectForwardTest(t, m.a, m.x)
 		connectForwardTest(t, m.b, m.x)
+		// a would learn of the revocation from x's roster, at connect or
+		// as it changes, and refuse b itself: a must still ask x.
+		holdRosterSync(t, ax)
 		grantTest(t, m.x.net.cfg.Roster, testSigner, Grant{Kind: GrantRevoke, Noise: m.b.kp.Public})
 		_, err := m.a.net.OpenStream(testCtx(t), m.b.kp.Public)
 		if !errors.Is(err, ErrUnreachable) || !errors.Is(err, ErrNotAdmitted) {
