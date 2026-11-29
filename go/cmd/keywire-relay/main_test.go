@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -27,7 +28,8 @@ func TestRelayKeyPersisted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stat.Mode().Perm() != 0o600 {
+	// Windows has no POSIX modes: Go reports 0666 for any file it can write.
+	if runtime.GOOS != "windows" && stat.Mode().Perm() != 0o600 {
 		t.Fatal("key permissions")
 	}
 	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
