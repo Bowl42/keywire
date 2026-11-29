@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
+	"sync/atomic"
 
 	"github.com/Bowl42/keywire/go/state"
 )
@@ -28,16 +29,65 @@ type tx struct {
 	colls     int64
 	// meta is the outcome metadata written, if any.
 	meta *state.OutcomeMeta
+	// stmts are the store's own statements prepared on c, by query, so
+	// that one run many times in an Update is parsed once. Every query is
+	// a constant of this package, so there are as many at most as there
+	// are such constants; close releases them before the Update ends.
+	stmts map[string]*sql.Stmt
 }
 
 var _ state.NativeStoreTx = (*tx)(nil)
 
-func (t *tx) exec(query string, args ...any) (sql.Result, error) {
-	return t.c.ExecContext(t.ctx, t.s.q(query), args...)
+// openStmts counts the statements prepared and not yet closed, in every
+// Store; tests check that each Update leaves none.
+var openStmts atomic.Int64
+
+// stmt is query prepared on the Update's connection, once per Update.
+func (t *tx) stmt(query string) (*sql.Stmt, error) {
+	if st, ok := t.stmts[query]; ok {
+		return st, nil
+	}
+	st, err := t.c.PrepareContext(t.ctx, t.s.q(query))
+	if err != nil {
+		return nil, err
+	}
+	openStmts.Add(1)
+	if t.stmts == nil {
+		t.stmts = make(map[string]*sql.Stmt)
+	}
+	t.stmts[query] = st
+	return st, nil
 }
 
-func (t *tx) row(query string, args ...any) *sql.Row {
-	return t.c.QueryRowContext(t.ctx, t.s.q(query), args...)
+// close releases the statements prepared, before the Update's
+// connection ends its transaction and goes back to the pool.
+func (t *tx) close() {
+	for q, st := range t.stmts {
+		_ = st.Close()
+		openStmts.Add(-1)
+		delete(t.stmts, q)
+	}
+}
+
+func (t *tx) exec(query string, args ...any) (sql.Result, error) {
+	st, err := t.stmt(query)
+	if err != nil {
+		return nil, err
+	}
+	return st.ExecContext(t.ctx, args...)
+}
+
+// failedRow is a row whose statement could not be prepared.
+type failedRow struct{ err error }
+
+func (r failedRow) Scan(...any) error { return r.err }
+
+func (t *tx) row(query string, args ...any) scanner {
+	st, err := t.stmt(query)
+	if err != nil {
+		return failedRow{err}
+	}
+	return st.QueryRowContext(t.ctx, args...)
 }
 
 func (t *tx) load() error {
