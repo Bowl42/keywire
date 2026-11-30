@@ -78,6 +78,10 @@ func (n *Network) serveForward(requester *Conn, st *mux.Stream) {
 }
 
 func (n *Network) pipeForward(requester, carrier *Conn, a, b *mux.Stream) {
+	// Revoking either end fails both legs at once, not as the copy
+	// notices.
+	defer requester.link(b)()
+	defer carrier.link(a)()
 	pipeForward(requester, carrier, a, b, n.done, n.forward.observe)
 }
 

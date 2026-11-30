@@ -12,6 +12,7 @@ import (
 func TestNetworkChangedProbesConnectionsAndRelays(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newForwardDevice(t).net
+		admitKey(t, n.cfg.Roster, Key{1})
 		c, peer := latencyConn(t, n, Peer{Key: Key{1}, Role: RoleMember}, time.Millisecond, "")
 		n.track(c, false)
 		relay, server := latencyConn(t, n, Peer{}, time.Millisecond, "ws://relay.example/")
@@ -45,6 +46,7 @@ func TestNewConnectionProbesDeadOlderConnection(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			n := newForwardDevice(t).net
 			peer := Peer{Key: Key{2}, Role: RoleMember}
+			admitKey(t, n.cfg.Roster, peer.Key)
 			old, remote := latencyConn(t, n, peer, time.Millisecond, "")
 			n.track(old, false)
 			settleLatency(time.Millisecond)

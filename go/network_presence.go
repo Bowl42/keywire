@@ -7,12 +7,15 @@ import (
 	"time"
 )
 
-// Connected reports whether a live connection to key exists in this Network.
+// Connected reports whether a live connection to key exists in this
+// Network. One being revoked, as the roster stopped admitting key, is not:
+// it is gone once Roster.Grant or Roster.Apply took the change, though it
+// closes only after a last roster sync.
 func (n *Network) Connected(key Key) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for c := range n.conns {
-		if c.Peer().Key != key {
+		if c.peer.Key != key || c.revoking.Load() {
 			continue
 		}
 		select {

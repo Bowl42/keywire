@@ -122,7 +122,8 @@ func (n *Network) extensionTable(guests bool) *mux.ExtensionTable {
 					st.Reset(mux.CodeRefused)
 					return
 				}
-				if !n.connectExtensions(c) {
+				// A connection being revoked serves nothing more.
+				if c.revoking.Load() || !n.connectExtensions(c) {
 					st.Reset(mux.CodeRefused)
 					return
 				}

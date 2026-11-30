@@ -245,6 +245,9 @@ type Config struct {
 	// has dropped its Network, before it closes its connections.
 	revocationStarted func()
 	forgetting        func()
+	// tracking, for tests too, is told of each connection the Network
+	// has just registered, before it checks the peer's admission again.
+	tracking func(*Conn)
 	// hostSecret is the loopback secret, read or made once as needed.
 	hostSecret   *hostSecret
 	guestPending chan struct{}
@@ -577,9 +580,21 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 	if upgrade {
 		go n.upgradeMember(c)
 	}
-	if accepted && c.Peer().Role != RoleGuest {
-		if _, _, ok := n.cfg.Roster.Admit(c.Peer().Key); !ok {
-			_ = c.Close()
+	if n.cfg.tracking != nil {
+		n.cfg.tracking(c)
+	}
+	// A roster change during the handshake, before readmit could see c,
+	// is caught here: an accepted peer no longer admitted is closed; a
+	// dialed one is revoked, as readmit would have, if it was admitted
+	// when its handshake ended or the roster has since revoked its key.
+	if c.peer.Role != RoleGuest && !c.guestLink {
+		if _, _, ok := n.cfg.Roster.Admit(c.peer.Key); !ok {
+			switch {
+			case accepted:
+				_ = c.Close()
+			case c.peer.Role != 0 || n.cfg.Roster.Revoked(c.peer.Key):
+				c.revoke()
+			}
 		}
 	}
 	// A Network guest judged before any guest roster changed (its own
@@ -655,7 +670,7 @@ func (n *Network) Close() error {
 
 // rosterChanged sends a final roster before closing connections whose peer
 // is no longer admitted. A dialed peer the roster has never admitted, such
-// as a Node being joined, stays connected.
+// as a Node being joined, stays connected, unless the roster revokes it.
 func (n *Network) rosterChanged() {
 	n.updateFeeds()
 	n.peersChanged(Key{}, true)
@@ -688,7 +703,8 @@ func (n *Network) checkAdmission() {
 }
 
 // readmit closes, after a final roster, connections whose peer the roster
-// no longer admits.
+// no longer admits: those on which it had been admitted, and dialed ones
+// to a key it has since revoked.
 func (n *Network) readmit() {
 	n.mu.Lock()
 	conns := make([]*Conn, 0, len(n.conns))
@@ -707,7 +723,7 @@ func (n *Network) readmit() {
 			n.conns[c] = true
 		}
 		n.mu.Unlock()
-		if live && admitted && !ok {
+		if live && !ok && (admitted || n.cfg.Roster.Revoked(c.peer.Key)) {
 			c.revoke()
 		}
 	}
