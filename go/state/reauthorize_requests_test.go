@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,6 +65,9 @@ func revokeDuring(t *testing.T, node *State, a *authz, name string, g *gate) {
 	case <-testCtx(t).Done():
 		t.Fatal("Reauthorize did not return")
 	}
+	// What the refusal cancels is cancelled by now: a handler that a
+	// refusal would stop sees it before it goes on.
+	time.Sleep(50 * time.Millisecond)
 	g.open()
 }
 
@@ -154,16 +158,40 @@ func TestReauthorizeWithholdsACommandAnswer(t *testing.T) {
 	a := newAuthz()
 	node, _ := authNode(t, a, Options{})
 	g := newGate()
+	var runs atomic.Int32
 	must(node.Handle("slow", func(ctx context.Context, c Call) error {
+		runs.Add(1)
 		if err := g.wait(ctx); err != nil {
 			return err
 		}
 		return c.Tx.Put("s", "slow", c.Payload)
 	}, Members))
 	p := newPair(t, node)
-	got := later(func() ([]byte, error) { return nil, p.cl.Command(testCtx(t), [16]byte{7}, "slow", []byte("v")) })
+	id := [16]byte{7}
+	got := later(func() ([]byte, error) { return nil, p.cl.Command(testCtx(t), id, "slow", []byte("v")) })
 	revokeDuring(t, node, a, "slow", g)
 	requireForbidden(t, "command", got.get(t))
+	// It committed: its row and its accepted outcome.
+	ctx := testCtx(t)
+	if row, ok, err := node.Get(ctx, "s", "slow"); err != nil || !ok || string(row.Data) != "v" {
+		t.Fatalf("the command's row: %+v %v %v", row, ok, err)
+	}
+	out, ok, err := node.store.Outcome(ctx, CommandKey{Peer: p.member.key.Public, ID: id})
+	if err != nil || !ok || out.Rejected || out.Name != "slow" {
+		t.Fatalf("the command's outcome: %+v %v %v", out, ok, err)
+	}
+	// Authorized again, a resend gets the recorded outcome, without the
+	// handler running again.
+	a.setDeny("slow", false)
+	if err := p.cl.Command(ctx, id, "slow", []byte("v")); err != nil {
+		t.Fatalf("the resend: %v", err)
+	}
+	if st, err := p.cl.Outcome(ctx, id); err != nil || st.State != OutcomeAccepted || st.Digest != out.Digest {
+		t.Fatalf("the read-back: %+v %v", st, err)
+	}
+	if n := runs.Load(); n != 1 {
+		t.Fatalf("the handler ran %d times", n)
+	}
 }
 
 // A handler's own rejection coded forbidden is withheld too once its peer
