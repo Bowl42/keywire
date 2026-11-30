@@ -11,7 +11,9 @@ import (
 	"github.com/Bowl42/keywire/go/internal/mux"
 )
 
-func syncNetworks(t *testing.T) []*Network {
+// syncNetworks makes three Networks whose rosters admit all three, each
+// Config first given to mods.
+func syncNetworks(t *testing.T, mods ...func(*Config)) []*Network {
 	t.Helper()
 	keys := make([]Keypair, 3)
 	base := networkRoster(t, testNetwork)
@@ -25,7 +27,11 @@ func syncNetworks(t *testing.T) []*Network {
 		if _, err := r.Apply(base.Records()); err != nil {
 			t.Fatal(err)
 		}
-		n, err := New(Config{App: testApp, Network: testNetwork, Keypair: key, Roster: r, Limits: DefaultLimits()})
+		cfg := Config{App: testApp, Network: testNetwork, Keypair: key, Roster: r, Limits: DefaultLimits()}
+		for _, mod := range mods {
+			mod(&cfg)
+		}
+		n, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
