@@ -30,6 +30,10 @@ func (c *Conn) revoke() {
 	if c.revokeGate != nil {
 		c.revokeGate()
 	}
+	// An extension call that found c admitted has started by now; none
+	// starts later.
+	c.extensionStart.Lock()
+	c.extensionStart.Unlock() //nolint:staticcheck // An empty critical section: a barrier.
 	c.sess.RestrictToRoster()
 	c.runRevokeHooks()
 	if n := c.net; n != nil {
