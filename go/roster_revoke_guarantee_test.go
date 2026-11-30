@@ -682,3 +682,33 @@ func TestRevokeEndsADialedPeerNeverAdmitted(t *testing.T) {
 	}
 	requireOffline(t, n[0], kp.Public)
 }
+
+// A Grant whose revoke loses the race to one already begun, as by the
+// periodic check, returns only once that one has failed the streams.
+func TestRevokeWaitsForARevocationAlreadyBegun(t *testing.T) {
+	n := syncNetworks(t)
+	c, remote := revokeLink(t, n[0], n[1])
+	stallSync(t, c)
+	in := openTo(t, c, n[1])
+	entered, release := make(chan struct{}), make(chan struct{})
+	remote.revokeGate = func() {
+		close(entered)
+		<-release
+	}
+	go remote.revoke()
+	<-entered
+	granted := make(chan struct{})
+	go func() {
+		defer close(granted)
+		grantTest(t, n[1].cfg.Roster, testSigner, Grant{Kind: GrantRevoke, Noise: n[0].cfg.Keypair.Public})
+	}()
+	select {
+	case <-granted:
+		t.Fatal("Grant returned before the revocation it lost to was done")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-granted
+	requireRefusedNow(t, "accepted", in)
+	requireOffline(t, n[1], n[0].cfg.Keypair.Public)
+}
