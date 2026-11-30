@@ -621,3 +621,44 @@ been admitted, a device:
 
 A device checks this on every roster change and, as a member's grant lapses
 without any record changing, at least every **60 s**.
+
+<!-- Source: go/roster.go (Apply, Watch), go/roster_grant.go (Grant), go/roster_sync_apply.go (applySyncRecords), go/network.go (rosterChanged, readmit, track, checkAdmission), go/roster_revoke.go (revoke, link), go/forward_relay.go (pipeForward), go/peer.go (inbox.push, peerConnLocked), go/network_presence.go (Connected, Peers, Watch), go/extension.go (extensionTable), go/internal/mux/service.go (RestrictToRoster) -->
+
+*Informative (Go).* Steps 1 and 2 above, and the peer going offline, are
+done before the roster change returns. A Network watches its Roster, and
+the Roster calls its watchers in the goroutine that made the change, before
+`Roster.Grant` or `Roster.Apply` returns, and before roster sync's merge
+does. So once such a call returns having taken a revocation, or any change
+that leaves a connected member no longer admitted (an owner-remove, a
+replacing record, a conflict), then on every Network using that Roster, for
+each connection on which the member had been admitted:
+
+- every stream of the connection has failed: reads and writes return a
+  reset with code 1, including a write waiting for flow-control credit and
+  the reads and writes of extension handlers, and what was buffered either
+  way is discarded;
+- what this device forwards for the member, as a Node, has failed on both
+  legs: the stream on the member's connection and the one on the other
+  end's;
+- no new stream but roster sync is accepted, and nothing more is delivered
+  on the connection: `AcceptStream` returns none of its streams, queued
+  ones included; no extension is handed a stream of it opened since, nor
+  told of it anew (`Ended` still comes, once, as it closes);
+- the member is offline through that connection: `Connected` is false once
+  no other admitted connection to the key remains, which is none when the
+  member itself is revoked, since every connection to the key is checked;
+  `Peers` and `Path` leave it out; new streams, forwards and dials take
+  other connections; and the watchers of `Watch` have been told;
+- the connection itself closes within **2 s**, after the last roster sync
+  that tells the peer.
+
+A connection whose handshake was in progress as the change came is checked
+again once the Network registers it: one accepted is closed, and one dialed
+is revoked as above if its peer was admitted as the handshake ended or its
+key is now revoked. A dialed peer the roster never admitted, such as a Node
+being joined, stays connected through roster changes until the roster
+revokes its key, which revokes the connection as above.
+
+A grant that merely lapses changes no record: it is found by the periodic
+check (at least every 60 s), and the same then holds from that check on,
+not from any call.
