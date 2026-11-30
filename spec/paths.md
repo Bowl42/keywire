@@ -212,6 +212,11 @@ rules decide which connections carry them.
   still carry streams. A better connection that would take that past 2 is
   closed instead, and the upgrade waits; idle connections going away end
   at once.
+- A connection being revoked (roster.md, Revocation on a live connection)
+  is no path from the moment the revocation is taken, though it stays
+  open for its last roster sync: no new stream or forward takes it, it is
+  not ranked, and the Go API counts it as gone (`Connected`, `Peers`,
+  `Path`, `Watch`).
 
 *Informative (Go).* Dialing a device by key:
 

@@ -76,6 +76,14 @@ func (r *Roster) newNode() NodeID {
 
 // Grant signs g with s, an owner's Signer, and applies the record; an
 // error says why the roster did not take it.
+//
+// A record that leaves a connected member no longer admitted, such as a
+// revoke, has taken effect on every Network using the roster by the time
+// Grant returns: every stream of the member's connections has failed, no
+// new one but roster sync is accepted, nothing more is delivered to the
+// application or extensions, and the member is offline (Network.Connected,
+// Peers, Watch); each connection closes within 2 s, after a last roster
+// sync tells the member (spec/roster.md, Revocation on a live connection).
 func (r *Roster) Grant(s Signer, g Grant) error {
 	r.mu.Lock()
 	seq := r.issued[s.Public()]

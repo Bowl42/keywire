@@ -140,7 +140,9 @@ func (r *Roster) Records() [][]byte {
 
 // Apply merges records into the roster and saves the result: at most 512
 // records of at most 1 KiB each. A record that does not hold is passed
-// over, with its code; an error means none was applied.
+// over, with its code; an error means none was applied. A change that
+// leaves a connected member no longer admitted has taken effect when
+// Apply returns, as for Grant.
 func (r *Roster) Apply(envs [][]byte) (ApplyResult, error) {
 	r.mu.Lock()
 	result, err := r.apply(envs)
