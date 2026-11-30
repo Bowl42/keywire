@@ -45,6 +45,13 @@ type Conn struct {
 	// connection then counts as gone, and closes after a last roster sync
 	// (revoke).
 	revoking atomic.Bool
+	// revoked is closed once revoke's synchronous work is done: every
+	// caller of revoke waits for it, the one that set revoking or not.
+	// Made under linkMu as first needed (revokedChan).
+	revoked chan struct{}
+	// revokeGate, for tests, runs in the revoke that set revoking, before
+	// its synchronous work.
+	revokeGate func()
 	// linked are the streams of other connections revoke resets with
 	// this one's (link), under linkMu.
 	linkMu  sync.Mutex

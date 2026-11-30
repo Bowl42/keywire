@@ -16,9 +16,21 @@ const rosterRevokeTimeout = 2 * time.Second
 // refused; and c counts as gone for Connected, Peers and new streams, its
 // watchers told. Only then, in the background, does a last roster sync
 // tell the peer, before c closes within rosterRevokeTimeout.
+//
+// Every call returns only once that is done, whichever call began it: a
+// readmit that loses the race to another, such as the periodic check's or
+// a registration's, still returns after the streams failed. The work never
+// waits on the peer, and takes no lock a caller of revoke may hold: the
+// connection's session, linkMu, the inbox's and the Network's, each
+// briefly. revoke is not called with any of them held.
 func (c *Conn) revoke() {
+	done := c.revokedChan()
 	if !c.revoking.CompareAndSwap(false, true) {
+		<-done
 		return
+	}
+	if c.revokeGate != nil {
+		c.revokeGate()
 	}
 	c.sess.RestrictToRoster()
 	c.resetLinked()
@@ -26,6 +38,7 @@ func (c *Conn) revoke() {
 		n.inbox.drop(c)
 		n.peersMoved()
 	}
+	close(done)
 	if c.sync == nil {
 		_ = c.Close()
 		return
@@ -49,6 +62,16 @@ func (c *Conn) revoke() {
 			c.sync.runContext(ctx, st, true)
 		}
 	}()
+}
+
+// revokedChan is c.revoked, made as first needed.
+func (c *Conn) revokedChan() chan struct{} {
+	c.linkMu.Lock()
+	defer c.linkMu.Unlock()
+	if c.revoked == nil {
+		c.revoked = make(chan struct{})
+	}
+	return c.revoked
 }
 
 // link has revoke reset st, a stream of another connection that carries
