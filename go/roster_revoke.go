@@ -3,16 +3,14 @@ package keywire
 import (
 	"context"
 	"time"
-
-	"github.com/Bowl42/keywire/go/internal/mux"
 )
 
 const rosterRevokeTimeout = 2 * time.Second
 
 // revoke ends c, whose peer the roster no longer admits. What it carries
 // fails before it returns, in the goroutine that changed the roster: every
-// stream, those queued for AcceptStream and the other legs of what this
-// Node forwards for it, with code 1; new streams but roster sync are
+// stream, those queued for AcceptStream and both legs of what this Node
+// forwards for it, even one being set up, with code 1; new streams but roster sync are
 // refused; and c counts as gone for Connected, Peers and new streams, its
 // watchers told. Only then, in the background, does a last roster sync
 // tell the peer, before c closes within rosterRevokeTimeout.
@@ -33,7 +31,7 @@ func (c *Conn) revoke() {
 		c.revokeGate()
 	}
 	c.sess.RestrictToRoster()
-	c.resetLinked()
+	c.runRevokeHooks()
 	if n := c.net; n != nil {
 		n.inbox.drop(c)
 		n.peersMoved()
@@ -74,38 +72,41 @@ func (c *Conn) revokedChan() chan struct{} {
 	return c.revoked
 }
 
-// link has revoke reset st, a stream of another connection that carries
-// what c does, such as the other leg of a forward through this Node; if c
-// is already revoked, st is reset at once. The returned func unlinks it.
-// A connection links at most forwardsPerConn streams as a forward's
-// requester and forwardsPerNode as its carrier.
-func (c *Conn) link(st *mux.Stream) (unlink func()) {
+// revokeHook is work revoke does for c before it returns (onRevoke).
+type revokeHook struct{ f func() }
+
+// onRevoke has revoke run f before it returns, as for the legs of a
+// forward through this Node, which a revocation of either end fails; f
+// must not wait on a peer. It reports false, registering nothing, if c is
+// already being revoked; unlink drops f. A connection registers at most
+// forwardsPerConn as a forward's requester and forwardsPerNode as its
+// carrier.
+func (c *Conn) onRevoke(f func()) (unlink func(), ok bool) {
 	c.linkMu.Lock()
+	defer c.linkMu.Unlock()
 	if c.revoking.Load() {
-		c.linkMu.Unlock()
-		st.Reset(mux.CodeRefused)
-		return func() {}
+		return nil, false
 	}
+	h := &revokeHook{f}
 	if c.linked == nil {
-		c.linked = map[*mux.Stream]struct{}{}
+		c.linked = map[*revokeHook]struct{}{}
 	}
-	c.linked[st] = struct{}{}
-	c.linkMu.Unlock()
+	c.linked[h] = struct{}{}
 	return func() {
 		c.linkMu.Lock()
-		delete(c.linked, st)
+		delete(c.linked, h)
 		c.linkMu.Unlock()
-	}
+	}, true
 }
 
-// resetLinked resets the streams linked to c; revoking is set first, so
-// that none is linked after.
-func (c *Conn) resetLinked() {
+// runRevokeHooks runs what onRevoke registered; revoking is set first, so
+// that nothing registers after.
+func (c *Conn) runRevokeHooks() {
 	c.linkMu.Lock()
 	linked := c.linked
 	c.linked = nil
 	c.linkMu.Unlock()
-	for st := range linked {
-		st.Reset(mux.CodeRefused)
+	for h := range linked {
+		h.f()
 	}
 }

@@ -366,39 +366,38 @@ func TestRevokeEndsExtensionStreams(t *testing.T) {
 	}
 }
 
+// forwardThroughA has the fixture's Node a forward between the member and
+// the other Node b, the member as requester or as target, and returns the
+// two ends of the forwarded connection.
+func forwardThroughA(t *testing.T, f *forwardFixture, role string) (*Conn, *Conn, error) {
+	ctx := testCtx(t)
+	from, via, to, at := f.client.net, f.via, f.b.kp.Public, f.b.net
+	if role == "target" {
+		from, via, to, at = f.b.net, f.ba, f.client.kp.Public, f.client.net
+	}
+	c, err := from.dialVia(ctx, via, to)
+	if err != nil {
+		return nil, nil, err
+	}
+	peer, err := acceptFrom(ctx, at, from.cfg.Keypair.Public)
+	return c, peer, err
+}
+
 // (d) What a Node forwards for a revoked member fails on both legs as the
 // revocation is granted, whichever end the member is.
 func TestRevokeFailsForwardsThroughTheNode(t *testing.T) {
 	for _, role := range []string{"requester", "target"} {
 		t.Run(role, func(t *testing.T) {
 			f := newForwardFixture(t, nil)
-			var c, peer *Conn
-			if role == "requester" {
-				c, peer = f.dial(t)
-			} else {
-				var err error
-				if c, err = f.b.net.dialVia(testCtx(t), f.ba, f.client.kp.Public); err != nil {
-					t.Fatal(err)
-				}
-				if peer, err = acceptFrom(testCtx(t), f.client.net, f.b.kp.Public); err != nil {
-					t.Fatal(err)
-				}
+			opened := make(chan [2]*mux.Stream, 1)
+			f.a.net.forward.opened = func(a, b *mux.Stream) { opened <- [2]*mux.Stream{a, b} }
+			c, peer, err := forwardThroughA(t, f, role)
+			if err != nil {
+				t.Fatal(err)
 			}
 			// The Node's legs: one on its connection to the member, one on
-			// its connection to the other Node, each linked to the other's
-			// connection.
-			var legs []*mux.Stream
-			waitRoster(t, func() bool {
-				legs = legs[:0]
-				for _, end := range []*Conn{f.requester, f.ab} {
-					end.linkMu.Lock()
-					for st := range end.linked {
-						legs = append(legs, st)
-					}
-					end.linkMu.Unlock()
-				}
-				return len(legs) == 2
-			})
+			// its connection to the other Node.
+			legs := <-opened
 			revokeKey(t, f.a.net.cfg.Roster, f.client.kp.Public)
 			for i, st := range legs {
 				if !st.Failed() {
@@ -410,6 +409,37 @@ func TestRevokeFailsForwardsThroughTheNode(t *testing.T) {
 				t.Fatal("the other Node went with the member")
 			}
 			waitForwardClosed(t, c, peer)
+		})
+	}
+}
+
+// A revocation that lands while the Node sets a forward up, its second leg
+// open but the forward not yet piped, fails both legs as it returns.
+func TestRevokeFailsAForwardBeingSetUp(t *testing.T) {
+	for _, role := range []string{"requester", "target"} {
+		t.Run(role, func(t *testing.T) {
+			f := newForwardFixture(t, nil)
+			opened := make(chan [2]*mux.Stream, 1)
+			release := make(chan struct{})
+			f.a.net.forward.opened = func(a, b *mux.Stream) {
+				opened <- [2]*mux.Stream{a, b}
+				<-release
+			}
+			dialed := make(chan error, 1)
+			go func() {
+				_, _, err := forwardThroughA(t, f, role)
+				dialed <- err
+			}()
+			legs := <-opened
+			revokeKey(t, f.a.net.cfg.Roster, f.client.kp.Public)
+			failed := [2]bool{legs[0].Failed(), legs[1].Failed()}
+			close(release)
+			if !failed[0] || !failed[1] {
+				t.Fatalf("legs failed %v as the revocation returned", failed)
+			}
+			if err := <-dialed; err == nil {
+				t.Fatal("forward set up after the revocation")
+			}
 		})
 	}
 }
