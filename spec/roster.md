@@ -622,7 +622,7 @@ been admitted, a device:
 A device checks this on every roster change and, as a member's grant lapses
 without any record changing, at least every **60 s**.
 
-<!-- Source: go/roster.go (Apply, Watch), go/roster_grant.go (Grant), go/roster_sync_apply.go (applySyncRecords), go/network.go (rosterChanged, readmit, track, checkAdmission), go/roster_revoke.go (revoke, link), go/forward_relay.go (pipeForward), go/peer.go (inbox.push, peerConnLocked), go/network_presence.go (Connected, Peers, Watch), go/extension.go (extensionTable), go/internal/mux/service.go (RestrictToRoster) -->
+<!-- Source: go/roster.go (Apply, Watch), go/roster_grant.go (Grant), go/roster_sync_apply.go (applySyncRecords), go/network.go (rosterChanged, readmit, track, checkAdmission), go/roster_revoke.go (revoke, onRevoke), go/forward_relay.go (serveForward, forwardLegs), go/peer.go (inbox.push, peerConnLocked), go/network_presence.go (Connected, Peers, Watch), go/extension.go (extensionTable, connectExtensions, startExtension), go/internal/mux/service.go (RestrictToRoster) -->
 
 *Informative (Go).* Steps 1 and 2 above, and the peer going offline, are
 done before the roster change returns. A Network watches its Roster, and
@@ -638,12 +638,16 @@ each connection on which the member had been admitted:
   the reads and writes of extension handlers, and what was buffered either
   way is discarded;
 - what this device forwards for the member, as a Node, has failed on both
-  legs: the stream on the member's connection and the one on the other
-  end's;
+  legs, even a forward still being set up: the stream on the member's
+  connection and the one on the other end's; a forward one of whose ends
+  is being revoked is refused;
 - no new stream but roster sync is accepted, and nothing more is delivered
   on the connection: `AcceptStream` returns none of its streams, queued
-  ones included; no extension is handed a stream of it opened since, nor
-  told of it anew (`Ended` still comes, once, as it closes);
+  ones included; no extension's `Connected` or `Serve` call starts for it,
+  so that extensions not yet told of it never are, even when an earlier
+  one's `Connected` made the revocation; calls already started see their
+  streams failed, and `Ended` still comes, once, to those told, as it
+  closes;
 - the member is offline through that connection: `Connected` is false once
   no other admitted connection to the key remains, which is none when the
   member itself is revoked, since every connection to the key is checked;
@@ -651,6 +655,11 @@ each connection on which the member had been admitted:
   other connections; and the watchers of `Watch` have been told;
 - the connection itself closes within **2 s**, after the last roster sync
   that tells the peer.
+
+This holds whichever check began the revocation: a Grant or Apply whose
+own check finds another, such as the periodic one, already revoking the
+connection returns only once that one has done the above. None of it
+waits on the peer.
 
 A connection whose handshake was in progress as the change came is checked
 again once the Network registers it: one accepted is closed, and one dialed
