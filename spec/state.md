@@ -2259,8 +2259,10 @@ nothing else is queued.
 - A request sends each message of its answer the same way: a query's,
   command's or read-back's result, each page of a log read, a blob read's
   head, each hash page and each chunk, a blob write's `BlobReady` and
-  `BlobWritten`, and a Failure other than `forbidden` (a rejection's
-  message included). Before each it waits until it is checked at the
+  `BlobWritten`, and every Failure but the State's own refusal: an
+  application's rejection is guarded whatever its code, `forbidden`
+  included, and after a refusal the peer is told only the State's
+  `forbidden`, with its fixed message. Before each it waits until it is checked at the
   current pair; a refusal ends it with `Failure{forbidden}` in place of
   what it would have sent, and it sends nothing more. A blob write is
   checked once more before its sink commits: refused, it commits nothing.
@@ -2817,7 +2819,12 @@ Further cases:
   complete meanwhile), `ReauthorizeWithholdsAQueryAnswer`,
   `ReauthorizeWithholdsACommandAnswer` and `ReauthorizeWithholdsAnOutcome`
   (a request whose handler runs, or whose own check is in flight, as its
-  peer is revoked and `Reauthorize` returns: no result, `forbidden`),
+  peer is revoked and `Reauthorize` returns: no result, `forbidden`; the
+  command still commits, and once the peer is authorized again its resend
+  gets the recorded outcome without running the handler),
+  `ReauthorizeWithholdsARejectionCodedForbidden` (a handler's rejection
+  coded `forbidden` after the refusal: the peer gets only the State's
+  message),
   `ReauthorizeEndsALogReadBetweenPages` and
   `ReauthorizeEndsABlobReadBetweenChunks` (no page or chunk after the
   revocation, `forbidden`), `ReauthorizeEndsABlobWrite` (no commit, no
