@@ -237,7 +237,7 @@ func (t *blobTimer) bound(ctx context.Context) (context.Context, context.CancelF
 
 var errBlobTimeout = &failure{code: "timeout", msg: "the blob took too long"}
 
-func (s *State) serveReadBlob(ctx context.Context, x *conv, peer keywire.Peer, role Access, req *statepb.ReadBlob) error {
+func (s *State) serveReadBlob(ctx context.Context, conn *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.ReadBlob) error {
 	name, from, c := req.GetName(), req.GetFrom(), req.GetChunkSize()
 	digest := req.GetDigest()
 	if !validName(name, s.limits.MaxName) || len(req.GetVariant()) > MaxVariant || !validChunkSize(c) ||
@@ -254,7 +254,10 @@ func (s *State) serveReadBlob(ctx context.Context, x *conv, peer keywire.Peer, r
 	if reg.access&role == 0 {
 		return errForbidden
 	}
-	if err := s.authorize(ctx, peer, KindReadBlob, name); err != nil {
+	// The head, each hash page and each chunk go only once checked at the
+	// current revisions.
+	ctx, err := s.guardRequest(ctx, conn, x, peer, KindReadBlob, name, reg.access)
+	if err != nil {
 		return err
 	}
 	x.st.SetWriteCompression(reg.compress)
@@ -302,10 +305,15 @@ func (s *State) serveReadBlob(ctx context.Context, x *conv, peer keywire.Peer, r
 		return errInvalid
 	}
 	// A write that a peer not reading holds up past a deadline cannot be
-	// followed by a Failure: the stream is reset instead.
+	// followed by a Failure: the stream is reset instead. A refusal at the
+	// guard, before a write, is told; any other failed write ends the read.
 	timedOut := func(err error) error {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
+		var refused *failure
+		switch {
+		case errors.Is(err, os.ErrDeadlineExceeded):
 			return &failure{code: "timeout", msg: "the blob took too long", reset: true}
+		case errors.As(err, &refused):
+			return refused
 		}
 		return nil
 	}
@@ -351,7 +359,7 @@ func (s *State) serveReadBlob(ctx context.Context, x *conv, peer keywire.Peer, r
 	return nil
 }
 
-func (s *State) serveWriteBlob(ctx context.Context, x *conv, peer keywire.Peer, role Access, req *statepb.WriteBlob) error {
+func (s *State) serveWriteBlob(ctx context.Context, conn *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.WriteBlob) error {
 	prefix, size, c := req.GetPrefix(), req.GetSize(), req.GetChunkSize()
 	if prefix != "" && !validName(prefix, s.limits.MaxName) || !validChunkSize(c) || len(req.GetDigest()) != 32 {
 		return errInvalid
@@ -367,7 +375,10 @@ func (s *State) serveWriteBlob(ctx context.Context, x *conv, peer keywire.Peer, 
 	if reg.access&role == 0 {
 		return errForbidden
 	}
-	if err := s.authorize(ctx, peer, KindWriteBlob, prefix); err != nil {
+	// Its answers go only once checked at the current revisions, and a
+	// refusal ends the upload, which then commits nothing.
+	ctx, err := s.guardRequest(ctx, conn, x, peer, KindWriteBlob, prefix, reg.access)
+	if err != nil {
 		return err
 	}
 	// The State's own bound holds whatever the sink says, and is checked
@@ -415,6 +426,11 @@ func (s *State) serveWriteBlob(ctx context.Context, x *conv, peer keywire.Peer, 
 	}
 	hashes := newHashes(n)
 	if err := x.send(&statepb.Envelope{Body: &statepb.Envelope_BlobReady{BlobReady: &statepb.BlobReady{Held: held}}}); err != nil {
+		// A refusal at the guard is told; a failed write ends the upload.
+		var refused *failure
+		if errors.As(err, &refused) {
+			return refused
+		}
 		return nil
 	}
 	// recv reads the next message within the attempt's deadlines; nil at
@@ -508,6 +524,10 @@ func (s *State) serveWriteBlob(ctx context.Context, x *conv, peer keywire.Peer, 
 		return errInvalid
 	}
 	_ = x.st.SetReadDeadline(time.Time{})
+	// A peer refused since its last check commits nothing.
+	if _, err := x.g.wait(ctx); err != nil {
+		return err
+	}
 	committed = true
 	cctx, ccancel := t.bound(ctx)
 	defer ccancel()

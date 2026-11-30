@@ -8,7 +8,7 @@ import (
 	"github.com/Bowl42/keywire/go/internal/statepb"
 )
 
-func (s *State) serveQuery(ctx context.Context, x *conv, peer keywire.Peer, role Access, req *statepb.Query) error {
+func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.Query) error {
 	reg := s.reg.queries[req.GetName()]
 	if reg == nil {
 		if role == Guests {
@@ -22,7 +22,9 @@ func (s *State) serveQuery(ctx context.Context, x *conv, peer keywire.Peer, role
 	if len(req.GetArgs()) > s.limits.MaxQueryArgs {
 		return badRequest("the query's arguments are too large")
 	}
-	if err := s.authorize(ctx, peer, KindQuery, req.GetName()); err != nil {
+	// A refusal while the query runs ends it: its answer would not go.
+	ctx, err := s.guardRequest(ctx, c, x, peer, KindQuery, req.GetName(), reg.access)
+	if err != nil {
 		return err
 	}
 	x.st.SetWriteCompression(reg.compress)

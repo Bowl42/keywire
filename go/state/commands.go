@@ -112,6 +112,17 @@ var (
 // command runs one command once per key and returns its outcome, or the
 // failure to tell the client.
 func (s *State) command(ctx context.Context, peer keywire.Peer, role Access, id [16]byte, name string, payload []byte) (Outcome, error) {
+	return s.runCommand(ctx, peer, role, id, name, payload, func(Access) error {
+		if err := s.auth.ask(ctx, AuthRequest{Peer: peer, Kind: KindCommand, Name: name}); err != nil {
+			return forbidden(err)
+		}
+		return nil
+	})
+}
+
+// runCommand is command, authorize its check, asked with the command's
+// Access: a served command's is its request's first (guardRequest).
+func (s *State) runCommand(ctx context.Context, peer keywire.Peer, role Access, id [16]byte, name string, payload []byte, authorize func(Access) error) (Outcome, error) {
 	reg := s.reg.commands[name]
 	if reg == nil {
 		if role == Guests {
@@ -124,7 +135,7 @@ func (s *State) command(ctx context.Context, peer keywire.Peer, role Access, id 
 	}
 	// A replay is asked again: its recorded answer is the peer's only if
 	// it may make the command now.
-	if err := s.authorize(ctx, peer, KindCommand, name); err != nil {
+	if err := authorize(reg.access); err != nil {
 		return Outcome{}, err
 	}
 	key := CommandKey{Peer: peer.Key, ID: id}
@@ -290,11 +301,13 @@ type OutcomeStatus struct {
 	Message string
 }
 
-// readOutcome looks up the outcome of key for peer: a reservation held now
-// first, then the store's committed snapshot. It never takes the update
-// lock nor waits for a handler; it authorizes what it found, and tells a
-// refused peer nothing of it (spec/state.md, 2.4).
-func (s *State) readOutcome(ctx context.Context, peer keywire.Peer, role Access, key CommandKey) (OutcomeStatus, error) {
+// readOutcome looks up the outcome of key for a peer of role: a
+// reservation held now first, then the store's committed snapshot. It
+// never takes the update lock nor waits for a handler; it authorizes what
+// it found, with the command's name and Access (or none and every
+// command's, when it found nothing), and tells a refused peer nothing of
+// it (spec/state.md, 2.4).
+func (s *State) readOutcome(ctx context.Context, role Access, key CommandKey, authorize func(name string, access Access) error) (OutcomeStatus, error) {
 	c := &s.cmd
 	st := OutcomeStatus{Epoch: c.epoch}
 	var name string
@@ -319,25 +332,23 @@ func (s *State) readOutcome(ctx context.Context, peer keywire.Peer, role Access,
 		}
 	}
 	if found {
-		if reg := s.reg.commands[name]; reg == nil || reg.access&role == 0 {
+		reg := s.reg.commands[name]
+		if reg == nil || reg.access&role == 0 {
 			return OutcomeStatus{}, forbidden(errors.New("no command " + name + " admits the peer"))
 		}
-		if err := s.authorize(ctx, peer, KindReadOutcome, name); err != nil {
+		if err := authorize(name, reg.access); err != nil {
 			return OutcomeStatus{}, err
 		}
 		return st, nil
 	}
-	admitted := false
+	var any Access
 	for _, reg := range s.reg.commands {
-		if reg.access&role != 0 {
-			admitted = true
-			break
-		}
+		any |= reg.access
 	}
-	if !admitted {
+	if any&role == 0 {
 		return OutcomeStatus{}, forbidden(errors.New("no command admits the peer"))
 	}
-	if err := s.authorize(ctx, peer, KindReadOutcome, ""); err != nil {
+	if err := authorize("", any); err != nil {
 		return OutcomeStatus{}, err
 	}
 	return st, nil

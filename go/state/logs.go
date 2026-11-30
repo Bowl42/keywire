@@ -182,17 +182,19 @@ const firstWindow = 64
 // in batches, the latest first: each ends where the one before starts and
 // holds a page. It ends the stream once it sent them, or found the log's
 // start; it sends an empty batch only when there are no entries at all.
-func (s *State) serveReadLog(ctx context.Context, x *conv, peer keywire.Peer, role Access, req *statepb.ReadLog) error {
+func (s *State) serveReadLog(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.ReadLog) error {
 	name := req.GetLog()
 	if len(req.GetEpoch()) != 16 || req.GetLimit() == 0 || req.GetLimit() > uint64(s.limits.PageEntries) {
 		return errInvalid
 	}
-	read, _, err := s.peerLog(role, name)
+	read, access, err := s.peerLog(role, name)
 	if err != nil {
 		return err
 	}
 	x.st.SetWriteCompression(s.logCompressed(name))
-	if err := s.authorize(ctx, peer, KindReadLog, name); err != nil {
+	// Each page goes only once checked at the current revisions.
+	ctx, err = s.guardRequest(ctx, c, x, peer, KindReadLog, name, access)
+	if err != nil {
 		return err
 	}
 	r := logBack{s: s, read: read, peer: peer, epoch: [16]byte(req.GetEpoch())}
