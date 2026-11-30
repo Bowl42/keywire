@@ -71,13 +71,27 @@ type conv struct {
 	r     *statewire.Reader
 	w     *statewire.Writer
 	wrote bool
+	// g, if set, guards every message sent: a request's guard
+	// (guardRequest), under its context gctx.
+	g    *guard
+	gctx context.Context
 }
 
 func newConv(st *keywire.Stream, bound int, dec *statewire.Decoder) *conv {
 	return &conv{st: st, r: statewire.NewReader(st, bound, dec), w: statewire.NewWriter(st, bound)}
 }
 
+// send sends env; on a guarded request only once its guard is checked at
+// the current revisions, a refusal returning the forbidden failure and
+// sending nothing.
 func (x *conv) send(env *statepb.Envelope) error {
+	if x.g != nil {
+		return x.g.pass(x.gctx, func() error { return x.sendNow(env) })
+	}
+	return x.sendNow(env)
+}
+
+func (x *conv) sendNow(env *statepb.Envelope) error {
 	if !x.wrote {
 		env.Version, x.wrote = statewire.Version, true
 	}
@@ -187,8 +201,24 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		// client must hear rather than a reset it would resend after.
 		stop()
 	}
+	// A request's guard, if it took one, lasts until its answer is sent.
+	defer func() {
+		if x.g != nil {
+			x.g.end()
+		}
+	}()
 	name, err := s.serveOwned(ctx, c, x, peer, role, env)
 	var f *failure
+	// A refusal since the request's last check answers instead of what it
+	// ended with: a refused peer is told nothing else, a rejection's
+	// message included.
+	told := errors.As(err, &f) && (f.code == errForbidden.code || f.reset)
+	if x.g != nil && err != nil && !errors.Is(err, errInvalid) && !told {
+		var refused *failure
+		if _, werr := x.g.wait(x.gctx); errors.As(werr, &refused) {
+			err = refused
+		}
+	}
 	switch {
 	case errors.As(err, &f):
 		if s.opts.OnRefused != nil {
@@ -202,7 +232,20 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		// little credit for it and does not read is reset, code 1, once
 		// RequestTimeout passes.
 		_ = st.SetWriteDeadline(time.Now().Add(s.opts.RequestTimeout))
-		if x.send(failureEnv(f.code, f.msg)) != nil {
+		// A refusal is sent as it is; any other answer, guarded.
+		send := x.send
+		if f.code == errForbidden.code {
+			send = x.sendNow
+		}
+		err := send(failureEnv(f.code, f.msg))
+		if refused := (*failure)(nil); errors.As(err, &refused) {
+			// Refused just before the answer went: told forbidden.
+			if s.opts.OnRefused != nil {
+				s.opts.OnRefused(peer, name, refused.code, refused.why())
+			}
+			err = x.sendNow(failureEnv(refused.code, refused.msg))
+		}
+		if err != nil {
 			st.Reset(codeRefused)
 			return
 		}
@@ -233,17 +276,17 @@ func (s *State) serveOwned(ctx context.Context, c *keywire.Conn, x *conv, peer k
 	case *statepb.Envelope_SubscribeLog:
 		return b.SubscribeLog.GetLog(), s.serveLog(ctx, c, x, peer, role, b.SubscribeLog)
 	case *statepb.Envelope_ReadLog:
-		return b.ReadLog.GetLog(), s.serveReadLog(ctx, x, peer, role, b.ReadLog)
+		return b.ReadLog.GetLog(), s.serveReadLog(ctx, c, x, peer, role, b.ReadLog)
 	case *statepb.Envelope_Command:
-		return b.Command.GetName(), s.serveCommand(ctx, x, peer, role, b.Command)
+		return b.Command.GetName(), s.serveCommand(ctx, c, x, peer, role, b.Command)
 	case *statepb.Envelope_ReadOutcome:
-		return "", s.serveReadOutcome(ctx, x, peer, role, b.ReadOutcome)
+		return "", s.serveReadOutcome(ctx, c, x, peer, role, b.ReadOutcome)
 	case *statepb.Envelope_Query:
-		return b.Query.GetName(), s.serveQuery(ctx, x, peer, role, b.Query)
+		return b.Query.GetName(), s.serveQuery(ctx, c, x, peer, role, b.Query)
 	case *statepb.Envelope_ReadBlob:
-		return b.ReadBlob.GetName(), s.serveReadBlob(ctx, x, peer, role, b.ReadBlob)
+		return b.ReadBlob.GetName(), s.serveReadBlob(ctx, c, x, peer, role, b.ReadBlob)
 	case *statepb.Envelope_WriteBlob:
-		return b.WriteBlob.GetPrefix(), s.serveWriteBlob(ctx, x, peer, role, b.WriteBlob)
+		return b.WriteBlob.GetPrefix(), s.serveWriteBlob(ctx, c, x, peer, role, b.WriteBlob)
 	case *statepb.Envelope_OpenChannel:
 		return b.OpenChannel.GetName(), s.serveChannel(ctx, c, x, peer, role, b.OpenChannel)
 	}
@@ -367,11 +410,14 @@ func (s *State) serveSubscribe(ctx context.Context, c *keywire.Conn, x *conv, pe
 	}
 }
 
-func (s *State) serveReadOutcome(ctx context.Context, x *conv, peer keywire.Peer, role Access, req *statepb.ReadOutcome) error {
+func (s *State) serveReadOutcome(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.ReadOutcome) error {
 	if len(req.GetId()) != 16 {
 		return errInvalid
 	}
-	st, err := s.readOutcome(ctx, peer, role, CommandKey{Peer: peer.Key, ID: [16]byte(req.GetId())})
+	st, err := s.readOutcome(ctx, role, CommandKey{Peer: peer.Key, ID: [16]byte(req.GetId())}, func(name string, access Access) error {
+		_, err := s.guardRequest(ctx, c, x, peer, KindReadOutcome, name, access)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -391,14 +437,19 @@ func (s *State) serveReadOutcome(ctx context.Context, x *conv, peer keywire.Peer
 	return x.send(&statepb.Envelope{Body: &statepb.Envelope_OutcomeResult{OutcomeResult: res}})
 }
 
-func (s *State) serveCommand(ctx context.Context, x *conv, peer keywire.Peer, role Access, req *statepb.Command) error {
+func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.Command) error {
 	if len(req.GetId()) != 16 {
 		return errInvalid
 	}
 	if len(req.GetPayload()) > s.limits.MaxPayload {
 		return badRequest("the payload is too large")
 	}
-	out, err := s.command(ctx, peer, role, [16]byte(req.GetId()), req.GetName(), req.GetPayload())
+	// The command runs under the request's context, not its guard's: a
+	// refusal while it runs withholds its answer, not its commit.
+	out, err := s.runCommand(ctx, peer, role, [16]byte(req.GetId()), req.GetName(), req.GetPayload(), func(access Access) error {
+		_, err := s.guardRequest(ctx, c, x, peer, KindCommand, req.GetName(), access)
+		return err
+	})
 	if err != nil {
 		return failInternal(err)
 	}

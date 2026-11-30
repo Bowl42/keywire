@@ -151,13 +151,21 @@ func timeoutOr(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// authorize decides a request of peer, already admitted by Access, as a
-// failure to tell it if refused.
-func (s *State) authorize(ctx context.Context, peer keywire.Peer, kind Kind, name string) error {
-	if err := s.auth.ask(ctx, AuthRequest{Peer: peer, Kind: kind, Name: name}); err != nil {
-		return forbidden(err)
+// guardRequest registers a request of peer on c, already admitted by
+// access, as a guarded stream, and waits for its first check, which is the
+// request's: from then on every message x sends goes only once the request
+// is checked at the current revisions, as a subscription's batches do, and
+// Reauthorize waits for it. It returns the request's context, which a
+// refusal ends; serve ends the guard once the answer is sent. Each request
+// is a stream the State serves, which Limits.ExtensionStreams bounds on
+// each connection, as it bounds subscriptions.
+func (s *State) guardRequest(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, kind Kind, name string, access Access) (context.Context, error) {
+	g, gctx := s.guard(ctx, c, x.st, peer, kind, name, func() Access { return access })
+	x.g, x.gctx = g, gctx
+	if _, err := g.wait(gctx); err != nil {
+		return nil, err
 	}
-	return nil
+	return gctx, nil
 }
 
 // revs are a stream's check revisions: the role feed's roster count and the
@@ -179,8 +187,10 @@ type rechecks struct {
 	raised, taking func()
 }
 
-// guard is one open subscription, log subscription or channel: it sends
-// nothing unless checked at the current revisions (spec/state.md, section 6).
+// guard is one open subscription, log subscription or channel, or one
+// request in progress whose answer is still to go (guardRequest): it sends
+// nothing unless checked at the current revisions (spec/state.md, section
+// 6).
 type guard struct {
 	s      *State
 	c      *keywire.Conn
@@ -463,11 +473,15 @@ func (s *State) raise(roster uint64, auth bool) []*guard {
 	return gs
 }
 
-// Reauthorize has every open subscription, log subscription and channel
-// checked again, as if the roster had changed: none sends until its check
-// passes, and one refused ends forbidden. It returns once each stream open
-// at the call has passed a check asked after it, or ended; if ctx ends
-// first it returns ctx.Err(), and the checks go on (spec/state.md, 6).
+// Reauthorize has every open subscription, log subscription and channel,
+// and every request whose answer is still to go (a read of a log, blob or
+// outcome, a query, a command, a blob write), checked again, as if the
+// roster had changed: none sends until its check passes, and one refused
+// ends forbidden, sending nothing more. It returns once each stream and
+// request open at the call has passed a check asked after it, or ended; a
+// write the peer's flow control holds up does not hold it, as its check
+// runs beside the write. If ctx ends first it returns ctx.Err(), and the
+// checks go on (spec/state.md, 6).
 func (s *State) Reauthorize(ctx context.Context) error {
 	if err := s.stopped(); err != nil {
 		return err
