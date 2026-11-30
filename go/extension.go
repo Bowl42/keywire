@@ -46,8 +46,9 @@ type Extension struct {
 	// a connection of a guest admitted with a share is; before Serve sees
 	// any of its streams. It may not block. Once a revocation of the
 	// connection's peer has returned (Roster.Grant, Roster.Apply), no
-	// Connected or Serve call starts for it, and the extensions not yet
-	// told of it are not.
+	// further Connected or Serve call is let through for it, and the
+	// extensions not yet told of it are not; one let through just before
+	// may begin just after, and finds the connection's streams failed.
 	Connected func(c *Conn, dialer bool)
 	// Ended, if set, is called as a connection Connected was called for
 	// ends. It may not block.
@@ -194,11 +195,12 @@ func (n *Network) connectExtensions(c *Conn) bool {
 }
 
 // startExtension reports whether an extension's Connected or Serve call
-// for c may start: c is not being revoked. It is the boundary of a
-// revocation: a call starts once this has reported true, and revoke,
-// before it returns, waits for any caller between its check and that
-// report, so that once revoke returns no Connected or Serve call starts
-// for c. Calls already started run on; their streams have failed.
+// for c may go ahead: c is not being revoked. It is the boundary of a
+// revocation: revoke, before it returns, waits for any caller inside this
+// check, so that once revoke returns no further call is let through. A
+// call let through just before may still begin just after; like calls
+// already running, it finds the connection's streams failed and nothing
+// more delivered.
 func (c *Conn) startExtension() bool {
 	c.extensionStart.RLock()
 	defer c.extensionStart.RUnlock()

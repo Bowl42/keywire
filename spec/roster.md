@@ -643,11 +643,12 @@ each connection on which the member had been admitted:
   is being revoked is refused;
 - no new stream but roster sync is accepted, and nothing more is delivered
   on the connection: `AcceptStream` returns none of its streams, queued
-  ones included; no extension's `Connected` or `Serve` call starts for it,
-  so that extensions not yet told of it never are, even when an earlier
-  one's `Connected` made the revocation; calls already started see their
-  streams failed, and `Ended` still comes, once, to those told, as it
-  closes;
+  ones included; no further extension `Connected` or `Serve` call is let
+  through for it, so that extensions not yet told of it never are, even
+  when an earlier one's `Connected` made the revocation. A call let
+  through just before the revocation may begin just after it; like calls
+  already running, it finds the connection's streams failed and nothing
+  more delivered. `Ended` still comes, once, to those told, as it closes;
 - the member is offline through that connection: `Connected` is false once
   no other admitted connection to the key remains, which is none when the
   member itself is revoked, since every connection to the key is checked;
