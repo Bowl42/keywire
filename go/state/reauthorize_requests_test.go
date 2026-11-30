@@ -166,6 +166,29 @@ func TestReauthorizeWithholdsACommandAnswer(t *testing.T) {
 	requireForbidden(t, "command", got.get(t))
 }
 
+// A handler's own rejection coded forbidden is withheld too once its peer
+// is refused: the peer gets the State's refusal, never the handler's
+// message.
+func TestReauthorizeWithholdsARejectionCodedForbidden(t *testing.T) {
+	a := newAuthz()
+	node, _ := authNode(t, a, Options{})
+	g := newGate()
+	const secret = "a message only an authorized peer may read"
+	must(node.HandleQuery("leak", queryFunc(func(ctx context.Context, _ keywire.Peer, _ []byte) ([]byte, error) {
+		_ = g.wait(context.WithoutCancel(ctx))
+		return nil, &Rejection{Code: "forbidden", Message: secret}
+	}), Members))
+	p := newPair(t, node)
+	got := later(func() ([]byte, error) { return p.cl.Query(testCtx(t), "leak", nil) })
+	revokeDuring(t, node, a, "leak", g)
+	res := got.get(t)
+	requireForbidden(t, "rejection", res)
+	var f *Failure
+	if !errors.As(res.err, &f) || f.Message != errForbidden.msg {
+		t.Fatalf("the peer was told %v", res.err)
+	}
+}
+
 // A read-back whose check was asked before its peer was revoked answers
 // nothing once it passes: it is asked again, and refused.
 func TestReauthorizeWithholdsAnOutcome(t *testing.T) {
