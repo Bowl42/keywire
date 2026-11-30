@@ -54,7 +54,7 @@ var errAuthQueueFull = errors.New("keywire: state authorization queue full")
 // forbidden is the refusal a peer is told of, with the reason observers
 // are; the peer never learns it.
 func forbidden(reason error) error {
-	return &failure{code: errForbidden.code, msg: errForbidden.msg, reason: reason}
+	return &failure{code: errForbidden.code, msg: errForbidden.msg, reason: reason, refusal: true}
 }
 
 // authorizer runs the application's Authorize, bounded: at most cap(slots)

@@ -26,6 +26,10 @@ type failure struct {
 	// reset: the refusal comes while a frame may be half written, so the
 	// stream is reset, code 1, rather than told.
 	reset bool
+	// refusal marks the State's own authorization refusal, with its fixed
+	// message: set only by errForbidden and forbidden, never by what an
+	// application returns, whatever its code.
+	refusal bool
 }
 
 func (f *failure) Error() string { return "keywire: state " + f.code + ": " + f.msg }
@@ -39,7 +43,7 @@ func (f *failure) why() error {
 }
 
 var (
-	errForbidden = &failure{code: "forbidden", msg: "this peer may not make this request"}
+	errForbidden = &failure{code: "forbidden", msg: "this peer may not make this request", refusal: true}
 	errBusy      = &failure{code: "busy", msg: "the Node is serving as many of these as it can; try again"}
 	errConflict  = &failure{code: "conflict", msg: "the command id was used for another command"}
 	// errIndeterminate answers a command whose commit may or may not have
@@ -211,8 +215,9 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 	var f *failure
 	// A refusal since the request's last check answers instead of what it
 	// ended with: a refused peer is told nothing else, a rejection's
-	// message included.
-	told := errors.As(err, &f) && (f.code == errForbidden.code || f.reset)
+	// message included, whatever its code. Only the State's own refusal
+	// goes as it is.
+	told := errors.As(err, &f) && (f.refusal || f.reset)
 	if x.g != nil && err != nil && !errors.Is(err, errInvalid) && !told {
 		var refused *failure
 		if _, werr := x.g.wait(x.gctx); errors.As(werr, &refused) {
@@ -232,9 +237,10 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		// little credit for it and does not read is reset, code 1, once
 		// RequestTimeout passes.
 		_ = st.SetWriteDeadline(time.Now().Add(s.opts.RequestTimeout))
-		// A refusal is sent as it is; any other answer, guarded.
+		// The State's own refusal is sent as it is; any other answer,
+		// an application's included, guarded.
 		send := x.send
-		if f.code == errForbidden.code {
+		if f.refusal {
 			send = x.sendNow
 		}
 		err := send(failureEnv(f.code, f.msg))
