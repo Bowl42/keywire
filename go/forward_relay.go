@@ -3,6 +3,7 @@ package keywire
 import (
 	"context"
 	"io"
+	"sync"
 
 	"github.com/Bowl42/keywire/go/internal/mux"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
@@ -59,13 +60,34 @@ func (n *Network) serveForward(requester *Conn, st *mux.Stream) {
 		st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE))
 		return
 	}
-	path, err := carrier.openServiceStream(ctx, 3)
+	// The forward is bound to both ends before its second leg opens: a
+	// revocation of either, from here on, fails both legs before it
+	// returns.
+	f := &forwardLegs{cancel: cancel, legs: []*mux.Stream{st}}
+	unlinkRequester, ok := requester.onRevoke(f.end)
+	if !ok {
+		stop()
+		st.Reset(mux.CodeRefused)
+		return
+	}
+	defer unlinkRequester()
+	unlinkCarrier, ok := carrier.onRevoke(f.end)
+	if !ok {
+		stop()
+		st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE))
+		return
+	}
+	defer unlinkCarrier()
+	path, err := f.open(ctx, carrier)
 	if err != nil {
 		stop()
 		st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE))
 		return
 	}
 	defer path.Reset(CodeCancel)
+	if n.forward.opened != nil {
+		n.forward.opened(st, path)
+	}
 	if _, err := st.Write([]byte{byte(wirepb.ForwardStatus_FORWARD_STATUS_OK)}); err != nil {
 		st.Reset(CodeCancel)
 		return
@@ -77,11 +99,46 @@ func (n *Network) serveForward(requester *Conn, st *mux.Stream) {
 	n.pipeForward(requester, carrier, st, path)
 }
 
+// forwardLegs are the streams of one forward through this Node: the
+// requester's, then the one opened on the carrier.
+type forwardLegs struct {
+	// cancel ends the forward's setup.
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	ended  bool
+	legs   []*mux.Stream
+}
+
+// open opens the carrier's leg, unless the forward has ended; an end that
+// comes meanwhile cancels the open and then resets the leg it made.
+func (f *forwardLegs) open(ctx context.Context, carrier *Conn) (*mux.Stream, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ended {
+		return nil, ErrRefused
+	}
+	path, err := carrier.openServiceStream(ctx, 3)
+	if err == nil {
+		f.legs = append(f.legs, path)
+	}
+	return path, err
+}
+
+// end fails the forward, as a revocation of either end does: it cancels
+// the setup, so that an open in progress returns without waiting on the
+// peer, then resets every leg with code 1.
+func (f *forwardLegs) end() {
+	f.cancel()
+	f.mu.Lock()
+	f.ended = true
+	legs := f.legs
+	f.mu.Unlock()
+	for _, st := range legs {
+		st.Reset(mux.CodeRefused)
+	}
+}
+
 func (n *Network) pipeForward(requester, carrier *Conn, a, b *mux.Stream) {
-	// Revoking either end fails both legs at once, not as the copy
-	// notices.
-	defer requester.link(b)()
-	defer carrier.link(a)()
 	pipeForward(requester, carrier, a, b, n.done, n.forward.observe)
 }
 

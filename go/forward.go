@@ -17,6 +17,9 @@ type forwarding struct {
 	active atomic.Int32
 	// observe is a test hook, set before tracking any connections.
 	observe func([]byte)
+	// opened, a test hook too, is told of a forward's two legs once the
+	// second is open, before the requester is answered.
+	opened func(requester, carrier *mux.Stream)
 }
 
 // nodeForwarded reports whether a Node carries the connection to p. Such

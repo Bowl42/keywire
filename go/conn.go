@@ -52,10 +52,10 @@ type Conn struct {
 	// revokeGate, for tests, runs in the revoke that set revoking, before
 	// its synchronous work.
 	revokeGate func()
-	// linked are the streams of other connections revoke resets with
-	// this one's (link), under linkMu.
+	// linked is what revoke runs before it returns (onRevoke), under
+	// linkMu.
 	linkMu  sync.Mutex
-	linked  map[*mux.Stream]struct{}
+	linked  map[*revokeHook]struct{}
 	suspect atomic.Bool
 	// extensionStreams counts the extension streams being served, at most
 	// Limits.ExtensionStreams.
