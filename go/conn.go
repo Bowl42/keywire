@@ -41,8 +41,15 @@ type Conn struct {
 	guestGrantee        Grantee
 	guestServingNetwork NetworkID
 	domain              Domain
-	revoking            atomic.Bool
-	suspect             atomic.Bool
+	// revoking is set once the roster no longer admits the peer: the
+	// connection then counts as gone, and closes after a last roster sync
+	// (revoke).
+	revoking atomic.Bool
+	// linked are the streams of other connections revoke resets with
+	// this one's (link), under linkMu.
+	linkMu  sync.Mutex
+	linked  map[*mux.Stream]struct{}
+	suspect atomic.Bool
 	// extensionStreams counts the extension streams being served, at most
 	// Limits.ExtensionStreams.
 	extensionStreams atomic.Int32

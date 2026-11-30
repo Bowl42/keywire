@@ -124,13 +124,14 @@ func newInbox(perPeer, max int) *inbox {
 }
 
 // push queues st, or reports false if its peer's queue or the inbox is
-// full, or the inbox closed.
+// full, the inbox closed, or st's connection revoked: revoke drops what
+// that queued under the same lock, after setting revoking.
 func (b *inbox) push(st *Stream) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	key := st.peer.Key
 	q := b.queues[key]
-	if b.closed || len(q) >= b.perPeer || b.total >= b.max {
+	if b.closed || st.conn != nil && st.conn.revoking.Load() || len(q) >= b.perPeer || b.total >= b.max {
 		return false
 	}
 	if len(q) == 0 {
@@ -364,10 +365,11 @@ func outranks(a, b *Conn) bool {
 }
 
 // peerConnLocked reports whether c is a connection to a device of the
-// Network, as opposed to a relay, a guest or a guest link, and still up.
-// Guests' connections carry their streams but are no path to a device.
+// Network, as opposed to a relay, a guest or a guest link, and still up:
+// neither closed nor being revoked. Guests' connections carry their
+// streams but are no path to a device.
 func (n *Network) peerConnLocked(c *Conn) bool {
-	if c.relay || c.guestLink || c.peer.Role == RoleGuest {
+	if c.relay || c.guestLink || c.peer.Role == RoleGuest || c.revoking.Load() {
 		return false
 	}
 	if _, ok := n.conns[c]; !ok {

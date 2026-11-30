@@ -10,6 +10,7 @@ func TestSilentPathToANodeIsLeftWithinSeconds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newForwardDevice(t).net
 		peer := Peer{Key: Key{7}, Role: RoleOwner}
+		grantTest(t, n.cfg.Roster, testSigner, Grant{Kind: GrantOwnerAdd, Signing: NewSigner([32]byte{7}).Public(), Noise: peer.Key, Node: NodeID{7}, Name: "Node"})
 		direct, remote := latencyConn(t, n, peer, time.Millisecond, "")
 		n.track(direct, false)
 		settleLatency(time.Millisecond)
