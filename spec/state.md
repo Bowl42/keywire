@@ -909,7 +909,7 @@ type BlobUpload interface {
 func HashBlob(ctx context.Context, r io.ReaderAt, size uint64, chunkSize int) (digest [32]byte, hashes [][32]byte, err error)
 func BlobDigest(hashes [][32]byte) [32]byte // SHA-256 of hashes, concatenated
 const MinChunkSize, MaxChunkSize = 64 << 10, 16 << 20
-func (s *State) Reauthorize(ctx context.Context) error         // invalidates every open stream's check; returns once each has passed a check or ended (section 6)
+func (s *State) Reauthorize(ctx context.Context) error         // invalidates the check of every open stream and every request whose answer is still to go; returns once each has passed a check or ended (section 6)
 func (s *State) LogChanged(log string)  // wakes the log's subscribers
 func (s *State) ViewsChanged()           // wakes every subscription, of rows and logs, to read again
 
@@ -2161,6 +2161,8 @@ had): 47 bytes on the wire per 109-byte row at 1 MiB and more, against
 
 ## 6. Authorization
 
+<!-- Source: go/state/authorize.go (guard, guardRequest, Reauthorize, raise), go/state/serve.go (conv.send, serve, serveReadOutcome, serveCommand), go/state/query.go (serveQuery), go/state/logs.go (serveReadLog), go/state/blobs.go (serveReadBlob, serveWriteBlob), go/state/commands.go (runCommand, readOutcome), go/state/channel.go, go/state/sync.go -->
+
 Every stream is first checked by the core: only admitted devices, and
 guests admitted with a share when the State serves guests, reach it. Roles
 are read at every check below as the roster admits them now
@@ -2221,9 +2223,12 @@ only to `OnRefused`.
 **Revisions.** The State keeps two counters: the roster revision (the
 role feed's `Roster` count, mux.md) and its own authorization revision,
 raised by every `Reauthorize`. Each open subscription, log subscription
-and channel records the pair `(roster, auth)` its last passed check was
-asked at; a stream whose recorded pair is not the current one is
-unchecked. A trigger (the feed's `Roster` rising, this device's own role
+and channel, and each request whose answer is still to go (a log read, a
+query, a command, an outcome read-back, a blob read or write), records
+the pair `(roster, auth)` its last passed check was asked at; a stream or
+request whose recorded pair is not the current one is unchecked. A
+request's first check is the one it is asked as it is taken; the rules
+below hold for requests as for streams. A trigger (the feed's `Roster` rising, this device's own role
 changing, or `Reauthorize`) raises its counter, which makes every open stream unchecked at once,
 and starts a check for each. A check captures the current pair when it
 is asked; when it passes, it marks the stream checked at the captured
@@ -2251,6 +2256,18 @@ nothing else is queued.
 - A received channel message is handed to its handler the same way:
   test and take under the read lock, then return it to the handler
   outside it; one received while unchecked is held until a check passes.
+- A request sends each message of its answer the same way: a query's,
+  command's or read-back's result, each page of a log read, a blob read's
+  head, each hash page and each chunk, a blob write's `BlobReady` and
+  `BlobWritten`, and a Failure other than `forbidden` (a rejection's
+  message included). Before each it waits until it is checked at the
+  current pair; a refusal ends it with `Failure{forbidden}` in place of
+  what it would have sent, and it sends nothing more. A blob write is
+  checked once more before its sink commits: refused, it commits nothing.
+  A query's handler, and a log or blob read's source reads, run under a
+  context a refusal cancels; a command's handler does not, so a command
+  refused while it runs commits as it would have, and only its answer is
+  withheld.
 
 A refused stream ends with `Failure{forbidden}`, except one whose frame
 is being written when the refusal comes: a write flow control holds up
@@ -2292,12 +2309,18 @@ request is taken, not the one it had at the handshake.
 
 **Reauthorize.** `Reauthorize(ctx)` raises the authorization revision
 (this invalidation is immediate and is never undone), then returns once
-every stream open at its call has either passed a check at a pair at
-least as new as that revision or ended. If `ctx` ends first it returns
-`ctx.Err()`; the streams stay unchecked and their checks go on. Commands, queries, blob reads and writes, and log reads
-are checked per request and are not re-checked while they run, each
-bounded by its own timeout. Each attempt of a resumed blob read or write
-is a request of its own, checked afresh (2.9).
+every stream and request open at its call has either passed a check at
+a pair at least as new as that revision, been refused, or ended. If
+`ctx` ends first it returns `ctx.Err()`; the streams and requests stay
+unchecked and their checks go on. A request whose message is being
+written, flow control holding it up, does not hold `Reauthorize`: its
+check runs beside the write, which holds no lock, and the message counts
+as delivered before the revocation; what of it is still buffered when
+the core resets the stream (a roster revocation, mux.md) is dropped.
+`Info` and shared sync are not guarded: Info carries no per-peer data
+and asks no `Authorize`, and shared sync is checked by the roster rules
+above at each summary, entry and batch. Each attempt of a resumed blob
+read or write is a request of its own, checked afresh (2.9).
 
 Owned hooks:
 
@@ -2791,7 +2814,17 @@ Further cases:
   the revision lock: nothing is taken for the transport meanwhile, and
   the refused stream sends nothing more), `WriteBlockedHoldsNoLock` (a
   stream's write blocked by flow control: a raise and its checks
-  complete meanwhile), `ChannelSendWaitsForCheck` (a handler's `Send`
+  complete meanwhile), `ReauthorizeWithholdsAQueryAnswer`,
+  `ReauthorizeWithholdsACommandAnswer` and `ReauthorizeWithholdsAnOutcome`
+  (a request whose handler runs, or whose own check is in flight, as its
+  peer is revoked and `Reauthorize` returns: no result, `forbidden`),
+  `ReauthorizeEndsALogReadBetweenPages` and
+  `ReauthorizeEndsABlobReadBetweenChunks` (no page or chunk after the
+  revocation, `forbidden`), `ReauthorizeEndsABlobWrite` (no commit, no
+  `BlobWritten`, `forbidden`), `ReauthorizeDuringABlockedWrite` (a blob
+  read's write held up by flow control: `Reauthorize` returns),
+  `ReauthorizeKeepsAuthorizedRequests` (each kind, checked again while
+  in flight for a peer still authorized, is answered), `ChannelSendWaitsForCheck` (a handler's `Send`
   while unchecked waits, then arrives once the check passes; refused, it
   fails `ErrForbidden` and the client sees `forbidden`),
   `PeerRoleIsTheCurrentAdmission` (a member promoted on an open
