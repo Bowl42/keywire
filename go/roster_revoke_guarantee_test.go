@@ -742,3 +742,103 @@ func TestRevokeWaitsForARevocationAlreadyBegun(t *testing.T) {
 	requireRefusedNow(t, "accepted", in)
 	requireOffline(t, n[1], n[0].cfg.Keypair.Public)
 }
+
+// An extension's Connected that revokes the peer, as on what it learns of
+// the connection, tells no later extension of it.
+func TestRevokeInConnectedTellsNoFurtherExtension(t *testing.T) {
+	var armed atomic.Bool
+	var later atomic.Int32
+	serve := func(c *Conn, st *Stream) { st.Reset(CodeCancel) }
+	exts := []Extension{
+		{Service: 20, Serve: serve, Connected: func(c *Conn, dialer bool) {
+			if !dialer && armed.CompareAndSwap(true, false) {
+				if err := c.net.cfg.Roster.Grant(testSigner, Grant{Kind: GrantRevoke, Noise: c.peer.Key}); err != nil {
+					panic(err)
+				}
+			}
+		}},
+		{Service: 21, Serve: serve, Connected: func(c *Conn, dialer bool) {
+			if !dialer {
+				later.Add(1)
+			}
+		}},
+	}
+	n := syncNetworks(t, func(cfg *Config) { cfg.Extensions = exts })
+	armed.Store(true)
+	c, remote := revokeLink(t, n[0], n[1])
+	stallSync(t, c)
+	if armed.Load() || !remote.revoking.Load() {
+		t.Fatal("Connected did not revoke")
+	}
+	if later.Load() != 0 {
+		t.Fatal("an extension was told of a connection revoked before")
+	}
+	requireOffline(t, n[1], n[0].cfg.Keypair.Public)
+}
+
+// A stream whose dispatch waits on its extension's Connected, as for a
+// peer admitted only after it connected, is not served once a revocation
+// lands meanwhile.
+func TestRevokeWhileAnExtensionDispatchWaits(t *testing.T) {
+	const service = 20
+	var serves atomic.Int32
+	var waitFor atomic.Pointer[Key]
+	entered, release := make(chan struct{}), make(chan struct{})
+	ext := Extension{
+		Service: service,
+		Serve: func(c *Conn, st *Stream) {
+			serves.Add(1)
+			st.Reset(CodeCancel)
+		},
+		Connected: func(c *Conn, dialer bool) {
+			if k := waitFor.Load(); k != nil && *k == c.peer.Key {
+				close(entered)
+				<-release
+			}
+		},
+	}
+	n := syncNetworks(t, func(cfg *Config) { cfg.Extensions = []Extension{ext} })
+	// Its roster admits n[0]; n[0]'s admits it only once connected.
+	kp, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := New(Config{App: testApp, Network: testNetwork, Keypair: kp, Roster: networkRoster(t, testNetwork, kp.Public, n[0].cfg.Keypair.Public), Passive: true, Extensions: []Extension{ext}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	l := handshakeLink(t, n[0], other)
+	theirs := l.trackAccepted()
+	stallSync(t, theirs)
+	c := l.trackDialed()
+	admitKey(t, n[0].cfg.Roster, kp.Public)
+	waitFor.Store(&kp.Public)
+	st, err := theirs.OpenExtensionStream(testCtx(t), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-testCtx(t).Done():
+		t.Fatal("dispatch did not tell the extension")
+	}
+	revokeKey(t, n[0].cfg.Roster, kp.Public)
+	if !c.revoking.Load() {
+		t.Fatal("connection not revoked")
+	}
+	close(release)
+	_ = st.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var reset *ResetError
+	if _, err := st.Read(make([]byte, 1)); !errors.As(err, &reset) || !reset.Remote {
+		t.Fatalf("stream dispatched during the revocation: %v", err)
+	}
+	// The dispatch has ended, Serve or not.
+	waitRoster(t, func() bool { return c.extensionStreams.Load() == 0 })
+	if serves.Load() != 0 {
+		t.Fatal("Serve started after the revocation returned")
+	}
+}

@@ -44,7 +44,10 @@ type Extension struct {
 	// established, or at its first stream if the device was admitted only
 	// later, with dialer set on the side that made it; and with Guests, as
 	// a connection of a guest admitted with a share is; before Serve sees
-	// any of its streams. It may not block.
+	// any of its streams. It may not block. Once a revocation of the
+	// connection's peer has returned (Roster.Grant, Roster.Apply), no
+	// Connected or Serve call starts for it, and the extensions not yet
+	// told of it are not.
 	Connected func(c *Conn, dialer bool)
 	// Ended, if set, is called as a connection Connected was called for
 	// ends. It may not block.
@@ -122,8 +125,9 @@ func (n *Network) extensionTable(guests bool) *mux.ExtensionTable {
 					st.Reset(mux.CodeRefused)
 					return
 				}
-				// A connection being revoked serves nothing more.
-				if c.revoking.Load() || !n.connectExtensions(c) {
+				// A connection being revoked serves nothing more, nor
+				// one revoked while its extensions were told of it.
+				if c.revoking.Load() || !n.connectExtensions(c) || !c.startExtension() {
 					st.Reset(mux.CodeRefused)
 					return
 				}
@@ -174,6 +178,11 @@ func (n *Network) connectExtensions(c *Conn) bool {
 		if guest && !e.Guests {
 			continue
 		}
+		// A revocation, even one an earlier Connected made, tells no
+		// further extension.
+		if !c.startExtension() {
+			return false
+		}
 		if e.Connected != nil {
 			e.Connected(c, c.dialer)
 		}
@@ -182,6 +191,18 @@ func (n *Network) connectExtensions(c *Conn) bool {
 		}
 	}
 	return true
+}
+
+// startExtension reports whether an extension's Connected or Serve call
+// for c may start: c is not being revoked. It is the boundary of a
+// revocation: a call starts once this has reported true, and revoke,
+// before it returns, waits for any caller between its check and that
+// report, so that once revoke returns no Connected or Serve call starts
+// for c. Calls already started run on; their streams have failed.
+func (c *Conn) startExtension() bool {
+	c.extensionStart.RLock()
+	defer c.extensionStart.RUnlock()
+	return !c.revoking.Load()
 }
 
 // Admitted reports the roles this device and the peer hold in the Network

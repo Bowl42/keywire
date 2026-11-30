@@ -49,6 +49,10 @@ type Conn struct {
 	// caller of revoke waits for it, the one that set revoking or not.
 	// Made under linkMu as first needed (revokedChan).
 	revoked chan struct{}
+	// extensionStart is held for reading from an extension call's check
+	// of revoking to its start, and taken by revoke once it set revoking
+	// (startExtension).
+	extensionStart sync.RWMutex
 	// revokeGate, for tests, runs in the revoke that set revoking, before
 	// its synchronous work.
 	revokeGate func()
