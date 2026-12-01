@@ -94,6 +94,11 @@ export class TestNode {
   ) => Promise<void>;
   // answer, if false, has commands run but go unanswered.
   answer = true;
+  // channelGate, if set, holds every channel open, once received, until it
+  // resolves; channelsReset counts those the client reset meanwhile or
+  // after.
+  channelGate?: Promise<void> | undefined;
+  channelsReset = 0;
   // unanswered counts command streams held open unanswered.
   unanswered = 0;
   ran = 0;
@@ -394,16 +399,22 @@ export class TestNode {
         return this.#writeBlob(c, b.value, fail);
       case "openChannel": {
         if (b.value.name !== "echo") return fail("not_found", "no such channel");
+        if (this.channelGate) await this.channelGate;
         if (new TextDecoder().decode(b.value.payload) === "refuse") {
           await c.send({ case: "channelOpened", value: {} });
           return fail("refused", "as asked");
         }
-        await c.send({ case: "channelOpened", value: {} });
-        await c.send({ case: "channelMessage", value: { data: b.value.payload } });
-        for (let m = await c.recv(); m; m = await c.recv()) {
-          if (m.body.case !== "channelMessage") throw new Error("bad message");
-          const s = new TextDecoder().decode(m.body.value.data).toUpperCase();
-          await c.send({ case: "channelMessage", value: { data: new TextEncoder().encode(s) } });
+        try {
+          await c.send({ case: "channelOpened", value: {} });
+          await c.send({ case: "channelMessage", value: { data: b.value.payload } });
+          for (let m = await c.recv(); m; m = await c.recv()) {
+            if (m.body.case !== "channelMessage") throw new Error("bad message");
+            const s = new TextDecoder().decode(m.body.value.data).toUpperCase();
+            await c.send({ case: "channelMessage", value: { data: new TextEncoder().encode(s) } });
+          }
+        } catch (e) {
+          this.channelsReset++;
+          throw e;
         }
         await st.closeWrite();
         return;

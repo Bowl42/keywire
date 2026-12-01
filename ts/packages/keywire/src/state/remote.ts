@@ -30,6 +30,53 @@ import { CODE_INVALID, Conv, MAX_VARIANT, rejection, VersionError } from "./wire
 const RETRY_MS = 1000;
 const CODE_CANCEL = 0;
 
+// testHooks are observation points for this package's tests, not part of
+// its API: copied sees every copy a query, channel open or command takes
+// of its caller's bytes.
+export const testHooks: { copied?: ((copy: Uint8Array) => void) | undefined } = {};
+
+function copyOf(b: Uint8Array): Uint8Array<ArrayBuffer> {
+  const copy = b.slice();
+  testHooks.copied?.(copy);
+  return copy;
+}
+
+// untilAborted settles as work does, or rejects with signal's reason as
+// soon as signal aborts: dropped runs once then, and whatever work ends
+// with afterwards goes to late, if given, and is otherwise discarded. Its
+// one listener is removed on every settle path.
+function untilAborted<T>(
+  signal: AbortSignal,
+  work: Promise<T>,
+  dropped: () => void,
+  late?: (v: T) => void,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      dropped();
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (v) => {
+        if (settled) return late?.(v);
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (e) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
 // RemoteHost is what a Remote needs of its State.
 export interface RemoteHost {
   readonly settings: Settings;
@@ -595,17 +642,22 @@ export class Remote {
 
   // nextLink resolves with the current link, or the next within
   // connectWaitMs, or undefined.
-  nextLink(): Promise<{ link: Link; info: NodeInfo } | undefined> {
+  // signal aborting ends the wait at once, with undefined.
+  nextLink(signal?: AbortSignal): Promise<{ link: Link; info: NodeInfo } | undefined> {
     const now = this.#current();
-    if (now || this.#closed || this.versionFailure()) return Promise.resolve(now);
+    if (now || this.#closed || this.versionFailure() || signal?.aborted)
+      return Promise.resolve(now);
     return new Promise((resolve) => {
       const done = (l: Link | undefined) => {
         clearTimeout(timer);
         this.#waiters.delete(done);
+        signal?.removeEventListener("abort", aborted);
         resolve(l && this.#current());
       };
+      const aborted = () => done(undefined);
       const timer = setTimeout(() => done(undefined), this.#s.connectWaitMs);
       this.#waiters.add(done);
+      signal?.addEventListener("abort", aborted, { once: true });
     });
   }
 
@@ -751,25 +803,50 @@ export class Remote {
   // answer. args is copied as it is accepted; a query only reads, so it is
   // asked again while the Node is busy or once a link is lost, and with no
   // link waits connectWaitMs for one.
-  query(name: string, args: Uint8Array): Promise<Uint8Array> {
+  //
+  // opts.signal aborting rejects with its reason: already aborted, at
+  // once, with nothing copied, queued or opened; later, the stream if one
+  // is open is reset, the copy of args is zeroed and dropped, and an answer
+  // that comes after is discarded. Once args were written, the Node may
+  // still have run the query: abort promises only that this device holds
+  // no copy and delivers no answer.
+  query(name: string, args: Uint8Array, opts: { signal?: AbortSignal } = {}): Promise<Uint8Array> {
     try {
       this.#check();
     } catch (e) {
       return Promise.reject(e);
     }
+    const { signal } = opts;
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (args.length > this.#s.limits.maxQueryArgs)
       return Promise.reject(
         new RangeError(`keywire: query args are at most ${this.#s.limits.maxQueryArgs} bytes`),
       );
-    const copy = args.slice();
-    return this.#queries.ask(async (link) => {
-      const env = await once(link, this.#s, { case: "query", value: { name, args: copy } });
+    let copy: Uint8Array | undefined = copyOf(args);
+    let stream: Stream | undefined;
+    const work = this.#queries.ask(async (link) => {
+      if (!copy) throw signal?.reason;
+      const env = await once(
+        link,
+        this.#s,
+        { case: "query", value: { name, args: copy } },
+        (st) => {
+          stream = st;
+        },
+      );
       if (
         env.body.case !== "queryResult" ||
         env.body.value.data.length > this.#s.limits.maxQueryResult
       )
         throw new InvalidExchange("not a query answer");
       return env.body.value.data;
+    }, signal);
+    if (!signal) return work;
+    return untilAborted(signal, work, () => {
+      copy?.fill(0);
+      copy = undefined;
+      stream?.reset(CODE_CANCEL);
+      stream = undefined;
     });
   }
 
@@ -812,23 +889,56 @@ export class Remote {
 
   // openChannel opens channel name with payload on the link there is, or
   // the next. The channel ends with that link.
-  async openChannel(name: string, payload: Uint8Array): Promise<Channel> {
+  //
+  // opts.signal aborting before the channel is open rejects with its
+  // reason: already aborted, at once, with nothing copied or opened;
+  // later, the stream if one is open is reset, the copy of payload is
+  // zeroed and dropped, and a channel opened after is abandoned, never
+  // handed out. Once payload was written, the Node's handler may still
+  // have started: abort promises only that this device holds no copy and
+  // hands out no channel. An open channel is ended with its abandon.
+  async openChannel(
+    name: string,
+    payload: Uint8Array,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<Channel> {
     this.#check();
+    const { signal } = opts;
+    if (signal?.aborted) throw signal.reason;
     if (payload.length > this.#s.limits.maxPayload)
       throw new RangeError(
         `keywire: a channel payload is at most ${this.#s.limits.maxPayload} bytes`,
       );
     if (this.#channelsWaiting >= this.#s.maxWaitingQueries && !this.#current())
       throw new Failure("busy", "too many channels are waiting for a link");
-    this.#channelsWaiting++;
-    let c: Awaited<ReturnType<Remote["nextLink"]>>;
-    try {
-      c = await this.nextLink();
-    } finally {
-      this.#channelsWaiting--;
-    }
-    if (!c) throw new Failure("unreachable", "not connected to the Node");
-    return openChannel(c.link, this.#s, name, payload.slice());
+    let copy: Uint8Array | undefined = copyOf(payload);
+    let stream: Stream | undefined;
+    const work = (async () => {
+      this.#channelsWaiting++;
+      let c: Awaited<ReturnType<Remote["nextLink"]>>;
+      try {
+        c = await this.nextLink(signal);
+      } finally {
+        this.#channelsWaiting--;
+      }
+      if (!copy) throw signal?.reason;
+      if (!c) throw new Failure("unreachable", "not connected to the Node");
+      return openChannel(c.link, this.#s, name, copy, (st) => {
+        stream = st;
+      });
+    })();
+    if (!signal) return work;
+    return untilAborted(
+      signal,
+      work,
+      () => {
+        copy?.fill(0);
+        copy = undefined;
+        stream?.reset(CODE_CANCEL);
+        stream = undefined;
+      },
+      (ch) => ch.abandon(),
+    );
   }
 
   // command resolves with the Node's answer, however many links that takes,
@@ -1733,8 +1843,14 @@ async function openChannel(
   s: Settings,
   name: string,
   payload: Uint8Array,
+  opened?: (st: Stream) => void,
 ): Promise<Channel> {
-  const { conv, first } = await request(link, s, { case: "openChannel", value: { name, payload } });
+  const { conv, first } = await request(
+    link,
+    s,
+    { case: "openChannel", value: { name, payload } },
+    opened,
+  );
   if (first.body.case !== "channelOpened") {
     conv.stream.reset(CODE_CANCEL);
     throw new InvalidExchange(`channel ${name} not opened`);
@@ -1785,11 +1901,26 @@ class Queue {
     readonly remote: Remote,
   ) {}
 
-  async ask<T>(send: (link: Link) => Promise<T>): Promise<T> {
+  // signal aborting gives up a request waiting for its turn, leaving the
+  // queue at once, or for a link, and ends one asked with its reason.
+  async ask<T>(send: (link: Link) => Promise<T>, signal?: AbortSignal): Promise<T> {
     if (this.#asking >= this.limit) {
       if (this.#waiting.length >= this.maxWaiting)
         throw new Failure("busy", "too many requests are waiting to be asked");
-      await new Promise<void>((resolve) => this.#waiting.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        const turn = () => {
+          signal?.removeEventListener("abort", aborted);
+          resolve();
+        };
+        const aborted = () => {
+          const i = this.#waiting.indexOf(turn);
+          if (i < 0) return;
+          this.#waiting.splice(i, 1);
+          reject(signal?.reason);
+        };
+        this.#waiting.push(turn);
+        signal?.addEventListener("abort", aborted, { once: true });
+      });
     } else {
       this.#asking++;
     }
@@ -1797,8 +1928,10 @@ class Queue {
       let busy = 0;
       let lost = 0;
       for (;;) {
+        if (signal?.aborted) throw signal.reason;
         if (this.remote.closed) throw new Stopped("the Remote is closed");
-        const c = await this.remote.nextLink();
+        const c = await this.remote.nextLink(signal);
+        if (signal?.aborted) throw signal.reason;
         if (!c)
           throw (
             this.remote.versionFailure() ?? new Failure("unreachable", "not connected to the Node")
@@ -1806,6 +1939,7 @@ class Queue {
         try {
           return await send(c.link);
         } catch (e) {
+          if (signal?.aborted) throw signal.reason;
           if (e instanceof Failure) {
             const delay = busyRetries[busy++];
             if (e.code !== "busy" || delay === undefined) throw e;
@@ -1950,7 +2084,7 @@ export class Outbox {
         id: kept ? kept.id.slice() : newCommandId(),
         name,
         // Copied: a small view keeps no large buffer of the caller's alive.
-        payload: payload.slice(),
+        payload: copyOf(payload),
         sinceMs: kept ? kept.sinceMs : now,
         priorMs: kept ? Math.max(0, now - kept.sinceMs) : 0,
         startMono: performance.now(),
@@ -1969,9 +2103,13 @@ export class Outbox {
       this.#pending.push(p);
       this.#bytes += p.payload.length;
       if (signal) {
+        // Either way the outbox holds the command no more, and never sends
+        // it again: its copy is zeroed and dropped. One sent may still
+        // run; the caller settles it from its own copy (pendingCommands).
         const abort = () => {
           if (p.sent) this.#uncertain(p, "aborted after it was sent");
           else this.#settle(p, () => p.reject(signal.reason));
+          p.payload.fill(0);
         };
         signal.addEventListener("abort", abort, { once: true });
         p.unabort = () => signal.removeEventListener("abort", abort);
