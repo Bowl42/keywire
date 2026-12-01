@@ -239,7 +239,11 @@ holds. `Info` reports OutcomeAge, MaxOutcomes and `outcome_epoch`.
 **TypeScript client outbox.** A `Remote` keeps at most MaxPendingCommands
 unanswered commands, whose payloads total at most MaxPendingBytes; past
 either, `command()` fails at once (`TooManyPending`). The payload is
-copied when accepted. A pending command is sent under its id on the
+copied when accepted, and the outbox keeps its copy intact while it may
+send the command or send it again; once the command settles, on every
+path (accepted, rejected, uncertain, a Failure, withdrawn, aborted or the
+Remote closed), the copy is zeroed and dropped. `PendingCommand`s handed
+out before are copies of their own and keep their bytes. A pending command is sent under its id on the
 current link to its Node and again on each new one, until answered or
 withdrawn. `busy` is not an answer: the command did not run and is sent
 again after a pause. `indeterminate` is not an answer either: the Node
@@ -259,7 +263,8 @@ command again under the same id. Three stops:
 - It becomes uncertain if the caller aborts it (`signal`) after it was
   sent once; aborted before any send it is withdrawn and rejects with the
   abort reason. Either way the outbox holds it no more and never sends it
-  again, so its copy of the payload is zeroed and dropped; a command
+  again, so its copy of the payload is zeroed and dropped, as on every
+  settle; a command
   made uncertain so is settled from the caller's own copy (a
   `PendingCommand` it kept), as any uncertain one is.
 
@@ -1203,6 +1208,16 @@ export class Remote {
 // signal both behave as they always have. Every copy the library takes
 // of bytes, a caller's or its own, is of the bytes themselves, whatever
 // the view (a Node Buffer's slice would share them).
+//
+// With a signal or without, the library drops its copy of a query's args
+// or a channel open's payload when the call ends, on every path: zeroed
+// and every reference dropped once the query is answered, fails or is
+// aborted, and once a channel open is refused, fails or is aborted, or,
+// opened, before the channel is handed out. While a query is asked again
+// (busy, a lost link) the copy is kept for it. A command's copy is the
+// outbox's (2.4). The frames already handed to the transport are not the
+// library's to zero: the encoded message and what the transport holds of
+// it are outside this promise.
 
 export interface ReadBlobOptions {
   variant?: Uint8Array;                   // at most MAX_VARIANT (64) bytes
@@ -2659,8 +2674,13 @@ TypeScript (`src/state`): `abort.test.ts` (a query and a channel open
 aborted waiting for a link, before their first frame, waiting for a
 query's turn and after being written: each rejects with the reason, its
 copy zeroed, nothing sent or delivered after; an aborted signal copying
-and opening nothing; no signal as before; an aborted command never sent
-zeroed), `remote.test.ts`, `query.test.ts`,
+and opening nothing; no signal as before, but the copies zeroed once
+settled; an aborted command never sent zeroed; the copy zeroed after a
+query answered, with and without a signal, a channel opened before it is
+handed out, a channel open refused, and the caller's Buffer view left as
+it was each time; the outbox's copy zeroed once a command is accepted,
+rejected and made uncertain by a changed epoch, a `PendingCommand` taken
+before keeping its bytes and resuming with them), `remote.test.ts`, `query.test.ts`,
 `wire.test.ts`, `shared.test.ts`, and `interop.test.ts` (Go keywire-peer
 to TS, for every exchange, shared participants converging through a Go
 Node, and a TS client reaching a second Node through the echo Node).

@@ -807,7 +807,9 @@ export class Remote {
   // query asks the Node the query name of args and resolves with its
   // answer. args is copied as it is accepted; a query only reads, so it is
   // asked again while the Node is busy or once a link is lost, and with no
-  // link waits connectWaitMs for one.
+  // link waits connectWaitMs for one. The copy is zeroed and dropped once
+  // the query settles, answered, failed or aborted; the frames already
+  // handed to the transport are not the Remote's to zero.
   //
   // opts.signal aborting rejects with its reason: already aborted, at
   // once, with nothing copied, queued or opened; later, the stream if one
@@ -829,28 +831,35 @@ export class Remote {
       );
     let copy: Uint8Array | undefined = copyOf(args);
     let stream: Stream | undefined;
-    const work = (inner?: AbortSignal) =>
-      this.#queries.ask(async (link) => {
-        if (!copy) throw inner?.reason;
-        const env = await once(
-          link,
-          this.#s,
-          { case: "query", value: { name, args: copy } },
-          (st) => {
-            stream = st;
-          },
-        );
-        if (
-          env.body.case !== "queryResult" ||
-          env.body.value.data.length > this.#s.limits.maxQueryResult
-        )
-          throw new InvalidExchange("not a query answer");
-        return env.body.value.data;
-      }, inner);
-    if (!signal) return work();
-    return untilAborted(signal, work, () => {
+    const drop = () => {
       copy?.fill(0);
       copy = undefined;
+    };
+    // The copy lasts while the query is asked, again too, and is dropped
+    // once it settled, however.
+    const work = (inner?: AbortSignal) =>
+      this.#queries
+        .ask(async (link) => {
+          if (!copy) throw inner?.reason;
+          const env = await once(
+            link,
+            this.#s,
+            { case: "query", value: { name, args: copy } },
+            (st) => {
+              stream = st;
+            },
+          );
+          if (
+            env.body.case !== "queryResult" ||
+            env.body.value.data.length > this.#s.limits.maxQueryResult
+          )
+            throw new InvalidExchange("not a query answer");
+          return env.body.value.data;
+        }, inner)
+        .finally(drop);
+    if (!signal) return work();
+    return untilAborted(signal, work, () => {
+      drop();
       stream?.reset(CODE_CANCEL);
       stream = undefined;
     });
@@ -894,7 +903,10 @@ export class Remote {
   }
 
   // openChannel opens channel name with payload on the link there is, or
-  // the next. The channel ends with that link.
+  // the next. The channel ends with that link. payload is copied, and the
+  // copy zeroed and dropped once the open settles: opened, before the
+  // channel is handed out, refused, failed or aborted; the frames already
+  // handed to the transport are not the Remote's to zero.
   //
   // opts.signal aborting before the channel is open rejects with its
   // reason: already aborted, at once, with nothing copied or opened;
@@ -919,27 +931,36 @@ export class Remote {
       throw new Failure("busy", "too many channels are waiting for a link");
     let copy: Uint8Array | undefined = copyOf(payload);
     let stream: Stream | undefined;
+    const drop = () => {
+      copy?.fill(0);
+      copy = undefined;
+    };
+    // The copy is dropped once the open settled, however: opened, before
+    // the channel is handed out, refused or failed.
     const work = async (inner?: AbortSignal) => {
-      this.#channelsWaiting++;
-      let c: Awaited<ReturnType<Remote["nextLink"]>>;
       try {
-        c = await this.nextLink(inner);
+        this.#channelsWaiting++;
+        let c: Awaited<ReturnType<Remote["nextLink"]>>;
+        try {
+          c = await this.nextLink(inner);
+        } finally {
+          this.#channelsWaiting--;
+        }
+        if (!copy) throw inner?.reason;
+        if (!c) throw new Failure("unreachable", "not connected to the Node");
+        return await openChannel(c.link, this.#s, name, copy, (st) => {
+          stream = st;
+        });
       } finally {
-        this.#channelsWaiting--;
+        drop();
       }
-      if (!copy) throw inner?.reason;
-      if (!c) throw new Failure("unreachable", "not connected to the Node");
-      return openChannel(c.link, this.#s, name, copy, (st) => {
-        stream = st;
-      });
     };
     if (!signal) return work();
     return untilAborted(
       signal,
       work,
       () => {
-        copy?.fill(0);
-        copy = undefined;
+        drop();
         stream?.reset(CODE_CANCEL);
         stream = undefined;
       },
@@ -948,7 +969,12 @@ export class Remote {
   }
 
   // command resolves with the Node's answer, however many links that takes,
-  // or rejects with Uncertain (spec/state.md, 2.4). payload is copied.
+  // or rejects with Uncertain (spec/state.md, 2.4). payload is copied; the
+  // outbox keeps the copy while it may send it again, and zeroes and drops
+  // it once the command settles, however (accepted, rejected, Uncertain,
+  // failed, withdrawn or aborted). pendingCommands hands out copies of
+  // their own, never touched. The frames already handed to the transport
+  // are not the Remote's to zero.
   command(
     name: string,
     payload: Uint8Array = new Uint8Array(0),
@@ -2041,6 +2067,9 @@ interface Watcher {
 // Remote.
 const MAX_PENDING_WATCHERS = 16;
 
+// EMPTY is what a settled command holds in place of its payload.
+const EMPTY = new Uint8Array(0);
+
 export class Outbox {
   readonly #pending: Pending[] = [];
   readonly #watchers = new Set<Watcher>();
@@ -2122,12 +2151,12 @@ export class Outbox {
       this.#bytes += p.payload.length;
       if (signal) {
         // Either way the outbox holds the command no more, and never sends
-        // it again: its copy is zeroed and dropped. One sent may still
-        // run; the caller settles it from its own copy (pendingCommands).
+        // it again: its copy is zeroed and dropped as it settles. One sent
+        // may still run; the caller settles it from its own copy
+        // (pendingCommands).
         const abort = () => {
           if (p.sent) this.#uncertain(p, "aborted after it was sent");
           else this.#settle(p, () => p.reject(signal.reason));
-          p.payload.fill(0);
         };
         signal.addEventListener("abort", abort, { once: true });
         p.unabort = () => signal.removeEventListener("abort", abort);
@@ -2363,11 +2392,15 @@ export class Outbox {
     this.#settle(p, () => p.reject(new Uncertain(new Uint8Array(p.id), why)));
   }
 
+  // #settle ends p: it is sent no more, and its copy of the payload is
+  // zeroed and dropped. A send under way encoded its frame as it began.
   #settle(p: Pending, fn: () => void): void {
     const i = this.#pending.indexOf(p);
     if (i < 0) return;
     this.#pending.splice(i, 1);
     this.#bytes -= p.payload.length;
+    p.payload.fill(0);
+    p.payload = EMPTY;
     p.stream?.reset(CODE_CANCEL);
     p.stream = undefined;
     clearTimeout(p.timer);
