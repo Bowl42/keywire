@@ -258,7 +258,10 @@ command again under the same id. Three stops:
   Node now reports another: the Node may have lost its outcome.
 - It becomes uncertain if the caller aborts it (`signal`) after it was
   sent once; aborted before any send it is withdrawn and rejects with the
-  abort reason.
+  abort reason. Either way the outbox holds it no more and never sends it
+  again, so its copy of the payload is zeroed and dropped; a command
+  made uncertain so is settled from the caller's own copy (a
+  `PendingCommand` it kept), as any uncertain one is.
 
 An uncertain command is not sent again: `command()` rejects with
 `Uncertain` carrying the id, and the application reads state and decides
@@ -1168,8 +1171,8 @@ export class Remote {
   readLog(log: string, epoch: Uint8Array, before: bigint, limit: number): Promise<LogRange>; // pages collected, in log order
   readBlob(name: string, opts?: ReadBlobOptions): Promise<BlobRead>; // resolves once the head and hash list are verified
   writeBlob(prefix: string, source: Blob | BlobStreamSource): Promise<string>; // source kept by reference, not copied
-  query(name: string, args: Uint8Array): Promise<Uint8Array>;
-  openChannel(name: string, payload: Uint8Array): Promise<Channel>;
+  query(name: string, args: Uint8Array, opts?: { signal?: AbortSignal }): Promise<Uint8Array>; // abort: below
+  openChannel(name: string, payload: Uint8Array, opts?: { signal?: AbortSignal }): Promise<Channel>; // abort: below
   command(name: string, payload?: Uint8Array, opts?: { signal?: AbortSignal }): Promise<CommandOutcome>;
   outcome(id: Uint8Array): Promise<OutcomeStatus>; // 2.4, reading an outcome back; does not touch the outbox
   resume(p: PendingCommand, opts?: { signal?: AbortSignal }): Promise<CommandOutcome>; // checked like a new one
@@ -1177,6 +1180,19 @@ export class Remote {
   withdraw(id: Uint8Array): void;
   close(): void;                          // ends its mirrors, logs and outbox; frees its slot
 }
+
+// Aborting a query's or channel open's signal (before the channel is
+// open) rejects with the signal's reason. Already aborted at the call:
+// nothing is copied, queued or opened. Later, while it waits for its turn,
+// for a link, to be written or for its answer: it leaves its queue, the
+// stream if one is open is reset, the library's copy of args or payload
+// is zeroed and every reference to it dropped, and an answer, or a
+// channel, that comes after is discarded (a channel abandoned), never
+// delivered. Once args or payload were written the Node may still run the
+// query or start the channel's handler: abort promises only that this
+// device holds no copy and delivers no result. Each call holds at most
+// one listener on the signal at a time, removed as it settles. Without a
+// signal both behave as they always have.
 
 export interface ReadBlobOptions {
   variant?: Uint8Array;                   // at most MAX_VARIANT (64) bytes
@@ -2615,7 +2631,12 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   whether the rest of the payload follows or not); options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 
-TypeScript (`src/state`): `remote.test.ts`, `query.test.ts`,
+TypeScript (`src/state`): `abort.test.ts` (a query and a channel open
+aborted waiting for a link, before their first frame, waiting for a
+query's turn and after being written: each rejects with the reason, its
+copy zeroed, nothing sent or delivered after; an aborted signal copying
+and opening nothing; no signal as before; an aborted command never sent
+zeroed), `remote.test.ts`, `query.test.ts`,
 `wire.test.ts`, `shared.test.ts`, and `interop.test.ts` (Go keywire-peer
 to TS, for every exchange, shared participants converging through a Go
 Node, and a TS client reaching a second Node through the echo Node).
