@@ -1841,7 +1841,12 @@ A responder reads the version of an opener's first Envelope before the
 body: fields come in order, so `version` is read first. If it speaks no
 requested version, older or newer, it answers `Failure{code: "version",
 supported}` without reading the body, and closes. The length must still
-be within its frame bound.
+be within its frame bound. The opener reports that Failure
+with its `supported` list (Go `*Failure`, TS `Failure`), so a peer of
+another version is told apart from a broken one. The responder waits at most
+RequestTimeout after the service byte for the first Envelope, then resets
+with code 0; the opener bounds its own wait by the call's context. There
+is no connection-level hello.
 
 **Requests read up to their payload.** Every field of every message
 comes in ascending order of its number, in the one form above, and an
@@ -1867,7 +1872,10 @@ Then, in order:
    `too_large`;
 3. the registration's `Admit`, if any, with the route's name and the
    declared length: its refusal is answered with a `*Rejection`'s code
-   and message, any other error `internal`;
+   and message, any other error `internal`, unless the request was
+   refused (section 6) since its check: a refused peer is told only the
+   State's `forbidden`, whatever Admit returned, a channel open's
+   included;
 4. only then is the payload allocated, at exactly the message's length,
    and read, within RequestTimeout of the admission; a payload cut short
    or failing to decode resets with code 0, and releases the admission.
@@ -1879,12 +1887,7 @@ A request refused at 2 or 3 is answered without any of its payload read
 or allocated; what the peer still sends is dropped, its credit returned,
 as on any close. The whole message, once read, is decoded as every
 message is. Every implementation writes requests in this order, as it
-writes every message; a client that wrote them otherwise is refused. The opener reports that Failure
-with its `supported` list (Go `*Failure`, TS `Failure`), so a peer of
-another version is told apart from a broken one. The responder waits at most
-RequestTimeout after the service byte for the first Envelope, then resets
-with code 0; the opener bounds its own wait by the call's context. There
-is no connection-level hello.
+writes every message; a client that wrote them otherwise is refused.
 
 Ending: an answer is followed by the responder closing its write side. A
 subscription, log subscription or channel ends when the client closes or
@@ -2599,7 +2602,7 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   mid-payload) and `AdmitReleasesOnlyOnceTheHandlerReturned` (a channel
   abandoned, a query refused by Reauthorize, a query and a command whose
   connection is lost); `CloseResetsACommandMidPayload`, a State closing
-  without waiting for a payload still to come; `AdmitConservesQuotaUnderLoad`); options: `state_test.go`
+  without waiting for a payload still to come; `AdmitConservesQuotaUnderLoad`; `admit_refusal_test.go` `AdmitRejectionAfterRefusalIsForbidden`, a channel open, query and command refused while Admit runs told only forbidden); options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 
 TypeScript (`src/state`): `remote.test.ts`, `query.test.ts`,
