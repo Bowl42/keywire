@@ -146,11 +146,16 @@ const (
 //   - a channel's ctx ends, and the channel ends with timeout: the
 //     deadline caps its life.
 //
-// Release is called once, after the handler returned or the request
-// failed, never early. A refusal (Reauthorize) still ends the request at
-// once, forbidden; whichever of the two comes first decides its end, but
-// a peer refused before its timeout is sent is told only forbidden
-// (spec/state.md, 5.1).
+// The deadline ends at the release, which is called once, after the
+// handler returned and the answer was sent (a query's result, a
+// command's, a channel's last message) or the request failed, never
+// early. No wait or write of the State's holds it past the deadline: an
+// answer's write a peer not reading holds on flow control ends there,
+// the stream reset with code 1, and the release follows; only a handler
+// ignoring its ctx, and a command's commit, can hold it longer. A
+// refusal (Reauthorize) still ends the request at once, forbidden;
+// whichever of the two comes first decides its end, but a peer refused
+// before its timeout is sent is told only forbidden (spec/state.md, 5.1).
 func WithDeadline(d time.Duration) HandleOption {
 	return func(o *handleOptions) { o.deadline, o.hasDeadline = d, true }
 }
