@@ -3,7 +3,7 @@ module github.com/Bowl42/keywire/go/state/sqlitestore
 go 1.27
 
 require (
-	github.com/Bowl42/keywire/go v0.3.4
+	github.com/Bowl42/keywire/go v0.4.0
 	modernc.org/sqlite v1.63.0
 )
 
