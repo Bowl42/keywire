@@ -81,7 +81,9 @@ func WithMaxPayload(n int) HandleOption {
 // short or malformed, its connection lost or its context ended. A
 // refusal while the handler runs, Reauthorize's included, releases only
 // once the handler has returned. A release returned with an error is
-// called at once. ctx ends if the peer goes away or the State closes.
+// called at once. ctx ends if the peer goes away, the State closes or the
+// request is refused (Reauthorize): a refused request is told only
+// forbidden, whatever f returns, and its payload is not waited for.
 type Admit func(ctx context.Context, peer keywire.Peer, route string, declaredLen int) (release func(), err error)
 
 // WithAdmit has f admit every command, query or channel open of the

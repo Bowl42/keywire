@@ -1879,6 +1879,13 @@ Then, in order:
 4. only then is the payload allocated, at exactly the message's length,
    and read, within RequestTimeout of the admission; a payload cut short
    or failing to decode resets with code 0, and releases the admission.
+   Admit and the read run under the request's check: a refusal (section
+   6), or the peer going away, interrupts the read at once, whatever of
+   the payload came, releases the admission and ends the request, a
+   refused one with `forbidden`; no handler starts for it, and a refusal
+   is looked for again just before the handler starts. Only from then on
+   does a command run through a refusal, committing with its answer
+   withheld (2.4).
    Until its payload is read, a command's stream is reset with code 1 if
    the State stops, as every other stream is; once read, its answer goes
    whatever happens to the State (2.4).
@@ -2602,7 +2609,10 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   mid-payload) and `AdmitReleasesOnlyOnceTheHandlerReturned` (a channel
   abandoned, a query refused by Reauthorize, a query and a command whose
   connection is lost); `CloseResetsACommandMidPayload`, a State closing
-  without waiting for a payload still to come; `AdmitConservesQuotaUnderLoad`; `admit_refusal_test.go` `AdmitRejectionAfterRefusalIsForbidden`, a channel open, query and command refused while Admit runs told only forbidden); options: `state_test.go`
+  without waiting for a payload still to come; `AdmitConservesQuotaUnderLoad`; `admit_refusal_test.go` `AdmitRejectionAfterRefusalIsForbidden`, a channel open, query and command refused while Admit runs told only forbidden; `RefusalInterruptsThePayloadRead`, a refusal after
+  the head interrupting the payload's read well before RequestTimeout,
+  releasing once and starting no handler, a command committing nothing,
+  whether the rest of the payload follows or not); options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 
 TypeScript (`src/state`): `remote.test.ts`, `query.test.ts`,
