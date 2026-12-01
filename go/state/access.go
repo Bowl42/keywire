@@ -127,8 +127,10 @@ const (
 // handler starts, the handler, whose ctx carries it (ctx.Deadline tells
 // it, with QueryTimeout for a query, whichever ends first), and the
 // sending of the answer. A request it ends before its handler starts is
-// answered timeout, released once, its handler never run. Once the
-// handler runs:
+// answered timeout, released once, its handler never run; a command only
+// when nothing under its key can commit, its stream otherwise reset with
+// code 1, its outcome unknown (one whose payload the deadline cut, or
+// that waited for another under its key). Once the handler runs:
 //   - a query's ctx ends, and a query not answered by then is answered
 //     timeout, as QueryTimeout answers;
 //   - a command's ctx ends: a handler returning an error then commits

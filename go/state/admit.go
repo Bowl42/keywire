@@ -21,9 +21,11 @@ var errTooLarge = &failure{code: "too_large", msg: "the payload is too large for
 var errDeadline = errors.New("keywire: state request past its route's deadline")
 
 // errTimedOut answers a request its route's deadline ended with nothing
-// sent; errTimedOutSent ends one the deadline ended once something may
-// have been: a frame half written, or a command that committed, whose
-// answer is then withheld as a lost one is.
+// sent and, for a command, nothing under its key able to commit;
+// errTimedOutSent resets the stream of one it ended otherwise: a frame
+// half written, or a command whose outcome is unknown (one that
+// committed, or that waited for another under its key), whose answer is
+// then withheld as a lost one is.
 var (
 	errTimedOut     = &failure{code: "timeout", msg: "the request took too long"}
 	errTimedOutSent = &failure{code: "timeout", msg: "the request took too long", reset: true}
@@ -119,6 +121,12 @@ func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admi
 	if err != nil {
 		release()
 		if by.Equal(due) && errors.Is(err, os.ErrDeadlineExceeded) {
+			// A command is answered timeout only when nothing under its
+			// key can commit, which a request that took no key cannot
+			// tell: its stream is reset, its outcome unknown.
+			if h.Body == statewire.BodyCommand {
+				return nil, nil, time.Time{}, errTimedOutSent
+			}
 			return nil, nil, time.Time{}, errTimedOut
 		}
 		return nil, nil, time.Time{}, errInvalid

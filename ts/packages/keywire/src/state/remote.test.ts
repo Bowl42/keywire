@@ -330,6 +330,16 @@ describe("commands", () => {
     await expect(r.command("none")).rejects.toMatchObject({ code: "not_found" });
   });
 
+  test("a command whose stream is reset, code 1, after it committed is sent again and settles with its outcome", async () => {
+    const { node, r } = await setup();
+    node.resetCommands = 1;
+    const coll = unique("c");
+    expect(await r.command("put", payload(coll, "a", "1"))).toEqual({ accepted: true });
+    expect(node.resetCommands).toBe(0);
+    expect(node.ran).toBe(1);
+    expect(r.pendingCommands()).toEqual([]);
+  });
+
   test("busy is sent again; internal and every other Failure reject", async () => {
     const { node, r } = await setup();
     let busy = 2;

@@ -155,10 +155,12 @@ func (s *State) commandFor(role Access, name string, authorize func(Access) erro
 // runRegistered runs command name of reg, which its peer may make, once
 // per key, and returns its outcome. due, if set, is the request's
 // deadline (WithDeadline): it ends the wait for the key and the handler's
-// ctx, and a command it ends before its handler started, or whose handler
-// returned an error once it passed, commits nothing and fails
-// errTimedOut; the commit of a handler that returned nil goes on under
-// ctx.
+// ctx. A command it ends while it holds the key, before its handler
+// started or once its handler returned an error, commits nothing, and
+// none other under the key runs meanwhile: it fails errTimedOut. One it
+// ends waiting for another under the key, which may still commit, fails
+// errTimedOutSent, its outcome unknown. The commit of a handler that
+// returned nil goes on under ctx.
 func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *commandReg, id [16]byte, name string, payload []byte, due time.Time) (Outcome, error) {
 	key := CommandKey{Peer: peer.Key, ID: id}
 	digest := commandDigest(name, payload)
@@ -174,8 +176,11 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 		select {
 		case <-f.done:
 		case <-hctx.Done():
+			// The command in flight may still commit: this one's outcome
+			// is unknown, never timeout, which tells the client nothing
+			// committed.
 			if pastDue(hctx) {
-				return Outcome{}, errTimedOut
+				return Outcome{}, errTimedOutSent
 			}
 			return Outcome{}, ctx.Err()
 		}

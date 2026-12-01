@@ -913,7 +913,9 @@ func WithReadTimeout(d time.Duration) HandleOption
 // carries it (ctx.Deadline tells it; a query's ctx ends at the earlier of
 // it and QueryTimeout), and the sending of the answer. A request it ends
 // before its handler starts is answered timeout, released once, its
-// handler never run. Once the handler runs: a query not answered by the
+// handler never run; a command only when nothing under its key can
+// commit, its stream reset with code 1 otherwise (5.1). Once the handler
+// runs: a query not answered by the
 // deadline is answered timeout, as QueryTimeout answers; a command
 // handler returning an error once it passed commits nothing and is
 // answered timeout, while one returning nil commits, the commit not cut,
@@ -1956,13 +1958,14 @@ Then, in order:
    none by default), it is the admission (3, or 2 without `Admit`) plus
    that duration, and bounds everything from there to the release: the
    payload's read, which ends at the earlier of the read timeout and the
-   deadline (a payload the deadline cuts is answered `timeout`, not reset,
-   and releases the admission); every wait after the read and before the
-   handler starts (a command's wait for another in flight under its key,
-   2.4; a channel's wait for its check before `channel_opened`, section
-   6), after which `timeout` is answered, the admission released once and
-   no handler started; the handler, whose context ends at the deadline
-   (a query's at the earlier of it and QueryTimeout); and the sending of
+   deadline (a payload the deadline cuts is answered `timeout`, not reset
+   with code 0, and releases the admission); every wait after the read
+   and before the handler starts (a command's wait for another in flight
+   under its key, 2.4; a channel's wait for its check before
+   `channel_opened`, section 6), after which `timeout` is answered, the
+   admission released once and no handler started; the handler, whose
+   context ends at the deadline (a query's at the earlier of it and
+   QueryTimeout); and the sending of
    the answer, its wait for the request's check and its write. Once the
    handler runs:
    - a query not answered by the deadline is answered `timeout`, as one
@@ -1977,6 +1980,14 @@ Then, in order:
      learns the outcome by a read-back or a resend, as after a lost
      answer (2.4). Like a query's source, a command's handler does not
      wait for its check; its answer does;
+   - a command is answered `timeout` only when nothing under its key can
+     commit: when the deadline ends it while it holds its key (2.4,
+     step 2), before its handler starts or once its handler returned an
+     error. A command whose payload the deadline cuts, which holds no
+     key, or that the deadline ends waiting for another in flight under
+     its key, which may still commit, has its stream reset with code 1
+     instead: its outcome is unknown, as after a lost answer, and a
+     read-back or a resend learns it;
    - a channel's handler has its context ended at the deadline and the
      channel ends with `timeout`, whatever the handler returned, unless
      the handler had closed its side: the deadline caps the channel's
@@ -2128,7 +2139,7 @@ message SyncBatch { string collection = 1; repeated SharedEntry entries = 2; }
 | `subscribe` | `rows`, repeatedly, until the opener ends the stream |
 | `subscribe_log` | `log`, repeatedly; the first, sent even when empty, is a reset when the epoch is empty; `synced` on each that reaches the head |
 | `read_log` | `log` batches, the latest first, the first ending at `before` and each next where the last starts, close; or `stale` |
-| `command` | `command_result`; or a `Failure`, among them `timeout` once the route's deadline passed with nothing committed (5.1) |
+| `command` | `command_result`; or a `Failure`, among them `timeout` once the route's deadline passed with nothing under the key able to commit (5.1) |
 | `read_outcome` | `outcome_result`, close |
 | `query` | `query_result`; or a `Failure`, among them `timeout` past QueryTimeout or the route's deadline (5.1) |
 | `read_blob` | `blob_head`, `blob_hashes` pages, `blob` pages from `from`, close; or `not_found`, `too_large`, `chunk_size`, `changed`, `busy`, `internal`, `timeout` |
@@ -2737,9 +2748,10 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   `NoDeadlineWaitsForTheGuard`, the same without the option held until
   the check passes, then served as before;
   `DeadlineBoundsTheWaitForTheKey`, a command waiting for another under
-  its key answered timeout at about 1 s, released once, its handler never
-  started, while the one in flight, returning nil past the deadline,
-  commits with its answer withheld and a resend finds it;
+  its key reset with code 1 at about 1 s, its outcome unknown, released
+  once, its handler never started, while the one in flight, returning nil
+  past the deadline, commits with its answer withheld and a resend finds
+  it;
   `DeadlineReachesTheHandler`, each handler's ctx.Deadline() the
   admission plus d, a query's QueryTimeout's when shorter, and without
   the option none for a command or channel and QueryTimeout's for a
@@ -2749,8 +2761,9 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   before the deadline committing; `DeadlineEndsAChannel`, a handler's ctx
   ended at 1 s, the channel ended timeout and released once after the
   handler returned; `DeadlineBoundsThePayloadRead`, a payload trickling
-  in under a WithReadTimeout of 10 s answered timeout at about 1 s,
-  released once, no handler started); options: `state_test.go`
+  in under a WithReadTimeout of 10 s answered timeout at about 1 s, a
+  command's reset with code 1, released once, no handler started);
+  options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 
 TypeScript (`src/state`): `abort.test.ts` (a query and a channel open
