@@ -28,7 +28,7 @@ func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer k
 	if err != nil {
 		return err
 	}
-	env, release, err := s.admitted(ctx, x, h, reg.admission, peer, name)
+	env, release, due, err := s.admitted(ctx, x, h, reg.admission, peer, name)
 	if err != nil {
 		return err
 	}
@@ -41,11 +41,19 @@ func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer k
 	default:
 		return errBusy
 	}
-	// A refusal before the source starts ends the query, nothing run.
+	// A refusal before the source starts ends the query, nothing run, as
+	// does its deadline.
 	if ctx.Err() != nil {
 		return errCancelled
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.opts.QueryTimeout)
+	dctx, cancelDue := withDue(ctx, due)
+	defer cancelDue()
+	if pastDue(dctx) {
+		return errQueryTimeout
+	}
+	// The source runs within QueryTimeout and the deadline, whichever
+	// ends first.
+	ctx, cancel := context.WithTimeout(dctx, s.opts.QueryTimeout)
 	defer cancel()
 	data, err := reg.src.Query(ctx, peer, req.GetArgs())
 	var rej *Rejection
@@ -57,9 +65,16 @@ func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer k
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return &failure{code: "timeout", msg: "the query took too long"}
+			return errQueryTimeout
 		}
 		return failInternal(nil)
 	}
-	return x.send(&statepb.Envelope{Body: &statepb.Envelope_QueryResult{QueryResult: &statepb.QueryResult{Data: data}}})
+	// An answer is sent by the deadline, or not at all: timeout instead.
+	if pastDue(dctx) {
+		return errQueryTimeout
+	}
+	return overdue(dctx, x.sendBy(dctx, due, &statepb.Envelope{Body: &statepb.Envelope_QueryResult{QueryResult: &statepb.QueryResult{Data: data}}}), errQueryTimeout)
 }
+
+// errQueryTimeout answers a query QueryTimeout or its deadline ended.
+var errQueryTimeout = &failure{code: "timeout", msg: "the query took too long"}

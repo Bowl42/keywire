@@ -127,7 +127,7 @@ func (s *State) runCommand(ctx context.Context, peer keywire.Peer, role Access, 
 	if reg == nil || err != nil {
 		return out, err
 	}
-	return s.runRegistered(ctx, peer, reg, id, name, payload)
+	return s.runRegistered(ctx, peer, reg, id, name, payload, time.Time{})
 }
 
 // commandFor is the registration of command name, once a peer of role
@@ -153,10 +153,17 @@ func (s *State) commandFor(role Access, name string, authorize func(Access) erro
 }
 
 // runRegistered runs command name of reg, which its peer may make, once
-// per key, and returns its outcome.
-func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *commandReg, id [16]byte, name string, payload []byte) (Outcome, error) {
+// per key, and returns its outcome. due, if set, is the request's
+// deadline (WithDeadline): it ends the wait for the key and the handler's
+// ctx, and a command it ends before its handler started, or whose handler
+// returned an error once it passed, commits nothing and fails
+// errTimedOut; the commit of a handler that returned nil goes on under
+// ctx.
+func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *commandReg, id [16]byte, name string, payload []byte, due time.Time) (Outcome, error) {
 	key := CommandKey{Peer: peer.Key, ID: id}
 	digest := commandDigest(name, payload)
+	hctx, cancel := withDue(ctx, due)
+	defer cancel()
 	c := &s.cmd
 	c.mu.Lock()
 	for f := c.inflight[key]; f != nil; f = c.inflight[key] {
@@ -166,7 +173,10 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 		}
 		select {
 		case <-f.done:
-		case <-ctx.Done():
+		case <-hctx.Done():
+			if pastDue(hctx) {
+				return Outcome{}, errTimedOut
+			}
 			return Outcome{}, ctx.Err()
 		}
 		// An outcome is this command's too. A flight that ended without
@@ -184,7 +194,7 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 	f := &flight{name: name, digest: digest, done: make(chan struct{})}
 	c.inflight[key] = f
 	c.mu.Unlock()
-	f.out, f.err = s.execute(ctx, key, reg.h, digest, Call{Peer: peer, ID: id, Name: name, Payload: payload})
+	f.out, f.err = s.execute(ctx, hctx, key, reg.h, digest, Call{Peer: peer, ID: id, Name: name, Payload: payload})
 	c.mu.Lock()
 	delete(c.inflight, key)
 	c.mu.Unlock()
@@ -193,8 +203,11 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 }
 
 // execute runs the handler in transaction A with the outcome, within a
-// reservation; a rejection records in transaction B.
-func (s *State) execute(ctx context.Context, key CommandKey, h CommandHandler, digest [32]byte, call Call) (Outcome, error) {
+// reservation; a rejection records in transaction B. The transactions run
+// under ctx, the handler under hctx, which a deadline may end sooner: a
+// handler past it never starts, and one returning an error other than a
+// *Rejection once it passed fails errTimedOut.
+func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHandler, digest [32]byte, call Call) (Outcome, error) {
 	c := &s.cmd
 	reserved := false
 	release := func(stored bool) {
@@ -220,6 +233,9 @@ func (s *State) execute(ctx context.Context, key CommandKey, h CommandHandler, d
 				recorded = o
 				return errRecorded
 			}
+			if pastDue(hctx) {
+				return errTimedOut
+			}
 			if !reserved {
 				c.mu.Lock()
 				if c.stored+c.reserved >= s.limits.MaxOutcomes {
@@ -231,10 +247,14 @@ func (s *State) execute(ctx context.Context, key CommandKey, h CommandHandler, d
 				c.mu.Unlock()
 			}
 			call.Tx = t
-			herr := h(ctx, call)
+			herr := h(hctx, call)
 			// Nothing the handler kept may write once it returned.
 			t.sealNative()
 			if herr != nil {
+				var rej *Rejection
+				if pastDue(hctx) && !errors.As(herr, &rej) {
+					return errTimedOut
+				}
 				return herr
 			}
 			out = Outcome{Name: call.Name, Digest: digest, At: c.clock()}

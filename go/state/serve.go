@@ -97,6 +97,21 @@ func (x *conv) send(env *statepb.Envelope) error {
 	return x.sendNow(env)
 }
 
+// sendBy sends env as send does, by due if set: its wait for the guard
+// ends with ctx, which ends at due (withDue), and its write at due. What
+// a request ends with when that fails, overdue tells.
+func (x *conv) sendBy(ctx context.Context, due time.Time, env *statepb.Envelope) error {
+	if due.IsZero() {
+		return x.send(env)
+	}
+	_ = x.st.SetWriteDeadline(due)
+	defer func() { _ = x.st.SetWriteDeadline(time.Time{}) }()
+	if x.g != nil {
+		return x.g.pass(ctx, func() error { return x.sendNow(env) })
+	}
+	return x.sendNow(env)
+}
+
 func (x *conv) sendNow(env *statepb.Envelope) error {
 	if !x.wrote {
 		env.Version, x.wrote = statewire.Version, true
@@ -467,12 +482,13 @@ func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer
 		_, err := s.guardRequest(ctx, c, x, peer, KindCommand, name, access)
 		return err
 	})
+	var due time.Time
 	if err == nil && reg != nil {
 		var env *statepb.Envelope
 		var release func()
 		// Admitted and read under the guard's context: a refusal before
 		// the command starts ends it, nothing run.
-		env, release, err = s.admitted(x.gctx, x, h, reg.admission, peer, name)
+		env, release, due, err = s.admitted(x.gctx, x, h, reg.admission, peer, name)
 		if err != nil {
 			return err
 		}
@@ -482,8 +498,8 @@ func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer
 		}
 		// From here the command runs under the request's context, not its
 		// guard's: a refusal while it runs withholds its answer, not its
-		// commit.
-		out, err = s.runRegistered(ctx, peer, reg, id, name, env.GetCommand().GetPayload())
+		// commit. Its deadline, if any, bounds the handler, not the commit.
+		out, err = s.runRegistered(ctx, peer, reg, id, name, env.GetCommand().GetPayload(), due)
 	}
 	if err != nil {
 		return failInternal(err)
@@ -495,5 +511,9 @@ func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer
 	if out.Rejected {
 		res.Outcome = &statepb.CommandResult_Rejected{Rejected: &statepb.Rejected{Code: out.Code, Message: out.Message}}
 	}
-	return x.send(&statepb.Envelope{Body: &statepb.Envelope_CommandResult{CommandResult: res}})
+	// An outcome not sent by the deadline is withheld, never answered
+	// timeout: the command ran, and its client learns how by a read-back.
+	actx, cancel := withDue(x.gctx, due)
+	defer cancel()
+	return overdue(actx, x.sendBy(actx, due, &statepb.Envelope{Body: &statepb.Envelope_CommandResult{CommandResult: res}}), nil)
 }
