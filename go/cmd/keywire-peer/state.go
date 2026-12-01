@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"slices"
@@ -64,7 +65,64 @@ func newState() *state.State {
 	must(st.HandleQuery("shared-get", sharedGet{st}, state.Members))
 	must(st.HandleChannel("echo", echoChannel, state.Members))
 	register(st, logs)
+	admitted(st)
 	return st
+}
+
+// admittedCap is the cap of the routes named "admitted".
+const admittedCap = 16
+
+// admissions counts what the "admitted" routes admitted and released,
+// and the declared bytes they hold.
+type admissions struct {
+	mu                       sync.Mutex
+	admitted, released, held int
+}
+
+// admit refuses a declared length of 13, and admits any other within the
+// cap, holding it until released.
+func (a *admissions) admit(_ context.Context, _ keywire.Peer, _ string, n int) (func(), error) {
+	if n == 13 {
+		return nil, &state.Rejection{Code: "over_quota", Message: "declared 13"}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.admitted++
+	a.held += n
+	return func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.released++
+		a.held -= n
+	}, nil
+}
+
+// admitted registers a query, a channel and a command named "admitted",
+// each capped at admittedCap bytes and admitted by one Admit, and the
+// query "admissions", which tells that Admit's counts as "admitted
+// released held".
+func admitted(st *state.State) {
+	a := &admissions{}
+	opts := []state.HandleOption{state.WithMaxPayload(admittedCap), state.WithAdmit(a.admit)}
+	must(st.HandleQuery("admitted", queryFunc(func(_ context.Context, _ keywire.Peer, args []byte) ([]byte, error) {
+		return args, nil
+	}), state.Members, opts...))
+	must(st.HandleChannel("admitted", func(ctx context.Context, _ keywire.Peer, payload []byte, ch state.Channel) error {
+		return ch.Send(ctx, payload)
+	}, state.Members, opts...))
+	must(st.Handle("admitted", func(context.Context, state.Call) error { return nil }, state.Members, opts...))
+	must(st.HandleQuery("admissions", queryFunc(func(context.Context, keywire.Peer, []byte) ([]byte, error) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return fmt.Appendf(nil, "%d %d %d", a.admitted, a.released, a.held), nil
+	}), state.Members))
+}
+
+// queryFunc is a function as a QuerySource.
+type queryFunc func(ctx context.Context, peer keywire.Peer, args []byte) ([]byte, error)
+
+func (f queryFunc) Query(ctx context.Context, peer keywire.Peer, args []byte) ([]byte, error) {
+	return f(ctx, peer, args)
 }
 
 func must(err error) {

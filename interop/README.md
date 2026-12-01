@@ -48,6 +48,11 @@ All Nodes use the application identifier `interop`.
   logs, blobs, a query, a channel and commands, and the shared collection
   `shared`, starting empty, under the default limits but for MaxValue
   262144 and MaxBytes 4194304, which it syncs with every admitted device.
+  Its query, channel and command named `admitted` take payloads of at
+  most 16 bytes, admitted by one Admit that refuses a declared length of
+  13 with `over_quota` and the message `declared 13`; the query
+  `admissions` answers that Admit's admissions, releases and declared
+  bytes held, as `admitted released held` in decimal.
 - **Fresh echo Node**: the same key, served at another URL, with a roster
   holding only the records that existed before the forward target was
   added.
