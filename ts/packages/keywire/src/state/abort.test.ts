@@ -188,3 +188,52 @@ test("a command aborted before it was sent leaves its copy zeroed", async () => 
   expect(zeroed(copies[0])).toBe(true);
   expect(r.pendingCommands()).toHaveLength(0);
 });
+
+// A Node Buffer's slice is a view of its memory: the copies taken must be
+// copies of a Buffer too, so an abort never touches the caller's bytes.
+const NodeBuffer = (globalThis as { Buffer?: { from(b: ArrayLike<number>): Uint8Array } }).Buffer;
+const bufferView = () => {
+  const whole = NodeBuffer!.from(Array.from({ length: 64 }, (_, i) => i + 1));
+  return { view: whole.subarray(8, 40), want: Array.from({ length: 32 }, (_, i) => i + 9) };
+};
+
+test.skipIf(!NodeBuffer)("an abort leaves a caller's Buffer as it was", async () => {
+  const { r } = await setup(false);
+  const q = bufferView();
+  const ch = bufferView();
+  const cmd = bufferView();
+  const ac = new AbortController();
+  const asked = r.query("q", q.view, { signal: ac.signal });
+  const opening = r.openChannel("echo", ch.view, { signal: ac.signal });
+  const done = r.command("put", cmd.view, { signal: ac.signal });
+  await settle();
+  ac.abort();
+  await expect(asked).rejects.toMatchObject({ name: "AbortError" });
+  await expect(opening).rejects.toMatchObject({ name: "AbortError" });
+  await expect(done).rejects.toMatchObject({ name: "AbortError" });
+  expect(copies.length).toBe(3);
+  expect(copies.every(zeroed)).toBe(true);
+  expect([...q.view]).toEqual(q.want);
+  expect([...ch.view]).toEqual(ch.want);
+  expect([...cmd.view]).toEqual(cmd.want);
+});
+
+test.skipIf(!NodeBuffer)("a pending command saved before an abort resumes with its bytes", async () => {
+  const { node, d, r } = await setup(false);
+  const got: Uint8Array[] = [];
+  node.commands.set("keep", (p) => {
+    got.push(new Uint8Array(p));
+    return { accepted: true };
+  });
+  const b = bufferView();
+  const ac = new AbortController();
+  const done = r.command("keep", b.view, { signal: ac.signal });
+  const saved = r.pendingCommands()[0]!;
+  ac.abort();
+  await expect(done).rejects.toMatchObject({ name: "AbortError" });
+  expect([...saved.payload]).toEqual(b.want);
+  node.link(d.ext);
+  await expect.poll(() => r.state).toBe("connected");
+  expect(await r.resume(saved)).toEqual({ accepted: true });
+  expect(got.map((p) => [...p])).toEqual([b.want]);
+});

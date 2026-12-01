@@ -39,9 +39,13 @@ export interface Store {
 
 const copyRow = (r: StoredRow): StoredRow => ({
   id: r.id,
-  data: r.data.slice(),
+  data: new Uint8Array(r.data),
   deleted: r.deleted,
-  stamp: { timeMs: r.stamp.timeMs, counter: r.stamp.counter, writer: r.stamp.writer.slice() },
+  stamp: {
+    timeMs: r.stamp.timeMs,
+    counter: r.stamp.counter,
+    writer: new Uint8Array(r.stamp.writer),
+  },
 });
 
 function checkChange(c: StoreChange): void {
@@ -200,11 +204,11 @@ export function indexedDBStore(name: string): Store {
               const k: Kept = {
                 collection: c.collection,
                 id: r.id,
-                data: r.data.slice(),
+                data: new Uint8Array(r.data),
                 deleted: r.deleted,
                 timeMs: r.stamp.timeMs,
                 counter: r.stamp.counter,
-                writer: r.stamp.writer.slice(),
+                writer: new Uint8Array(r.stamp.writer),
               };
               s.put(k);
             } else if ("purge" in c) s.delete([c.collection, c.purge]);

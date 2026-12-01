@@ -36,7 +36,7 @@ const CODE_CANCEL = 0;
 export const testHooks: { copied?: ((copy: Uint8Array) => void) | undefined } = {};
 
 function copyOf(b: Uint8Array): Uint8Array<ArrayBuffer> {
-  const copy = b.slice();
+  const copy = new Uint8Array(b);
   testHooks.copied?.(copy);
   return copy;
 }
@@ -489,7 +489,7 @@ export class Remote {
 
   // info is what the Node told of itself on the current link.
   info(): NodeInfo | undefined {
-    return this.#info && { ...this.#info, outcomeEpoch: this.#info.outcomeEpoch.slice() };
+    return this.#info && { ...this.#info, outcomeEpoch: new Uint8Array(this.#info.outcomeEpoch) };
   }
 
   #current(): { link: Link; info: NodeInfo } | undefined {
@@ -717,7 +717,7 @@ export class Remote {
       throw new RangeError(`keywire: a log read takes 1 to ${this.#s.limits.pageEntries} entries`);
     const c = this.#current();
     if (!c) throw new Failure("unreachable", "not connected to the Node");
-    return readLog(c.link, this.#s, log, epoch.slice(), before, limit);
+    return readLog(c.link, this.#s, log, new Uint8Array(epoch), before, limit);
   }
 
   // readBlob reads blob name, verified chunk by chunk (spec/state.md,
@@ -753,9 +753,9 @@ export class Remote {
         return Promise.reject(
           new RangeError("keywire: a blob read resumes from an offset of a blob of 32-byte digest"),
         );
-      digest = opts.from.digest.slice();
+      digest = new Uint8Array(opts.from.digest);
     }
-    const r = new BlobReader(this.#s, name, variant.slice(), from, digest, maxSize);
+    const r = new BlobReader(this.#s, name, new Uint8Array(variant), from, digest, maxSize);
     this.#blobs.add(r);
     this.#reads
       .ask((link) => r.attempt(link))
@@ -862,7 +862,7 @@ export class Remote {
     }
     if (id.length !== 16)
       return Promise.reject(new RangeError("keywire: a command id is 16 bytes"));
-    const copy = id.slice();
+    const copy = new Uint8Array(id);
     return this.#queries.ask(async (link) => {
       const env = await once(link, this.#s, { case: "readOutcome", value: { id: copy } });
       if (env.body.case !== "outcomeResult") throw new InvalidExchange("not an outcome result");
@@ -1163,11 +1163,16 @@ export class Mirror extends Subscription {
     if (bytes > this.s.mirrorBytes) throw bad(`holds at most ${this.s.mirrorBytes} bytes`);
     for (const r of copy.rows) {
       // Copied: a small view keeps no large buffer of the caller's alive.
-      this.#rows.set(r.id, { id: r.id, version: r.version, data: r.data.slice(), deleted: false });
+      this.#rows.set(r.id, {
+        id: r.id,
+        version: r.version,
+        data: new Uint8Array(r.data),
+        deleted: false,
+      });
     }
     this.#bytes = bytes;
-    this.#node = copy.node.slice();
-    this.#cursor = { epoch: copy.epoch.slice(), seq: copy.seq };
+    this.#node = new Uint8Array(copy.node);
+    this.#cursor = { epoch: new Uint8Array(copy.epoch), seq: copy.seq };
     this.#synced = true;
   }
 
@@ -1189,22 +1194,24 @@ export class Mirror extends Subscription {
 
   get(id: string): Row | undefined {
     const r = this.#rows.get(id);
-    return r && { ...r, data: r.data.slice() };
+    return r && { ...r, data: new Uint8Array(r.data) };
   }
 
   rows(): IterableIterator<Row> {
-    return [...this.#rows.values()].map((r) => ({ ...r, data: r.data.slice() }))[Symbol.iterator]();
+    return [...this.#rows.values()]
+      .map((r) => ({ ...r, data: new Uint8Array(r.data) }))
+      [Symbol.iterator]();
   }
 
   // copy is the mirror as it stands, while caught up and outside a reset.
   copy(): MirrorCopy | undefined {
     if (!this.synced || !this.#cursor || !this.#node) return undefined;
     return {
-      node: this.#node.slice(),
+      node: new Uint8Array(this.#node),
       collection: this.collection,
-      epoch: this.#cursor.epoch.slice(),
+      epoch: new Uint8Array(this.#cursor.epoch),
       seq: this.#cursor.seq,
-      rows: [...this.#rows.values()].map((r) => ({ ...r, data: r.data.slice() })),
+      rows: [...this.#rows.values()].map((r) => ({ ...r, data: new Uint8Array(r.data) })),
     };
   }
 
@@ -1219,7 +1226,7 @@ export class Mirror extends Subscription {
       this.#synced = false;
       if (removed.length > 0) this.#onChange?.({ upserted: [], removed });
     }
-    this.#node = link.peer.slice();
+    this.#node = new Uint8Array(link.peer);
   }
 
   protected request(): Body {
@@ -1281,7 +1288,7 @@ export class Mirror extends Subscription {
     for (const [id, r] of next) {
       if (r) {
         this.#rows.set(id, r);
-        changes.upserted.push({ ...r, data: r.data.slice() });
+        changes.upserted.push({ ...r, data: new Uint8Array(r.data) });
       } else {
         this.#rows.delete(id);
         changes.removed.push(id);
@@ -1341,7 +1348,7 @@ export class LogSubscription extends Subscription {
     if (opts.from) {
       if (opts.from.epoch.length !== 16 || opts.from.offset < 0n)
         throw new RangeError("keywire: a log resumes from a 16-byte epoch and an offset");
-      this.#epoch = opts.from.epoch.slice();
+      this.#epoch = new Uint8Array(opts.from.epoch);
       this.#offset = opts.from.offset;
     }
   }
@@ -1363,7 +1370,7 @@ export class LogSubscription extends Subscription {
     if (b.reset) {
       this.#epoch = b.epoch;
       this.#offset = b.offset;
-      this.#handler.reset?.(b.offset, b.epoch.slice());
+      this.#handler.reset?.(b.offset, new Uint8Array(b.epoch));
     }
     if (b.offset !== this.#offset) throw new InvalidExchange("a log batch out of order");
     if (b.entries.length === 0 && !b.synced) return;
@@ -1579,7 +1586,7 @@ class BlobReader {
         !boundary(this.#next, size, chunk)
       )
         throw new InvalidExchange("a blob head not of the blob resumed");
-      this.digest = head.digest.slice();
+      this.digest = new Uint8Array(head.digest);
       this.#size = size;
       const n = chunksOf(size, chunk);
       const hashes = new Uint8Array(32 * n);
@@ -1605,7 +1612,12 @@ class BlobReader {
         throw new Failure("digest", "the hash list is not the blob's digest");
       if (!this.#headed) {
         this.#headed = true;
-        this.#resolve({ size, digest: this.digest.slice(), from: this.from, stream: this.stream });
+        this.#resolve({
+          size,
+          digest: new Uint8Array(this.digest),
+          from: this.from,
+          stream: this.stream,
+        });
       }
       for (let i = chunksOf(this.#next, chunk); i < n; i++) {
         await this.#demand();
@@ -2081,14 +2093,14 @@ export class Outbox {
     return new Promise((resolve, reject) => {
       const now = Date.now();
       const p: Pending = {
-        id: kept ? kept.id.slice() : newCommandId(),
+        id: kept ? new Uint8Array(kept.id) : newCommandId(),
         name,
         // Copied: a small view keeps no large buffer of the caller's alive.
         payload: copyOf(payload),
         sinceMs: kept ? kept.sinceMs : now,
         priorMs: kept ? Math.max(0, now - kept.sinceMs) : 0,
         startMono: performance.now(),
-        epoch: kept?.epoch?.slice(),
+        epoch: kept?.epoch && new Uint8Array(kept.epoch),
         sent: kept?.epoch !== undefined,
         keptAt: 0,
         held: false,
@@ -2261,7 +2273,7 @@ export class Outbox {
     if (p.epoch) return "ok";
     // The first send opens the Node's window for it: age counts from
     // here, however long it waited unsent.
-    p.epoch = info.outcomeEpoch.slice();
+    p.epoch = new Uint8Array(info.outcomeEpoch);
     p.sinceMs = Date.now();
     p.priorMs = 0;
     p.startMono = performance.now();
@@ -2342,7 +2354,7 @@ export class Outbox {
   }
 
   #uncertain(p: Pending, why: string): void {
-    this.#settle(p, () => p.reject(new Uncertain(p.id.slice(), why)));
+    this.#settle(p, () => p.reject(new Uncertain(new Uint8Array(p.id), why)));
   }
 
   #settle(p: Pending, fn: () => void): void {
@@ -2362,11 +2374,11 @@ export class Outbox {
   // pending are copies of every pending command.
   pending(): PendingCommand[] {
     return this.#pending.map((p) => ({
-      id: p.id.slice(),
+      id: new Uint8Array(p.id),
       name: p.name,
-      payload: p.payload.slice(),
+      payload: new Uint8Array(p.payload),
       sinceMs: p.sinceMs,
-      ...(p.epoch && { epoch: p.epoch.slice() }),
+      ...(p.epoch && { epoch: new Uint8Array(p.epoch) }),
     }));
   }
 

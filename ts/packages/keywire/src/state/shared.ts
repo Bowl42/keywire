@@ -241,7 +241,7 @@ export class Index {
         this.#dirty[b] = false;
       }
     }
-    return this.#digests.slice();
+    return [...this.#digests];
   }
 
   // differing are the entries of the buckets whose digests differ from
@@ -319,7 +319,11 @@ export class Staged {
     const count = this.#count + (cur ? 0 : 1);
     if (count > l.maxEntries || size > l.maxBytes) return "full";
     // Staged entries are this device's own copies.
-    this.#over.set(e.id, { ...e, value: e.value.slice(), writer: e.writer.slice() });
+    this.#over.set(e.id, {
+      ...e,
+      value: new Uint8Array(e.value),
+      writer: new Uint8Array(e.writer),
+    });
     this.#size = size;
     this.#count = count;
     return "applied";

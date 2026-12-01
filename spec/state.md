@@ -1192,7 +1192,9 @@ export class Remote {
 // query or start the channel's handler: abort promises only that this
 // device holds no copy and delivers no result. Each call holds at most
 // one listener on the signal at a time, removed as it settles. Without a
-// signal both behave as they always have.
+// signal both behave as they always have. Every copy the library takes
+// of bytes, a caller's or its own, is of the bytes themselves, whatever
+// the view (a Node Buffer's slice would share them).
 
 export interface ReadBlobOptions {
   variant?: Uint8Array;                   // at most MAX_VARIANT (64) bytes
