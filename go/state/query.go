@@ -56,6 +56,11 @@ func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer k
 	ctx, cancel := context.WithTimeout(dctx, s.opts.QueryTimeout)
 	defer cancel()
 	data, err := reg.src.Query(ctx, peer, req.GetArgs())
+	// A source returning past the deadline, a rejection included, is
+	// answered timeout.
+	if pastDue(dctx) {
+		return errQueryTimeout
+	}
 	var rej *Rejection
 	if errors.As(err, &rej) && validCode(rej.Code) && validMessage(rej.Message) {
 		return &failure{code: rej.Code, msg: rej.Message}
@@ -70,9 +75,6 @@ func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer k
 		return failInternal(nil)
 	}
 	// An answer is sent by the deadline, or not at all: timeout instead.
-	if pastDue(dctx) {
-		return errQueryTimeout
-	}
 	return overdue(dctx, x.sendBy(dctx, due, &statepb.Envelope{Body: &statepb.Envelope_QueryResult{QueryResult: &statepb.QueryResult{Data: data}}}), errQueryTimeout)
 }
 

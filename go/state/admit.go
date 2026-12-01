@@ -63,6 +63,16 @@ func overdue(ctx context.Context, err error, told *failure) error {
 	return err
 }
 
+// late is what a request's own failure f becomes once its deadline
+// passed before f was sent: timeout, or a reset for an indeterminate
+// command, whose outcome is unknown.
+func late(f *failure) *failure {
+	if f == errIndeterminate {
+		return errTimedOutSent
+	}
+	return errTimedOut
+}
+
 // admitted admits a command, query or channel open read up to its payload
 // (h), which passed Access and Authorize, to route under a: its declared
 // length within the cap, then Admit; only then it reads the payload, and
@@ -134,6 +144,7 @@ func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admi
 	if x.read != nil {
 		x.read()
 	}
+	x.due = due
 	return env, release, due, nil
 }
 
