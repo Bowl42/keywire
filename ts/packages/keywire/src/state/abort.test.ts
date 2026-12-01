@@ -218,22 +218,80 @@ test.skipIf(!NodeBuffer)("an abort leaves a caller's Buffer as it was", async ()
   expect([...cmd.view]).toEqual(cmd.want);
 });
 
-test.skipIf(!NodeBuffer)("a pending command saved before an abort resumes with its bytes", async () => {
-  const { node, d, r } = await setup(false);
-  const got: Uint8Array[] = [];
-  node.commands.set("keep", (p) => {
-    got.push(new Uint8Array(p));
-    return { accepted: true };
-  });
-  const b = bufferView();
-  const ac = new AbortController();
-  const done = r.command("keep", b.view, { signal: ac.signal });
-  const saved = r.pendingCommands()[0]!;
-  ac.abort();
-  await expect(done).rejects.toMatchObject({ name: "AbortError" });
-  expect([...saved.payload]).toEqual(b.want);
+test.skipIf(!NodeBuffer)(
+  "a pending command saved before an abort resumes with its bytes",
+  async () => {
+    const { node, d, r } = await setup(false);
+    const got: Uint8Array[] = [];
+    node.commands.set("keep", (p) => {
+      got.push(new Uint8Array(p));
+      return { accepted: true };
+    });
+    const b = bufferView();
+    const ac = new AbortController();
+    const done = r.command("keep", b.view, { signal: ac.signal });
+    const saved = r.pendingCommands()[0]!;
+    ac.abort();
+    await expect(done).rejects.toMatchObject({ name: "AbortError" });
+    expect([...saved.payload]).toEqual(b.want);
+    node.link(d.ext);
+    await expect.poll(() => r.state).toBe("connected");
+    expect(await r.resume(saved)).toEqual({ accepted: true });
+    expect(got.map((p) => [...p])).toEqual([b.want]);
+  },
+);
+
+// counted is a signal whose abort listeners are counted as they are added
+// and removed.
+function counted(): { signal: AbortSignal; listeners: () => number } {
+  const { signal } = new AbortController();
+  const held = new Set<unknown>();
+  const add = signal.addEventListener.bind(signal);
+  const remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = ((type: string, l: EventListenerOrEventListenerObject, o?: unknown) => {
+    if (type === "abort") held.add(l);
+    add(type, l, o as AddEventListenerOptions);
+  }) as typeof signal.addEventListener;
+  signal.removeEventListener = ((
+    type: string,
+    l: EventListenerOrEventListenerObject,
+    o?: unknown,
+  ) => {
+    if (type === "abort") held.delete(l);
+    remove(type, l, o as EventListenerOptions);
+  }) as typeof signal.removeEventListener;
+  return { signal, listeners: () => held.size };
+}
+
+test("a call holds one listener on its signal while it waits, and none once settled", async () => {
+  const { node, d, r } = await setup(false, { maxQuerying: 1, maxWaitingQueries: 4 });
+  // Waiting for a link.
+  const q = counted();
+  const c = counted();
+  const asked = r.query("upper", text.encode("ab"), { signal: q.signal });
+  const opening = r.openChannel("echo", text.encode("hi"), { signal: c.signal });
+  await settle();
+  expect(q.listeners()).toBe(1);
+  expect(c.listeners()).toBe(1);
   node.link(d.ext);
-  await expect.poll(() => r.state).toBe("connected");
-  expect(await r.resume(saved)).toEqual({ accepted: true });
-  expect(got.map((p) => [...p])).toEqual([b.want]);
+  expect(new TextDecoder().decode(await asked)).toBe("AB");
+  const ch = await opening;
+  await ch.close();
+  expect(q.listeners()).toBe(0);
+  expect(c.listeners()).toBe(0);
+  // Waiting for its turn.
+  let release!: () => void;
+  node.queries.set("q", () => new Promise((res) => (release = () => res(Uint8Array.of(1)))));
+  const first = r.query("q", Uint8Array.of(1));
+  await expect.poll(() => served(node, "query")).toBe(2);
+  const w = counted();
+  const waiting = r.query("q", Uint8Array.of(2), { signal: w.signal });
+  await settle();
+  expect(w.listeners()).toBe(1);
+  release();
+  await first;
+  await expect.poll(() => served(node, "query")).toBe(3);
+  release();
+  await waiting;
+  expect(w.listeners()).toBe(0);
 });

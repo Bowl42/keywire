@@ -1190,8 +1190,9 @@ export class Remote {
 // channel, that comes after is discarded (a channel abandoned), never
 // delivered. Once args or payload were written the Node may still run the
 // query or start the channel's handler: abort promises only that this
-// device holds no copy and delivers no result. Each call holds at most
-// one listener on the signal at a time, removed as it settles. Without a
+// device holds no copy and delivers no result. Each call holds exactly
+// one listener on the signal, whatever it waits for (its waits observe
+// an internal signal), removed on every settle path. Without a
 // signal both behave as they always have. Every copy the library takes
 // of bytes, a caller's or its own, is of the bytes themselves, whatever
 // the view (a Node Buffer's slice would share them).
