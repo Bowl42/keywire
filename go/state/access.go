@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/stateshared"
@@ -50,6 +51,10 @@ type handleOptions struct {
 	hasMax     bool
 	admit      Admit
 	hasAdmit   bool
+	// readTimeout, if set, bounds a command's, query's or channel's
+	// payload read once admitted.
+	readTimeout    time.Duration
+	hasReadTimeout bool
 }
 
 // Compressed has the answers of a log, blob, query or channel
@@ -93,6 +98,17 @@ func WithAdmit(f Admit) HandleOption {
 	return func(o *handleOptions) { o.admit, o.hasAdmit = f, true }
 }
 
+// WithReadTimeout bounds the read of the payload of a command, query
+// (its args) or channel open of the registration at d, from its
+// admission (once its checks passed, if no WithAdmit) to the payload's
+// last byte: 1 s to the State's RequestTimeout, which is the default. A
+// payload not read in time ends the request as one cut short: it is
+// released, its handler never runs and its stream is reset
+// (spec/state.md, 5.1).
+func WithReadTimeout(d time.Duration) HandleOption {
+	return func(o *handleOptions) { o.readTimeout, o.hasReadTimeout = d, true }
+}
+
 func handleOpts(opts []HandleOption) handleOptions {
 	var o handleOptions
 	for _, f := range opts {
@@ -104,18 +120,21 @@ func handleOpts(opts []HandleOption) handleOptions {
 }
 
 // admission is how a command, query or channel open is admitted before
-// its payload is read: its cap, and Admit if any.
+// its payload is read: its cap, Admit if any, and how long its payload's
+// read may take.
 type admission struct {
-	maxPayload int
-	admit      Admit
+	maxPayload  int
+	admit       Admit
+	readTimeout time.Duration
 }
 
 // requestOpts checks opts for a registration of kind whose payloads the
-// State bounds at most: a command (which compress false refuses
-// Compressed for), a query or a channel.
-func requestOpts(kind string, opts []HandleOption, most int, compress bool) (handleOptions, admission, error) {
+// State bounds at most, and whose payload reads it bounds in time at
+// longest: a command (which compress false refuses Compressed for), a
+// query or a channel.
+func requestOpts(kind string, opts []HandleOption, most int, longest time.Duration, compress bool) (handleOptions, admission, error) {
 	o := handleOpts(opts)
-	a := admission{maxPayload: most, admit: o.admit}
+	a := admission{maxPayload: most, admit: o.admit, readTimeout: longest}
 	if o.compress && !compress {
 		return o, a, fmt.Errorf("keywire: Compressed does not apply to a state %s", kind)
 	}
@@ -128,6 +147,12 @@ func requestOpts(kind string, opts []HandleOption, most int, compress bool) (han
 	if o.hasAdmit && o.admit == nil {
 		return o, a, fmt.Errorf("keywire: a state %s's WithAdmit needs a function", kind)
 	}
+	if o.hasReadTimeout {
+		if o.readTimeout < time.Second || o.readTimeout > longest {
+			return o, a, fmt.Errorf("keywire: a state %s's WithReadTimeout must be 1s to %v", kind, longest)
+		}
+		a.readTimeout = o.readTimeout
+	}
 	return o, a, nil
 }
 
@@ -135,8 +160,8 @@ func requestOpts(kind string, opts []HandleOption, most int, compress bool) (han
 // Compressed only.
 func streamOpts(kind string, opts []HandleOption) (handleOptions, error) {
 	o := handleOpts(opts)
-	if o.hasMax || o.hasAdmit {
-		return o, fmt.Errorf("keywire: WithMaxPayload and WithAdmit apply to commands, queries and channels, not state %ss", kind)
+	if o.hasMax || o.hasAdmit || o.hasReadTimeout {
+		return o, fmt.Errorf("keywire: WithMaxPayload, WithAdmit and WithReadTimeout apply to commands, queries and channels, not state %ss", kind)
 	}
 	return o, nil
 }
@@ -247,12 +272,12 @@ func add[T any](s *State, kind, name string, prefix bool, m map[string]T, v T, a
 }
 
 // Handle registers the handler of command name, for the roles a admits.
-// It takes WithMaxPayload and WithAdmit.
+// It takes WithMaxPayload, WithAdmit and WithReadTimeout.
 func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error {
 	if h == nil {
 		return errors.New("keywire: a state command needs a handler")
 	}
-	_, adm, err := requestOpts("command", opts, s.limits.MaxPayload, false)
+	_, adm, err := requestOpts("command", opts, s.limits.MaxPayload, s.opts.RequestTimeout, false)
 	if err != nil {
 		return err
 	}
@@ -260,12 +285,13 @@ func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOp
 }
 
 // HandleQuery has src answer the queries named name, for the roles a
-// admits. It takes Compressed, WithMaxPayload and WithAdmit.
+// admits. It takes Compressed, WithMaxPayload, WithAdmit and
+// WithReadTimeout.
 func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error {
 	if src == nil {
 		return errors.New("keywire: a state query needs a source")
 	}
-	o, adm, err := requestOpts("query", opts, s.limits.MaxQueryArgs, true)
+	o, adm, err := requestOpts("query", opts, s.limits.MaxQueryArgs, s.opts.RequestTimeout, true)
 	if err != nil {
 		return err
 	}
@@ -273,12 +299,13 @@ func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...Hand
 }
 
 // HandleChannel registers the handler of channel name, for the roles a
-// admits. It takes Compressed, WithMaxPayload and WithAdmit.
+// admits. It takes Compressed, WithMaxPayload, WithAdmit and
+// WithReadTimeout.
 func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error {
 	if h == nil {
 		return errors.New("keywire: a state channel needs a handler")
 	}
-	o, adm, err := requestOpts("channel", opts, s.limits.MaxPayload, true)
+	o, adm, err := requestOpts("channel", opts, s.limits.MaxPayload, s.opts.RequestTimeout, true)
 	if err != nil {
 		return err
 	}

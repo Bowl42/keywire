@@ -867,9 +867,9 @@ type Call struct {
 	Tx      Tx
 }
 type Rejection struct{ Code, Message string }
-func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error // WithMaxPayload, WithAdmit
-func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit
-func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit
+func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error // WithMaxPayload, WithAdmit, WithReadTimeout
+func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit, WithReadTimeout
+func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit, WithReadTimeout
 func (s *State) HandleLogs(prefix string, src LogSource, a Access, opts ...HandleOption) error // Compressed
 func (s *State) HandleBlobs(prefix string, src BlobSource, a Access, opts ...HandleOption) error // Compressed
 type HandleOption func(*handleOptions) // an option a registration does not take fails it
@@ -892,6 +892,13 @@ func WithMaxPayload(n int) HandleOption
 // included. A release returned with an error is called at once.
 type Admit func(ctx context.Context, peer keywire.Peer, route string, declaredLen int) (release func(), err error)
 func WithAdmit(f Admit) HandleOption
+// WithReadTimeout bounds the read of the registration's request payload
+// at d, from the admission (once the checks and the cap passed, without
+// WithAdmit) to the payload's last byte: 1 s to the State's
+// RequestTimeout, inclusive, the default; any other d fails the
+// registration. A payload not read in time ends the request as one cut
+// short (5.1).
+func WithReadTimeout(d time.Duration) HandleOption
 func (s *State) HandleBlobWrites(prefix string, sink BlobSink, a Access) error
 
 // Sources: every one is handed the peer asking, of any role.
@@ -1829,7 +1836,7 @@ TypeScript cases: `loadsWhatWasWritten`, `writeIsAllOrNothing`,
 
 ### 5.1 Streams and framing
 
-<!-- Source: go/internal/statewire/head.go (ReadHead, Rest), go/state/serve.go (serve), go/state/admit.go (admitted) -->
+<!-- Source: go/internal/statewire/head.go (ReadHead, Rest), go/state/serve.go (serve), go/state/admit.go (admitted), go/state/access.go (requestOpts, WithMaxPayload, WithAdmit, WithReadTimeout) -->
 
 Every stream of the service carries one **exchange**. Each message is a
 4-byte big-endian length and an `Envelope`, at most the receiver's **frame
@@ -1896,8 +1903,11 @@ Then, in order:
    State's `forbidden`, whatever Admit returned, a channel open's
    included;
 4. only then is the payload allocated, at exactly the message's length,
-   and read, within RequestTimeout of the admission; a payload cut short
-   or failing to decode resets with code 0, and releases the admission.
+   and read, within the route's **read timeout** of the admission
+   (`WithReadTimeout`, by default RequestTimeout; of the cap's check
+   without `Admit`); a payload cut short, not read in time or failing to
+   decode resets with code 0, and releases the admission; no handler
+   starts for it.
    Admit and the read run under the request's check: a refusal (section
    6), or the peer going away, interrupts the read at once, whatever of
    the payload came, releases the admission and ends the request, a
@@ -2483,6 +2493,7 @@ pages 1024 hashes.
 | BlobTimeout (one blob read or write attempt, whole) | 1 h | 1 min to 24 h |
 | Commanding (commands in flight, Node) | 64 | 1 to 4096 |
 | RequestTimeout (first message) | 10 s | 1 s to 5 min |
+| WithReadTimeout (one command, query or channel registration's payload read, from its admission) | RequestTimeout | 1 s to RequestTimeout |
 | Authorizing (Authorize calls at once, Node) | 8 | 1 to 1024 |
 | AuthorizeTimeout (slot wait and call, per check) | 5 s | 1 ms to 1 min |
 | AuthorizeQueue (checks waiting for a slot, Node) | 256 | 1 to 65536 |
@@ -2631,7 +2642,17 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   without waiting for a payload still to come; `AdmitConservesQuotaUnderLoad`; `admit_refusal_test.go` `AdmitRejectionAfterRefusalIsForbidden`, a channel open, query and command refused while Admit runs told only forbidden; `RefusalInterruptsThePayloadRead`, a refusal after
   the head interrupting the payload's read well before RequestTimeout,
   releasing once and starting no handler, a command committing nothing,
-  whether the rest of the payload follows or not); options: `state_test.go`
+  whether the rest of the payload follows or not); `read_timeout_test.go`
+  `ReadTimeoutBoundsASlowPayload`, a query, channel open and command whose
+  payload trickles in slower than a WithReadTimeout of 1 s, RequestTimeout
+  30 s, reset with code 0 at about 1 s, released once, no handler
+  started; `ReadTimeoutDefaultsToRequestTimeout`, without the option a
+  payload trickling in over 1.5 s delivered under a RequestTimeout of 2 s
+  and one never ending reset at about 2 s; `ReadTimeoutIsChecked`, 1 s
+  and RequestTimeout taken, 1 s − 1 ns and RequestTimeout + 1 ns refused
+  for each kind, and refused by logs and blobs;
+  `RefusalInterruptsAReadTimeout`, a refusal during a read bounded by a
+  WithReadTimeout of 10 s answered forbidden at once); options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 
 TypeScript (`src/state`): `abort.test.ts` (a query and a channel open
