@@ -470,13 +470,19 @@ func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer
 	if err == nil && reg != nil {
 		var env *statepb.Envelope
 		var release func()
-		env, release, err = s.admitted(ctx, x, h, reg.admission, peer, name)
+		// Admitted and read under the guard's context: a refusal before
+		// the command starts ends it, nothing run.
+		env, release, err = s.admitted(x.gctx, x, h, reg.admission, peer, name)
 		if err != nil {
 			return err
 		}
 		defer release()
-		// The command runs under the request's context, not its guard's:
-		// a refusal while it runs withholds its answer, not its commit.
+		if x.gctx.Err() != nil {
+			return errCancelled
+		}
+		// From here the command runs under the request's context, not its
+		// guard's: a refusal while it runs withholds its answer, not its
+		// commit.
 		out, err = s.runRegistered(ctx, peer, reg, id, name, env.GetCommand().GetPayload())
 	}
 	if err != nil {

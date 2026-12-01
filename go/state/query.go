@@ -41,6 +41,10 @@ func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer k
 	default:
 		return errBusy
 	}
+	// A refusal before the source starts ends the query, nothing run.
+	if ctx.Err() != nil {
+		return errCancelled
+	}
 	ctx, cancel := context.WithTimeout(ctx, s.opts.QueryTimeout)
 	defer cancel()
 	data, err := reg.src.Query(ctx, peer, req.GetArgs())

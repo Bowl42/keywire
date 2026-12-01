@@ -21,7 +21,9 @@ var errTooLarge = &failure{code: "too_large", msg: "the payload is too large for
 // returns the whole message with the release the caller defers until its
 // handler returned. A request it refuses, or whose payload fails to
 // arrive or decode, it releases itself; none of a refused request's
-// payload is read.
+// payload is read. ctx is the request's guard's: a refusal, or the peer
+// going away, interrupts the payload's read, and the request ends with
+// errCancelled, released, which serve answers forbidden if refused.
 func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admission, peer keywire.Peer, route string) (*statepb.Envelope, func(), error) {
 	if h.Payload > a.maxPayload {
 		return nil, nil, errTooLarge
@@ -37,9 +39,23 @@ func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admi
 			return nil, nil, admitFailure(err)
 		}
 	}
-	// The payload is bounded in time as the head was.
+	// The payload is bounded in time as the head was, and its read ends
+	// at once when ctx does.
 	_ = x.st.SetReadDeadline(time.Now().Add(s.opts.RequestTimeout))
-	env, err := h.Rest()
+	interrupt := context.AfterFunc(ctx, func() { _ = x.st.SetReadDeadline(time.Now()) })
+	var env *statepb.Envelope
+	var err error
+	if ctx.Err() == nil {
+		env, err = h.Rest()
+	}
+	interrupt()
+	if ctx.Err() != nil {
+		// Refused or gone, whether or not the read ended first: nothing
+		// runs, and a deadline the interruption set is left to a stream
+		// that ends.
+		release()
+		return nil, nil, errCancelled
+	}
 	_ = x.st.SetReadDeadline(time.Time{})
 	if err != nil {
 		release()

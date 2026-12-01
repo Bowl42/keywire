@@ -283,6 +283,10 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 		ch.read()
 		cancel()
 	}()
+	// A refusal before the handler starts ends the channel, nothing run.
+	if gctx.Err() != nil {
+		return errCancelled
+	}
 	err = reg.h(ctx, peer, req.GetPayload(), ch)
 	if refused := refusedOrNil(g.why(ctx)); refused != nil {
 		return refused
