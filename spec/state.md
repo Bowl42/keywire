@@ -2008,8 +2008,14 @@ Then, in order:
    holds, a peer not reading, ends at the deadline, the stream reset with
    code 1 (a command that committed keeps its outcome, which a resend
    gets), and the release follows at once; a channel's message likewise,
-   its handler's context ended. Only a handler ignoring its context, and
-   a command's commit, can hold the release past the deadline. A
+   its handler's context ended. On a compressed stream, where a write may
+   return with its last bytes still queued for the encoder (compression.md,
+   Sending), the answer counts as sent only once the encoder has handed it
+   all to the connection (`Stream.Drain`), and a channel's messages once
+   its handler returned and they are handed over, by the deadline too,
+   else the stream is reset with code 1. Only a handler ignoring its
+   context, and a command's commit, can hold the release past the
+   deadline. A
    `Failure` the request ends with, `timeout` included, is sent after the
    release. A refusal (section 6) still ends the request at once,
    `forbidden`; between the two, whichever comes first decides how the
@@ -2808,7 +2814,14 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   never reading a query's 2 MiB answer, a channel's 2 MiB message, or a
   command's answer behind 5 MiB of another query's unread answers filling
   the connection's window: released once at about 1 s, the stream reset
-  with code 1, the command's outcome kept and a resend getting it);
+  with code 1, the command's outcome kept and a resend getting it;
+  `DeadlineDrainsACompressedReply`, on a compressed connection a peer
+  never reading a channel's burst of 1 MiB and 80 KiB, whose tail the
+  encoder still holds once the handler returned, and a query's answer as
+  large: released once at about 1 s, never before, the stream reset with
+  code 1; a query's 64 KiB answer and a channel's 64 KiB burst read as
+  usual); `go/internal/compress` `QueueDrain`, a drain ending at the write
+  deadline with what is queued left, and one returning once credit comes;
   options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 

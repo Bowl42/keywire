@@ -565,3 +565,35 @@ func (s *lateSink) Reserve(n int, patient bool) (bool, error) {
 	}
 	return s.gateSink.Reserve(n, patient)
 }
+
+// TestQueueDrain: Drain waits until what is queued is handed over, which
+// the encoder does patiently, whatever the write deadline, but returns
+// os.ErrDeadlineExceeded at the deadline, leaving it queued. With credit,
+// Drain returns once it is sent.
+func TestQueueDrain(t *testing.T) {
+	s := newGateSink(false)
+	q := busy(NewQueue(NewWriter(s, nil), s.closeWrite))
+	msg := bytes.Repeat([]byte("queued "), 100)
+	if _, err := q.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	q.SetDeadline(time.Now().Add(50 * time.Millisecond))
+	start := time.Now()
+	if err := q.Drain(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("drain: %v", err)
+	}
+	if took := time.Since(start); took < 40*time.Millisecond || took > 2*time.Second {
+		t.Fatalf("drained after %v", took)
+	}
+	if wire, _ := s.wire(); len(wire) != 0 {
+		t.Fatalf("%d bytes sent", len(wire))
+	}
+	q.SetDeadline(time.Now().Add(5 * time.Second))
+	time.AfterFunc(20*time.Millisecond, func() { s.setOpen(true) })
+	if err := q.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	if wire, _ := s.wire(); !bytes.Equal(decodeWire(t, wire), msg) {
+		t.Fatal("data differs")
+	}
+}

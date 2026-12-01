@@ -114,10 +114,18 @@ func (x *conv) sendBy(ctx context.Context, due time.Time, env *statepb.Envelope)
 	}
 	_ = x.st.SetWriteDeadline(due)
 	defer func() { _ = x.st.SetWriteDeadline(time.Time{}) }()
-	if x.g != nil {
-		return x.g.pass(ctx, func() error { return x.sendNow(env) })
+	// Sent once handed to the connection: on a compressed stream, what
+	// the encoder still holds is waited for, by the deadline too.
+	send := func() error {
+		if err := x.sendNow(env); err != nil {
+			return err
+		}
+		return x.st.Drain()
 	}
-	return x.sendNow(env)
+	if x.g != nil {
+		return x.g.pass(ctx, send)
+	}
+	return send()
 }
 
 func (x *conv) sendNow(env *statepb.Envelope) error {

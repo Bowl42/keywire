@@ -55,6 +55,21 @@ func (s *Stream) Write(p []byte) (int, error) {
 	return s.writeCompressed(p)
 }
 
+// Drain waits until everything written is handed to the connection, at
+// most until the write deadline, past which it returns
+// os.ErrDeadlineExceeded. On a compressed stream, a Write may return with
+// its data still queued for the encoder, which sends it whatever the
+// deadline; a writer that must have its data gone by the deadline calls
+// Drain after its writes, and resets the stream if it fails. On any other
+// stream a Write returns once its data is handed over, and Drain returns
+// at once.
+func (s *Stream) Drain() error {
+	if s.wr == nil {
+		return nil
+	}
+	return s.wr.Drain()
+}
+
 // CloseWrite tells the peer no more data follows, after what was written;
 // reading carries on.
 func (s *Stream) CloseWrite() error {
