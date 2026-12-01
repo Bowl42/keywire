@@ -123,21 +123,38 @@ func (s *State) command(ctx context.Context, peer keywire.Peer, role Access, id 
 // runCommand is command, authorize its check, asked with the command's
 // Access: a served command's is its request's first (guardRequest).
 func (s *State) runCommand(ctx context.Context, peer keywire.Peer, role Access, id [16]byte, name string, payload []byte, authorize func(Access) error) (Outcome, error) {
+	reg, out, err := s.commandFor(role, name, authorize)
+	if reg == nil || err != nil {
+		return out, err
+	}
+	return s.runRegistered(ctx, peer, reg, id, name, payload)
+}
+
+// commandFor is the registration of command name, once a peer of role
+// may make it: Access, then authorize, asked with the command's Access.
+// An unknown name is answered with its rejection, and no registration.
+func (s *State) commandFor(role Access, name string, authorize func(Access) error) (*commandReg, Outcome, error) {
 	reg := s.reg.commands[name]
 	if reg == nil {
 		if role == Guests {
-			return Outcome{}, errForbidden
+			return nil, Outcome{}, errForbidden
 		}
-		return Outcome{Rejected: true, Code: "unknown_command", Message: "no command named " + name}, nil
+		return nil, Outcome{Rejected: true, Code: "unknown_command", Message: "no command named " + name}, nil
 	}
 	if reg.access&role == 0 {
-		return Outcome{}, errForbidden
+		return nil, Outcome{}, errForbidden
 	}
 	// A replay is asked again: its recorded answer is the peer's only if
 	// it may make the command now.
 	if err := authorize(reg.access); err != nil {
-		return Outcome{}, err
+		return nil, Outcome{}, err
 	}
+	return reg, Outcome{}, nil
+}
+
+// runRegistered runs command name of reg, which its peer may make, once
+// per key, and returns its outcome.
+func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *commandReg, id [16]byte, name string, payload []byte) (Outcome, error) {
 	key := CommandKey{Peer: peer.Key, ID: id}
 	digest := commandDigest(name, payload)
 	c := &s.cmd

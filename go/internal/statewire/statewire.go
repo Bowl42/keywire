@@ -83,7 +83,6 @@ type Reader struct {
 	bound int
 	dec   *Decoder
 	buf   []byte
-	last  []byte
 }
 
 // NewReader reads from r messages of at most bound bytes, decoded by dec.
@@ -115,29 +114,8 @@ func (r *Reader) Read() (*statepb.Envelope, int, error) {
 		}
 		return nil, 0, err
 	}
-	r.last = b
 	env, err := r.dec.Decode(b)
 	return env, int(n), err
-}
-
-// Version is the version field of the last message read, decoded or not,
-// if it came first in it as every Envelope's does.
-func (r *Reader) Version() (uint32, bool) {
-	b := r.last
-	if len(b) == 0 || b[0] != 0x08 {
-		return 0, false
-	}
-	var v uint64
-	for i, s := 1, uint(0); i < len(b) && i <= 5; i, s = i+1, s+7 {
-		v |= uint64(b[i]&0x7f) << s
-		if b[i] < 0x80 {
-			if v > 1<<32-1 {
-				return 0, false
-			}
-			return uint32(v), true
-		}
-	}
-	return 0, false
 }
 
 // Writer writes Envelopes to a stream, each at most its bound.

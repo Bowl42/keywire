@@ -79,6 +79,8 @@ type conv struct {
 	// (guardRequest), under its context gctx.
 	g    *guard
 	gctx context.Context
+	// read, if set, is called once a command's payload is read.
+	read func()
 }
 
 func newConv(st *keywire.Stream, bound int, dec *statewire.Decoder) *conv {
@@ -149,15 +151,17 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 	// for it, whatever the opener asked (spec/state.md, 5.5).
 	st.SetWriteCompression(false)
 	x := newConv(st, s.frame, s.dec)
+	// The first message is read up to its payload, if it is a command,
+	// query or channel open: what admits it is decided before any of the
+	// payload is read (spec/state.md, 5.1).
 	_ = st.SetReadDeadline(time.Now().Add(s.opts.RequestTimeout))
-	env, err := x.recv(true)
+	h, err := x.r.ReadHead(s.limits.MaxName)
 	_ = st.SetReadDeadline(time.Time{})
 	// A first message of another version is answered whatever its body:
-	// the version comes first, and is read before the rest (spec/state.md,
-	// 5.1).
-	if v, ok := x.r.Version(); err != nil && ok && v != 0 && v != statewire.Version {
+	// the version comes first, and is read before the rest.
+	if err == nil && h.Version != 0 && h.Version != statewire.Version {
 		if s.opts.OnRefused != nil {
-			s.opts.OnRefused(c.Peer(), "", "version", fmt.Errorf("keywire: a state request of version %d", v))
+			s.opts.OnRefused(c.Peer(), "", "version", fmt.Errorf("keywire: a state request of version %d", h.Version))
 		}
 		_ = st.SetWriteDeadline(time.Now().Add(s.opts.RequestTimeout))
 		_ = x.send(&statepb.Envelope{Body: &statepb.Envelope_Failure{Failure: &statepb.Failure{Code: "version",
@@ -165,9 +169,14 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		_ = st.Close()
 		return
 	}
-	if err != nil {
+	if err != nil || h.Version == 0 {
 		st.Reset(codeInvalid)
 		return
+	}
+	// env is the whole first message, unless its payload is still to read.
+	var env *statepb.Envelope
+	if !h.Deferred() {
+		env, _ = h.Rest()
 	}
 	peer := c.Peer()
 	var role Access
@@ -199,11 +208,12 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		s.serveSync(ctx, c, x, open)
 		return
 	}
-	if env.GetCommand() != nil {
+	if h.Body == statewire.BodyCommand {
 		// A command's answer goes out even if the State stops meanwhile:
 		// a commit that stopped it is answered indeterminate, which the
 		// client must hear rather than a reset it would resend after.
-		stop()
+		// Until its payload is read, a stop still resets it.
+		x.read = func() { stop() }
 	}
 	// A request's guard, if it took one, lasts until its answer is sent.
 	defer func() {
@@ -211,7 +221,7 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 			x.g.end()
 		}
 	}()
-	name, err := s.serveOwned(ctx, c, x, peer, role, env)
+	name, err := s.serveOwned(ctx, c, x, peer, role, h, env)
 	var f *failure
 	// A refusal since the request's last check answers instead of what it
 	// ended with: a refused peer is told nothing else, a rejection's
@@ -269,10 +279,19 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 var errInvalid = errors.New("keywire: invalid state request")
 
 // serveOwned serves a request of the owned kinds and returns the name it
-// named, for observers.
-func (s *State) serveOwned(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, env *statepb.Envelope) (string, error) {
+// named, for observers: a command, query or channel open from its head h,
+// its payload still to read, any other from env.
+func (s *State) serveOwned(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, h *statewire.Head, env *statepb.Envelope) (string, error) {
 	if !s.servesOwned(c, role == Guests) {
 		return "", errForbidden
+	}
+	switch h.Body {
+	case statewire.BodyCommand:
+		return h.Name, s.serveCommand(ctx, c, x, peer, role, h)
+	case statewire.BodyQuery:
+		return h.Name, s.serveQuery(ctx, c, x, peer, role, h)
+	case statewire.BodyOpenChannel:
+		return h.Name, s.serveChannel(ctx, c, x, peer, role, h)
 	}
 	switch b := env.Body.(type) {
 	case *statepb.Envelope_Info:
@@ -283,18 +302,12 @@ func (s *State) serveOwned(ctx context.Context, c *keywire.Conn, x *conv, peer k
 		return b.SubscribeLog.GetLog(), s.serveLog(ctx, c, x, peer, role, b.SubscribeLog)
 	case *statepb.Envelope_ReadLog:
 		return b.ReadLog.GetLog(), s.serveReadLog(ctx, c, x, peer, role, b.ReadLog)
-	case *statepb.Envelope_Command:
-		return b.Command.GetName(), s.serveCommand(ctx, c, x, peer, role, b.Command)
 	case *statepb.Envelope_ReadOutcome:
 		return "", s.serveReadOutcome(ctx, c, x, peer, role, b.ReadOutcome)
-	case *statepb.Envelope_Query:
-		return b.Query.GetName(), s.serveQuery(ctx, c, x, peer, role, b.Query)
 	case *statepb.Envelope_ReadBlob:
 		return b.ReadBlob.GetName(), s.serveReadBlob(ctx, c, x, peer, role, b.ReadBlob)
 	case *statepb.Envelope_WriteBlob:
 		return b.WriteBlob.GetPrefix(), s.serveWriteBlob(ctx, c, x, peer, role, b.WriteBlob)
-	case *statepb.Envelope_OpenChannel:
-		return b.OpenChannel.GetName(), s.serveChannel(ctx, c, x, peer, role, b.OpenChannel)
 	}
 	return "", errInvalid
 }
@@ -443,24 +456,34 @@ func (s *State) serveReadOutcome(ctx context.Context, c *keywire.Conn, x *conv, 
 	return x.send(&statepb.Envelope{Body: &statepb.Envelope_OutcomeResult{OutcomeResult: res}})
 }
 
-func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.Command) error {
-	if len(req.GetId()) != 16 {
+// serveCommand serves a command from its head h: Access and Authorize,
+// then its admission, before its payload is read.
+func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, h *statewire.Head) error {
+	if len(h.ID) != 16 {
 		return errInvalid
 	}
-	if len(req.GetPayload()) > s.limits.MaxPayload {
-		return badRequest("the payload is too large")
-	}
-	// The command runs under the request's context, not its guard's: a
-	// refusal while it runs withholds its answer, not its commit.
-	out, err := s.runCommand(ctx, peer, role, [16]byte(req.GetId()), req.GetName(), req.GetPayload(), func(access Access) error {
-		_, err := s.guardRequest(ctx, c, x, peer, KindCommand, req.GetName(), access)
+	name, id := h.Name, [16]byte(h.ID)
+	reg, out, err := s.commandFor(role, name, func(access Access) error {
+		_, err := s.guardRequest(ctx, c, x, peer, KindCommand, name, access)
 		return err
 	})
+	if err == nil && reg != nil {
+		var env *statepb.Envelope
+		var release func()
+		env, release, err = s.admitted(ctx, x, h, reg.admission, peer, name)
+		if err != nil {
+			return err
+		}
+		defer release()
+		// The command runs under the request's context, not its guard's:
+		// a refusal while it runs withholds its answer, not its commit.
+		out, err = s.runRegistered(ctx, peer, reg, id, name, env.GetCommand().GetPayload())
+	}
 	if err != nil {
 		return failInternal(err)
 	}
 	if out.Rejected && s.opts.OnRefused != nil {
-		s.opts.OnRefused(peer, req.GetName(), out.Code, &Rejection{Code: out.Code, Message: out.Message})
+		s.opts.OnRefused(peer, name, out.Code, &Rejection{Code: out.Code, Message: out.Message})
 	}
 	res := &statepb.CommandResult{Outcome: &statepb.CommandResult_Accepted{Accepted: &statepb.Accepted{}}}
 	if out.Rejected {

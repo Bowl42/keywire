@@ -6,27 +6,34 @@ import (
 
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/statepb"
+	"github.com/Bowl42/keywire/go/internal/statewire"
 )
 
-func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.Query) error {
-	reg := s.reg.queries[req.GetName()]
+// serveQuery serves a query from its head h: Access and Authorize, then
+// its admission, before its args are read.
+func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, h *statewire.Head) error {
+	name := h.Name
+	reg := s.reg.queries[name]
 	if reg == nil {
 		if role == Guests {
 			return errForbidden
 		}
-		return notFound("no query named " + req.GetName())
+		return notFound("no query named " + name)
 	}
 	if reg.access&role == 0 {
 		return errForbidden
 	}
-	if len(req.GetArgs()) > s.limits.MaxQueryArgs {
-		return badRequest("the query's arguments are too large")
-	}
 	// A refusal while the query runs ends it: its answer would not go.
-	ctx, err := s.guardRequest(ctx, c, x, peer, KindQuery, req.GetName(), reg.access)
+	ctx, err := s.guardRequest(ctx, c, x, peer, KindQuery, name, reg.access)
 	if err != nil {
 		return err
 	}
+	env, release, err := s.admitted(ctx, x, h, reg.admission, peer, name)
+	if err != nil {
+		return err
+	}
+	defer release()
+	req := env.GetQuery()
 	x.st.SetWriteCompression(reg.compress)
 	select {
 	case s.querying <- struct{}{}:

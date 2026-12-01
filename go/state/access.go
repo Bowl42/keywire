@@ -45,6 +45,11 @@ type HandleOption func(*handleOptions)
 
 type handleOptions struct {
 	compress bool
+	// maxPayload, if set, caps a command's, query's or channel's payload.
+	maxPayload int
+	hasMax     bool
+	admit      Admit
+	hasAdmit   bool
 }
 
 // Compressed has the answers of a log, blob, query or channel
@@ -56,29 +61,102 @@ func Compressed() HandleOption {
 	return func(o *handleOptions) { o.compress = true }
 }
 
+// WithMaxPayload caps the payload of a command, query (its args) or
+// channel open of the registration at n bytes: 1 to the State's
+// MaxPayload, or MaxQueryArgs for a query, which is the default. A
+// request declaring more is answered too_large before any of its payload
+// is read or held (spec/state.md, 5.1).
+func WithMaxPayload(n int) HandleOption {
+	return func(o *handleOptions) { o.maxPayload, o.hasMax = n, true }
+}
+
+// Admit admits a command, query or channel open of route (its name) from
+// peer, whose payload declares declaredLen bytes, before any of the
+// payload is read or held: once the request passed Access and Authorize,
+// and its declared length the registration's cap. An error refuses it, a
+// *Rejection with its code and message, any other error as internal;
+// none of its payload is read then. release, if not nil, is called
+// exactly once: after the handler returns (a channel's once it ended),
+// or once the request ends before its handler runs, its payload cut
+// short or malformed, its connection lost or its context ended. A
+// refusal while the handler runs, Reauthorize's included, releases only
+// once the handler has returned. A release returned with an error is
+// called at once. ctx ends if the peer goes away or the State closes.
+type Admit func(ctx context.Context, peer keywire.Peer, route string, declaredLen int) (release func(), err error)
+
+// WithAdmit has f admit every command, query or channel open of the
+// registration before its payload is read, to bound or meter what peers
+// hold the Node to (spec/state.md, 5.1).
+func WithAdmit(f Admit) HandleOption {
+	return func(o *handleOptions) { o.admit, o.hasAdmit = f, true }
+}
+
 func handleOpts(opts []HandleOption) handleOptions {
 	var o handleOptions
 	for _, f := range opts {
-		f(&o)
+		if f != nil {
+			f(&o)
+		}
 	}
 	return o
+}
+
+// admission is how a command, query or channel open is admitted before
+// its payload is read: its cap, and Admit if any.
+type admission struct {
+	maxPayload int
+	admit      Admit
+}
+
+// requestOpts checks opts for a registration of kind whose payloads the
+// State bounds at most: a command (which compress false refuses
+// Compressed for), a query or a channel.
+func requestOpts(kind string, opts []HandleOption, most int, compress bool) (handleOptions, admission, error) {
+	o := handleOpts(opts)
+	a := admission{maxPayload: most, admit: o.admit}
+	if o.compress && !compress {
+		return o, a, fmt.Errorf("keywire: Compressed does not apply to a state %s", kind)
+	}
+	if o.hasMax {
+		if o.maxPayload < 1 || o.maxPayload > most {
+			return o, a, fmt.Errorf("keywire: a state %s's WithMaxPayload must be 1 to %d", kind, most)
+		}
+		a.maxPayload = o.maxPayload
+	}
+	if o.hasAdmit && o.admit == nil {
+		return o, a, fmt.Errorf("keywire: a state %s's WithAdmit needs a function", kind)
+	}
+	return o, a, nil
+}
+
+// streamOpts checks opts for a log or blob registration, which takes
+// Compressed only.
+func streamOpts(kind string, opts []HandleOption) (handleOptions, error) {
+	o := handleOpts(opts)
+	if o.hasMax || o.hasAdmit {
+		return o, fmt.Errorf("keywire: WithMaxPayload and WithAdmit apply to commands, queries and channels, not state %ss", kind)
+	}
+	return o, nil
 }
 
 type commandReg struct {
 	h      CommandHandler
 	access Access
+	admission
 }
 
 type queryReg struct {
 	src      QuerySource
 	access   Access
 	compress bool
+	admission
 }
 
 type channelReg struct {
 	h        ChannelHandler
 	access   Access
 	compress bool
+	admission
 }
 
 type logReg struct {
@@ -167,47 +245,70 @@ func add[T any](s *State, kind, name string, prefix bool, m map[string]T, v T, a
 }
 
 // Handle registers the handler of command name, for the roles a admits.
-func (s *State) Handle(name string, h CommandHandler, a Access) error {
+// It takes WithMaxPayload and WithAdmit.
+func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error {
 	if h == nil {
 		return errors.New("keywire: a state command needs a handler")
 	}
-	return add(s, "command", name, false, s.reg.commands, &commandReg{h, a}, a)
+	_, adm, err := requestOpts("command", opts, s.limits.MaxPayload, false)
+	if err != nil {
+		return err
+	}
+	return add(s, "command", name, false, s.reg.commands, &commandReg{h, a, adm}, a)
 }
 
 // HandleQuery has src answer the queries named name, for the roles a
-// admits.
+// admits. It takes Compressed, WithMaxPayload and WithAdmit.
 func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error {
 	if src == nil {
 		return errors.New("keywire: a state query needs a source")
 	}
-	return add(s, "query", name, false, s.reg.queries, &queryReg{src, a, handleOpts(opts).compress}, a)
+	o, adm, err := requestOpts("query", opts, s.limits.MaxQueryArgs, true)
+	if err != nil {
+		return err
+	}
+	return add(s, "query", name, false, s.reg.queries, &queryReg{src, a, o.compress, adm}, a)
 }
 
 // HandleChannel registers the handler of channel name, for the roles a
-// admits.
+// admits. It takes Compressed, WithMaxPayload and WithAdmit.
 func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error {
 	if h == nil {
 		return errors.New("keywire: a state channel needs a handler")
 	}
-	return add(s, "channel", name, false, s.reg.channels, &channelReg{h, a, handleOpts(opts).compress}, a)
+	o, adm, err := requestOpts("channel", opts, s.limits.MaxPayload, true)
+	if err != nil {
+		return err
+	}
+	return add(s, "channel", name, false, s.reg.channels, &channelReg{h, a, o.compress, adm}, a)
 }
 
 // HandleLogs serves the logs whose names start with prefix from src, for
-// the roles a admits; the longest matching prefix wins.
+// the roles a admits; the longest matching prefix wins. It takes
+// Compressed.
 func (s *State) HandleLogs(prefix string, src LogSource, a Access, opts ...HandleOption) error {
 	if src == nil {
 		return errors.New("keywire: state logs need a source")
 	}
-	return add(s, "log", prefix, true, s.reg.logs, &logReg{src, a, handleOpts(opts).compress}, a)
+	o, err := streamOpts("log", opts)
+	if err != nil {
+		return err
+	}
+	return add(s, "log", prefix, true, s.reg.logs, &logReg{src, a, o.compress}, a)
 }
 
 // HandleBlobs serves the blobs whose names start with prefix from src,
-// for the roles a admits; the longest matching prefix wins.
+// for the roles a admits; the longest matching prefix wins. It takes
+// Compressed.
 func (s *State) HandleBlobs(prefix string, src BlobSource, a Access, opts ...HandleOption) error {
 	if src == nil {
 		return errors.New("keywire: state blobs need a source")
 	}
-	return add(s, "blob", prefix, true, s.reg.blobs, &blobReg{src, a, handleOpts(opts).compress}, a)
+	o, err := streamOpts("blob", opts)
+	if err != nil {
+		return err
+	}
+	return add(s, "blob", prefix, true, s.reg.blobs, &blobReg{src, a, o.compress}, a)
 }
 
 // HandleBlobWrites has sink keep the blobs the roles a admits write under
