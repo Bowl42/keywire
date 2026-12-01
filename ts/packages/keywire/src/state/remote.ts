@@ -41,25 +41,30 @@ function copyOf(b: Uint8Array): Uint8Array<ArrayBuffer> {
   return copy;
 }
 
-// untilAborted settles as work does, or rejects with signal's reason as
-// soon as signal aborts: dropped runs once then, and whatever work ends
-// with afterwards goes to late, if given, and is otherwise discarded. Its
-// one listener is removed on every settle path.
+// untilAborted runs work under an internal signal and settles as it does,
+// or rejects with signal's reason as soon as signal aborts: dropped runs
+// once then, the internal signal aborts with the same reason, which is
+// all the waits inside work observe, and whatever work ends with
+// afterwards goes to late, if given, and is otherwise discarded. It is a
+// call's one listener on signal, removed on every settle path.
 function untilAborted<T>(
   signal: AbortSignal,
-  work: Promise<T>,
+  run: (inner: AbortSignal) => Promise<T>,
   dropped: () => void,
   late?: (v: T) => void,
 ): Promise<T> {
+  const inner = new AbortController();
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const onAbort = () => {
       if (settled) return;
       settled = true;
       dropped();
+      inner.abort(signal.reason);
       reject(signal.reason);
     };
     signal.addEventListener("abort", onAbort, { once: true });
+    const work = run(inner.signal);
     work.then(
       (v) => {
         if (settled) return late?.(v);
@@ -824,24 +829,25 @@ export class Remote {
       );
     let copy: Uint8Array | undefined = copyOf(args);
     let stream: Stream | undefined;
-    const work = this.#queries.ask(async (link) => {
-      if (!copy) throw signal?.reason;
-      const env = await once(
-        link,
-        this.#s,
-        { case: "query", value: { name, args: copy } },
-        (st) => {
-          stream = st;
-        },
-      );
-      if (
-        env.body.case !== "queryResult" ||
-        env.body.value.data.length > this.#s.limits.maxQueryResult
-      )
-        throw new InvalidExchange("not a query answer");
-      return env.body.value.data;
-    }, signal);
-    if (!signal) return work;
+    const work = (inner?: AbortSignal) =>
+      this.#queries.ask(async (link) => {
+        if (!copy) throw inner?.reason;
+        const env = await once(
+          link,
+          this.#s,
+          { case: "query", value: { name, args: copy } },
+          (st) => {
+            stream = st;
+          },
+        );
+        if (
+          env.body.case !== "queryResult" ||
+          env.body.value.data.length > this.#s.limits.maxQueryResult
+        )
+          throw new InvalidExchange("not a query answer");
+        return env.body.value.data;
+      }, inner);
+    if (!signal) return work();
     return untilAborted(signal, work, () => {
       copy?.fill(0);
       copy = undefined;
@@ -913,21 +919,21 @@ export class Remote {
       throw new Failure("busy", "too many channels are waiting for a link");
     let copy: Uint8Array | undefined = copyOf(payload);
     let stream: Stream | undefined;
-    const work = (async () => {
+    const work = async (inner?: AbortSignal) => {
       this.#channelsWaiting++;
       let c: Awaited<ReturnType<Remote["nextLink"]>>;
       try {
-        c = await this.nextLink(signal);
+        c = await this.nextLink(inner);
       } finally {
         this.#channelsWaiting--;
       }
-      if (!copy) throw signal?.reason;
+      if (!copy) throw inner?.reason;
       if (!c) throw new Failure("unreachable", "not connected to the Node");
       return openChannel(c.link, this.#s, name, copy, (st) => {
         stream = st;
       });
-    })();
-    if (!signal) return work;
+    };
+    if (!signal) return work();
     return untilAborted(
       signal,
       work,
