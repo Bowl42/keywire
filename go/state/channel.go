@@ -242,7 +242,11 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 		return errBusy
 	}
 	g, ctx := s.guard(ctx, c, x.st, peer, KindOpenChannel, name, func() Access { return reg.access })
-	defer g.end()
+	// The guard outlives this function: serve ends it once the answer is
+	// sent, so a failure answered after a refusal is the State's
+	// forbidden, never what an Admit or handler returned.
+	gctx := ctx
+	defer func() { x.g, x.gctx = g, gctx }()
 	var f *failure
 	// The open's own check passes before it is admitted: a peer refused
 	// holds no admission.
