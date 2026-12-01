@@ -573,3 +573,124 @@ func TestDeadlineBoundsThePayloadRead(t *testing.T) {
 		})
 	}
 }
+
+// A query source's rejection returned past the deadline is answered
+// timeout, never the rejection, as a channel handler's is.
+func TestDeadlineReplacesALateRejection(t *testing.T) {
+	for _, kind := range []string{"query", "channel"} {
+		t.Run(kind, func(t *testing.T) {
+			s := newStamps()
+			var started atomic.Int32
+			late := func(ctx context.Context) error {
+				<-ctx.Done()
+				time.Sleep(100 * time.Millisecond)
+				return &Rejection{Code: "late", Message: "after the deadline"}
+			}
+			node := deadlineNode(t, Options{RequestTimeout: 30 * time.Second}, nil, s, &started, routes{
+				query:   func(ctx context.Context, _ []byte) ([]byte, error) { return nil, late(ctx) },
+				channel: func(ctx context.Context, _ Channel) error { return late(ctx) },
+			}, WithDeadline(time.Second))
+			p := newPair(t, node)
+			ctx := testCtx(t)
+			var err error
+			if kind == "query" {
+				_, err = p.cl.Query(ctx, "r", nil)
+			} else {
+				var ch Channel
+				if ch, err = p.cl.OpenChannel(ctx, "r", nil); err == nil {
+					_, err = ch.Recv(ctx)
+				}
+			}
+			if failureCode(err) != "timeout" {
+				t.Fatalf("%v; want timeout", err)
+			}
+			s.q.settled(t, 1)
+		})
+	}
+}
+
+// A failure of a request's own, returned before the deadline but held
+// for a Reauthorize check past it, is answered timeout once the check
+// passes, never the failure: a query's and a channel handler's rejection
+// and a command handler's error, which commits nothing. A peer the check
+// refuses is told only forbidden.
+func TestDeadlineBoundsAHeldFailure(t *testing.T) {
+	for _, deny := range []bool{false, true} {
+		for _, kind := range kinds {
+			name := kind
+			if deny {
+				name += "/refused"
+			}
+			t.Run(name, func(t *testing.T) {
+				a := newAuthz()
+				s := newStamps()
+				var started atomic.Int32
+				g := newGate()
+				var opened sync.Once
+				open := func() { opened.Do(g.open) }
+				fail := func(ctx context.Context) error {
+					_ = g.wait(ctx)
+					return &Rejection{Code: "early", Message: "before the deadline"}
+				}
+				o := Options{RequestTimeout: 30 * time.Second, AuthorizeTimeout: 30 * time.Second}
+				node := deadlineNode(t, o, a, s, &started, routes{
+					query:   func(ctx context.Context, _ []byte) ([]byte, error) { return nil, fail(ctx) },
+					channel: func(ctx context.Context, _ Channel) error { return fail(ctx) },
+					command: func(ctx context.Context, c Call) error {
+						if err := c.Tx.Put("s", "r", c.Payload); err != nil {
+							return err
+						}
+						_ = g.wait(ctx)
+						return errors.New("failed before the deadline")
+					},
+				}, WithDeadline(time.Second))
+				p := newPair(t, node)
+				t.Cleanup(open)
+				ctx := testCtx(t)
+				got := later(func() ([]byte, error) {
+					switch kind {
+					case "query":
+						return p.cl.Query(ctx, "r", nil)
+					case "channel":
+						ch, err := p.cl.OpenChannel(ctx, "r", nil)
+						if err != nil {
+							return nil, err
+						}
+						return ch.Recv(ctx)
+					}
+					return nil, p.cl.Command(ctx, newID(), "r", []byte("v"))
+				})
+				g.await(t)
+				before := a.count(kindOf(kind), "r")
+				release := a.holdName("r")
+				t.Cleanup(release)
+				a.setDeny("r", deny)
+				reauthorized := make(chan error, 1)
+				go func() { reauthorized <- node.Reauthorize(ctx) }()
+				waitFor(t, func() bool { return a.count(kindOf(kind), "r") > before })
+				// The failure, returned well before the deadline, waits
+				// for the check past it.
+				open()
+				time.Sleep(time.Until(s.at(0).Add(1300 * time.Millisecond)))
+				release()
+				if err := <-reauthorized; err != nil {
+					t.Fatal(err)
+				}
+				r := got.get(t)
+				want := "timeout"
+				if deny {
+					want = "forbidden"
+				}
+				if failureCode(r.err) != want {
+					t.Fatalf("%q %v; want %s", r.data, r.err, want)
+				}
+				s.q.settled(t, 1)
+				if kind == "command" {
+					if _, ok, err := node.Get(ctx, "s", "r"); err != nil || ok {
+						t.Fatalf("the command's row: %v %v", ok, err)
+					}
+				}
+			})
+		}
+	}
+}

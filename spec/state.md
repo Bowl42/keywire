@@ -911,12 +911,13 @@ func WithReadTimeout(d time.Duration) HandleOption
 // bounds the payload's read (with the read timeout, whichever ends
 // first), every wait before the handler starts, the handler, whose ctx
 // carries it (ctx.Deadline tells it; a query's ctx ends at the earlier of
-// it and QueryTimeout), and the sending of the answer. A request it ends
-// before its handler starts is answered timeout, released once, its
-// handler never run; a command only when nothing under its key can
+// it and QueryTimeout), and the sending of the answer, a failure's
+// included: one not sent by the deadline is answered timeout. A request
+// it ends before its handler starts is answered timeout, released once,
+// its handler never run; a command only when nothing under its key can
 // commit, its stream reset with code 1 otherwise (5.1). Once the handler
-// runs: a query not answered by the
-// deadline is answered timeout, as QueryTimeout answers; a command
+// runs: a query not answered by the deadline is answered timeout, as
+// QueryTimeout answers; a command
 // handler returning an error once it passed commits nothing and is
 // answered timeout, while one returning nil commits, the commit not cut,
 // and the answer of a command that committed but is not sent by the
@@ -2002,6 +2003,17 @@ Then, in order:
    with any other answer. A `timeout` answer, like every other, waits for
    the request's check, after the release.
 
+   A failure of the request's own, not the State's refusal (a rejection
+   from a query's source or a channel's handler, a query's `busy` or
+   `internal`, a command's `internal`, `conflict` or `busy`), goes by the
+   deadline too: one returned after it is answered `timeout`, and one
+   returned before it but not sent by it, its wait for the request's
+   check or its write cut, is answered `timeout` in its place, or its
+   stream reset with code 1 if some of it was written. A command's
+   `indeterminate` past the deadline resets with code 1 likewise, its
+   outcome unknown. A peer refused meanwhile is still told only
+   `forbidden`.
+
 A request refused at 2 or 3 is answered without any of its payload read
 or allocated; what the peer still sends is dropped, its credit returned,
 as on any close. The whole message, once read, is decoded as every
@@ -2762,7 +2774,13 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   ended at 1 s, the channel ended timeout and released once after the
   handler returned; `DeadlineBoundsThePayloadRead`, a payload trickling
   in under a WithReadTimeout of 10 s answered timeout at about 1 s, a
-  command's reset with code 1, released once, no handler started);
+  command's reset with code 1, released once, no handler started;
+  `DeadlineReplacesALateRejection`, a query's and a channel's rejection
+  returned past the deadline answered timeout;
+  `DeadlineBoundsAHeldFailure`, a query's and a channel's rejection and a
+  command handler's error returned before the deadline, held by a
+  Reauthorize check until 300 ms past it, answered timeout, the command
+  committing nothing, or forbidden when the check refuses);
   options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 

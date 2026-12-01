@@ -81,6 +81,9 @@ type conv struct {
 	gctx context.Context
 	// read, if set, is called once a command's payload is read.
 	read func()
+	// due is the request's deadline once admitted (WithDeadline), zero
+	// if none.
+	due time.Time
 }
 
 func newConv(st *keywire.Stream, bound int, dec *statewire.Decoder) *conv {
@@ -243,11 +246,28 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 	// message included, whatever its code. Only the State's own refusal
 	// goes as it is.
 	told := errors.As(err, &f) && (f.refusal || f.reset)
+	// A failure of a request's own, an application's included, goes by
+	// its deadline, if any, or becomes the deadline's: its wait for the
+	// check and its write end there.
+	gctx := x.gctx
+	if gctx == nil {
+		gctx = ctx
+	}
+	dctx, cancelDue := withDue(gctx, x.due)
+	defer cancelDue()
+	bounded := !x.due.IsZero() && f != nil && !told && f != errTimedOut && f != errQueryTimeout
 	if x.g != nil && err != nil && !errors.Is(err, errInvalid) && !told {
-		var refused *failure
-		if _, werr := x.g.wait(x.gctx); errors.As(werr, &refused) {
-			err = refused
+		wctx := gctx
+		if bounded {
+			wctx = dctx
 		}
+		var refused *failure
+		if _, werr := x.g.wait(wctx); errors.As(werr, &refused) {
+			err, bounded = refused, false
+		}
+	}
+	if bounded && pastDue(dctx) {
+		err, bounded = late(f), false
 	}
 	switch {
 	case errors.As(err, &f):
@@ -268,7 +288,26 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		if f.refusal {
 			send = x.sendNow
 		}
-		err := send(failureEnv(f.code, f.msg))
+		var err error
+		if bounded {
+			err = x.sendBy(dctx, x.due, failureEnv(f.code, f.msg))
+			if l := overdue(dctx, err, late(f)); l != err {
+				// The deadline came first, nothing of the answer sent or
+				// some: the deadline's answer goes instead.
+				errors.As(l, &f)
+				if s.opts.OnRefused != nil {
+					s.opts.OnRefused(peer, name, f.code, f.why())
+				}
+				if f.reset {
+					st.Reset(codeRefused)
+					return
+				}
+				_ = st.SetWriteDeadline(time.Now().Add(s.opts.RequestTimeout))
+				err = x.send(failureEnv(f.code, f.msg))
+			}
+		} else {
+			err = send(failureEnv(f.code, f.msg))
+		}
 		if refused := (*failure)(nil); errors.As(err, &refused) {
 			// Refused just before the answer went: told forbidden.
 			if s.opts.OnRefused != nil {
