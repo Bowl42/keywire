@@ -55,6 +55,10 @@ type handleOptions struct {
 	// payload read once admitted.
 	readTimeout    time.Duration
 	hasReadTimeout bool
+	// deadline, if set, bounds a command, query or channel from its
+	// admission to its release.
+	deadline    time.Duration
+	hasDeadline bool
 }
 
 // Compressed has the answers of a log, blob, query or channel
@@ -109,6 +113,42 @@ func WithReadTimeout(d time.Duration) HandleOption {
 	return func(o *handleOptions) { o.readTimeout, o.hasReadTimeout = d, true }
 }
 
+// The bounds of WithDeadline.
+const (
+	minDeadline = time.Second
+	maxDeadline = 24 * time.Hour
+)
+
+// WithDeadline bounds a command, query or channel of the registration at
+// d from its admission (once Admit returned, or once its checks and cap
+// passed without WithAdmit) to its release: 1 s to 24 h; absent by
+// default. The deadline, admission plus d, bounds the payload's read
+// (with the read timeout, whichever ends first), every wait before the
+// handler starts, the handler, whose ctx carries it (ctx.Deadline tells
+// it, with QueryTimeout for a query, whichever ends first), and the
+// sending of the answer. A request it ends before its handler starts is
+// answered timeout, released once, its handler never run. Once the
+// handler runs:
+//   - a query's ctx ends, and a query not answered by then is answered
+//     timeout, as QueryTimeout answers;
+//   - a command's ctx ends: a handler returning an error then commits
+//     nothing and is answered timeout, one returning nil commits, the
+//     commit not cut; the answer of a command that committed but is not
+//     sent by the deadline is withheld, its stream reset with code 1, as
+//     a lost answer is: its client learns the outcome by a read-back or
+//     a resend;
+//   - a channel's ctx ends, and the channel ends with timeout: the
+//     deadline caps its life.
+//
+// Release is called once, after the handler returned or the request
+// failed, never early. A refusal (Reauthorize) still ends the request at
+// once, forbidden; whichever of the two comes first decides its end, but
+// a peer refused before its timeout is sent is told only forbidden
+// (spec/state.md, 5.1).
+func WithDeadline(d time.Duration) HandleOption {
+	return func(o *handleOptions) { o.deadline, o.hasDeadline = d, true }
+}
+
 func handleOpts(opts []HandleOption) handleOptions {
 	var o handleOptions
 	for _, f := range opts {
@@ -120,12 +160,13 @@ func handleOpts(opts []HandleOption) handleOptions {
 }
 
 // admission is how a command, query or channel open is admitted before
-// its payload is read: its cap, Admit if any, and how long its payload's
-// read may take.
+// its payload is read: its cap, Admit if any, how long its payload's read
+// may take, and its deadline from the admission to its release, if any.
 type admission struct {
 	maxPayload  int
 	admit       Admit
 	readTimeout time.Duration
+	deadline    time.Duration
 }
 
 // requestOpts checks opts for a registration of kind whose payloads the
@@ -153,6 +194,12 @@ func requestOpts(kind string, opts []HandleOption, most int, longest time.Durati
 		}
 		a.readTimeout = o.readTimeout
 	}
+	if o.hasDeadline {
+		if o.deadline < minDeadline || o.deadline > maxDeadline {
+			return o, a, fmt.Errorf("keywire: a state %s's WithDeadline must be %v to %v", kind, minDeadline, maxDeadline)
+		}
+		a.deadline = o.deadline
+	}
 	return o, a, nil
 }
 
@@ -160,8 +207,8 @@ func requestOpts(kind string, opts []HandleOption, most int, longest time.Durati
 // Compressed only.
 func streamOpts(kind string, opts []HandleOption) (handleOptions, error) {
 	o := handleOpts(opts)
-	if o.hasMax || o.hasAdmit || o.hasReadTimeout {
-		return o, fmt.Errorf("keywire: WithMaxPayload, WithAdmit and WithReadTimeout apply to commands, queries and channels, not state %ss", kind)
+	if o.hasMax || o.hasAdmit || o.hasReadTimeout || o.hasDeadline {
+		return o, fmt.Errorf("keywire: WithMaxPayload, WithAdmit, WithReadTimeout and WithDeadline apply to commands, queries and channels, not state %ss", kind)
 	}
 	return o, nil
 }
@@ -272,7 +319,7 @@ func add[T any](s *State, kind, name string, prefix bool, m map[string]T, v T, a
 }
 
 // Handle registers the handler of command name, for the roles a admits.
-// It takes WithMaxPayload, WithAdmit and WithReadTimeout.
+// It takes WithMaxPayload, WithAdmit, WithReadTimeout and WithDeadline.
 func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error {
 	if h == nil {
 		return errors.New("keywire: a state command needs a handler")
@@ -285,8 +332,8 @@ func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOp
 }
 
 // HandleQuery has src answer the queries named name, for the roles a
-// admits. It takes Compressed, WithMaxPayload, WithAdmit and
-// WithReadTimeout.
+// admits. It takes Compressed, WithMaxPayload, WithAdmit,
+// WithReadTimeout and WithDeadline.
 func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error {
 	if src == nil {
 		return errors.New("keywire: a state query needs a source")
@@ -299,8 +346,8 @@ func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...Hand
 }
 
 // HandleChannel registers the handler of channel name, for the roles a
-// admits. It takes Compressed, WithMaxPayload, WithAdmit and
-// WithReadTimeout.
+// admits. It takes Compressed, WithMaxPayload, WithAdmit,
+// WithReadTimeout and WithDeadline.
 func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error {
 	if h == nil {
 		return errors.New("keywire: a state channel needs a handler")

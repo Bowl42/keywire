@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"time"
 
@@ -15,19 +16,65 @@ import (
 // registration's cap.
 var errTooLarge = &failure{code: "too_large", msg: "the payload is too large for this request"}
 
+// errDeadline is the cause a route's deadline (WithDeadline) ends a
+// request's contexts with.
+var errDeadline = errors.New("keywire: state request past its route's deadline")
+
+// errTimedOut answers a request its route's deadline ended with nothing
+// sent; errTimedOutSent ends one the deadline ended once something may
+// have been: a frame half written, or a command that committed, whose
+// answer is then withheld as a lost one is.
+var (
+	errTimedOut     = &failure{code: "timeout", msg: "the request took too long"}
+	errTimedOutSent = &failure{code: "timeout", msg: "the request took too long", reset: true}
+)
+
+// withDue is ctx ending at due too, with errDeadline as its cause, or ctx
+// if due is zero.
+func withDue(ctx context.Context, due time.Time) (context.Context, context.CancelFunc) {
+	if due.IsZero() {
+		return ctx, func() {}
+	}
+	return context.WithDeadlineCause(ctx, due, errDeadline)
+}
+
+// pastDue reports whether a route's deadline ended ctx (withDue), before
+// anything else did.
+func pastDue(ctx context.Context) bool { return errors.Is(context.Cause(ctx), errDeadline) }
+
+// overdue is what a request ends with whose answer's sending by its
+// deadline (sendBy, under ctx from withDue) failed with err: a write the
+// deadline cut resets the stream; a wait for the guard it ended, nothing
+// sent, is answered with told, or resets if told is nil; err otherwise.
+func overdue(ctx context.Context, err error, told *failure) error {
+	var f *failure
+	switch {
+	case err == nil || errors.As(err, &f):
+		return err
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return errTimedOutSent
+	case pastDue(ctx) && told != nil:
+		return told
+	case pastDue(ctx):
+		return errTimedOutSent
+	}
+	return err
+}
+
 // admitted admits a command, query or channel open read up to its payload
 // (h), which passed Access and Authorize, to route under a: its declared
 // length within the cap, then Admit; only then it reads the payload, and
 // returns the whole message with the release the caller defers until its
-// handler returned. A request it refuses, or whose payload fails to
-// arrive within the route's read timeout or decode, it releases itself;
-// none of a refused request's payload is read. ctx is the request's
-// guard's: a refusal, or the peer going away, interrupts the payload's
-// read, and the request ends with errCancelled, released, which serve
-// answers forbidden if refused.
-func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admission, peer keywire.Peer, route string) (*statepb.Envelope, func(), error) {
+// handler returned, and the request's deadline, admission plus the
+// route's WithDeadline, zero without one. A request it refuses, or whose
+// payload fails to arrive within the route's read timeout or deadline or
+// to decode, it releases itself; none of a refused request's payload is
+// read. ctx is the request's guard's: a refusal, or the peer going away,
+// interrupts the payload's read, and the request ends with errCancelled,
+// released, which serve answers forbidden if refused.
+func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admission, peer keywire.Peer, route string) (*statepb.Envelope, func(), time.Time, error) {
 	if h.Payload > a.maxPayload {
-		return nil, nil, errTooLarge
+		return nil, nil, time.Time{}, errTooLarge
 	}
 	release := func() {}
 	if a.admit != nil {
@@ -37,13 +84,23 @@ func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admi
 		}
 		if err != nil {
 			release()
-			return nil, nil, admitFailure(err)
+			return nil, nil, time.Time{}, admitFailure(err)
 		}
 	}
 	// The payload is bounded in time by the route's read timeout, from
-	// here, and its read ends at once when ctx does. One not read in
-	// time ends as one cut short.
-	_ = x.st.SetReadDeadline(time.Now().Add(a.readTimeout))
+	// here, and by its deadline, from here too, whichever ends first; its
+	// read ends at once when ctx does. One the read timeout cuts ends as
+	// one cut short; one the deadline cuts, timeout.
+	admittedAt := time.Now()
+	by := admittedAt.Add(a.readTimeout)
+	var due time.Time
+	if a.deadline > 0 {
+		due = admittedAt.Add(a.deadline)
+		if due.Before(by) {
+			by = due
+		}
+	}
+	_ = x.st.SetReadDeadline(by)
 	interrupt := context.AfterFunc(ctx, func() { _ = x.st.SetReadDeadline(time.Now()) })
 	var env *statepb.Envelope
 	var err error
@@ -56,17 +113,20 @@ func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admi
 		// runs, and a deadline the interruption set is left to a stream
 		// that ends.
 		release()
-		return nil, nil, errCancelled
+		return nil, nil, time.Time{}, errCancelled
 	}
 	_ = x.st.SetReadDeadline(time.Time{})
 	if err != nil {
 		release()
-		return nil, nil, errInvalid
+		if by.Equal(due) && errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, nil, time.Time{}, errTimedOut
+		}
+		return nil, nil, time.Time{}, errInvalid
 	}
 	if x.read != nil {
 		x.read()
 	}
-	return env, release, nil
+	return env, release, due, nil
 }
 
 // admitFailure is what an Admit's refusal tells the peer: a *Rejection's

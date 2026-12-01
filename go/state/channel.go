@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/statepb"
@@ -256,17 +257,29 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 		}
 		return nil
 	}
-	env, release, err := s.admitted(ctx, x, h, reg.admission, peer, name)
+	env, release, due, err := s.admitted(ctx, x, h, reg.admission, peer, name)
 	if err != nil {
 		return err
 	}
 	// Released once the handler returned, whatever ended the channel.
 	defer release()
 	req := env.GetOpenChannel()
-	if err := g.pass(ctx, func() error {
+	// The deadline, if any, bounds what follows: channel_opened's wait
+	// for the guard and write, and the handler, which it ends.
+	ctx, cancelDue := withDue(ctx, due)
+	defer cancelDue()
+	if pastDue(ctx) {
+		return errTimedOut
+	}
+	if !due.IsZero() {
+		_ = x.st.SetWriteDeadline(due)
+	}
+	err = g.pass(ctx, func() error {
 		return x.send(&statepb.Envelope{Body: &statepb.Envelope_ChannelOpened{ChannelOpened: &statepb.ChannelOpened{}}})
-	}); err != nil {
-		if errors.As(err, &f) {
+	})
+	_ = x.st.SetWriteDeadline(time.Time{})
+	if err != nil {
+		if errors.As(overdue(ctx, err, errTimedOut), &f) {
 			return f
 		}
 		return nil
@@ -283,22 +296,33 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 		ch.read()
 		cancel()
 	}()
-	// A refusal before the handler starts ends the channel, nothing run.
+	// A refusal before the handler starts ends the channel, nothing run,
+	// as does its deadline.
 	if gctx.Err() != nil {
 		return errCancelled
+	}
+	if pastDue(ctx) {
+		return errTimedOut
 	}
 	err = reg.h(ctx, peer, req.GetPayload(), ch)
 	if refused := refusedOrNil(g.why(ctx)); refused != nil {
 		return refused
 	}
+	ch.mu.Lock()
+	closed := ch.closed
+	ch.mu.Unlock()
 	var rej *Rejection
 	switch {
+	case pastDue(ctx):
+		// The deadline ended the handler: the channel ends timeout,
+		// whatever it returned, unless its side was closed already.
+		if closed {
+			return nil
+		}
+		return errTimedOut
 	case err == nil:
 		return nil
 	case errors.As(err, &rej) && validCode(rej.Code) && validMessage(rej.Message):
-		ch.mu.Lock()
-		closed := ch.closed
-		ch.mu.Unlock()
 		if closed {
 			return nil
 		}
