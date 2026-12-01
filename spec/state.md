@@ -176,7 +176,10 @@ Execution on the Node, in order:
    every request, replays included; else `forbidden`. An unregistered name: a guest gets `forbidden` (so a guest
    cannot tell unregistered from refused); an owner or member gets
    `rejected{unknown_command}`, not recorded (registrations are fixed for
-   the State's life). Nothing below runs for either.
+   the State's life). Nothing below runs for either. Then the command
+   is admitted (5.1): its payload's declared length within the
+   registration's cap (`too_large`), then its `Admit`, if any, before any
+   of the payload is read; nothing below runs for a command refused there.
 2. Key lock: at most Commanding commands are in flight on the State at
    once (else `busy`). A command whose key is in flight with the same
    digest waits for that one and gets its outcome; if that one ended
@@ -544,12 +547,14 @@ concurrent edit is acceptable, and `Owners` for anything secret.
 ### 2.7 Queries, blobs, channels (owned)
 
 - **Query**: a one-off read the Node works out (`QuerySource`), args at
-  most MaxQueryArgs, answer at most MaxQueryResult, within QueryTimeout; at
-  most Querying answered at once across connections, else `busy`.
+  most MaxQueryArgs or the registration's cap, answer at most
+  MaxQueryResult, within QueryTimeout; at most Querying answered at once
+  across connections, else `busy`.
 - **Blobs**: streamed, resumable, verified reads from a `BlobSource` and
   writes into a `BlobSink`, each holding at most one chunk and a hash
   list in memory whatever the blob's size (section 2.9).
-- **Channel**: a named two-way message stream to a handler, each message
+- **Channel**: a named two-way message stream to a handler, opened with a
+  payload of at most MaxPayload or the registration's cap, each message
   at most MaxChannelMessage; at most ChannelsPerConn open per connection,
   else `busy`. Live-only data such as in-flight token streams travels here
   or in a live collection (2.8) and is never persisted.
@@ -859,13 +864,31 @@ type Call struct {
 	Tx      Tx
 }
 type Rejection struct{ Code, Message string }
-func (s *State) Handle(name string, h CommandHandler, a Access) error
-func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error
-func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error
-func (s *State) HandleLogs(prefix string, src LogSource, a Access, opts ...HandleOption) error
-func (s *State) HandleBlobs(prefix string, src BlobSource, a Access, opts ...HandleOption) error
-type HandleOption func(*handleOptions)
+func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error // WithMaxPayload, WithAdmit
+func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit
+func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit
+func (s *State) HandleLogs(prefix string, src LogSource, a Access, opts ...HandleOption) error // Compressed
+func (s *State) HandleBlobs(prefix string, src BlobSource, a Access, opts ...HandleOption) error // Compressed
+type HandleOption func(*handleOptions) // an option a registration does not take fails it
 func Compressed() HandleOption // the registration's answers go compressed (5.5)
+// WithMaxPayload caps the registration's request payload (a command's or
+// channel open's payload, a query's args) at n bytes: 1 to MaxPayload
+// (MaxQueryArgs for a query), the default; any other n fails the
+// registration. A request declaring more is answered too_large before any
+// of its payload is read or allocated (5.1).
+func WithMaxPayload(n int) HandleOption
+// Admit is asked once a request passed Access, Authorize and the cap,
+// with the payload's declared length, before any of the payload is read
+// or allocated (5.1). An error refuses the request: a *Rejection with its
+// code and message, any other error internal. release, if not nil, is
+// called exactly once: after the handler returns, a panic unwinding it
+// included (a channel's once its handler returned), or once the request
+// ends before its handler runs (its payload cut short or malformed, its
+// connection lost, its context ended); never before the handler returned,
+// whatever ended its context, a refusal of the request (section 6)
+// included. A release returned with an error is called at once.
+type Admit func(ctx context.Context, peer keywire.Peer, route string, declaredLen int) (release func(), err error)
+func WithAdmit(f Admit) HandleOption
 func (s *State) HandleBlobWrites(prefix string, sink BlobSink, a Access) error
 
 // Sources: every one is handed the peer asking, of any role.
@@ -1787,6 +1810,8 @@ TypeScript cases: `loadsWhatWasWritten`, `writeIsAllOrNothing`,
 
 ### 5.1 Streams and framing
 
+<!-- Source: go/internal/statewire/head.go (ReadHead, Rest), go/state/serve.go (serve), go/state/admit.go (admitted) -->
+
 Every stream of the service carries one **exchange**. Each message is a
 4-byte big-endian length and an `Envelope`, at most the receiver's **frame
 bound** (5.4); a length over it resets the stream with code 0 before any of
@@ -1815,8 +1840,46 @@ document specifies version **1**, the only version a State speaks.
 A responder reads the version of an opener's first Envelope before the
 body: fields come in order, so `version` is read first. If it speaks no
 requested version, older or newer, it answers `Failure{code: "version",
-supported}` without decoding the body further, and closes. The length
-must still be within its frame bound. The opener reports that Failure
+supported}` without reading the body, and closes. The length must still
+be within its frame bound.
+
+**Requests read up to their payload.** Every field of every message
+comes in ascending order of its number, in the one form above, and an
+Envelope ends with its body; so does a `command`, `query` or
+`open_channel` with its payload (`payload`, `args`), the last field of
+each (`Command`: id 1, name 2, payload 3; `Query`: name 1, args 2;
+`OpenChannel`: name 1, payload 2). A Node reads such a first message in
+order: the length, `version`, the body's tag and length, which must end
+where the message does, the fields before the payload (a command's id, of
+exactly 16 bytes, and the name, valid UTF-8 of at most MaxName bytes),
+and the payload's tag and length, which must end where the message does
+too: its **declared length**, 0 when the payload is absent (an empty
+payload is never written). That head is at most 96 + MaxName bytes,
+and anything out of order, out of form or past those bounds resets with
+code 0 before any byte more is read. Every other request is read whole,
+as before. Then, in order:
+
+1. the checks of the request's kind: the Node an owner, Access, then
+   `Authorize` (section 6); a peer refused there never reaches what
+   follows, whatever it declared;
+2. the registration's cap (`WithMaxPayload`, by default MaxPayload, or
+   MaxQueryArgs for a query): a larger declared length is answered
+   `too_large`;
+3. the registration's `Admit`, if any, with the route's name and the
+   declared length: its refusal is answered with a `*Rejection`'s code
+   and message, any other error `internal`;
+4. only then is the payload allocated, at exactly the message's length,
+   and read, within RequestTimeout of the admission; a payload cut short
+   or failing to decode resets with code 0, and releases the admission.
+   Until its payload is read, a command's stream is reset with code 1 if
+   the State stops, as every other stream is; once read, its answer goes
+   whatever happens to the State (2.4).
+
+A request refused at 2 or 3 is answered without any of its payload read
+or allocated; what the peer still sends is dropped, its credit returned,
+as on any close. The whole message, once read, is decoded as every
+message is. Every implementation writes requests in this order, as it
+writes every message; a client that wrote them otherwise is refused. The opener reports that Failure
 with its `supported` list (Go `*Failure`, TS `Failure`), so a peer of
 another version is told apart from a broken one. The responder waits at most
 RequestTimeout after the service byte for the first Envelope, then resets
@@ -1895,7 +1958,7 @@ message ReadLog { string log = 1; bytes epoch = 2; uint64 before = 3; uint64 lim
 // entries: at most PageEntries, each at most MaxValue
 message LogBatch { bool reset = 1; bytes epoch = 2; uint64 offset = 3; repeated bytes entries = 4; bool synced = 5; }
 
-message Command { bytes id = 1; string name = 2; bytes payload = 3; }
+message Command { bytes id = 1; string name = 2; bytes payload = 3; } // payload <= MaxPayload or the route's cap
 message CommandResult { oneof outcome { Accepted accepted = 1; Rejected rejected = 2; } }
 message Accepted {}
 message Rejected { string code = 1; string message = 2; }  // as Failure's
@@ -1909,7 +1972,7 @@ message OutcomeResult {
   oneof outcome { Accepted accepted = 3; Rejected rejected = 4; OutcomePending pending = 5; OutcomeUnknown unknown = 6; }
 }
 
-message Query { string name = 1; bytes args = 2; }
+message Query { string name = 1; bytes args = 2; }      // args <= MaxQueryArgs or the route's cap
 message QueryResult { bytes data = 1; }
 
 // variant at most 64 bytes; chunk_size the opener's ChunkSize; from a
@@ -1929,7 +1992,7 @@ message BlobHashes { bytes hashes = 1; }
 message Blob { bytes data = 1; }
 message BlobWritten { string name = 1; }
 
-message OpenChannel { string name = 1; bytes payload = 2; } // payload <= MaxPayload
+message OpenChannel { string name = 1; bytes payload = 2; } // payload <= MaxPayload or the route's cap
 message ChannelOpened {}
 message ChannelMessage { bytes data = 1; }               // <= MaxChannelMessage
 
@@ -2161,7 +2224,7 @@ had): 47 bytes on the wire per 109-byte row at 1 MiB and more, against
 
 ## 6. Authorization
 
-<!-- Source: go/state/authorize.go (guard, guardRequest, Reauthorize, raise), go/state/serve.go (conv.send, serve, serveReadOutcome, serveCommand), go/state/query.go (serveQuery), go/state/logs.go (serveReadLog), go/state/blobs.go (serveReadBlob, serveWriteBlob), go/state/commands.go (runCommand, readOutcome), go/state/channel.go, go/state/sync.go -->
+<!-- Source: go/state/authorize.go (guard, guardRequest, Reauthorize, raise), go/state/serve.go (conv.send, serve, serveReadOutcome, serveCommand), go/state/admit.go (admitted), go/state/query.go (serveQuery), go/state/logs.go (serveReadLog), go/state/blobs.go (serveReadBlob, serveWriteBlob), go/state/commands.go (runCommand, readOutcome), go/state/channel.go, go/state/sync.go -->
 
 Every stream is first checked by the core: only admitted devices, and
 guests admitted with a share when the State serves guests, reach it. Roles
@@ -2375,6 +2438,7 @@ pages 1024 hashes.
 | MaxName | 256 bytes | 1 to 65535 |
 | MaxValue (row, log entry) | 512 KiB | 1 to 16 MiB |
 | MaxPayload (command, channel open) | 512 KiB | 1 to 16 MiB |
+| WithMaxPayload (one command, query or channel registration's payload) | MaxPayload; MaxQueryArgs for a query | 1 to that default |
 | PageEntries | 1024 | 1 to 65536 |
 | PageBytes | 256 KiB | 1 KiB to 16 MiB |
 | MaxQueryArgs | 64 KiB | 1 to 16 MiB |
@@ -2430,6 +2494,10 @@ What memory holds, and what bounds it:
 - per connection: the streams the core allows, each holding at most one
   frame of at most the frame bound until it is taken (section 6); a
   subscription holds no other queue;
+- requests (Node): a command's, query's or channel open's first message
+  holds a head of at most 96 + MaxName bytes until it is admitted (5.1);
+  its payload, at most the registration's cap, is allocated only then,
+  so what Admit admits bounds what such requests hold;
 - blob writes (Node): Writing × (one chunk buffer of at most ChunkSize
   + one hash list of at most 32 × ceil(MaxBlob / ChunkSize) bytes), each
   allocated once, at its exact size, from a `size` already checked
@@ -2485,7 +2553,11 @@ ChunkSize 64 KiB, a memory-backed blob source and sink with resumable
 uploads: `blob/<size>` its pattern, `corrupt/<size>` the same with its
 last byte flipped under the true hashes, `cut/<size>-<any>` a source
 whose first read fails past its first chunk, and under `cut/` a sink
-whose first attempt of each upload fails after its first chunk.
+whose first attempt of each upload fails after its first chunk; and a
+query, a channel and a command named `admitted`, capped at 16 bytes and
+admitted by an Admit that refuses a declared length of 13, whose counts
+the query `admissions` tells, which a TypeScript client's requests go
+through (at, past and refused, empty payloads included).
 
 Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
 
@@ -2507,7 +2579,27 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
 - shared: `shared_test.go` (`Shared*`), `stateshared` `SharedVectors` and
   `FuzzMerge`; frames: `vectors_test.go` `FrameBoundCoversTheLargestMessages`
   and `FrameVectors`, `statewire` `LengthRefusedBeforeReading`,
-  `EnvelopeVectors` and `FuzzDecode`; options: `state_test.go`
+  `EnvelopeVectors` and `FuzzDecode`; heads: `statewire`
+  `HeadReadsTheVectorsAsReadDoes`, `HeadStopsBeforeThePayload` (bytes
+  read stop at the payload; an absent payload declares 0),
+  `HeadAllocatesNothingForThePayload` (a 4 MiB payload declared: its
+  bytes unread, under 64 KiB allocated), `HeadRefusesWhatDecodeRefuses`,
+  `HeadBoundsAndCuts` and `FuzzReadHead` (what the head takes, Decode
+  takes alike, and the converse but for a name past MaxName or a command
+  id not of 16 bytes); admission: `admit_test.go`
+  (`MaxPayloadCapsEachRoute`, n taken and n+1 `too_large` for each kind;
+  `HandleOptionsAreChecked`; `PastTheCapReadsAndHoldsNoPayload`, heads
+  declaring up to 500 KiB answered with no payload sent and no
+  payload-sized allocation; `PastTheCapAnswersWithThePayloadSent`;
+  `AdmitRefusalReadsNoPayload`, a Rejection's code and message reaching
+  the peer with no payload sent; `AdmitSeesTheDeclaredLength`;
+  `UnauthorizedPeerNeverReachesAdmit`, Access and Authorize; release once
+  after `AdmitReleasesAfterTheHandler`, `AdmitReleasesAfterAPanic`,
+  `AdmitReleasesAPayloadCutShort` (a short frame, a connection lost
+  mid-payload) and `AdmitReleasesOnlyOnceTheHandlerReturned` (a channel
+  abandoned, a query refused by Reauthorize, a query and a command whose
+  connection is lost); `CloseResetsACommandMidPayload`, a State closing
+  without waiting for a payload still to come; `AdmitConservesQuotaUnderLoad`); options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 
 TypeScript (`src/state`): `remote.test.ts`, `query.test.ts`,

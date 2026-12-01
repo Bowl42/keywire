@@ -47,7 +47,7 @@ func TestQueryAnswersOrSaysWhyNot(t *testing.T) {
 		{"echo", "no", "invalid"},
 		{"echo", "fail", "internal"},
 		{"echo", "big", "internal"},
-		{"echo", string(make([]byte, DefaultLimits().MaxQueryArgs+1)), "bad_request"},
+		{"echo", string(make([]byte, DefaultLimits().MaxQueryArgs+1)), "too_large"},
 	} {
 		if _, err := p.cl.Query(testCtx(t), q.name, []byte(q.args)); failureCode(err) != q.code {
 			t.Errorf("%s %.8q: %v, want %q", q.name, q.args, err, q.code)

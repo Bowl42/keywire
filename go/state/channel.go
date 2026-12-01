@@ -217,19 +217,19 @@ func (ch *channel) Close() error {
 	return ch.x.st.CloseWrite()
 }
 
-func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, req *statepb.OpenChannel) error {
-	reg := s.reg.channels[req.GetName()]
+// serveChannel serves a channel open from its head h: Access, a slot and
+// Authorize, then its admission, before its payload is read.
+func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, h *statewire.Head) error {
+	name := h.Name
+	reg := s.reg.channels[name]
 	if reg == nil {
 		if role == Guests {
 			return errForbidden
 		}
-		return notFound("no channel named " + req.GetName())
+		return notFound("no channel named " + name)
 	}
 	if reg.access&role == 0 {
 		return errForbidden
-	}
-	if len(req.GetPayload()) > s.limits.MaxPayload {
-		return badRequest("the payload is too large")
 	}
 	cs := s.conn(c)
 	if cs == nil {
@@ -241,9 +241,24 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 	default:
 		return errBusy
 	}
-	g, ctx := s.guard(ctx, c, x.st, peer, KindOpenChannel, req.GetName(), func() Access { return reg.access })
+	g, ctx := s.guard(ctx, c, x.st, peer, KindOpenChannel, name, func() Access { return reg.access })
 	defer g.end()
 	var f *failure
+	// The open's own check passes before it is admitted: a peer refused
+	// holds no admission.
+	if _, err := g.wait(ctx); err != nil {
+		if errors.As(err, &f) {
+			return f
+		}
+		return nil
+	}
+	env, release, err := s.admitted(ctx, x, h, reg.admission, peer, name)
+	if err != nil {
+		return err
+	}
+	// Released once the handler returned, whatever ended the channel.
+	defer release()
+	req := env.GetOpenChannel()
 	if err := g.pass(ctx, func() error {
 		return x.send(&statepb.Envelope{Body: &statepb.Envelope_ChannelOpened{ChannelOpened: &statepb.ChannelOpened{}}})
 	}); err != nil {
@@ -264,7 +279,7 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 		ch.read()
 		cancel()
 	}()
-	err := reg.h(ctx, peer, req.GetPayload(), ch)
+	err = reg.h(ctx, peer, req.GetPayload(), ch)
 	if refused := refusedOrNil(g.why(ctx)); refused != nil {
 		return refused
 	}
