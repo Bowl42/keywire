@@ -270,10 +270,11 @@ func TestNoDeadlineWaitsForTheGuard(t *testing.T) {
 }
 
 // A command waiting for another in flight under its key is released at
-// its deadline and answered timeout, its handler never started. The one
-// in flight, whose handler ignores its ctx and returns nil past the
-// deadline, commits: the commit is not cut, but its answer, not sent by
-// the deadline, is withheld, and a resend finds the outcome.
+// its deadline, its handler never started, and its stream reset: the one
+// in flight may still commit, so its outcome is unknown, never timeout.
+// The one in flight, whose handler ignores its ctx and returns nil past
+// the deadline, commits: the commit is not cut, but its answer, not sent
+// by the deadline, is withheld, and a resend finds the outcome.
 func TestDeadlineBoundsTheWaitForTheKey(t *testing.T) {
 	s := newStamps()
 	var started atomic.Int32
@@ -297,8 +298,8 @@ func TestDeadlineBoundsTheWaitForTheKey(t *testing.T) {
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	second := p.cl.Command(bounded, id, "r", []byte("v"))
-	if failureCode(second) != "timeout" {
-		t.Fatalf("the second: %v; want timeout", second)
+	if !errors.Is(second, ErrOutcomeUnknown) || failureCode(second) != "" {
+		t.Fatalf("the second: %v; want its outcome unknown", second)
 	}
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("answered after %v", took)
@@ -535,8 +536,9 @@ func TestDeadlineEndsAChannel(t *testing.T) {
 }
 
 // A deadline shorter than the read timeout bounds the payload's read: one
-// still coming at the deadline is answered timeout, released once, and no
-// handler starts.
+// still coming at the deadline is answered timeout, a command's stream
+// reset with code 1 instead, as it cannot tell whether another under its
+// key commits; it is released once, and no handler starts.
 func TestDeadlineBoundsThePayloadRead(t *testing.T) {
 	for _, kind := range kinds {
 		t.Run(kind, func(t *testing.T) {
@@ -553,8 +555,11 @@ func TestDeadlineBoundsThePayloadRead(t *testing.T) {
 			waitFor(t, func() bool { _, n, _, _, _ := s.q.counts(); return n == 1 })
 			start := time.Now()
 			dribble(t, x, size, 100*time.Millisecond)
-			env, _, err := x.r.Read()
-			if err != nil || env.GetFailure().GetCode() != "timeout" {
+			if kind == "command" {
+				if code := resetCode(t, x); code != codeRefused {
+					t.Fatalf("reset %d; want refused", code)
+				}
+			} else if env, _, err := x.r.Read(); err != nil || env.GetFailure().GetCode() != "timeout" {
 				t.Fatalf("answer %v %v; want timeout", env, err)
 			}
 			if took := time.Since(start); took < 800*time.Millisecond || took > 5*time.Second {

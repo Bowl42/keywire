@@ -94,6 +94,10 @@ export class TestNode {
   ) => Promise<void>;
   // answer, if false, has commands run but go unanswered.
   answer = true;
+  // resetCommands, while above 0, has that many commands run, their
+  // outcomes recorded, and their streams reset with code 1 in place of
+  // the answer, as a Node does with an outcome it cannot tell.
+  resetCommands = 0;
   // channelGate, if set, holds every channel open, once received, until it
   // resolves; channelsReset counts those the client reset meanwhile or
   // after.
@@ -321,6 +325,11 @@ export class TestNode {
           if ("failure" in got) return fail(got.failure, "not recorded");
           o = got;
           this.outcomes.set(id, o);
+        }
+        if (this.resetCommands > 0) {
+          this.resetCommands--;
+          st.reset(1);
+          return;
         }
         if (!this.answer) {
           // Unanswered until the client gives up on the stream.
