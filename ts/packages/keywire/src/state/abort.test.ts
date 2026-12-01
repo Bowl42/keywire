@@ -1,8 +1,10 @@
 // How a Remote's query and channel open give up on an abort signal: at
 // once, with the copy of the caller's bytes zeroed and dropped, no stream
-// left open and no answer delivered after; and how an aborted command
-// never sent leaves no copy behind.
+// left open and no answer delivered after; how an aborted command never
+// sent leaves no copy behind; and how every call drops its copy once it
+// settled, however, signal or not.
 import { afterEach, expect, test } from "vitest";
+import { Uncertain } from "./errors.ts";
 import { testHooks } from "./remote.ts";
 import type { StateOptions } from "./state.ts";
 import { type Device, device, text } from "./test-links.ts";
@@ -172,8 +174,9 @@ test("without a signal, queries and channels behave as they did", async () => {
   const ch = await r.openChannel("echo", text.encode("hi"));
   expect(new TextDecoder().decode((await ch.recv())!)).toBe("hi");
   await ch.close();
-  // Nothing zeroed: the copies were taken and used as before.
-  expect(copies.every((c) => !zeroed(c))).toBe(true);
+  // The copies were taken and used as before, and dropped once settled.
+  expect(copies).toHaveLength(2);
+  expect(copies.every(zeroed)).toBe(true);
 });
 
 test("a command aborted before it was sent leaves its copy zeroed", async () => {
@@ -294,4 +297,151 @@ test("a call holds one listener on its signal while it waits, and none once sett
   release();
   await waiting;
   expect(w.listeners()).toBe(0);
+});
+
+// payloadOf is a caller's bytes: a view of a larger Node Buffer where
+// there is one, so a copy that shared them would show, else plain bytes.
+const payloadOf = () => {
+  if (NodeBuffer) return bufferView();
+  const want = Array.from({ length: 32 }, (_, i) => i + 9);
+  return { view: Uint8Array.from(want), want };
+};
+
+// same answers a query with its args.
+const same = async (args: Uint8Array) => new Uint8Array(args);
+
+for (const withSignal of [true, false]) {
+  const opts = () => (withSignal ? { signal: new AbortController().signal } : {});
+  const how = withSignal ? "with a signal" : "without a signal";
+
+  test(`a query answered drops its copy, ${how}, the caller's bytes untouched`, async () => {
+    const { node, r } = await setup(true);
+    node.queries.set("same", same);
+    const b = payloadOf();
+    expect([...(await r.query("same", b.view, opts()))]).toEqual(b.want);
+    expect(copies).toHaveLength(1);
+    expect(zeroed(copies[0])).toBe(true);
+    expect([...b.view]).toEqual(b.want);
+  });
+
+  test(`a channel opened drops its copy before it is handed out, ${how}`, async () => {
+    const { r } = await setup(true);
+    const b = payloadOf();
+    let atHand: boolean | undefined;
+    const ch = await r.openChannel("echo", b.view, opts()).then((c) => {
+      atHand = zeroed(copies[0]);
+      return c;
+    });
+    expect(atHand).toBe(true);
+    expect(copies).toHaveLength(1);
+    // The Node got the payload all the same.
+    expect([...(await ch.recv())!]).toEqual(b.want);
+    await ch.close();
+    expect([...b.view]).toEqual(b.want);
+  });
+
+  test(`a channel open refused drops its copy, ${how}`, async () => {
+    const { r } = await setup(true);
+    const b = payloadOf();
+    await expect(r.openChannel("none", b.view, opts())).rejects.toMatchObject({
+      code: "not_found",
+    });
+    expect(copies).toHaveLength(1);
+    expect(zeroed(copies[0])).toBe(true);
+    expect([...b.view]).toEqual(b.want);
+  });
+}
+
+test("a query asked again keeps its copy until it is answered", async () => {
+  const { node, r } = await setup(true);
+  let asked = 0;
+  const whole: boolean[] = [];
+  node.queries.set("q", async (args) => {
+    asked++;
+    whole.push(!zeroed(copies[0]));
+    return asked < 3 ? { failure: "busy" } : new Uint8Array(args);
+  });
+  const b = payloadOf();
+  expect([...(await r.query("q", b.view))]).toEqual(b.want);
+  expect(whole).toEqual([true, true, true]);
+  expect(zeroed(copies[0])).toBe(true);
+});
+
+// pendingThenLinked submits command name with a caller's bytes on a
+// Remote with no link, saves its PendingCommand, then links: the command
+// settles as the Node has it.
+async function pendingThenLinked(name: string) {
+  const s = await setup(false);
+  const got: number[][] = [];
+  s.node.commands.set("keep", (p) => {
+    got.push([...p]);
+    return { accepted: true };
+  });
+  s.node.commands.set("deny", (p) => {
+    got.push([...p]);
+    return { accepted: false, code: "denied", message: "no" };
+  });
+  const b = payloadOf();
+  const done = s.r.command(name, b.view);
+  const saved = s.r.pendingCommands()[0]!;
+  expect(zeroed(copies[0])).toBe(false);
+  s.node.link(s.d.ext);
+  return { ...s, b, done, saved, got };
+}
+
+test("an accepted command's outbox copy is zeroed; a PendingCommand saved before keeps its bytes", async () => {
+  const { r, b, done, saved, got } = await pendingThenLinked("keep");
+  expect(await done).toEqual({ accepted: true });
+  expect(copies).toHaveLength(1);
+  expect(zeroed(copies[0])).toBe(true);
+  expect([...saved.payload]).toEqual(b.want);
+  expect([...b.view]).toEqual(b.want);
+  // Resumed, it is the same command: answered from its outcome, the Node
+  // having run it once, with its bytes.
+  expect(await r.resume(saved)).toEqual({ accepted: true });
+  expect(got).toEqual([b.want]);
+  expect(zeroed(copies[1])).toBe(true);
+  expect([...saved.payload]).toEqual(b.want);
+});
+
+test("a rejected command's outbox copy is zeroed; a PendingCommand saved before keeps its bytes", async () => {
+  const { r, b, done, saved, got } = await pendingThenLinked("deny");
+  expect(await done).toEqual({ accepted: false, code: "denied", message: "no" });
+  expect(zeroed(copies[0])).toBe(true);
+  expect([...saved.payload]).toEqual(b.want);
+  expect([...b.view]).toEqual(b.want);
+  expect(await r.resume(saved)).toEqual({ accepted: false, code: "denied", message: "no" });
+  expect(got).toEqual([b.want]);
+});
+
+test("an uncertain command's outbox copy is zeroed once settled; a PendingCommand saved before keeps its bytes", async () => {
+  const { node, d, r } = await setup(true);
+  const got: number[][] = [];
+  node.commands.set("keep", (p) => {
+    got.push([...p]);
+    return { accepted: true };
+  });
+  node.answer = false;
+  const b = payloadOf();
+  const done = r.command("keep", b.view);
+  await expect.poll(() => node.ran).toBe(1);
+  const saved = r.pendingCommands()[0]!;
+  // It may still be sent again: its copy whole.
+  expect(zeroed(copies[0])).toBe(false);
+  node.drop();
+  node.outcomeEpoch = new Uint8Array(16).fill(3);
+  node.answer = true;
+  node.link(d.ext);
+  await expect(done).rejects.toBeInstanceOf(Uncertain);
+  expect(zeroed(copies[0])).toBe(true);
+  expect([...saved.payload]).toEqual(b.want);
+  expect([...b.view]).toEqual(b.want);
+  // The application settles it from its own copy: submitted again under
+  // its id, it goes with its bytes, and the Node, holding its outcome,
+  // answers from it without running it again.
+  await expect.poll(() => r.state).toBe("connected");
+  const { epoch: _, ...unsent } = saved;
+  expect(await r.resume(unsent)).toEqual({ accepted: true });
+  expect(got).toEqual([b.want]);
+  expect(zeroed(copies[1])).toBe(true);
 });
