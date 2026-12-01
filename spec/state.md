@@ -925,8 +925,11 @@ func WithReadTimeout(d time.Duration) HandleOption
 // and the answer of a command that committed but is not sent by the
 // deadline is withheld (the stream reset with code 1, as a lost answer);
 // a channel ends timeout, so the deadline caps its life. Release is
-// still called once, after the handler returned or the request failed,
-// never early. A refusal still ends the request at once (5.1).
+// still called once, after the handler returned and the answer was sent
+// or the request failed, never early; the deadline ends at it: an
+// answer's write blocked on flow control ends at the deadline, the
+// stream reset with code 1. A refusal still ends the request at once
+// (5.1).
 func WithDeadline(d time.Duration) HandleOption
 func (s *State) HandleBlobWrites(prefix string, sink BlobSink, a Access) error
 
@@ -1997,12 +2000,21 @@ Then, in order:
      life, since its admission is released only once its handler
      returned.
 
-   The admission is released exactly once, after the handler returned or
-   once the request failed, never at the deadline itself. A refusal
-   (section 6) still ends the request at once, `forbidden`; between the
-   two, whichever comes first decides how the request ends, except that a
-   peer refused before its `timeout` is sent is told only `forbidden`, as
-   with any other answer. A `timeout` answer, like every other, waits for
+   The deadline ends at the release, which comes exactly once, after the
+   handler returned and its answer (a query's `query_result`, a command's
+   `command_result`, a channel's last `channel_message`) was sent, or once
+   the request failed, never before. No wait or write of the Node's holds
+   the release past the deadline: a write of the answer that flow control
+   holds, a peer not reading, ends at the deadline, the stream reset with
+   code 1 (a command that committed keeps its outcome, which a resend
+   gets), and the release follows at once; a channel's message likewise,
+   its handler's context ended. Only a handler ignoring its context, and
+   a command's commit, can hold the release past the deadline. A
+   `Failure` the request ends with, `timeout` included, is sent after the
+   release. A refusal (section 6) still ends the request at once,
+   `forbidden`; between the two, whichever comes first decides how the
+   request ends, except that a peer refused before its `timeout` is sent
+   is told only `forbidden`, as with any other answer. A `timeout` answer, like every other, waits for
    the request's check, after the release.
 
    A failure of the request's own, not the State's refusal (a rejection
@@ -2792,7 +2804,11 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   command refused busy, Commanding 1 taken, and a command conflicting
   with another in flight under its key, each held by a Reauthorize check
   past the deadline, reset with code 1, a resend getting the recorded
-  outcome, the command run once);
+  outcome, the command run once; `DeadlineBoundsABlockedAnswer`, a peer
+  never reading a query's 2 MiB answer, a channel's 2 MiB message, or a
+  command's answer behind 5 MiB of another query's unread answers filling
+  the connection's window: released once at about 1 s, the stream reset
+  with code 1, the command's outcome kept and a resend getting it);
   options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 

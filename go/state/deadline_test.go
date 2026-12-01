@@ -783,3 +783,82 @@ func TestDeadlineResetsAHeldFailureOfUnknownOutcome(t *testing.T) {
 		})
 	}
 }
+
+// A peer that never reads holds an answer's write on flow control: the
+// deadline ends that write too, and the request is released at about
+// its deadline, once, its stream reset. A query's 2 MiB answer and a
+// channel's 2 MiB message outgrow the stream's window; a command's
+// answer waits for the connection's window, which unread answers of
+// another query, served without a deadline, fill. The command, which
+// committed, is reset with code 1, and a resend gets its outcome.
+func TestDeadlineBoundsABlockedAnswer(t *testing.T) {
+	const big = 2 << 20
+	for _, kind := range kinds {
+		t.Run(kind, func(t *testing.T) {
+			s := newStamps()
+			var started atomic.Int32
+			o := Options{RequestTimeout: 30 * time.Second, Limits: Limits{MaxQueryResult: big, MaxChannelMessage: big}}
+			data := make([]byte, big)
+			node := deadlineNode(t, o, nil, s, &started, routes{
+				query: func(context.Context, []byte) ([]byte, error) { return data, nil },
+				channel: func(ctx context.Context, ch Channel) error {
+					return ch.Send(ctx, data)
+				},
+			}, WithDeadline(time.Second))
+			must(node.HandleQuery("big", queryFunc(func(context.Context, keywire.Peer, []byte) ([]byte, error) {
+				return data, nil
+			}), Members))
+			p := newPair(t, node)
+			ctx := testCtx(t)
+			var fill []*conv
+			if kind == "command" {
+				// Five answers of 2 MiB, never read, take more than the
+				// connection's 4 MiB window.
+				for range 5 {
+					x := raw(t, p.member, p.node, nil)
+					if _, err := x.st.Write(append(queryHead("big", 1), 'a')); err != nil {
+						t.Fatal(err)
+					}
+					fill = append(fill, x)
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			id := newID()
+			x := raw(t, p.member, p.node, nil)
+			req := append(headOf(kind, 1), 'a')
+			if kind == "command" {
+				req = append(head(statewire.BodyCommand, append(lenField(1, id[:]), lenField(2, []byte("r"))...), 3, 1), 'a')
+			}
+			if _, err := x.st.Write(req); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { _, _, r, _, _ := s.q.counts(); return r == 1 })
+			if held := s.held(t, 0, 0); held < 900*time.Millisecond || held > 3*time.Second {
+				t.Fatalf("released after %v; want about 1s", held)
+			}
+			s.q.settled(t, 1)
+			if code := resetCode(t, x); code != codeRefused {
+				t.Fatalf("reset %d; want refused", code)
+			}
+			if kind == "command" {
+				if row, ok, err := node.Get(ctx, "s", "r"); err != nil || !ok || string(row.Data) != "a" {
+					t.Fatalf("the command's row: %+v %v %v", row, ok, err)
+				}
+				if out, ok, err := node.store.Outcome(ctx, CommandKey{Peer: p.member.key.Public, ID: id}); err != nil || !ok || out.Rejected {
+					t.Fatalf("the outcome: %+v %v %v", out, ok, err)
+				}
+				// The window freed, a resend gets the outcome, the
+				// command run once.
+				for _, f := range fill {
+					f.st.Reset(keywire.CodeCancel)
+				}
+				if err := p.cl.Command(ctx, id, "r", []byte("a")); err != nil {
+					t.Fatalf("the resend: %v", err)
+				}
+				if n := started.Load(); n != 1 {
+					t.Fatalf("%d handlers started", n)
+				}
+			}
+		})
+	}
+}
