@@ -569,6 +569,42 @@ describe("a TypeScript State with a Go Node", () => {
     });
   });
 
+  test("requests go through a route's cap and admission, read up to their payload first", async () => {
+    // keywire-peer's "admitted" routes take at most 16 bytes, and their
+    // Admit refuses a declared length of 13 (state.go).
+    const { node } = await device();
+    await connected(node);
+    const at = new Uint8Array(16).fill(97);
+    const past = new Uint8Array(17).fill(97);
+    const refused = { code: "over_quota", message: "keywire: state over_quota: declared 13" };
+    expect(await node.query("admitted", at)).toEqual(at);
+    expect((await node.query("admitted", new Uint8Array(0))).length).toBe(0);
+    await expect(node.query("admitted", past)).rejects.toMatchObject({ code: "too_large" });
+    await expect(node.query("admitted", new Uint8Array(13))).rejects.toMatchObject(refused);
+    const ch = await node.openChannel("admitted", at);
+    expect(await ch.recv()).toEqual(at);
+    await ch.close();
+    const empty = await node.openChannel("admitted", new Uint8Array(0));
+    expect((await empty.recv())?.length).toBe(0);
+    await empty.close();
+    await expect(node.openChannel("admitted", past)).rejects.toMatchObject({ code: "too_large" });
+    await expect(node.openChannel("admitted", new Uint8Array(13))).rejects.toMatchObject(refused);
+    expect(await node.command("admitted", at)).toEqual({ accepted: true });
+    expect(await node.command("admitted")).toEqual({ accepted: true });
+    await expect(node.command("admitted", past)).rejects.toMatchObject({ code: "too_large" });
+    await expect(node.command("admitted", new Uint8Array(13))).rejects.toMatchObject(refused);
+    // Every admission is released once its handler returned.
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const [admitted, released, held] = fromText
+        .decode(await node.query("admissions", new Uint8Array(0)))
+        .split(" ");
+      if (admitted === released && held === "0") break;
+      if (Date.now() > deadline) throw new Error("admissions not released");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  });
+
   test("tells of the Node's outcome window", async () => {
     const { node } = await device();
     await connected(node);
