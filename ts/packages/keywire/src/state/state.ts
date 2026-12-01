@@ -200,9 +200,9 @@ interface LinkSync {
 const rowOf = (e: Entry, version: bigint): Row => ({
   id: e.id,
   version,
-  data: e.value.slice(),
+  data: new Uint8Array(e.value),
   deleted: e.deleted,
-  stamp: { timeMs: e.timeMs, counter: e.counter, writer: e.writer.slice() },
+  stamp: { timeMs: e.timeMs, counter: e.counter, writer: new Uint8Array(e.writer) },
 });
 
 // allowed reports whether role rs lets this device hold d's replica as
@@ -452,7 +452,7 @@ export class State implements RemoteHost {
     const k = hexKey(key);
     const have = this.#nodes.get(k);
     if (have) return have;
-    const r = this.#newRemote(key.slice(), undefined, undefined);
+    const r = this.#newRemote(new Uint8Array(key), undefined, undefined);
     this.#nodes.set(k, r);
     for (const link of this.#links.keys()) if (compareBytes(link.peer, key) === 0) r.linked(link);
     return r;
@@ -610,7 +610,7 @@ export class State implements RemoteHost {
     this.#check();
     if (!a?.role) throw new Error("keywire: a State needs a role feed");
     this.#attached = true;
-    this.#self = a.self.slice();
+    this.#self = new Uint8Array(a.self);
     this.#feed = a.role;
     this.#unfeed = a.role.onChange(() => this.#roleChanged());
     this.#roleChain = this.#roleChain
@@ -1198,7 +1198,7 @@ class StateTx implements Tx {
   get(collection: string, id: string): Uint8Array | undefined {
     const [st] = this.#stage(collection);
     const e = st.get(id);
-    return e && !e.deleted ? e.value.slice() : undefined;
+    return e && !e.deleted ? new Uint8Array(e.value) : undefined;
   }
 
   put(collection: string, id: string, data: Uint8Array): void {
@@ -1219,7 +1219,7 @@ class StateTx implements Tx {
       );
     const self = this.self;
     if (!self) throw new NotReady();
-    if (d.allow && !d.allow(self.slice(), id))
+    if (d.allow && !d.allow(new Uint8Array(self), id))
       throw new Forbidden(`allow refuses this device ${id} of ${collection}`);
     const cur = st.get(id);
     if (deleted && (!cur || cur.deleted)) return;
