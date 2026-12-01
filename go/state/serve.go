@@ -30,6 +30,11 @@ type failure struct {
 	// message: set only by errForbidden and forbidden, never by what an
 	// application returns, whatever its code.
 	refusal bool
+	// uncommitted marks a command's failure known to have committed
+	// nothing under its key: its handler failed, or never started, while
+	// the command held its key. Only such a command's failure may become
+	// timeout at its deadline (late).
+	uncommitted bool
 }
 
 func (f *failure) Error() string { return "keywire: state " + f.code + ": " + f.msg }
@@ -256,6 +261,7 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 	dctx, cancelDue := withDue(gctx, x.due)
 	defer cancelDue()
 	bounded := !x.due.IsZero() && f != nil && !told && f != errTimedOut && f != errQueryTimeout
+	command := h.Body == statewire.BodyCommand
 	if x.g != nil && err != nil && !errors.Is(err, errInvalid) && !told {
 		wctx := gctx
 		if bounded {
@@ -267,7 +273,7 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		}
 	}
 	if bounded && pastDue(dctx) {
-		err, bounded = late(f), false
+		err, bounded = late(f, command), false
 	}
 	switch {
 	case errors.As(err, &f):
@@ -291,7 +297,7 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		var err error
 		if bounded {
 			err = x.sendBy(dctx, x.due, failureEnv(f.code, f.msg))
-			if l := overdue(dctx, err, late(f)); l != err {
+			if l := overdue(dctx, err, late(f, command)); l != err {
 				// The deadline came first, nothing of the answer sent or
 				// some: the deadline's answer goes instead.
 				errors.As(l, &f)

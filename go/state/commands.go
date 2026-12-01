@@ -227,6 +227,9 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 	}
 	var out Outcome
 	var err error
+	// failed: the handler returned an error, under the key this command
+	// holds, so nothing of it committed.
+	failed := false
 	for expired := false; ; expired = true {
 		var recorded Outcome
 		err = s.updateTx(ctx, func(t *stateTx) error {
@@ -260,6 +263,7 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 				if pastDue(hctx) && !errors.As(herr, &rej) {
 					return errTimedOut
 				}
+				failed = true
 				return herr
 			}
 			out = Outcome{Name: call.Name, Digest: digest, At: c.clock()}
@@ -289,6 +293,7 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 	}
 	var rej *Rejection
 	if errors.As(err, &rej) && validCode(rej.Code) && validMessage(rej.Message) {
+		failed = false
 		out = Outcome{Name: call.Name, Digest: digest, Rejected: true, Code: rej.Code, Message: rej.Message}
 		err = s.updateTx(ctx, func(t *stateTx) error {
 			out.At = c.clock()
@@ -306,7 +311,11 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 	if errors.Is(err, ErrIndeterminate) {
 		return Outcome{}, errIndeterminate
 	}
-	return Outcome{}, failInternal(err)
+	f := failInternal(err).(*failure)
+	if failed {
+		f = &failure{code: f.code, msg: f.msg, reason: f.reason, uncommitted: true}
+	}
+	return Outcome{}, f
 }
 
 // OutcomeState is what a read-back finds of a command (spec/state.md, 2.4).

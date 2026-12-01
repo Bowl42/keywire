@@ -64,10 +64,12 @@ func overdue(ctx context.Context, err error, told *failure) error {
 }
 
 // late is what a request's own failure f becomes once its deadline
-// passed before f was sent: timeout, or a reset for an indeterminate
-// command, whose outcome is unknown.
-func late(f *failure) *failure {
-	if f == errIndeterminate {
+// passed before f was sent: timeout, but for a command only when f is
+// known to have committed nothing under its key (uncommitted). Any other
+// command's outcome is unknown, a replay's of a committed one included:
+// its stream is reset.
+func late(f *failure, command bool) *failure {
+	if command && !f.uncommitted {
 		return errTimedOutSent
 	}
 	return errTimedOut
