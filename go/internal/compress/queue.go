@@ -350,6 +350,22 @@ func (q *Queue) Close() {
 	q.w.Close()
 }
 
+// Drain waits, as Flush does, until everything queued is handed to the
+// stream, but at most until the write deadline: past it, it returns
+// os.ErrDeadlineExceeded, leaving what is queued. Queued data is written
+// patiently, whatever the deadline; Drain is how a writer bounds that.
+func (q *Queue) Drain() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.running {
+		if expired(q.deadline) {
+			return os.ErrDeadlineExceeded
+		}
+		q.cond.Wait()
+	}
+	return q.err
+}
+
 // Flush waits until everything queued is sent, or writing failed, and
 // returns the error writing met.
 func (q *Queue) Flush() error {

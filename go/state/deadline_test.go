@@ -1,8 +1,11 @@
 package state
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -861,4 +864,127 @@ func TestDeadlineBoundsABlockedAnswer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rawCompressed opens a stream of the service from a to b's State asking
+// for compression, as a Client opens those whose answers may be.
+func rawCompressed(t *testing.T, a, b *device) *conv {
+	t.Helper()
+	c, ok := a.st.connTo(b.key.Public)
+	if !ok {
+		t.Fatal("not connected")
+	}
+	st, err := c.OpenExtensionStream(testCtx(t), DefaultService, keywire.WithCompression())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Reset(keywire.CodeCancel) })
+	st.SetWriteCompression(false)
+	return newConv(st, 1<<24, statewire.NewDecoder(statewire.Counts{PageEntries: 65536, MaxCollections: 1024}))
+}
+
+// compressedDeadlineNode is a Node serving a compressed query and channel
+// "r", each bounded by WithDeadline(d) and admitted by s, on connections
+// that compress, and a member connected to it.
+func compressedDeadlineNode(t *testing.T, s *stamps, rs routes) (*State, *pair) {
+	t.Helper()
+	opts := []HandleOption{WithAdmit(s.admit), WithDeadline(time.Second), Compressed()}
+	o := Options{RequestTimeout: 30 * time.Second, Limits: Limits{MaxQueryResult: 2 << 20}}
+	node := nodeWith(t, o, func(st *State) {
+		must(st.HandleQuery("r", queryFunc(func(ctx context.Context, _ keywire.Peer, args []byte) ([]byte, error) {
+			return rs.query(ctx, args)
+		}), Members, opts...))
+		must(st.HandleChannel("r", func(ctx context.Context, _ keywire.Peer, _ []byte, ch Channel) error {
+			return rs.channel(ctx, ch)
+		}, Members, opts...))
+	})
+	w := newWorld(t)
+	nk, mk := w.owner("Node"), w.member("Phone")
+	force := keywire.Config{Compression: keywire.CompressForce}
+	p := &pair{w: w, node: w.start(nk, node, force), member: w.start(mk, openState(t, Options{}), force)}
+	connect(t, p.member, p.node)
+	p.cl = client(t, p.member, p.node)
+	return node, p
+}
+
+// noise is n bytes that do not compress.
+func noise(n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return b
+}
+
+// On a compressed stream, a write may return with its last bytes still
+// queued for the encoder, which sends them whatever the write deadline: a
+// reply is sent only once the encoder has handed it all over, by the
+// deadline, or its stream is reset with code 1. A peer that never reads a
+// channel's burst of 1 MiB and 80 KiB, a query's answer as large, holds
+// it: each is released once at about its deadline, never before, and
+// reset with code 1. Replies that fit complete as usual.
+func TestDeadlineDrainsACompressedReply(t *testing.T) {
+	burst := make([][]byte, 0, 1080/4)
+	for range cap(burst) {
+		burst = append(burst, noise(4<<10))
+	}
+	answer := noise(1<<20 + 80<<10)
+	for _, kind := range []string{"query", "channel"} {
+		t.Run(kind, func(t *testing.T) {
+			s := newStamps()
+			_, p := compressedDeadlineNode(t, s, routes{
+				query: func(context.Context, []byte) ([]byte, error) { return answer, nil },
+				channel: func(ctx context.Context, ch Channel) error {
+					for _, m := range burst {
+						if err := ch.Send(ctx, m); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			})
+			x := rawCompressed(t, p.member, p.node)
+			if _, err := x.st.Write(append(headOf(kind, 1), 'a')); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { _, _, r, _, _ := s.q.counts(); return r == 1 })
+			if held := s.held(t, 0, 0); held < 900*time.Millisecond || held > 3*time.Second {
+				t.Fatalf("released after %v; want about 1s", held)
+			}
+			s.q.settled(t, 1)
+			if code := resetCode(t, x); code != codeRefused {
+				t.Fatalf("reset %d; want refused", code)
+			}
+		})
+	}
+	t.Run("fits", func(t *testing.T) {
+		s := newStamps()
+		small := noise(64 << 10)
+		_, p := compressedDeadlineNode(t, s, routes{
+			query: func(context.Context, []byte) ([]byte, error) { return small, nil },
+			channel: func(ctx context.Context, ch Channel) error {
+				for _, m := range burst[:16] {
+					if err := ch.Send(ctx, m); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		})
+		ctx := testCtx(t)
+		if got, err := p.cl.Query(ctx, "r", nil); err != nil || !bytes.Equal(got, small) {
+			t.Fatalf("query: %d bytes, %v", len(got), err)
+		}
+		ch, err := p.cl.OpenChannel(ctx, "r", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, m := range burst[:16] {
+			if got, err := ch.Recv(ctx); err != nil || !bytes.Equal(got, m) {
+				t.Fatalf("message %d: %d bytes, %v", i, len(got), err)
+			}
+		}
+		if _, err := ch.Recv(ctx); !errors.Is(err, io.EOF) {
+			t.Fatalf("the end: %v", err)
+		}
+		s.q.settled(t, 2)
+	})
 }

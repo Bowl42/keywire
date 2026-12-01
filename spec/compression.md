@@ -241,6 +241,10 @@ reads.
   write returns once its data is queued (the write deadline applies to
   the wait for room); `CloseWrite` and `Close` end the direction after
   what is queued. The gap only chooses who encodes: nothing waits for it.
+  What is queued is sent whatever the write deadline; `Stream.Drain`
+  waits until it is handed to the connection, at most until the write
+  deadline (`os.ErrDeadlineExceeded` past it, what is queued left), for a
+  writer that must have its data gone by then.
 - *Informative:* Go makes a burst's blocks two at a time, on two cores,
   where its memory bound has room for a second encoder (one per
   connection, counted with its buffers): the first with the stream's

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -305,6 +306,18 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 		return errTimedOut
 	}
 	err = reg.h(ctx, peer, req.GetPayload(), ch)
+	if !due.IsZero() {
+		// What the handler sent is gone by the deadline, or the channel
+		// is reset with code 1: on a compressed stream, the encoder may
+		// still hold the last of it, which it sends whatever the write
+		// deadline.
+		_ = x.st.SetWriteDeadline(due)
+		derr := x.st.Drain()
+		_ = x.st.SetWriteDeadline(time.Time{})
+		if errors.Is(derr, os.ErrDeadlineExceeded) {
+			return errTimedOutSent
+		}
+	}
 	if refused := refusedOrNil(g.why(ctx)); refused != nil {
 		return refused
 	}
