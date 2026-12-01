@@ -9,6 +9,7 @@ import (
 	"time"
 
 	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/internal/statewire"
 )
 
 // These tests hold a route's deadline (spec/state.md, 5.1): WithDeadline
@@ -692,5 +693,93 @@ func TestDeadlineBoundsAHeldFailure(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A command's own failure held by a Reauthorize check past its deadline
+// becomes timeout only when it is known to have committed nothing under
+// its key (TestDeadlineBoundsAHeldFailure). A replay of a committed
+// command refused busy, every in-flight slot taken, and a request
+// conflicting with another in flight under its key cannot tell: each has
+// its stream reset with code 1 at the deadline, its outcome unknown, and
+// a later resend gets the recorded outcome.
+func TestDeadlineResetsAHeldFailureOfUnknownOutcome(t *testing.T) {
+	for _, kind := range []string{"busy", "conflict"} {
+		t.Run(kind, func(t *testing.T) {
+			a := newAuthz()
+			s := newStamps()
+			var started atomic.Int32
+			g := newGate()
+			var opened sync.Once
+			open := func() { opened.Do(g.open) }
+			var runs sync.Map
+			o := Options{RequestTimeout: 30 * time.Second, AuthorizeTimeout: 30 * time.Second}
+			if kind == "busy" {
+				o.Limits.Commanding = 1
+			}
+			node := deadlineNode(t, o, a, s, &started, routes{
+				command: func(_ context.Context, c Call) error {
+					n, _ := runs.LoadOrStore(c.ID, new(atomic.Int32))
+					n.(*atomic.Int32).Add(1)
+					if string(c.Payload) == "hold" {
+						_ = g.wait(context.Background())
+					}
+					return c.Tx.Put("s", string(c.Payload), c.Payload)
+				},
+			}, WithDeadline(time.Second))
+			p := newPair(t, node)
+			t.Cleanup(open)
+			ctx := testCtx(t)
+			x, y := newID(), newID()
+			admitted := 0
+			var payload []byte
+			switch kind {
+			case "busy":
+				// x committed; y, in flight, takes the only slot.
+				if err := p.cl.Command(ctx, x, "r", []byte("v")); err != nil {
+					t.Fatal(err)
+				}
+				later(func() ([]byte, error) { return nil, p.cl.Command(ctx, y, "r", []byte("hold")) })
+				admitted, payload = 2, []byte("v")
+			case "conflict":
+				// x in flight, with another payload.
+				later(func() ([]byte, error) { return nil, p.cl.Command(ctx, x, "r", []byte("hold")) })
+				admitted, payload = 1, []byte("w")
+			}
+			g.await(t)
+			raw := raw(t, p.member, p.node, nil)
+			if _, err := raw.st.Write(head(statewire.BodyCommand, append(lenField(1, x[:]), lenField(2, []byte("r"))...), 3, len(payload))); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { _, n, _, _, _ := s.q.counts(); return n == admitted+1 })
+			before := a.count(KindCommand, "r")
+			release := a.holdName("r")
+			t.Cleanup(release)
+			reauthorized := make(chan error, 1)
+			go func() { reauthorized <- node.Reauthorize(ctx) }()
+			waitFor(t, func() bool { return a.count(KindCommand, "r") > before })
+			if _, err := raw.st.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			// Held until 300 ms past the deadline.
+			time.Sleep(time.Until(s.at(admitted).Add(1300 * time.Millisecond)))
+			release()
+			if err := <-reauthorized; err != nil {
+				t.Fatal(err)
+			}
+			if code := resetCode(t, raw); code != codeRefused {
+				t.Fatalf("reset %d; want refused", code)
+			}
+			open()
+			waitFor(t, func() bool { _, n, r, _, _ := s.q.counts(); return r == n })
+			// A resend gets x's outcome, committed once.
+			if err := p.cl.Command(ctx, x, "r", []byte(map[string]string{"busy": "v", "conflict": "hold"}[kind])); err != nil {
+				t.Fatalf("the resend: %v", err)
+			}
+			n, _ := runs.Load(x)
+			if got := n.(*atomic.Int32).Load(); got != 1 {
+				t.Fatalf("x ran %d times", got)
+			}
+		})
 	}
 }

@@ -912,7 +912,9 @@ func WithReadTimeout(d time.Duration) HandleOption
 // first), every wait before the handler starts, the handler, whose ctx
 // carries it (ctx.Deadline tells it; a query's ctx ends at the earlier of
 // it and QueryTimeout), and the sending of the answer, a failure's
-// included: one not sent by the deadline is answered timeout. A request
+// included: one not sent by the deadline is answered timeout (a
+// command's only when known to have committed nothing, else reset with
+// code 1). A request
 // it ends before its handler starts is answered timeout, released once,
 // its handler never run; a command only when nothing under its key can
 // commit, its stream reset with code 1 otherwise (5.1). Once the handler
@@ -2010,9 +2012,14 @@ Then, in order:
    returned before it but not sent by it, its wait for the request's
    check or its write cut, is answered `timeout` in its place, or its
    stream reset with code 1 if some of it was written. A command's
-   `indeterminate` past the deadline resets with code 1 likewise, its
-   outcome unknown. A peer refused meanwhile is still told only
-   `forbidden`.
+   failure becomes `timeout` so only when it is known to have committed
+   nothing under its key: its handler returned an error while the command
+   held its key. Any other command failure the deadline overtakes
+   (`busy`, which a replay of a committed command may get before its
+   recorded outcome is looked up; `conflict` with another in flight;
+   `indeterminate`; a failed commit) has its stream reset with code 1
+   instead, its outcome unknown. A peer refused meanwhile is still told
+   only `forbidden`.
 
 A request refused at 2 or 3 is answered without any of its payload read
 or allocated; what the peer still sends is dropped, its credit returned,
@@ -2780,7 +2787,12 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   `DeadlineBoundsAHeldFailure`, a query's and a channel's rejection and a
   command handler's error returned before the deadline, held by a
   Reauthorize check until 300 ms past it, answered timeout, the command
-  committing nothing, or forbidden when the check refuses);
+  committing nothing, or forbidden when the check refuses;
+  `DeadlineResetsAHeldFailureOfUnknownOutcome`, a replay of a committed
+  command refused busy, Commanding 1 taken, and a command conflicting
+  with another in flight under its key, each held by a Reauthorize check
+  past the deadline, reset with code 1, a resend getting the recorded
+  outcome, the command run once);
   options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.
 
