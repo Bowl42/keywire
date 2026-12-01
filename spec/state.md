@@ -1856,8 +1856,8 @@ and the payload's tag and length, which must end where the message does
 too: its **declared length**, 0 when the payload is absent (an empty
 payload is never written). That head is at most 96 + MaxName bytes,
 and anything out of order, out of form or past those bounds resets with
-code 0 before any byte more is read. Every other request is read whole,
-as before. Then, in order:
+code 0 before any byte more is read. Every other request is read whole.
+Then, in order:
 
 1. the checks of the request's kind: the Node an owner, Access, then
    `Authorize` (section 6); a peer refused there never reaches what
