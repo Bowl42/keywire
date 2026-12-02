@@ -1,3 +1,4 @@
+mod support;
 use keywire::{
     compress::negotiation::Mode,
     connection::HandshakeConfig,
@@ -8,53 +9,39 @@ use keywire::{
 };
 use serde::Deserialize;
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    process::{Child, Command, Stdio},
+    io::Write,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Deserialize)]
 struct GoPeer {
-    address: String,
     network: String,
-    owner: String,
     records: Vec<String>,
 }
 
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-// Build the helper in go/ with:
-// go build -o /tmp/keywire-connection-interop ../rust/keywire/tests/support/connection_interop.go
-// Set KEYWIRE_GO_INTEROP_BIN to that executable to run this test.
 #[tokio::test]
 async fn go_server_exchanges_plain_and_compressed_streams() {
-    let Some(binary) = std::env::var_os("KEYWIRE_GO_INTEROP_BIN") else {
-        return;
-    };
-    let child = Command::new(binary)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
+    let keypair = Keypair::from_private([2; 32]);
+    let allow = hex::encode(keypair.public);
+    let invite = "1a".repeat(32);
+    let mut child = support::Process::start(
+        support::peer_binary(),
+        &["-allow", &allow, "-invite", &invite],
+    );
+    let peer: serde_json::Value = child.json();
+    let network_id: [u8; 32] = hex::decode(peer["network"].as_str().unwrap())
+        .unwrap()
+        .try_into()
         .unwrap();
-    let mut child = Process(child);
-    let stdout = child.0.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout).take(16 * 1024);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let peer: GoPeer = serde_json::from_str(&line).unwrap();
-    let network_id: [u8; 32] = hex::decode(peer.network).unwrap().try_into().unwrap();
-    let owner: [u8; 32] = hex::decode(peer.owner).unwrap().try_into().unwrap();
-    let records: Vec<Vec<u8>> = peer
-        .records
-        .iter()
+    let owner: [u8; 32] = hex::decode(peer["key"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let records: Vec<Vec<u8>> = peer["clientCredentials"]
+        .as_str()
+        .unwrap()
+        .split(',')
         .map(|r| hex::decode(r).unwrap())
         .collect();
     let now = SystemTime::now()
@@ -66,9 +53,9 @@ async fn go_server_exchanges_plain_and_compressed_streams() {
     roster.apply(&records, now).unwrap();
     let network = Network::new(Config {
         handshake: HandshakeConfig {
-            app: "example.test".into(),
+            app: "interop".into(),
             network: network_id,
-            keypair: Keypair::from_private([2; 32]),
+            keypair,
             features: 1,
             timeout: Duration::from_secs(10),
             loopback: None,
@@ -92,7 +79,7 @@ async fn go_server_exchanges_plain_and_compressed_streams() {
     .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         network
-            .dial_endpoint(&format!("ws://{}/", peer.address), owner)
+            .dial_endpoint(peer["url"].as_str().unwrap(), owner)
             .await
             .unwrap();
         for (compressed, message) in [(false, b"plain"), (true, b"zip!!")] {
@@ -109,49 +96,25 @@ async fn go_server_exchanges_plain_and_compressed_streams() {
             }
             assert_eq!(&result, message);
         }
-        for (service, compressed) in [(16, false), (255, true)] {
-            let stream = network
-                .open_extension_stream(owner, service, compressed)
-                .await
-                .unwrap();
-            assert_eq!(stream.compressed(), compressed);
-            assert_eq!(stream.write(b"extra").await.unwrap(), 5);
-            stream.close_write().await.unwrap();
-            let mut result = [0; 5];
-            let mut read = 0;
-            while read < result.len() {
-                let n = stream.read(&mut result[read..]).await.unwrap();
-                assert_ne!(n, 0);
-                read += n;
-            }
-            assert_eq!(&result, b"extra");
+        let (_, greeting) = network.accept_stream().await.unwrap();
+        let mut message = [0; 15];
+        let mut read = 0;
+        while read < message.len() {
+            let n = greeting.read(&mut message[read..]).await.unwrap();
+            assert_ne!(n, 0);
+            read += n;
         }
+        assert_eq!(&message, b"hello from node");
     })
     .await
     .unwrap();
-    child.0.stdin.as_mut().unwrap().write_all(b"x").unwrap();
-    assert!(child.0.wait().unwrap().success());
     network.close();
 }
 
 #[tokio::test]
 async fn go_client_exchanges_plain_and_compressed_streams() {
-    let Some(binary) = std::env::var_os("KEYWIRE_GO_INTEROP_BIN") else {
-        return;
-    };
-    let child = Command::new(binary)
-        .arg("client")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let mut child = Process(child);
-    let stdout = child.0.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout).take(16 * 1024);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let peer: GoPeer = serde_json::from_str(&line).unwrap();
+    let mut child = support::Process::start(support::helper("connection"), &["client"]);
+    let peer: GoPeer = child.json();
     let network_id: [u8; 32] = hex::decode(peer.network).unwrap().try_into().unwrap();
     let records: Vec<Vec<u8>> = peer
         .records

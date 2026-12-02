@@ -56,13 +56,7 @@ pub fn parse_header(message: &[u8]) -> Result<(Pattern, &[u8]), Error> {
 
 /// Construct a device prologue, binding the pattern, network and application.
 pub fn prologue(pattern: Pattern, network: &[u8; 32], app: &str) -> Result<Vec<u8>, Error> {
-    if pattern == Pattern::Relay
-        || app.is_empty()
-        || app.len() > 64
-        || !app.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
-        })
-    {
+    if pattern == Pattern::Relay || !crate::identity::valid_app(app) {
         return Err(Error::AppLength);
     }
     let mut result = relay_prologue_for(pattern, network);
@@ -78,7 +72,8 @@ pub fn relay_prologue(network: &[u8; 32]) -> Vec<u8> {
 
 fn relay_prologue_for(pattern: Pattern, network: &[u8; 32]) -> Vec<u8> {
     let mut result = Vec::with_capacity(107);
-    result.extend_from_slice(b"keywire\0");
+    result.extend_from_slice(crate::identity::NOISE_PREFIX.as_bytes());
+    result.push(0);
     result.extend_from_slice(&[VERSION, pattern as u8]);
     result.extend_from_slice(network);
     result

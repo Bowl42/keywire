@@ -1,4 +1,5 @@
-//! Optional cross-implementation check against a running Go interop peer.
+//! Cross-implementation checks against the Go interop peer.
+mod support;
 use keywire::{
     compress::negotiation::Mode,
     connection::HandshakeConfig,
@@ -15,10 +16,13 @@ use std::{
 
 #[tokio::test]
 async fn go_peer_accepts_direct_and_relay_pairings() {
-    let Ok(file) = std::env::var("KEYWIRE_GO_PAIR_INFO") else {
-        return;
-    };
-    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let invite = "1a".repeat(32);
+    let allow = hex::encode(Keypair::from_private([2; 32]).public);
+    let mut peer = support::Process::start(
+        support::peer_binary(),
+        &["-allow", &allow, "-invite", &invite],
+    );
+    let value: serde_json::Value = peer.json();
     let field = |name: &str| value[name].as_str().unwrap();
     let network: [u8; 32] = hex::decode(field("network")).unwrap().try_into().unwrap();
     let node: [u8; 16] = hex::decode(field("forwardNode"))
@@ -88,6 +92,22 @@ async fn go_peer_accepts_direct_and_relay_pairings() {
         };
         assert!(!result.unwrap().is_empty(), "mode {mode}");
         assert_eq!(codes.lock().unwrap().len(), 1);
+        if mode == 0 {
+            let expected = codes.lock().unwrap()[0].clone();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (_, stream) = client.accept_stream().await.unwrap();
+                let mut received = [0; 6];
+                let mut read = 0;
+                while read < received.len() {
+                    let n = stream.read(&mut received[read..]).await.unwrap();
+                    assert_ne!(n, 0);
+                    read += n;
+                }
+                assert_eq!(received, expected.as_bytes());
+            })
+            .await
+            .unwrap();
+        }
         client.close();
     }
 }
@@ -98,9 +118,7 @@ async fn go_dialer_pairs_with_rust_acceptor() {
         identity::Signer, network::pair::Service, pair_connection::Approval, pairing::Invite,
         proto::v1::RecordPayload, roster::record,
     };
-    let Ok(binary) = std::env::var("KEYWIRE_GO_PAIR_DIALER") else {
-        return;
-    };
+    let binary = support::helper("pair_dialer");
     let signer = Arc::new(Signer::from_seed(&[62; 32]));
     let owner = Keypair::from_private([63; 32]);
     let network = Domain::default().network_id(&signer.public());

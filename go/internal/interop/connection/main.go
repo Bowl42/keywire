@@ -1,4 +1,4 @@
-// Command connection_interop is the Go peer for the optional Rust interop test.
+// Command connection is a Go dialer the interoperability tests of other implementations start.
 package main
 
 import (
@@ -9,8 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -33,7 +31,6 @@ func keypair(value byte) (keywire.Keypair, error) {
 }
 
 func run() error {
-	client := len(os.Args) > 1 && os.Args[1] == "client"
 	var seed [32]byte
 	for i := range seed {
 		seed[i] = 9
@@ -57,10 +54,6 @@ func run() error {
 	}
 	if err = roster.Grant(signer, keywire.Grant{Kind: keywire.GrantMember, Noise: member.Public, Name: "member", Expires: time.Now().Add(time.Hour)}); err != nil {
 		return err
-	}
-	local := owner
-	if client {
-		local = member
 	}
 	served := make(chan error, 2)
 	serve := func(conn *keywire.Conn, stream *keywire.Stream) {
@@ -86,12 +79,12 @@ func run() error {
 		}
 	}
 	extensions := []keywire.Extension{{Service: 16, Serve: serve}, {Service: 255, Serve: serve}}
-	network, err := keywire.New(keywire.Config{App: "example.test", Network: id, Keypair: local, Roster: roster, Passive: true, Compression: keywire.CompressForce, Extensions: extensions})
+	network, err := keywire.New(keywire.Config{App: "example.test", Network: id, Keypair: member, Roster: roster, Passive: true, Compression: keywire.CompressForce, Extensions: extensions})
 	if err != nil {
 		return err
 	}
-	defer network.Close()
-	if client {
+	defer func() { _ = network.Close() }()
+	{
 		records := roster.Records()
 		encoded := make([]string, 0, len(records))
 		for _, record := range records {
@@ -158,53 +151,7 @@ func run() error {
 		}
 		return nil
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	server := &http.Server{Handler: network, ReadHeaderTimeout: 5 * time.Second}
-	defer server.Close()
-	go server.Serve(listener)
-	records := roster.Records()
-	encoded := make([]string, 0, len(records))
-	for _, record := range records {
-		encoded = append(encoded, hex.EncodeToString(record))
-	}
-	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"address": listener.Addr().String(), "network": hex.EncodeToString(id[:]), "owner": hex.EncodeToString(owner.Public[:]), "records": encoded}); err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	for range 2 {
-		stream, err := network.AcceptStream(ctx)
-		if err != nil {
-			return err
-		}
-		message := make([]byte, 5)
-		if _, err = io.ReadFull(stream, message); err != nil {
-			return err
-		}
-		if _, err = stream.Write(message); err != nil {
-			return err
-		}
-		if err = stream.CloseWrite(); err != nil {
-			return err
-		}
-	}
-	for range 2 {
-		select {
-		case err := <-served:
-			if err != nil {
-				return err
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	var done [1]byte
-	_, err = io.ReadFull(os.Stdin, done[:])
-	return err
+
 }
 
 func main() {
