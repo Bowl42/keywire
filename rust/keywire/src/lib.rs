@@ -28,6 +28,8 @@ pub mod mux;
 pub mod network;
 /// Noise handshakes and transport ciphers.
 pub mod noise;
+/// Pairing connection helpers.
+pub mod pair_connection;
 /// Pairing codes, invites and signing proofs.
 pub mod pairing;
 /// Message paths and encrypted record transport.
