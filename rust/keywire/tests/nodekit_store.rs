@@ -1,0 +1,270 @@
+use keywire::{
+    guest::{GuestRosterStore, StoreError},
+    nodekit::store::{GuestRosterDir, MAX_ROSTER_FILE, RosterFile},
+    roster::store::RosterStore,
+};
+use std::{fs, path::PathBuf};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("keywire-nodekit-{name}"));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn roster_file_strict_round_trip() {
+    let dir = Temp::new();
+    let path = dir.0.join("roster.json");
+    let store = RosterFile::new(&path);
+    assert!(store.load().unwrap().is_empty());
+    store.save(&[]).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), br#"{"version":1,"records":[]}"#);
+    let records = vec![vec![1, 2, 3], vec![4]];
+    store.save(&records).unwrap();
+    assert_eq!(store.load().unwrap(), records);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    for data in [
+        br#" {"version":1,"records":[]}"#.as_slice(),
+        br#"{"version":2,"records":[]}"#,
+        br#"{"version":1,"records":null}"#,
+        br#"{"version":1,"records":[],"x":1}"#,
+        br#"{"version":1,"records":["AB=="]}"#,
+    ] {
+        fs::write(&path, data).unwrap();
+        assert!(store.load().is_err());
+    }
+    fs::write(&path, br#"{"version":1,"records":[null,""]}"#).unwrap();
+    assert_eq!(
+        store.load().unwrap(),
+        vec![Vec::<u8>::new(), Vec::<u8>::new()]
+    );
+    let file = fs::File::create(&path).unwrap();
+    file.set_len((MAX_ROSTER_FILE + 1) as u64).unwrap();
+    assert!(store.load().is_err());
+}
+
+#[test]
+fn guest_store_round_trip_and_fail_closed() {
+    let dir = Temp::new();
+    let store = GuestRosterDir::new(&dir.0);
+    let a = [1; 32];
+    let b = [2; 32];
+    assert!(store.networks().unwrap().is_empty());
+    assert!(matches!(store.load(a), Err(StoreError::Missing)));
+    store.save(a, &[vec![7; 142]]).unwrap();
+    store.save(b, &[]).unwrap();
+    assert_eq!(GuestRosterDir::new(&dir.0).networks().unwrap(), [a, b]);
+    assert_eq!(store.load(a).unwrap(), [vec![7; 142]]);
+    assert!(store.load(b).unwrap().is_empty());
+    store.delete(a).unwrap();
+    store.delete(a).unwrap();
+    assert!(matches!(store.load(a), Err(StoreError::Missing)));
+    let leftover = format!("{}.json.123", "03".repeat(32));
+    fs::write(dir.0.join(leftover), b"partial").unwrap();
+    assert_eq!(store.networks().unwrap(), [b]);
+    for stray in [
+        "notes.txt".to_string(),
+        format!("{}.json", "0A".repeat(32)),
+        format!("{}.json", "04".repeat(31)),
+        format!("{}.json.", "04".repeat(32)),
+    ] {
+        let path = dir.0.join(stray);
+        fs::write(&path, b"{}").unwrap();
+        assert!(store.networks().is_err());
+        fs::remove_file(path).unwrap();
+    }
+    let path = dir.0.join(format!("{}.json", "02".repeat(32)));
+    fs::write(&path, br#"{"version":1}"#).unwrap();
+    assert!(store.load(b).is_err());
+    assert!(store.save(b, &vec![vec![]; 2049]).is_err());
+}
+
+#[test]
+fn tracked_guest_roster_fails_closed_when_its_file_is_lost() {
+    use keywire::{guest::rosters::GuestRosters, identity::Domain};
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/vectors/guest/revocations.json"
+    ))
+    .unwrap();
+    let case = vectors["merges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "a revoke of the device")
+        .unwrap();
+    let network: [u8; 32] = hex::decode(case["network"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let records: Vec<Vec<u8>> = case["guest_roster"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| hex::decode(value.as_str().unwrap()).unwrap())
+        .collect();
+    let dir = Temp::new();
+    let store = GuestRosterDir::new(&dir.0);
+    store.save(network, &records).unwrap();
+    let mut rosters = GuestRosters::new(store.clone(), [0; 32], Domain::default(), 1).unwrap();
+    let message = hex::decode(case["message"].as_str().unwrap()).unwrap();
+    let mut frame = (message.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&message);
+    let now = case["now_ms"].as_i64().unwrap();
+    assert!(rosters.apply_frame(network, &frame, now).unwrap().0);
+    let path = dir.0.join(format!("{}.json", hex::encode(network)));
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        rosters.snapshot(network, now).unwrap_err().code(),
+        Some("load")
+    );
+    assert_eq!(rosters.networks(), [network]);
+}
+
+#[test]
+fn identity_and_relay_file_round_trip_and_refusals() {
+    use keywire::{
+        identity::Domain,
+        nodekit::{
+            identity::{Identity, IdentityFile, IdentityStore},
+            relays::{RelayFile, Relays},
+        },
+    };
+    use std::sync::Arc;
+    let dir = Temp::new();
+    let path = dir.0.join("identity.json");
+    let store = IdentityFile::new(&path);
+    assert!(store.load().unwrap().is_none());
+    let id = Identity::generate(&Domain::default()).unwrap();
+    assert!(id.genesis(&Domain::default()));
+    store.save(&id).unwrap();
+    let restored = store.load().unwrap().unwrap();
+    assert_eq!(restored.network, id.network);
+    assert_eq!(restored.keypair.public(), id.keypair.public());
+    assert_eq!(restored.signer().public(), id.signer().public());
+    let original = fs::read(&path).unwrap();
+    let mut extra = original.clone();
+    extra.push(b'\n');
+    for bad in [extra, b"null".to_vec(), b"{\"version\":2}".to_vec()] {
+        fs::write(&path, bad).unwrap();
+        assert!(store.load().is_err());
+    }
+    let path = dir.0.join("relays.json");
+    let relays = Relays::open(Arc::new(RelayFile::new(&path))).unwrap();
+    assert!(relays.urls().unwrap().is_empty());
+    let list = vec!["wss://relay.example/".into(), "wss://other.example".into()];
+    relays.set(&list).unwrap();
+    assert_eq!(
+        Relays::open(Arc::new(RelayFile::new(&path)))
+            .unwrap()
+            .urls()
+            .unwrap(),
+        list
+    );
+    assert!(relays.set(&["https://relay.example".into()]).is_err());
+    assert!(relays.set(&[list[0].clone(), list[0].clone()]).is_err());
+    assert_eq!(relays.urls().unwrap(), list);
+    for bad in [
+        br#"{"version":1,"urls":null}"#.as_slice(),
+        br#"{"version":1}"#,
+        br#"{"version":1,"urls":["wss://a.example","wss://a.example"]}"#,
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(Relays::open(Arc::new(RelayFile::new(&path))).is_err());
+    }
+}
+
+#[test]
+fn relay_change_callback_runs_only_after_successful_save() {
+    use keywire::nodekit::relays::{RelayFile, Relays};
+    use std::sync::{Arc, Mutex};
+    let dir = Temp::new();
+    let path = dir.0.join("relays.json");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let target = calls.clone();
+    let relays = Relays::open_with_callback(
+        Arc::new(RelayFile::new(path)),
+        Some(Arc::new(move |urls| {
+            target.lock().unwrap().push(urls.to_vec())
+        })),
+    )
+    .unwrap();
+    let list = vec!["wss://relay.example".to_string()];
+    relays.set(&list).unwrap();
+    assert!(relays.set(&["https://invalid".into()]).is_err());
+    assert_eq!(*calls.lock().unwrap(), vec![list]);
+}
+
+#[test]
+fn relay_file_writes_bounded_raw_lists_and_refuses_them_on_load() {
+    use keywire::nodekit::relays::{RelayFile, RelayStore};
+    let dir = Temp::new();
+    let path = dir.0.join("relays.json");
+    let store = RelayFile::new(&path);
+    let invalid = vec!["https://invalid.example".to_owned()];
+    store.save(&invalid).unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        br#"{"version":1,"urls":["https://invalid.example"]}"#
+    );
+    assert!(store.load().is_err());
+    store.save(&["<&>\u{2028}\u{2029}".into()]).unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        br#"{"version":1,"urls":["\u003c\u0026\u003e\u2028\u2029"]}"#
+    );
+    assert!(store.load().is_err());
+    let before = fs::read(&path).unwrap();
+    assert!(store.save(&["x".repeat(1025)]).is_err());
+    assert!(store.save(&vec![String::new(); 513]).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn go_fuzz_file_seeds_round_trip_byte_for_byte() {
+    use keywire::nodekit::{
+        identity::{IdentityFile, IdentityStore},
+        relays::{RelayFile, RelayStore},
+    };
+
+    let dir = Temp::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    let identity = format!(
+        "{{\"version\":1,\"noise\":\"{}\",\"signing\":\"{}\",\"network\":\"{}\"}}",
+        "a".repeat(64),
+        "b".repeat(64),
+        "c".repeat(64)
+    );
+    fs::write(&input, identity.as_bytes()).unwrap();
+    let id = IdentityFile::new(&input).load().unwrap().unwrap();
+    IdentityFile::new(&output).save(&id).unwrap();
+    assert_eq!(fs::read(&input).unwrap(), fs::read(&output).unwrap());
+
+    fs::write(&input, br#"{"version":1,"records":["AQID"]}"#).unwrap();
+    let records = RosterFile::new(&input).load().unwrap();
+    RosterFile::new(&output).save(&records).unwrap();
+    assert_eq!(fs::read(&input).unwrap(), fs::read(&output).unwrap());
+
+    fs::write(&input, br#"{"version":1,"urls":["wss://relay.example/"]}"#).unwrap();
+    let urls = RelayFile::new(&input).load().unwrap();
+    RelayFile::new(&output).save(&urls).unwrap();
+    assert_eq!(fs::read(&input).unwrap(), fs::read(&output).unwrap());
+}

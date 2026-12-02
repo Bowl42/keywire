@@ -1,0 +1,211 @@
+//! Opening kept member identities and reporting their standing.
+use super::identity::{self, Identity, IdentityStore};
+use crate::{
+    identity::Domain,
+    roster::{
+        state::Role,
+        store::{Roster, RosterStore},
+    },
+    statement::Statement,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// Default remaining grant lifetime considered lapsing.
+pub const DEFAULT_LAPSING: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Default interval between standing checks.
+pub const DEFAULT_STANDING_EVERY: Duration = Duration::from_secs(60);
+
+/// A member's standing in its network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The roster admits this device.
+    Ok,
+    /// Its grant has lapsed or is missing.
+    Expired,
+    /// An owner revoked this device.
+    Revoked,
+}
+impl std::fmt::Display for Standing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ok => "ok",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+        })
+    }
+}
+/// Current member standing and grant expiration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    /// Current standing.
+    pub standing: Standing,
+    /// Admitting grant expiration as Unix milliseconds, if admitted.
+    pub expires_ms: Option<u64>,
+    /// Whether the grant has less than the requested interval left.
+    pub lapsing: bool,
+}
+/// Failure opening or querying a member.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// No member identity has been kept.
+    #[error("no member identity; join first")]
+    Missing,
+    /// The stored identity is an owner and must be opened as a node.
+    #[error("identity is an owner")]
+    Owner,
+    /// Identity storage failed.
+    #[error(transparent)]
+    Identity(#[from] identity::Error),
+    /// Opening or querying the roster failed.
+    #[error(transparent)]
+    Roster(#[from] crate::roster::store::Error),
+    /// The standing check interval cannot be represented by the runtime clock.
+    #[error("invalid standing check interval")]
+    Timing,
+}
+/// A kept member identity and synchronized roster.
+#[derive(Debug)]
+pub struct Member {
+    /// Member keys and network.
+    pub identity: Identity,
+    /// The member's roster.
+    pub roster: Arc<Roster>,
+    domain: Domain,
+}
+impl Member {
+    /// Opens a kept member, even if its membership has expired.
+    pub fn open(
+        ids: &dyn IdentityStore,
+        store: Arc<dyn RosterStore>,
+        domain: &Domain,
+        now_ms: i64,
+    ) -> Result<Self, Error> {
+        let identity = ids.load()?.ok_or(Error::Missing)?;
+        let (roster, _) = Roster::open(identity.network, domain.as_str(), store, now_ms)?;
+        if roster
+            .snapshot()?
+            .admit(&identity.keypair.public(), now_ms)
+            .is_some_and(|(role, _)| role == Role::Owner)
+        {
+            return Err(Error::Owner);
+        }
+        Ok(Self {
+            identity,
+            roster: Arc::new(roster),
+            domain: domain.clone(),
+        })
+    }
+    /// Builds a network configuration for this identity and roster.
+    pub fn network_config(
+        &self,
+        app: &str,
+        limits: crate::Limits,
+    ) -> Result<crate::network::Config, super::node::Error> {
+        super::node::network_config(
+            &self.identity,
+            self.roster.clone(),
+            app,
+            &self.domain,
+            limits,
+        )
+    }
+    /// Signs an application statement using this member's signing identity.
+    pub fn sign_statement(
+        &self,
+        purpose: &str,
+        data: &[u8],
+    ) -> Result<Statement, crate::statement::Error> {
+        Statement::sign(
+            &self.identity.signer(),
+            &self.identity.network,
+            purpose,
+            data,
+            self.domain.as_str(),
+        )
+    }
+    /// Computes standing, expiration and lapsing status at a caller-supplied time.
+    pub fn status(&self, now_ms: i64, lapsing: Duration) -> Result<Status, Error> {
+        let state = self.roster.snapshot()?;
+        let key = self.identity.keypair.public();
+        let standing = if state.revoked(&key) {
+            Standing::Revoked
+        } else if state.admit(&key, now_ms).is_some() {
+            Standing::Ok
+        } else {
+            Standing::Expired
+        };
+        let expires_ms = if standing == Standing::Ok {
+            state
+                .members(now_ms)
+                .into_iter()
+                .find(|m| m.noise_key == key)
+                .map(|m| m.expires_ms)
+        } else {
+            None
+        };
+        let lapse = if lapsing.is_zero() {
+            DEFAULT_LAPSING
+        } else {
+            lapsing
+        };
+        Ok(Status {
+            standing,
+            expires_ms,
+            lapsing: expires_ms.is_some_and(|expires| {
+                let remaining_ms = (i128::from(expires) - i128::from(now_ms)).max(0) as u128;
+                remaining_ms.saturating_mul(1_000_000) < lapse.as_nanos()
+            }),
+        })
+    }
+    /// Calls `changed` initially and when standing changes, until cancelled.
+    pub async fn watch(
+        &self,
+        lapsing: Duration,
+        every: Duration,
+        mut changed: impl FnMut(Status),
+    ) -> Result<(), Error> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let token = self.roster.watch(Arc::new(move || {
+            let _ = tx.try_send(());
+        }))?;
+        struct Guard<'a> {
+            roster: &'a Roster,
+            token: u64,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let _ = self.roster.unwatch(self.token);
+            }
+        }
+        let _guard = Guard {
+            roster: &self.roster,
+            token,
+        };
+        let interval = if every.is_zero() {
+            DEFAULT_STANDING_EVERY
+        } else {
+            every
+        };
+        if tokio::time::Instant::now().checked_add(interval).is_none() {
+            return Err(Error::Timing);
+        }
+        let mut last = None;
+        loop {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            let status = self.status(now, lapsing)?;
+            if last != Some(status) {
+                last = Some(status);
+                changed(status);
+            }
+            let deadline = tokio::time::Instant::now()
+                .checked_add(interval)
+                .ok_or(Error::Timing)?;
+            tokio::select! { _ = rx.recv() => {}, _ = tokio::time::sleep_until(deadline) => {} }
+        }
+    }
+}

@@ -1,0 +1,315 @@
+use keywire::{
+    identity::Domain,
+    nodekit::{
+        identity::{Identity, IdentityStore, MemoryIdentity},
+        node::{Error, Node, SelfInfo},
+    },
+    roster::store::{MemoryStore, RosterStore},
+};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+#[test]
+fn open_genesis_owner_and_restart() {
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    let info = SelfInfo {
+        name: "desk".into(),
+        meta: vec![1, 2],
+    };
+    let now = 1_800_000_000_000;
+    let node = Node::open(&ids, records.clone(), &info, &Domain::default(), now).unwrap();
+    assert!(node.is_owner(now).unwrap());
+    let config = node
+        .network_config(
+            "example.test",
+            &Domain::default(),
+            keywire::Limits::default(),
+        )
+        .unwrap();
+    assert_eq!(config.handshake.network, node.identity.network);
+    assert_eq!(
+        config.handshake.keypair.public(),
+        node.identity.keypair.public()
+    );
+    let snapshot = node.roster.snapshot().unwrap();
+    assert_eq!(snapshot.records().len(), 2);
+    assert_eq!(snapshot.owners()[0].name, "desk");
+    assert_eq!(snapshot.owners()[0].meta, [1, 2]);
+    let key = node.identity.keypair.public();
+    let reopened = Node::open(
+        &ids,
+        records.clone(),
+        &SelfInfo {
+            name: "".into(),
+            meta: vec![],
+        },
+        &Domain::default(),
+        now,
+    )
+    .unwrap();
+    assert_eq!(reopened.identity.keypair.public(), key);
+    assert_eq!(reopened.roster.snapshot().unwrap().records().len(), 2);
+    let wrong = MemoryIdentity::default();
+    let other = Identity::generate(&Domain::default()).unwrap();
+    wrong.save(&other).unwrap();
+    assert!(matches!(
+        Node::open(&wrong, records, &info, &Domain::default(), now),
+        Err(Error::Roster(_)) | Err(Error::NotOwner)
+    ));
+}
+#[test]
+fn invalid_initial_self_does_not_persist_identity() {
+    let ids = MemoryIdentity::default();
+    let roster: Arc<dyn RosterStore> = Arc::new(MemoryStore::default());
+    let result = Node::open(
+        &ids,
+        roster,
+        &SelfInfo {
+            name: " bad".into(),
+            meta: vec![],
+        },
+        &Domain::default(),
+        1_800_000_000_000,
+    );
+    assert!(matches!(result, Err(Error::SelfInfo)));
+    assert!(ids.load().unwrap().is_none());
+}
+
+#[test]
+fn publisher_validates_and_flushes_latest_record_once() {
+    use keywire::nodekit::publisher::{Publisher, Record};
+    use std::time::Duration;
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    let now = 1_800_000_000_000;
+    let info = SelfInfo {
+        name: "desk".into(),
+        meta: vec![],
+    };
+    let node = Arc::new(Node::open(&ids, records, &info, &Domain::default(), now).unwrap());
+    let publisher = Publisher::new(node.clone(), Duration::ZERO, Duration::ZERO);
+    let invalid = Record {
+        info: info.clone(),
+        endpoints: vec!["bad".into()],
+        relays: vec![],
+    };
+    assert!(publisher.set(invalid).is_err());
+    let desired = Record {
+        info: SelfInfo {
+            name: "other".into(),
+            meta: vec![7],
+        },
+        endpoints: vec!["ws://node.example".into()],
+        relays: vec!["wss://relay.example".into()],
+    };
+    publisher.set(desired.clone()).unwrap();
+    publisher.flush(now + 1).unwrap();
+    let snapshot = node.roster.snapshot().unwrap();
+    let owner = &snapshot.owners()[0];
+    assert_eq!(owner.name, desired.info.name);
+    assert_eq!(owner.meta, desired.info.meta);
+    assert_eq!(owner.endpoints, desired.endpoints);
+    assert_eq!(owner.relays, desired.relays);
+    let prior = snapshot.records();
+    publisher.flush(now + 2).unwrap();
+    assert_eq!(node.roster.snapshot().unwrap().records(), prior);
+}
+
+#[test]
+fn publisher_refuses_every_invalid_record_without_changing_the_pending_record() {
+    use keywire::nodekit::publisher::{Publisher, Record};
+    use std::time::Duration;
+    let now = 1_800_000_000_000;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let publisher = Publisher::new(node.clone(), Duration::ZERO, Duration::ZERO);
+    let valid = Record {
+        info: SelfInfo {
+            name: "owner".into(),
+            meta: vec![1],
+        },
+        endpoints: vec!["ws://a.example".into()],
+        relays: vec!["wss://relay.example".into()],
+    };
+    publisher.set(valid.clone()).unwrap();
+    let mut invalid = Vec::new();
+    let mut record = valid.clone();
+    record.info.name.clear();
+    invalid.push(record);
+    let mut record = valid.clone();
+    record.info.meta = vec![0; 257];
+    invalid.push(record);
+    let mut record = valid.clone();
+    record.endpoints = vec!["http://a.example".into()];
+    invalid.push(record);
+    let mut record = valid.clone();
+    record.endpoints = vec!["ws://a.example".into(); 2];
+    invalid.push(record);
+    let mut record = valid.clone();
+    record.endpoints = (0..7).map(|i| format!("ws://n{i}.example")).collect();
+    invalid.push(record);
+    let mut record = valid.clone();
+    record.relays = (0..3).map(|i| format!("wss://n{i}.example")).collect();
+    invalid.push(record);
+    let mut record = valid.clone();
+    record.relays = vec!["wss://relay.example".into(); 2];
+    invalid.push(record);
+    for record in invalid {
+        assert!(publisher.set(record).is_err());
+    }
+    publisher.flush(now + 1).unwrap();
+    let state = node.roster.snapshot().unwrap();
+    let owner = &state.owners()[0];
+    assert_eq!(owner.name, valid.info.name);
+    assert_eq!(owner.meta, valid.info.meta);
+    assert_eq!(owner.endpoints, valid.endpoints);
+    assert_eq!(owner.relays, valid.relays);
+}
+
+#[test]
+fn renewal_reissues_due_members_and_keeps_temporary_members() {
+    use keywire::{
+        nodekit::renewal::{Config, Renewal},
+        roster::store::{Grant, GrantKind},
+    };
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    let now = 1_800_000_000_000;
+    let node = Arc::new(
+        Node::open(
+            &ids,
+            records,
+            &SelfInfo {
+                name: "desk".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let key = [8; 32];
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(key.into());
+    grant.name = "member".into();
+    grant.expires_ms = (now + 100_000) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    let renewal = Renewal::new(node.clone(), Config::default()).unwrap();
+    assert!(renewal.renew(key, now + 1).unwrap());
+    assert!(!renewal.renew(key, now + 2).unwrap());
+    let members = node.roster.snapshot().unwrap().members(now + 1);
+    assert!(members[0].expires_ms > (now + 100_000) as u64);
+    let temp = [9; 32];
+    grant.noise = Some(temp.into());
+    grant.expires_ms = (now + 80_000_000) as u64;
+    grant.temporary = true;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now + 3)
+        .unwrap();
+    assert!(renewal.keep(temp, now + 4).unwrap());
+    assert!(
+        !node
+            .roster
+            .snapshot()
+            .unwrap()
+            .members(now + 4)
+            .into_iter()
+            .find(|m| m.noise_key == temp)
+            .unwrap()
+            .temporary
+    );
+}
+
+#[tokio::test]
+async fn publisher_debounces_and_throttles_updates() {
+    use keywire::nodekit::publisher::{Publisher, Record};
+    use std::time::Duration;
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    let current = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let node = Arc::new(
+        Node::open(
+            &ids,
+            records,
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            current,
+        )
+        .unwrap(),
+    );
+    let publisher = Arc::new(Publisher::new(
+        node.clone(),
+        Duration::from_millis(30),
+        Duration::from_millis(100),
+    ));
+    let runner = publisher.clone();
+    let task = tokio::spawn(async move {
+        runner.run(|e| panic!("publisher failed: {e}")).await;
+    });
+    let record = |endpoint: &str| Record {
+        info: SelfInfo {
+            name: "owner".into(),
+            meta: vec![7],
+        },
+        endpoints: vec![endpoint.into()],
+        relays: vec!["wss://relay.example".into()],
+    };
+    publisher.set(record("ws://a.example")).unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        node.roster.snapshot().unwrap().owners()[0]
+            .endpoints
+            .is_empty()
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while node.roster.snapshot().unwrap().owners()[0].endpoints != ["ws://a.example"] {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    publisher.set(record("ws://b.example")).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        node.roster.snapshot().unwrap().owners()[0].endpoints,
+        ["ws://a.example"]
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while node.roster.snapshot().unwrap().owners()[0].endpoints != ["ws://b.example"] {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    publisher.set(record("ws://c.example")).unwrap();
+    publisher.flush(current + 10).unwrap();
+    assert_eq!(
+        node.roster.snapshot().unwrap().owners()[0].endpoints,
+        ["ws://c.example"]
+    );
+    let count = node.roster.snapshot().unwrap().records().len();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(node.roster.snapshot().unwrap().records().len(), count);
+    task.abort();
+}

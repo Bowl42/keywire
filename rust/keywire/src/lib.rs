@@ -38,8 +38,12 @@ pub mod identity;
 pub mod limits;
 /// The stream multiplexer.
 pub mod mux;
+/// Network diagnostic probes.
+pub mod netcheck;
 /// Authenticated direct-path network management.
 pub mod network;
+/// Optional node helpers.
+pub mod nodekit;
 /// Noise handshakes and transport ciphers.
 pub mod noise;
 /// Pairing connection helpers.
