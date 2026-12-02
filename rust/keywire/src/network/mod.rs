@@ -2,6 +2,7 @@
 /// Extension service definitions.
 pub mod extension;
 mod forward;
+mod guest_relays;
 /// Pairing configuration and network helpers.
 pub mod pair;
 mod race;
@@ -20,6 +21,7 @@ use crate::{
     },
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
+pub use guest_relays::{GuestRelayRetry, GuestRelayStatus};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
@@ -127,6 +129,15 @@ pub enum Error {
     /// The relay refused or could not establish a pairing session.
     #[error(transparent)]
     RelayPairing(#[from] pair::RelayError),
+    /// A guest handshake or guest server operation failed.
+    #[error(transparent)]
+    Guest(#[from] crate::guest_server::Error),
+    /// A guest connection operation failed.
+    #[error(transparent)]
+    GuestDial(#[from] crate::guest_connection::Error),
+    /// A guest relay operation failed.
+    #[error(transparent)]
+    GuestRelay(#[from] crate::guest_relay::Error),
     /// A roster operation failed.
     #[error(transparent)]
     Roster(#[from] store::Error),
@@ -169,6 +180,14 @@ fn roster_peer(roster: &state::State, key: Key, role: Role, name: &str) -> Peer 
         forwarded: false,
         relayed: false,
     }
+}
+/// A peer that opened an application stream to this network.
+#[derive(Debug, Clone)]
+pub enum AcceptedPeer {
+    /// An admitted member or owner.
+    Member(Peer),
+    /// A guest admitted by the attached guest server.
+    Guest(crate::guest_server::GuestPeer),
 }
 /// How a connection reaches a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +497,8 @@ struct State {
     sync_setup_started: bool,
     next_id: u64,
     conns: BTreeMap<Key, VecDeque<Tracked>>,
+    guest_dials: BTreeMap<u64, crate::guest_connection::GuestConn>,
+    relay_carriers: BTreeMap<u64, Conn>,
     dialing: BTreeMap<Key, watch::Sender<DialResult>>,
     inbox: Inbox<Stream>,
 }
@@ -542,6 +563,8 @@ fn admissions_digest(snapshot: &state::State, now: i64) -> [u8; 32] {
 pub(crate) struct Inner {
     cfg: Config,
     relay_manager: Mutex<Option<crate::relay::manager::WeakManager>>,
+    guest_server: Mutex<Option<crate::guest_server::GuestServer>>,
+    managed_guest_relays: Mutex<guest_relays::ManagedRelays>,
     state: Mutex<State>,
     ready: Notify,
     changed: Mutex<Option<watch::Sender<u64>>>,
@@ -619,6 +642,18 @@ impl Inner {
         }
         Ok(())
     }
+    fn guest_changed(&self) {
+        if let Ok(snapshot) = self.cfg.roster.snapshot() {
+            let role = snapshot
+                .admit(&self.cfg.handshake.keypair.public, now_ms())
+                .map(|(role, _)| role);
+            let feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
+            for feed in feeds.feeds.iter().flatten() {
+                feed.set(role, true);
+            }
+        }
+        self.changed();
+    }
     fn end_feeds(&self) {
         let feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
         for feed in feeds.feeds.iter().flatten() {
@@ -635,6 +670,11 @@ impl Inner {
             return;
         };
         let now = now_ms();
+        if crate::guest::serving_node(&snapshot, &self.cfg.handshake.keypair.public).is_err() {
+            for carrier in std::mem::take(&mut state.relay_carriers).into_values() {
+                carrier.close();
+            }
+        }
         let keys: Vec<_> = state.conns.keys().copied().collect();
         let mut ended = Vec::new();
         for key in keys {
@@ -912,6 +952,24 @@ impl Drop for Inner {
             .take()
         {
             let _ = self.cfg.roster.unwatch(id);
+        }
+        for carrier in self
+            .state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .relay_carriers
+            .values()
+        {
+            carrier.close();
+        }
+        for guest in self
+            .state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .guest_dials
+            .values()
+        {
+            guest.connection().close();
         }
         for conns in self
             .state
@@ -1244,6 +1302,8 @@ impl Network {
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             cfg,
             relay_manager: Mutex::new(None),
+            guest_server: Mutex::new(None),
+            managed_guest_relays: Mutex::new(guest_relays::ManagedRelays::default()),
             state: Mutex::new(State::default()),
             ready: Notify::new(),
             changed: Mutex::new(Some(changed)),
@@ -1293,6 +1353,162 @@ impl Network {
         }
         network.start();
         Ok(network)
+    }
+    /// Attach a guest server for this network's identity and roster.
+    /// Incoming guest handshakes are dispatched to it; the server exposes
+    /// their connections and guest-specific lifecycle operations.
+    pub fn attach_guest_server(
+        &self,
+        server: crate::guest_server::GuestServer,
+    ) -> Result<(), Error> {
+        if !server.matches(
+            &self.0.cfg.handshake,
+            &self.0.cfg.roster,
+            &self.0.cfg.domain,
+        ) {
+            return Err(Error::Configuration);
+        }
+        let state = self.0.lock();
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        let mut slot = self
+            .0
+            .guest_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() || !server.guests().is_empty() {
+            return Err(Error::Configuration);
+        }
+        let mut guest_extensions = Vec::new();
+        for extension in self
+            .0
+            .cfg
+            .extensions
+            .iter()
+            .filter(|extension| extension.guests)
+        {
+            let handler = extension.serve.clone();
+            let mut guest =
+                crate::guest_server::Extension::new(extension.service, move |_, conn, stream| {
+                    handler(conn, stream)
+                })
+                .map_err(|_| Error::Configuration)?;
+            if let Some(callback) = &extension.connected {
+                let callback = callback.clone();
+                guest = guest.on_connected(move |_, conn| callback(conn, false));
+            }
+            if let Some(callback) = &extension.ended {
+                let callback = callback.clone();
+                guest = guest.on_ended(move |_, conn| callback(conn));
+            }
+            guest_extensions.push(guest);
+        }
+        server.register_extensions(guest_extensions)?;
+        let weak = Arc::downgrade(&self.0);
+        server.set_event_hook(Arc::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.guest_changed();
+            }
+        }))?;
+        *slot = Some(server);
+        Ok(())
+    }
+    /// Accepts an application stream from either a network peer or a guest.
+    pub async fn accept_stream_with_guests(&self) -> Result<(AcceptedPeer, Stream), Error> {
+        let server = self
+            .0
+            .guest_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match server {
+            Some(server) => tokio::select! {
+                result = self.accept_stream() => result.map(|(peer, stream)| (AcceptedPeer::Member(peer), stream)),
+                result = server.accept_stream() => result.map(|(peer, stream)| (AcceptedPeer::Guest(peer), stream)).map_err(Error::from),
+            },
+            None => self
+                .accept_stream()
+                .await
+                .map(|(peer, stream)| (AcceptedPeer::Member(peer), stream)),
+        }
+    }
+    /// Accepts an application stream from an attached guest server.
+    pub async fn accept_guest_stream(
+        &self,
+    ) -> Result<(crate::guest_server::GuestPeer, Stream), Error> {
+        let server = self
+            .0
+            .guest_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(Error::Configuration)?;
+        server.accept_stream().await.map_err(Error::from)
+    }
+    /// Returns the sorted networks whose guest revocations are tracked.
+    pub fn guest_networks(&self) -> Vec<crate::identity::NetworkId> {
+        self.0
+            .guest_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|server| server.guest_networks())
+            .unwrap_or_default()
+    }
+    /// Forgets a tracked guest network and closes its guest connections.
+    pub fn forget_guest_network(&self, network: crate::identity::NetworkId) -> Result<(), Error> {
+        let server = self
+            .0
+            .guest_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(server) = server {
+            server.forget_guest_network(network)?;
+        }
+        Ok(())
+    }
+    /// Closes guest connections admitted by a share.
+    pub fn close_guests(&self, share: [u8; 16]) {
+        let server = self
+            .0
+            .guest_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(server) = server {
+            server.close_guests(share);
+        }
+    }
+    /// Verifies a statement against a tracked guest network's revocations.
+    pub fn verify_guest_statement(
+        &self,
+        network: crate::identity::NetworkId,
+        statement: &crate::statement::Statement,
+        purpose: &str,
+        proof: &[Vec<u8>],
+        now_ms: i64,
+    ) -> Result<state::Signatory, Error> {
+        let server = self
+            .0
+            .guest_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(server) = server {
+            return server
+                .verify_guest_statement(network, statement, purpose, proof, now_ms)
+                .map_err(Error::from);
+        }
+        statement
+            .check(&network, purpose, self.0.cfg.domain.as_str())
+            .map_err(crate::guest::rosters::RosterError::Statement)
+            .map_err(crate::guest_server::Error::from)?;
+        Err(
+            crate::guest_server::Error::Roster(crate::guest::rosters::RosterError::Untracked)
+                .into(),
+        )
     }
     /// Start automatic owner dialing on the current Tokio runtime.
     /// Calling this again is harmless; passive networks do not dial automatically.
@@ -1797,6 +2013,29 @@ impl Network {
             let _ = path.close().await;
             return Err(connection::Error::Timeout.into());
         }
+        if first.pattern() == noise::Pattern::Guest {
+            let server = self
+                .0
+                .guest_server
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let Some(server) = server else {
+                let _ = path.close().await;
+                return Err(connection::Error::UnsupportedPattern.into());
+            };
+            if route.as_ref().is_some_and(|(_, relayed)| !relayed) {
+                let _ = path.close().await;
+                return Err(connection::Error::UnsupportedPattern.into());
+            }
+            let relayed = route.is_some();
+            return tokio::select! {
+                result = tokio::time::timeout(remaining, async {
+                    if relayed { server.accept_relayed_first(path, first.bytes()).await } else { server.accept_first(path, first.bytes()).await }
+                }) => result.map_err(|_| connection::Error::Timeout)?.map(|(_, conn)| conn).map_err(Error::from),
+                _ = self.wait_closed() => Err(Error::Closed),
+            };
+        }
         let (mux_config, ready, sync) = match self.mux_config() {
             Ok(config) => config,
             Err(error) => {
@@ -1812,6 +2051,382 @@ impl Network {
     }
     /// Dial a peer over an established path using its pinned Noise key.
     /// The local roster need not yet admit the peer.
+    fn track_guest_dial(
+        &self,
+        mut conn: crate::guest_connection::GuestConn,
+    ) -> Result<crate::guest_connection::GuestConn, Error> {
+        conn.configure_compression(
+            self.0.cfg.compression,
+            self.0.cfg.limits.compression_memory,
+            self.0.cfg.limits.compression_idle,
+        );
+        let mut state = self.0.lock();
+        state
+            .guest_dials
+            .retain(|_, guest| guest.connection().error().is_none());
+        if state.closed {
+            conn.connection().close();
+            return Err(Error::Closed);
+        }
+        if state.guest_dials.len() >= self.0.cfg.limits.guest_conns {
+            conn.connection().close();
+            return Err(Error::Busy);
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.guest_dials.insert(id, conn.clone());
+        drop(state);
+        let weak = Arc::downgrade(&self.0);
+        let worker = conn.connection().clone();
+        tokio::spawn(async move {
+            let _ = worker.closed().await;
+            if let Some(inner) = weak.upgrade() {
+                inner.lock().guest_dials.remove(&id);
+            }
+        });
+        Ok(conn)
+    }
+
+    /// Dials another network's node as a member guest over an established path.
+    /// An absent share creates an invite-only connection.
+    pub async fn dial_guest_path<P: Path + 'static>(
+        &self,
+        path: P,
+        serving: crate::identity::NetworkId,
+        node: Key,
+        share: Option<&[u8]>,
+    ) -> Result<crate::guest_connection::GuestConn, Error> {
+        if self.is_closed() {
+            let _ = path.close().await;
+            return Err(Error::Closed);
+        }
+        let encoded = share.filter(|share| !share.is_empty());
+        let wire = if let Some(encoded) = encoded {
+            crate::guest::verify_token(encoded, serving, now_ms(), &self.0.cfg.domain)
+                .map_err(|_| crate::guest_connection::Error::Refused)?;
+            Some(
+                crate::proto::decode(encoded)
+                    .map_err(|_| crate::guest_connection::Error::Refused)?,
+            )
+        } else {
+            None
+        };
+        let mut handshake = self.0.cfg.handshake.clone();
+        handshake.network = serving;
+        let options = crate::guest_connection::NetworkDial {
+            handshake: &handshake,
+            node,
+            roster: self.0.cfg.roster.clone(),
+            share: wire.as_ref(),
+            domain: &self.0.cfg.domain,
+            now_ms: now_ms(),
+            revocation_timeout: Duration::ZERO,
+            revocation_debounce: Duration::ZERO,
+            mux: self.0.cfg.limits.mux_config()?,
+        };
+        let guest = tokio::select! {
+            result = crate::guest_connection::dial_network_path(path, options) => result?,
+            _ = self.wait_closed() => return Err(Error::Closed),
+        };
+        self.track_guest_dial(guest)
+    }
+
+    /// Dials a network guest over a direct WebSocket endpoint.
+    pub async fn dial_guest_endpoint(
+        &self,
+        url: &str,
+        serving: crate::identity::NetworkId,
+        node: Key,
+        share: Option<&[u8]>,
+    ) -> Result<crate::guest_connection::GuestConn, Error> {
+        if !crate::urls::endpoint(url) {
+            return Err(Error::Configuration);
+        }
+        if let Some(encoded) = share.filter(|share| !share.is_empty()) {
+            let token = crate::guest::verify_token(encoded, serving, now_ms(), &self.0.cfg.domain)
+                .map_err(|_| crate::guest_connection::Error::Refused)?;
+            if token.payload.kind != 2
+                || token.node_key != node
+                || token.payload.anonymous
+                || token.payload.grantee.as_ref() != self.0.cfg.handshake.network
+            {
+                return Err(crate::guest_connection::Error::Refused.into());
+            }
+        }
+        tokio::select! {
+            result = tokio::time::timeout(self.0.cfg.limits.handshake_timeout, async {
+                let path = WebSocketPath::dial(url, MAX_WIRE_MESSAGE).await?;
+                self.dial_guest_path(path, serving, node, share).await
+            }) => result.map_err(|_| Error::Timeout)?,
+            _ = self.wait_closed() => Err(Error::Closed),
+        }
+    }
+
+    /// Registers this owner at a relay over an established path and accepts
+    /// forwarded member and guest handshakes on its service 3 streams.
+    pub async fn register_guest_relay_path<P: Path + 'static>(
+        &self,
+        path: P,
+    ) -> Result<Conn, Error> {
+        if self.is_closed() {
+            let _ = path.close().await;
+            return Err(Error::Closed);
+        }
+        let snapshot = self.0.cfg.roster.snapshot()?;
+        if crate::guest::serving_node(&snapshot, &self.0.cfg.handshake.keypair.public).is_err() {
+            let _ = path.close().await;
+            return Err(Error::NotAdmitted);
+        }
+        let records = snapshot.credentials(&self.0.cfg.handshake.keypair.public, now_ms());
+        let slots = Arc::new(Semaphore::new(32));
+        let (carrier_done, _) = watch::channel(false);
+        let weak_network = Arc::downgrade(&self.0);
+        let done_for_handler = carrier_done.clone();
+        let handler = move |mut stream: mux::Stream| {
+            let Some(inner) = weak_network.upgrade() else {
+                let _ = stream.reset(mux::CODE_CANCEL);
+                return;
+            };
+            let network = Network(inner);
+            let is_owner = network
+                .0
+                .cfg
+                .roster
+                .snapshot()
+                .ok()
+                .and_then(|snapshot| {
+                    crate::guest::serving_node(&snapshot, &network.0.cfg.handshake.keypair.public)
+                        .ok()
+                })
+                .is_some();
+            if !is_owner {
+                let _ = stream.reset(mux::CODE_CANCEL);
+                return;
+            }
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                let _ = stream.reset(mux::CODE_CANCEL);
+                return;
+            };
+            let Ok(permit) = network.try_accept() else {
+                let _ = stream.reset(mux::CODE_CANCEL);
+                return;
+            };
+            let mut carrier_done = done_for_handler.subscribe();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let path = crate::path::FramedStream::from_mux(stream);
+                let first =
+                    match connection::read_first(&path, network.0.cfg.limits.handshake_timeout)
+                        .await
+                    {
+                        Ok(first) => first,
+                        Err(_) => return,
+                    };
+                let result = if first.pattern() == noise::Pattern::Guest {
+                    let server = network
+                        .0
+                        .guest_server
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let remaining = network
+                        .0
+                        .cfg
+                        .limits
+                        .handshake_timeout
+                        .saturating_sub(first.elapsed());
+                    let result = match server {
+                        Some(server) => tokio::time::timeout(
+                            remaining,
+                            server.accept_relayed_first(path, first.bytes()),
+                        )
+                        .await
+                        .map_err(|_| Error::Timeout)
+                        .and_then(|result| result.map(|(_, conn)| conn).map_err(Error::from)),
+                        None => {
+                            let _ = path.close().await;
+                            Err(Error::Configuration)
+                        }
+                    };
+                    drop(permit);
+                    result
+                } else {
+                    let result = network
+                        .accept_first_route(path, &first, Some((String::new(), true)))
+                        .await;
+                    drop(permit);
+                    result
+                };
+                let Ok(conn) = result else {
+                    return;
+                };
+                drop(network);
+                if *carrier_done.borrow() {
+                    conn.close();
+                    return;
+                }
+                tokio::select! {
+                    _ = conn.closed() => {},
+                    _ = carrier_done.changed() => conn.close(),
+                }
+            });
+        };
+        let carrier = tokio::select! {
+            result = crate::guest_relay::register_owner_path(path, &self.0.cfg.handshake, &records, self.0.cfg.limits.mux_config()?, handler) => result?,
+            _ = self.wait_closed() => return Err(Error::Closed),
+        };
+        let mut state = self.0.lock();
+        state
+            .relay_carriers
+            .retain(|_, conn| conn.error().is_none());
+        if state.closed {
+            carrier.close();
+            return Err(Error::Closed);
+        }
+        let owner = self
+            .0
+            .cfg
+            .roster
+            .snapshot()
+            .ok()
+            .and_then(|snapshot| {
+                crate::guest::serving_node(&snapshot, &self.0.cfg.handshake.keypair.public).ok()
+            })
+            .is_some();
+        if !owner {
+            carrier.close();
+            return Err(Error::NotAdmitted);
+        }
+        if state.relay_carriers.len() >= 66 {
+            carrier.close();
+            return Err(Error::Busy);
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.relay_carriers.insert(id, carrier.clone());
+        drop(state);
+        let weak = Arc::downgrade(&self.0);
+        let worker = carrier.clone();
+        tokio::spawn(async move {
+            let _ = worker.closed().await;
+            carrier_done.send_replace(true);
+            if let Some(inner) = weak.upgrade() {
+                inner.lock().relay_carriers.remove(&id);
+            }
+        });
+        Ok(carrier)
+    }
+
+    /// Registers this owner with a relay WebSocket endpoint.
+    pub async fn register_guest_relay_endpoint(&self, url: &str) -> Result<Conn, Error> {
+        if !crate::urls::endpoint(url) {
+            return Err(Error::Configuration);
+        }
+        let url = crate::urls::relay_network_url(url, &self.0.cfg.handshake.network)
+            .ok_or(Error::Configuration)?;
+        tokio::select! {
+            result = tokio::time::timeout(self.0.cfg.limits.handshake_timeout, async {
+                let path = WebSocketPath::dial(&url, MAX_WIRE_MESSAGE).await?;
+                self.register_guest_relay_path(path).await
+            }) => result.map_err(|_| Error::Timeout)?,
+            _ = self.wait_closed() => Err(Error::Closed),
+        }
+    }
+
+    /// Dials a network guest through an established relay path.
+    pub async fn dial_guest_relay_path<P: Path + 'static>(
+        &self,
+        path: P,
+        serving: crate::identity::NetworkId,
+        node: Key,
+        token: &[u8],
+        invite_key: Option<&crate::identity::Signer>,
+    ) -> Result<crate::guest_connection::GuestConn, Error> {
+        if self.is_closed() {
+            let _ = path.close().await;
+            return Err(Error::Closed);
+        }
+        let verified = crate::guest::verify_token(token, serving, now_ms(), &self.0.cfg.domain)
+            .map_err(|_| Error::Configuration)?;
+        let roster = self.0.cfg.roster.snapshot()?;
+        let hello = crate::guest::make_hello(
+            self.0.cfg.handshake.keypair.public,
+            Some(&roster),
+            None,
+            self.0.cfg.handshake.features,
+            now_ms(),
+        )
+        .map_err(|_| Error::Configuration)?;
+        let mut handshake = self.0.cfg.handshake.clone();
+        handshake.network = serving;
+        let options = crate::guest_relay::Dial {
+            handshake: &handshake,
+            node,
+            hello: &hello,
+            token,
+            invite_key,
+            domain: &self.0.cfg.domain,
+            now_ms: now_ms(),
+            mux: self.0.cfg.limits.mux_config()?,
+        };
+        let guest = tokio::select! {
+            result = crate::guest_relay::dial_path(path, options) => result?,
+            _ = self.wait_closed() => return Err(Error::Closed),
+        };
+        if verified.payload.kind == 2 {
+            match guest.start_revocations(
+                self.0.cfg.roster.clone(),
+                crate::guest::REVOCATION_TIMEOUT,
+                crate::guest::REVOCATION_DEBOUNCE,
+            ) {
+                Ok(worker) => drop(worker),
+                Err(error) => {
+                    guest.connection().close();
+                    return Err(error.into());
+                }
+            }
+        }
+        self.track_guest_dial(guest)
+    }
+
+    /// Dials a network guest through a relay WebSocket endpoint.
+    pub async fn dial_guest_relay_endpoint(
+        &self,
+        url: &str,
+        serving: crate::identity::NetworkId,
+        node: Key,
+        token: &[u8],
+        invite_key: Option<&crate::identity::Signer>,
+    ) -> Result<crate::guest_connection::GuestConn, Error> {
+        if !crate::urls::endpoint(url) {
+            return Err(Error::Configuration);
+        }
+        let verified = crate::guest::verify_token(token, serving, now_ms(), &self.0.cfg.domain)
+            .map_err(|_| crate::guest_relay::Error::Refused)?;
+        let valid = verified.node_key == node
+            && match verified.payload.kind {
+                1 => invite_key
+                    .is_some_and(|key| verified.payload.invite_key.as_ref() == key.public()),
+                2 => {
+                    invite_key.is_none()
+                        && !verified.payload.anonymous
+                        && verified.payload.grantee.as_ref() == self.0.cfg.handshake.network
+                }
+                _ => false,
+            };
+        if !valid {
+            return Err(crate::guest_relay::Error::Refused.into());
+        }
+        let url = crate::urls::relay_network_url(url, &serving).ok_or(Error::Configuration)?;
+        tokio::select! {
+            result = tokio::time::timeout(self.0.cfg.limits.handshake_timeout, async {
+                let path = WebSocketPath::dial(&url, MAX_WIRE_MESSAGE).await?;
+                self.dial_guest_relay_path(path, serving, node, token, invite_key).await
+            }) => result.map_err(|_| Error::Timeout)?,
+            _ = self.wait_closed() => Err(Error::Closed),
+        }
+    }
+
     pub async fn dial_path<P: Path + 'static>(&self, path: P, key: Key) -> Result<Conn, Error> {
         self.start();
         if self.is_closed() {
@@ -2922,6 +3537,11 @@ impl Network {
     /// Overlapping calls share in-flight probes; newly added connections are
     /// also checked. An unanswered probe closes its session at the timeout.
     pub fn network_changed(&self) {
+        self.0
+            .managed_guest_relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake();
         self.0.reset_scheduler.store(true, Ordering::Release);
         self.0.changed();
         self.start();
@@ -3050,13 +3670,28 @@ impl Network {
     }
     /// Close all connections and wake stream and listener waiters.
     pub fn close(&self) {
+        let mut managed_relays = self
+            .0
+            .managed_guest_relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut state = self.0.lock();
         if state.closed {
             return;
         }
         state.closed = true;
         let binding = state.sync_binding.0.take();
+        managed_relays.clear();
+        drop(managed_relays);
         let conns = std::mem::take(&mut state.conns);
+        let guests = std::mem::take(&mut state.guest_dials);
+        let carriers = std::mem::take(&mut state.relay_carriers);
+        for carrier in carriers.values() {
+            carrier.close();
+        }
+        for guest in guests.values() {
+            guest.connection().close();
+        }
         for conn in conns.values().flatten() {
             conn.conn.close();
         }
@@ -3075,6 +3710,15 @@ impl Network {
             .take()
         {
             let _ = self.0.cfg.roster.unwatch(token);
+        }
+        if let Some(server) = self
+            .0
+            .guest_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            server.close();
         }
         self.0.pending.close();
         self.0.probes.close();

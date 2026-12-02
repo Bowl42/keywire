@@ -159,6 +159,8 @@ pub struct Conn {
     forwarded: bool,
     relayed: bool,
     via: String,
+    guest: Option<crate::guest_server::GuestPeer>,
+    guest_server: Option<(Weak<crate::guest_server::Inner>, u64)>,
     hash: [u8; 32],
     dialer: bool,
 }
@@ -175,6 +177,19 @@ impl Conn {
     /// Forwarding node key in hexadecimal or relay URL; empty for a direct path.
     pub fn via(&self) -> &str {
         &self.via
+    }
+    /// Guest identity and grant for an accepted guest connection.
+    pub fn guest_peer(&self) -> Option<&crate::guest_server::GuestPeer> {
+        self.guest.as_ref()
+    }
+    pub(crate) fn attach_guest(
+        &mut self,
+        server: Weak<crate::guest_server::Inner>,
+        id: u64,
+        peer: crate::guest_server::GuestPeer,
+    ) {
+        self.guest_server = Some((server, id));
+        self.guest = Some(peer);
     }
     /// The transcript hash shared by both sides of this handshake.
     pub fn handshake_hash(&self) -> [u8; 32] {
@@ -259,6 +274,13 @@ impl Conn {
         service: u8,
         compressed: bool,
     ) -> Result<Stream, crate::network::Error> {
+        if let Some((server, id)) = &self.guest_server {
+            let server = server
+                .upgrade()
+                .ok_or(crate::network::Error::NotExtension)?;
+            server.authorize_extension(*id, service)?;
+            return Ok(self.open_service(service, compressed).await?);
+        }
         let (network, id) = self
             .network
             .as_ref()
@@ -347,6 +369,7 @@ impl Conn {
             stream,
             self.peer,
             self.peer_details.clone(),
+            self.guest.clone(),
             self.budget.clone(),
             self.mode.compresses(self.loopback),
         )
@@ -456,6 +479,8 @@ pub(crate) async fn setup<
         forwarded: false,
         relayed: false,
         via: String::new(),
+        guest: None,
+        guest_server: None,
         hash,
         dialer,
     })

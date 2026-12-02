@@ -18,6 +18,18 @@ pub mod discovery;
 pub mod forward;
 /// Guest tokens and admission primitives.
 pub mod guest;
+/// Guest connections and invite redemption.
+pub mod guest_connection;
+/// Guest invite redemption runtime.
+pub mod guest_invite_runtime;
+/// Guest relay dialing.
+pub mod guest_relay;
+/// Guest revocation stream runtime.
+pub mod guest_revocation_runtime;
+/// Guest handshake runtime.
+pub mod guest_runtime;
+/// Guest-serving connection lifecycle.
+pub mod guest_server;
 /// Host-local loopback secret storage.
 pub mod hostsecret;
 /// Keys, identifiers, names and domains.

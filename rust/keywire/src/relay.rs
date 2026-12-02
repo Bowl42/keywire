@@ -105,7 +105,7 @@ where
         path.send(&first).await?;
         let mut buffer = vec![0; noise::MAX_MESSAGE];
         let length = path.receive(&mut buffer).await?;
-        let welcome = hs.read_message(&buffer[..length])?;
+        let welcome = hs.read_message(buffer.get(..length).ok_or(Error::Invalid)?)?;
         noise::decode_payload::<RelayWelcome>(&welcome).map_err(|_| Error::Invalid)?;
         let payload = noise::encode_payload(&hello(hs.hash())).map_err(|_| Error::Invalid)?;
         let third = hs.write_message(&payload)?;
@@ -132,8 +132,35 @@ pub async fn accept<P: Path>(
     let result = tokio::time::timeout(timeout, async {
         let mut buffer = vec![0; MAX_RELAY_MESSAGE];
         let length = path.receive(&mut buffer).await?;
+        accept_first(
+            path,
+            buffer.get(..length).ok_or(Error::Invalid)?,
+            network,
+            keypair,
+            timeout,
+        )
+        .await
+    })
+    .await
+    .unwrap_or(Err(Error::Timeout));
+    if result.is_err() {
+        let _ = path.close().await;
+    }
+    result
+}
+
+/// Continue a relay handshake after its bounded first message has been read.
+/// The caller owns the path and closes it if this operation fails.
+pub async fn accept_first<P: Path>(
+    path: &P,
+    first: &[u8],
+    network: NetworkId,
+    keypair: Keypair,
+    timeout: Duration,
+) -> Result<Incoming, Error> {
+    tokio::time::timeout(timeout, async {
         let (header_network, first) =
-            noise::parse_relay_header(&buffer[..length]).map_err(|_| Error::Invalid)?;
+            noise::parse_relay_header(first).map_err(|_| Error::Invalid)?;
         if header_network != network {
             return Err(Error::Invalid);
         }
@@ -144,8 +171,9 @@ pub async fn accept<P: Path>(
         let second = hs.write_message(&[])?;
         path.send(&second).await?;
         let binding = hs.hash();
-        let length = path.receive(&mut buffer[..noise::MAX_MESSAGE]).await?;
-        let payload = hs.read_message(&buffer[..length])?;
+        let mut buffer = vec![0; noise::MAX_MESSAGE];
+        let length = path.receive(&mut buffer).await?;
+        let payload = hs.read_message(buffer.get(..length).ok_or(Error::Invalid)?)?;
         let hello = noise::decode_relay_hello(&payload).map_err(|_| Error::Invalid)?;
         Ok(Incoming {
             handshake: hs,
@@ -154,9 +182,5 @@ pub async fn accept<P: Path>(
         })
     })
     .await
-    .unwrap_or(Err(Error::Timeout));
-    if result.is_err() {
-        let _ = path.close().await;
-    }
-    result
+    .unwrap_or(Err(Error::Timeout))
 }
