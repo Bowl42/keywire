@@ -16,20 +16,27 @@ aes = { version = "0.8", features = ["zeroize"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 ed25519-dalek = "2"
+flate2 = "1"
 getrandom = "0.3"
 hkdf = "0.12"
 hmac = "0.12"
 prost = "0.14"
 prost-reflect = "0.16"
+percent-encoding = "2"
+quick-xml = "0.37"
+url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 unicode-general-category = "1"
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly", target_os = "windows"))'.dependencies]
+getifs = "0.8"
 
 [build-dependencies]
 prost = "0.14"
