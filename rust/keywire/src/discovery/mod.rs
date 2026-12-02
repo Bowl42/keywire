@@ -1,4 +1,10 @@
-//! Pure discovery wire codecs and validation.
+//! Discovery wire codecs, validation and HTTP client.
+
+/// Publisher for relay discovery listings.
+pub mod publisher;
+
+/// Relay discovery HTTP client.
+pub mod client;
 
 use crate::{
     identity,
