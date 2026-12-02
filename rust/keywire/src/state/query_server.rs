@@ -40,6 +40,13 @@ const BODY_READ_OUTCOME: u32 = 12;
 
 type QueryFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Rejection>> + Send>>;
 type Handler = Arc<dyn Fn(QueryContext, Peer, Vec<u8>) -> QueryFuture + Send + Sync>;
+type SyncFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type SyncHandler = Arc<dyn Fn(Conn, Arc<Stream>, state::SyncSummary) -> SyncFuture + Send + Sync>;
+#[derive(Default)]
+struct SyncConfig {
+    frozen: bool,
+    handler: Option<SyncHandler>,
+}
 type AdmissionFuture = Pin<Box<dyn Future<Output = Admission> + Send>>;
 type Admitter = Arc<dyn Fn(QueryContext, Peer, String, usize) -> AdmissionFuture + Send + Sync>;
 #[derive(Clone)]
@@ -200,6 +207,7 @@ pub struct QueryServer {
     collections: Mutex<row_routes::Config>,
     channels: Mutex<channel_routes::Config>,
     blobs: Mutex<blob_routes::Config>,
+    sync: Mutex<SyncConfig>,
 }
 impl std::fmt::Debug for QueryServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -338,7 +346,27 @@ impl QueryServer {
             collections: Mutex::new(row_routes::Config::default()),
             channels: Mutex::new(channel_routes::Config::default()),
             blobs: Mutex::new(blob_routes::Config::default()),
+            sync: Mutex::new(SyncConfig::default()),
         }))
+    }
+    /// Attach a handler for an admitted peer's shared synchronization opener.
+    /// The handler owns the stream and is responsible for its bounded lifetime.
+    pub fn serve_shared<F, Fut>(&self, handler: F) -> Result<(), Error>
+    where
+        F: Fn(Conn, Arc<Stream>, state::SyncSummary) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut config = self.sync.lock().map_err(|_| Error::Poisoned)?;
+        if config.frozen {
+            return Err(registration::Error::Frozen.into());
+        }
+        if config.handler.is_some() {
+            return Err(registration::Error::Duplicate.into());
+        }
+        config.handler = Some(Arc::new(move |conn, stream, summary| {
+            Box::pin(handler(conn, stream, summary))
+        }));
+        Ok(())
     }
     /// Attach blob registrations before creating the extension.
     pub fn serve_blobs(&self, blobs: Arc<BlobRoutes>) -> Result<(), Error> {
@@ -515,6 +543,7 @@ impl QueryServer {
                 routes.freeze();
             }
         }
+        self.sync.lock().unwrap_or_else(|e| e.into_inner()).frozen = true;
         let server = self.clone();
         let guards = self.guards.clone();
         Extension::new(self.service, move |conn, stream| {
@@ -595,6 +624,32 @@ impl QueryServer {
         } else {
             Access::MEMBERS
         };
+        if head.body == 11 {
+            let handler = self
+                .sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handler
+                .clone();
+            if let Some(handler) = handler {
+                match head.rest().await {
+                    Ok(env) => match env.body {
+                        Some(Body::SyncOpen(summary)) => {
+                            handler(conn, stream.clone(), summary).await
+                        }
+                        _ => {
+                            let _ = stream.reset(0).await;
+                        }
+                    },
+                    Err(_) => {
+                        let _ = stream.reset(0).await;
+                    }
+                }
+            } else {
+                let _ = stream.reset(0).await;
+            }
+            return;
+        }
         if head.body == 8 || head.body == 9 {
             let routes = self
                 .blobs
@@ -1058,5 +1113,25 @@ fn still_allowed(conn: &Conn, access: Access) -> bool {
         Some((Role::Owner, Role::Owner)) => access.contains(Access::NODES),
         Some((Role::Owner, Role::Member)) => access.contains(Access::MEMBERS),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_handler_registration_is_unique_and_frozen() {
+        let server = QueryServer::new(16, Limits::default(), Timeouts::default(), 1).unwrap();
+        server.serve_shared(|_, _, _| async {}).unwrap();
+        assert!(matches!(
+            server.serve_shared(|_, _, _| async {}),
+            Err(Error::Registration(registration::Error::Duplicate))
+        ));
+        server.extension().unwrap();
+        assert!(matches!(
+            server.serve_shared(|_, _, _| async {}),
+            Err(Error::Registration(registration::Error::Frozen))
+        ));
     }
 }
