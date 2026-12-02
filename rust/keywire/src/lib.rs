@@ -39,12 +39,22 @@ pub mod portmap;
 pub mod proto;
 /// Signed membership: records, rosters, credentials and sync frames.
 pub mod roster;
+/// Synchronized roster queries.
+pub mod roster_operations;
+/// Forward revocation links.
+pub mod roster_revoke;
+/// Roster sync state operations.
+pub mod roster_sync;
+/// Automatic roster sync triggers.
+pub mod roster_sync_trigger;
 /// State wire primitives.
 pub mod state;
 /// Signed statements.
 pub mod statement;
 /// STUN binding messages and UDP helpers.
 pub mod stun;
+/// Coalescing roster sync scheduling.
+pub mod sync_runner;
 /// URL validation.
 pub mod urls;
 
