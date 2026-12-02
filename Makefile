@@ -75,7 +75,7 @@ optional: wasm
 # The Rust crate compiles proto/ itself (build.rs), so it has no generated
 # code to check.
 test-rust:
-	cd rust && cargo test --locked
+	cd rust && cargo test --locked --workspace --all-features
 
 lint-rust:
-	cd rust && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+	cd rust && cargo fmt --check && cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
