@@ -14,6 +14,8 @@ pub mod connection;
 pub mod connection_stream;
 /// Discovery wire formats.
 pub mod discovery;
+/// Forwarded stream wire operations.
+pub mod forward;
 /// Guest tokens and admission primitives.
 pub mod guest;
 /// Host-local loopback secret storage.
@@ -37,6 +39,8 @@ pub mod peer_scheduler;
 /// Router port mapping.
 pub mod portmap;
 pub mod proto;
+/// Relay session handshake primitives.
+pub mod relay;
 /// Signed membership: records, rosters, credentials and sync frames.
 pub mod roster;
 /// State wire primitives.

@@ -77,6 +77,9 @@ pub enum Error {
     /// Every direct attempt failed; the final attempt remains available as a source.
     #[error("peer unreachable: {0}")]
     UnreachableCause(#[source] Box<Error>),
+    /// A Node-forwarded connection attempt failed.
+    #[error("forwarded connection: {0}")]
+    Forward(#[source] Box<crate::forward::network::Error>),
     /// An extension declined attachment.
     #[error(transparent)]
     Attach(#[from] extension::AttachError),
@@ -149,9 +152,9 @@ fn roster_peer(roster: &state::State, key: Key, role: Role, name: &str) -> Peer 
 pub enum PathKind {
     /// The connection uses a direct path of its own.
     Direct,
-    /// A future forwarding extension carries the connection.
+    /// Another Node carries the connection.
     Forwarded,
-    /// A future relay extension carries the connection.
+    /// A relay carries the connection.
     Relayed,
 }
 /// The path used for new streams and its measured latency.
@@ -206,7 +209,47 @@ async fn refuse_busy(mut socket: TcpStream) -> std::io::Result<()> {
     }
 }
 #[derive(Debug, Clone)]
+struct PathOrigin {
+    kind: PathKind,
+    via: String,
+}
+impl PathOrigin {
+    fn direct() -> Self {
+        Self {
+            kind: PathKind::Direct,
+            via: String::new(),
+        }
+    }
+    fn carried(kind: PathKind, via: &str) -> Result<Self, Error> {
+        if kind == PathKind::Direct || via.is_empty() || via.len() > crate::urls::MAX_ENDPOINT {
+            return Err(Error::Configuration);
+        }
+        if kind == PathKind::Relayed && !crate::urls::endpoint(via) {
+            return Err(Error::Configuration);
+        }
+        Ok(Self {
+            kind,
+            via: via.to_owned(),
+        })
+    }
+    fn rank(&self) -> u8 {
+        match self.kind {
+            PathKind::Direct => 3,
+            PathKind::Forwarded => 2,
+            PathKind::Relayed => 1,
+        }
+    }
+    fn info(&self, conn: &Conn) -> PathInfo {
+        PathInfo {
+            kind: self.kind,
+            via: self.via.clone(),
+            rtt: conn.rtt(),
+        }
+    }
+}
+#[derive(Debug, Clone)]
 struct Tracked {
+    origin: PathOrigin,
     id: u64,
     conn: Conn,
     since: Instant,
@@ -331,6 +374,8 @@ fn admissions_digest(snapshot: &state::State, now: i64) -> [u8; 32] {
 #[derive(Debug)]
 pub(crate) struct Inner {
     cfg: Config,
+    forwarding: std::sync::OnceLock<Arc<crate::forward::network::Services>>,
+    relay_manager: Mutex<Option<crate::relay::manager::WeakManager>>,
     state: Mutex<State>,
     ready: Notify,
     changed: Mutex<Option<watch::Sender<u64>>>,
@@ -712,7 +757,7 @@ impl AcceptPermit {
     /// Authenticate an upgraded or otherwise established incoming path.
     pub async fn accept_path<P: Path + 'static>(self, path: P) -> Result<Conn, Error> {
         let Self { network, permit } = self;
-        let result = network.accept_path_inner(path).await;
+        let result = network.accept_path_inner(path, PathOrigin::direct()).await;
         drop(permit);
         result
     }
@@ -726,7 +771,62 @@ impl AcceptPermit {
         first: &connection::FirstMessage,
     ) -> Result<Conn, Error> {
         let Self { network, permit } = self;
-        let result = network.accept_first_inner(path, first).await;
+        let result = network
+            .accept_first_inner(path, first, PathOrigin::direct())
+            .await;
+        drop(permit);
+        result
+    }
+    /// Authenticate a delivered path and record its forwarding origin.
+    pub async fn accept_carried<P: Path + 'static>(
+        self,
+        path: P,
+        kind: PathKind,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(kind, via)?;
+        let Self { network, permit } = self;
+        let result = network.accept_path_inner(path, origin).await;
+        drop(permit);
+        result
+    }
+    pub(crate) async fn accept_paired<P: Path + 'static>(
+        self,
+        path: P,
+        handshake: crate::noise::Handshake,
+        peer: Key,
+        features: u64,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(PathKind::Relayed, via)?;
+        let Self { network, permit } = self;
+        if handshake.remote_static() != Some(peer) {
+            let _ = path.close().await;
+            return Err(Error::Configuration);
+        }
+        network.peer(peer)?;
+        let (mut config, ready) = network.mux_config()?;
+        network.configure_peer_mux(peer, &mut config);
+        let setup = network.forwarding_setup(&origin);
+        let conn = tokio::select! {
+            result = connection::setup(path, handshake, peer, features, false, config, (false, setup)) => result?,
+            _ = network.wait_closed() => return Err(Error::Closed),
+        };
+        let result = network.track(conn, ready, origin);
+        drop(permit);
+        result
+    }
+    /// Accept a delivered IK first message and record its forwarding origin.
+    pub async fn accept_first_carried<P: Path + 'static>(
+        self,
+        path: P,
+        first: &connection::FirstMessage,
+        kind: PathKind,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(kind, via)?;
+        let Self { network, permit } = self;
+        let result = network.accept_first_inner(path, first, origin).await;
         drop(permit);
         result
     }
@@ -799,6 +899,8 @@ impl Network {
             pending: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             cfg,
+            forwarding: std::sync::OnceLock::new(),
+            relay_manager: Mutex::new(None),
             state: Mutex::new(State::default()),
             ready: Notify::new(),
             changed: Mutex::new(Some(changed)),
@@ -821,6 +923,11 @@ impl Network {
         }))?;
         *inner.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
         let network = Self(inner);
+        let forwarding =
+            crate::forward::network::Services::new(&network).map_err(|_| Error::Configuration)?;
+        if network.0.forwarding.set(Arc::new(forwarding)).is_err() {
+            return Err(Error::Configuration);
+        }
         let snapshot = network.0.cfg.roster.snapshot()?;
         network.0.update_feeds(&snapshot, now_ms());
         let feeds = network
@@ -962,6 +1069,81 @@ impl Network {
             }
         });
     }
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<Inner> {
+        Arc::downgrade(&self.0)
+    }
+    pub(crate) fn upgrade(weak: &std::sync::Weak<Inner>) -> Option<Self> {
+        weak.upgrade().map(Self)
+    }
+    pub(crate) fn local_role(&self) -> Option<Role> {
+        self.0
+            .cfg
+            .roster
+            .snapshot()
+            .ok()?
+            .admit(&self.local_key(), now_ms())
+            .map(|(role, _)| role)
+    }
+    pub(crate) fn forward_carrier(&self, key: Key) -> Option<crate::forward::node::Carrier> {
+        let state = self.0.lock();
+        if state.closed {
+            return None;
+        }
+        let c = state
+            .conns
+            .get(&key)?
+            .iter()
+            .filter(|c| {
+                c.origin.kind != PathKind::Forwarded
+                    && c.conn.session().error().is_none()
+                    && !c.conn.session().going_away()
+                    && !c.silent(self.0.cfg.limits.suspect_after)
+            })
+            .max_by_key(|c| (c.origin.rank(), c.id))?;
+        Some(crate::forward::node::Carrier {
+            session: c.conn.session().clone(),
+            forwarded: c.origin.kind != PathKind::Direct,
+            relayed: c.origin.kind == PathKind::Relayed,
+        })
+    }
+    pub(crate) fn forwarders(
+        &self,
+        target: Key,
+    ) -> Result<Vec<(Key, crate::forward::node::Carrier)>, Error> {
+        let snapshot = self.0.cfg.roster.snapshot()?;
+        Ok(snapshot
+            .owners()
+            .iter()
+            .filter(|owner| {
+                !owner.conflict && owner.noise_key != target && owner.noise_key != self.local_key()
+            })
+            .filter_map(|owner| {
+                self.forward_carrier(owner.noise_key)
+                    .map(|carrier| (owner.noise_key, carrier))
+            })
+            .collect())
+    }
+    fn forwarding_setup(&self, origin: &PathOrigin) -> Option<connection::SessionSetup> {
+        let services = self.0.forwarding.get()?.clone();
+        let kind = origin.kind;
+        Some(Arc::new(move |session, key| {
+            services.install(session, key, kind)
+        }))
+    }
+    pub(crate) fn local_features(&self) -> u64 {
+        self.0.cfg.handshake.features
+    }
+    pub(crate) fn application(&self) -> &str {
+        &self.0.cfg.handshake.app
+    }
+    /// The local device's public Noise key.
+    pub fn local_key(&self) -> Key {
+        self.0.cfg.handshake.keypair.public
+    }
+    /// The identifier of this network.
+    pub fn network_id(&self) -> crate::identity::NetworkId {
+        self.0.cfg.handshake.network
+    }
     /// The synchronized roster used for admission.
     pub fn roster(&self) -> &Arc<Roster> {
         &self.0.cfg.roster
@@ -1068,22 +1250,27 @@ impl Network {
     pub async fn accept_path<P: Path + 'static>(&self, path: P) -> Result<Conn, Error> {
         self.try_accept()?.accept_path(path).await
     }
-    async fn accept_path_inner<P: Path + 'static>(&self, path: P) -> Result<Conn, Error> {
+    async fn accept_path_inner<P: Path + 'static>(
+        &self,
+        path: P,
+        origin: PathOrigin,
+    ) -> Result<Conn, Error> {
         let mut admission = Admission {
             roster: self.0.cfg.roster.clone(),
         };
         let handshake = self.handshake_config(&path);
         let (mux_config, ready) = self.mux_config()?;
         let conn = tokio::select! {
-            result = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| self.configure_peer_mux(peer, config)) => result?,
+            result = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| self.configure_peer_mux(peer, config), self.forwarding_setup(&origin)) => result?,
             _ = self.wait_closed() => return Err(Error::Closed),
         };
-        self.track(conn, ready)
+        self.track(conn, ready, origin)
     }
     async fn accept_first_inner<P: Path + 'static>(
         &self,
         path: P,
         first: &connection::FirstMessage,
+        origin: PathOrigin,
     ) -> Result<Conn, Error> {
         let mut admission = Admission {
             roster: self.0.cfg.roster.clone(),
@@ -1096,10 +1283,10 @@ impl Network {
         }
         let (mux_config, ready) = self.mux_config()?;
         let conn = tokio::select! {
-            result = tokio::time::timeout(remaining, connection::accept_first_with(path, &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config))) => result.map_err(|_| connection::Error::Timeout)??,
+            result = tokio::time::timeout(remaining, connection::accept_first_with(path, &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config), self.forwarding_setup(&origin))) => result.map_err(|_| connection::Error::Timeout)??,
             _ = self.wait_closed() => return Err(Error::Closed),
         };
-        self.track(conn, ready)
+        self.track(conn, ready, origin)
     }
     /// Dial an admitted peer over an established path.
     pub async fn dial_path<P: Path + 'static>(&self, path: P, key: Key) -> Result<Conn, Error> {
@@ -1111,11 +1298,65 @@ impl Network {
             return Err(Error::SelfPeer);
         }
         tokio::select! {
-            result = self.dial_path_inner(path, key) => result,
+            result = self.dial_path_inner(path, key, PathOrigin::direct()) => result,
             _ = self.wait_closed() => Err(Error::Closed),
         }
     }
-    async fn dial_path_inner<P: Path + 'static>(&self, path: P, key: Key) -> Result<Conn, Error> {
+    pub(crate) async fn dial_paired<P: Path + 'static>(
+        &self,
+        path: P,
+        handshake: crate::noise::Handshake,
+        peer: Key,
+        features: u64,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(PathKind::Relayed, via)?;
+        self.start();
+        if self.is_closed() || handshake.remote_static() != Some(peer) {
+            let _ = path.close().await;
+            return Err(if self.is_closed() {
+                Error::Closed
+            } else {
+                Error::Configuration
+            });
+        }
+        self.peer(peer)?;
+        let (mut config, ready) = self.mux_config()?;
+        self.configure_peer_mux(peer, &mut config);
+        let setup = self.forwarding_setup(&origin);
+        let conn = tokio::select! {
+            result = connection::setup(path, handshake, peer, features, false, config, (true, setup)) => result?,
+            _ = self.wait_closed() => return Err(Error::Closed),
+        };
+        self.track(conn, ready, origin)
+    }
+    /// Dial an admitted peer over a path carried by a Node or relay.
+    pub async fn dial_carried_path<P: Path + 'static>(
+        &self,
+        path: P,
+        key: Key,
+        kind: PathKind,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(kind, via)?;
+        self.start();
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        if key == self.0.cfg.handshake.keypair.public {
+            return Err(Error::SelfPeer);
+        }
+        tokio::select! {
+            result = self.dial_path_inner(path, key, origin) => result,
+            _ = self.wait_closed() => Err(Error::Closed),
+        }
+    }
+    async fn dial_path_inner<P: Path + 'static>(
+        &self,
+        path: P,
+        key: Key,
+        origin: PathOrigin,
+    ) -> Result<Conn, Error> {
         self.peer(key)?;
         let snapshot = self.0.cfg.roster.snapshot()?;
         let records = snapshot.credentials(&self.0.cfg.handshake.keypair.public, now_ms());
@@ -1123,8 +1364,16 @@ impl Network {
         let handshake = self.handshake_config(&path);
         let (mut mux_config, ready) = self.mux_config()?;
         self.configure_peer_mux(key, &mut mux_config);
-        let conn = connection::dial(path, &handshake, key, &refs, mux_config).await?;
-        self.track(conn, ready)
+        let conn = connection::dial_with(
+            path,
+            &handshake,
+            key,
+            &refs,
+            mux_config,
+            self.forwarding_setup(&origin),
+        )
+        .await?;
+        self.track(conn, ready, origin)
     }
     /// Dial an admitted peer's direct WebSocket endpoint.
     pub async fn dial_endpoint(&self, url: &str, key: Key) -> Result<Conn, Error> {
@@ -1141,7 +1390,7 @@ impl Network {
         tokio::select! {
             result = tokio::time::timeout(self.0.cfg.limits.handshake_timeout, async {
                 let path = WebSocketPath::dial(url, MAX_WIRE_MESSAGE).await?;
-                self.dial_path_inner(path, key).await
+                self.dial_path_inner(path, key, PathOrigin::direct()).await
             }) => result.map_err(|_| Error::Timeout)?,
             _ = self.wait_closed() => Err(Error::Closed),
         }
@@ -1163,7 +1412,12 @@ impl Network {
             }
         });
     }
-    fn track(&self, mut conn: Conn, ready: watch::Sender<Option<u64>>) -> Result<Conn, Error> {
+    fn track(
+        &self,
+        mut conn: Conn,
+        ready: watch::Sender<Option<u64>>,
+        origin: PathOrigin,
+    ) -> Result<Conn, Error> {
         self.start_admission_checks();
         let key = conn.peer_key();
         conn.configure_compression(
@@ -1172,7 +1426,7 @@ impl Network {
             self.0.cfg.limits.compression_idle,
         );
         let mut state = self.0.lock();
-        let peer = match self.peer(key) {
+        let mut peer = match self.peer(key) {
             Ok(peer) => peer,
             Err(err) => {
                 conn.close();
@@ -1185,6 +1439,8 @@ impl Network {
         }
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
+        peer.forwarded = origin.kind != PathKind::Direct;
+        peer.relayed = origin.kind == PathKind::Relayed;
         conn.attach_network(Arc::downgrade(&self.0), id, peer);
         let conns = state.conns.entry(key).or_default();
         let evicted = if conns.len() >= self.0.cfg.limits.peer_conns {
@@ -1196,6 +1452,7 @@ impl Network {
             old.conn.close();
         }
         conns.push_back(Tracked {
+            origin,
             id,
             conn: conn.clone(),
             since: Instant::now(),
@@ -1325,12 +1582,12 @@ impl Network {
             .iter()
             .copied()
             .filter(|c| !c.silent(self.0.cfg.limits.suspect_after))
-            .max_by_key(|c| c.conn.handshake_hash())
+            .max_by_key(|c| (c.origin.rank(), c.conn.handshake_hash()))
             .or_else(|| {
                 eligible
                     .iter()
                     .copied()
-                    .max_by_key(|c| c.conn.handshake_hash())
+                    .max_by_key(|c| (c.origin.rank(), c.conn.handshake_hash()))
             });
         let Some(best) = best else { return };
         let retiring: Vec<_> = eligible
@@ -1401,6 +1658,7 @@ impl Network {
             return Err(Error::Closed);
         }
         self.require_dial_peer(key)?;
+        let role = self.peer(key)?.role;
         let mut result = {
             let mut state = self.0.lock();
             if state.closed {
@@ -1410,11 +1668,13 @@ impl Network {
                 .conns
                 .get(&key)
                 .and_then(|cs| {
-                    cs.iter().rev().find(|c| {
-                        c.conn.session().error().is_none()
-                            && !c.conn.session().going_away()
-                            && !c.silent(self.0.cfg.limits.suspect_after)
-                    })
+                    cs.iter()
+                        .filter(|c| {
+                            c.conn.session().error().is_none()
+                                && !c.conn.session().going_away()
+                                && !c.silent(self.0.cfg.limits.suspect_after)
+                        })
+                        .max_by_key(|c| (c.origin.rank(), c.id))
                 })
                 .map(|c| c.conn.clone())
             {
@@ -1431,7 +1691,7 @@ impl Network {
                 let network = self.clone();
                 tokio::spawn(async move {
                     let result = tokio::select! {
-                        result = network.dial_owner(key) => result.map_err(Arc::new),
+                        result = network.dial_reachable(key, role) => result.map_err(Arc::new),
                         _ = network.wait_closed() => Err(Arc::new(Error::Closed)),
                     };
                     network.0.lock().dialing.remove(&key);
@@ -1448,7 +1708,7 @@ impl Network {
             result.changed().await.map_err(|_| Error::Closed)?;
         }
     }
-    fn primary(&self, key: Key) -> Result<Option<Conn>, Error> {
+    fn primary_tracked(&self, key: Key) -> Result<Option<Tracked>, Error> {
         let state = self.0.lock();
         if state.closed {
             return Err(Error::Closed);
@@ -1457,13 +1717,103 @@ impl Network {
             .conns
             .get(&key)
             .and_then(|cs| {
-                cs.iter().rev().find(|c| {
-                    c.conn.session().error().is_none()
-                        && !c.conn.session().going_away()
-                        && !c.silent(self.0.cfg.limits.suspect_after)
-                })
+                cs.iter()
+                    .filter(|c| {
+                        c.conn.session().error().is_none()
+                            && !c.conn.session().going_away()
+                            && !c.silent(self.0.cfg.limits.suspect_after)
+                    })
+                    .max_by_key(|c| (c.origin.rank(), c.id))
             })
-            .map(|c| c.conn.clone()))
+            .cloned())
+    }
+    fn primary(&self, key: Key) -> Result<Option<Conn>, Error> {
+        Ok(self.primary_tracked(key)?.map(|tracked| tracked.conn))
+    }
+    async fn dial_via_owners(&self, key: Key) -> Result<Conn, Error> {
+        crate::forward::network::dial_via_owners(self, key, self.0.cfg.limits.handshake_timeout)
+            .await
+            .map_err(|error| match error {
+                crate::forward::network::Error::Unreachable => Error::Unreachable,
+                error => Error::UnreachableCause(Box::new(Error::Forward(Box::new(error)))),
+            })
+    }
+    pub(crate) fn handshake_timeout(&self) -> Duration {
+        self.0.cfg.limits.handshake_timeout
+    }
+    pub(crate) fn attach_relay_manager(&self, manager: crate::relay::manager::WeakManager) {
+        *self
+            .0
+            .relay_manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(manager);
+    }
+    async fn dial_via_relay(&self, key: Key) -> Result<Conn, Error> {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        let manager = self
+            .0
+            .relay_manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|manager| manager.upgrade())
+            .ok_or(Error::Unreachable)?;
+        let snapshot = self.0.cfg.roster.snapshot()?;
+        let owner = snapshot
+            .owners()
+            .iter()
+            .find(|owner| owner.noise_key == key && !owner.conflict)
+            .ok_or(Error::Unreachable)?;
+        let mut attempts = FuturesUnordered::new();
+        for url in &owner.relays {
+            attempts.push(crate::relay::network::dial_with_manager(
+                self,
+                &manager,
+                url,
+                owner.node_id,
+                key,
+                self.0.cfg.limits.handshake_timeout,
+            ));
+        }
+        while let Some(result) = attempts.next().await {
+            if let Ok(conn) = result {
+                return Ok(conn);
+            }
+        }
+        Err(Error::Unreachable)
+    }
+    async fn dial_reachable(&self, key: Key, role: Role) -> Result<Conn, Error> {
+        if role != Role::Owner {
+            return self.dial_via_owners(key).await;
+        }
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        use std::{future::Future, pin::Pin};
+        type Attempt<'a> = Pin<Box<dyn Future<Output = Result<Conn, Error>> + Send + 'a>>;
+        let mut direct: Attempt<'_> = Box::pin(self.dial_owner(key));
+        let mut last = Error::Unreachable;
+        let direct_pending =
+            match tokio::time::timeout(Duration::from_millis(1500), &mut direct).await {
+                Ok(Ok(conn)) => return Ok(conn),
+                Ok(Err(error)) => {
+                    last = error;
+                    false
+                }
+                Err(_) => true,
+            };
+        let mut attempts: FuturesUnordered<Attempt<'_>> = FuturesUnordered::new();
+        if direct_pending {
+            attempts.push(direct);
+        }
+        attempts.push(Box::pin(self.dial_via_owners(key)));
+        attempts.push(Box::pin(self.dial_via_relay(key)));
+        while let Some(result) = attempts.next().await {
+            match result {
+                Ok(conn) => return Ok(conn),
+                Err(Error::Unreachable) => {}
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
     }
     async fn dial_owner(&self, key: Key) -> Result<Conn, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
@@ -1598,14 +1948,10 @@ impl Network {
                 .get(&key)
                 .is_some_and(|cs| cs.iter().any(|c| c.conn.session().error().is_none()))
     }
-    /// Return the direct path currently selected for new streams, if any.
+    /// Return the path currently selected for new streams, if any.
     pub fn path(&self, key: Key) -> Option<PathInfo> {
-        let conn = self.primary(key).ok().flatten()?;
-        Some(PathInfo {
-            kind: PathKind::Direct,
-            via: String::new(),
-            rtt: conn.rtt(),
-        })
+        let tracked = self.primary_tracked(key).ok().flatten()?;
+        Some(tracked.origin.info(&tracked.conn))
     }
     /// Return connected admitted peers ordered by Noise key.
     pub fn peers(&self) -> Vec<PeerState> {
@@ -1614,18 +1960,17 @@ impl Network {
             .conns
             .values()
             .filter_map(|cs| {
-                let conn = cs.iter().rev().find(|c| {
-                    c.conn.session().error().is_none()
-                        && !c.conn.session().going_away()
-                        && !c.silent(self.0.cfg.limits.suspect_after)
-                })?;
+                let conn = cs
+                    .iter()
+                    .filter(|c| {
+                        c.conn.session().error().is_none()
+                            && !c.conn.session().going_away()
+                            && !c.silent(self.0.cfg.limits.suspect_after)
+                    })
+                    .max_by_key(|c| (c.origin.rank(), c.id))?;
                 Some(PeerState {
                     peer: conn.conn.peer()?.clone(),
-                    path: PathInfo {
-                        kind: PathKind::Direct,
-                        via: String::new(),
-                        rtt: conn.conn.rtt(),
-                    },
+                    path: conn.origin.info(&conn.conn),
                     rtt: conn.conn.rtt(),
                     since: conn.since,
                 })
@@ -1766,8 +2111,8 @@ impl Network {
                             let mut admission = Admission { roster: network.0.cfg.roster.clone() };
                             let handshake = network.handshake_config(&path);
                             let (mux_config, ready) = network.mux_config()?;
-                            let conn = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| network.configure_peer_mux(peer, config)).await?;
-                            network.track(conn, ready)
+                            let conn = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| network.configure_peer_mux(peer, config), network.forwarding_setup(&PathOrigin::direct())).await?;
+                            network.track(conn, ready, PathOrigin::direct())
                         });
                         tokio::select! { result = operation => drop(result), _ = network.wait_closed() => {} }
                         drop(permit);

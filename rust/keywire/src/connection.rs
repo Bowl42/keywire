@@ -296,15 +296,18 @@ impl Conn {
         self.session.close();
     }
 }
-async fn setup<P: Path + 'static>(
+pub(crate) type SessionSetup =
+    Arc<dyn Fn(&Session, Key) -> Result<(), mux::SessionError> + Send + Sync>;
+pub(crate) async fn setup<P: Path + 'static>(
     path: P,
     mut hs: Handshake,
     peer: Key,
     features: u64,
     loopback: bool,
     mut config: mux::Config,
-    dialer: bool,
+    options: (bool, Option<SessionSetup>),
 ) -> Result<Conn, Error> {
+    let (dialer, on_setup) = options;
     let hash = hs.hash();
     let Some((send, recv)) = hs.ciphers() else {
         let _ = path.close().await;
@@ -313,13 +316,21 @@ async fn setup<P: Path + 'static>(
     let transport = Arc::new(NoiseTransport::new(path, send.clone(), recv.clone()));
     config.dialer = dialer;
     config.encodings = features & FEATURE_ENCODINGS != 0;
-    let session = match Session::new(Arc::clone(&transport), config) {
+    let prepared = match Session::prepare(Arc::clone(&transport), config) {
         Ok(session) => session,
         Err(error) => {
             let _ = mux::RecordTransport::close(transport.as_ref()).await;
             return Err(error.into());
         }
     };
+    if let Some(on_setup) = on_setup
+        && let Err(error) = on_setup(prepared.session(), peer)
+    {
+        prepared.session().close();
+        let _ = mux::RecordTransport::close(transport.as_ref()).await;
+        return Err(error.into());
+    }
+    let session = prepared.start();
     Ok(Conn {
         session,
         peer,
@@ -357,6 +368,16 @@ pub async fn dial<P: Path + 'static>(
     remote: Key,
     credentials: &[&[u8]],
     mux_config: mux::Config,
+) -> Result<Conn, Error> {
+    dial_with(path, cfg, remote, credentials, mux_config, None).await
+}
+pub(crate) async fn dial_with<P: Path + 'static>(
+    path: P,
+    cfg: &HandshakeConfig,
+    remote: Key,
+    credentials: &[&[u8]],
+    mux_config: mux::Config,
+    on_setup: Option<SessionSetup>,
 ) -> Result<Conn, Error> {
     let operation = async {
         let claim = if cfg.features != 0 {
@@ -420,7 +441,16 @@ pub async fn dial<P: Path + 'static>(
         .and_then(|r| r);
     match result {
         Ok((hs, features, loopback)) => {
-            setup(path, hs, remote, features, loopback, mux_config, true).await
+            setup(
+                path,
+                hs,
+                remote,
+                features,
+                loopback,
+                mux_config,
+                (true, on_setup),
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;
@@ -493,7 +523,7 @@ pub async fn accept<P: Path + 'static, R: CredentialRoster>(
     roster: &mut R,
     mux_config: mux::Config,
 ) -> Result<Conn, Error> {
-    accept_with(path, cfg, roster, mux_config, |_, _| {}).await
+    accept_with(path, cfg, roster, mux_config, |_, _| {}, None).await
 }
 
 pub(crate) async fn accept_with<P, R, F>(
@@ -502,6 +532,7 @@ pub(crate) async fn accept_with<P, R, F>(
     roster: &mut R,
     mut mux_config: mux::Config,
     configure: F,
+    on_setup: Option<SessionSetup>,
 ) -> Result<Conn, Error>
 where
     P: Path + 'static,
@@ -522,7 +553,16 @@ where
     match result {
         Ok((hs, peer, features, loopback)) => {
             configure(peer, &mut mux_config);
-            setup(path, hs, peer, features, loopback, mux_config, false).await
+            setup(
+                path,
+                hs,
+                peer,
+                features,
+                loopback,
+                mux_config,
+                (false, on_setup),
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;
@@ -540,7 +580,7 @@ pub async fn accept_first<P: Path + 'static, R: CredentialRoster>(
     first: &[u8],
     mux_config: mux::Config,
 ) -> Result<Conn, Error> {
-    accept_first_with(path, cfg, roster, first, mux_config, |_, _| {}).await
+    accept_first_with(path, cfg, roster, first, mux_config, |_, _| {}, None).await
 }
 
 pub(crate) async fn accept_first_with<P, R, F>(
@@ -550,6 +590,7 @@ pub(crate) async fn accept_first_with<P, R, F>(
     first: &[u8],
     mut mux_config: mux::Config,
     configure: F,
+    on_setup: Option<SessionSetup>,
 ) -> Result<Conn, Error>
 where
     P: Path + 'static,
@@ -563,7 +604,16 @@ where
     match result {
         Ok((hs, peer, features, loopback)) => {
             configure(peer, &mut mux_config);
-            setup(path, hs, peer, features, loopback, mux_config, false).await
+            setup(
+                path,
+                hs,
+                peer,
+                features,
+                loopback,
+                mux_config,
+                (false, on_setup),
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;
