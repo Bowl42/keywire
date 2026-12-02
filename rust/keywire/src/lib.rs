@@ -7,3 +7,6 @@
 //! `testdata/vectors/`.
 
 pub mod proto;
+
+pub mod roster;
+pub mod statement;
