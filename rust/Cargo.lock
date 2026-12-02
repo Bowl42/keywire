@@ -962,6 +962,7 @@ dependencies = [
  "tokio-tungstenite",
  "unicode-general-category",
  "url",
+ "webpki-roots 1.0.12",
  "windows-permissions",
  "winsafe",
  "x25519-dalek",
