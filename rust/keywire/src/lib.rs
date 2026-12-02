@@ -7,3 +7,5 @@
 //! `testdata/vectors/`.
 
 pub mod proto;
+
+pub mod compress;

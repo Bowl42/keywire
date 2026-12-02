@@ -1,0 +1,656 @@
+use keywire::compress::{Decoder, Encoder, MAX_BLOCK, Reader, WINDOW, Writer, encode_plain};
+use tokio::io::AsyncWriteExt;
+
+#[tokio::test]
+async fn stream_round_trip_and_plain_context() {
+    let (sink, source) = tokio::io::duplex(1024);
+    let task = tokio::spawn(async move {
+        let mut writer = Writer::new(sink);
+        writer
+            .write_block(b"repeated words repeated words")
+            .await
+            .unwrap();
+        writer.set_compression(false);
+        writer.write_block(b"private bytes").await.unwrap();
+        writer.set_compression(true);
+        writer
+            .write_block(b"repeated words repeated words")
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+    });
+    let mut reader = Reader::new(source);
+    for expected in [
+        b"repeated words repeated words".as_slice(),
+        b"private bytes",
+        b"repeated words repeated words",
+    ] {
+        assert_eq!(reader.read_block().await.unwrap().unwrap(), expected);
+    }
+    assert!(reader.read_block().await.unwrap().is_none());
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reader_refuses_truncation_and_invalid_lengths() {
+    for wire in [&[0x80][..], &[5, 1][..], &[2, 0][..], &[0x82, 0][..]] {
+        let (mut sink, source) = tokio::io::duplex(32);
+        sink.write_all(wire).await.unwrap();
+        sink.shutdown().await.unwrap();
+        let mut reader = Reader::new(source);
+        assert!(reader.read_block().await.is_err());
+        assert!(reader.read_block().await.is_err());
+    }
+}
+
+#[test]
+fn encoder_round_trips_and_dictionary_reset() {
+    let mut encoder = Encoder::new();
+    let mut decoder = Decoder::new();
+    let mut history = Vec::new();
+    for i in 0..40 {
+        let size = [1, 3, 257, 4096, WINDOW, MAX_BLOCK][i % 6];
+        let data: Vec<u8> = (0..size)
+            .map(|n| {
+                if i % 3 == 0 {
+                    (n % 7) as u8
+                } else {
+                    ((n * 37 + i * 13) % 256) as u8
+                }
+            })
+            .collect();
+        if i % 7 == 0 {
+            encoder.reset(&history);
+        }
+        let block = if i % 2 == 0 {
+            encoder.encode_block(&data)
+        } else {
+            encoder.encode_block_fast(&data)
+        }
+        .unwrap();
+        let (out, n) = decoder.decode_block(&block).unwrap();
+        assert_eq!(n, block.len());
+        assert_eq!(out, data);
+        history.extend_from_slice(&data);
+    }
+    assert!(encoder.encode_block(&[]).is_err());
+    assert!(encode_plain(&vec![0; MAX_BLOCK + 1]).is_err());
+}
+
+#[tokio::test]
+async fn queue_drain_deadline_preserves_queued_data() {
+    use keywire::compress::{QueueError, StreamQueue as Queue};
+    use tokio::time::{Duration, Instant};
+    let (sink, source) = tokio::io::duplex(1);
+    let mut queue = Queue::new(Writer::new(sink));
+    let data = vec![b'x'; 4096];
+    assert_eq!(queue.write(&data).await.unwrap(), data.len());
+    queue.set_deadline(Some(Instant::now() + Duration::from_millis(10)));
+    assert!(matches!(
+        queue.drain().await,
+        Err(QueueError::Deadline { .. })
+    ));
+    let reader = tokio::spawn(async move {
+        let mut reader = Reader::new(source);
+        reader.read_block().await.unwrap().unwrap()
+    });
+    queue.set_deadline(None);
+    queue.drain().await.unwrap();
+    queue.close_write().await.unwrap();
+    assert_eq!(reader.await.unwrap(), data);
+    assert!(matches!(
+        queue.write(b"later").await,
+        Err(QueueError::Closed)
+    ));
+}
+
+#[test]
+fn features_and_stream_encoding() {
+    use keywire::compress::negotiation::{
+        Encoding, FEATURE_STREAM_ENCODING, Mode, choose_encoding, has_encoding_byte, negotiated,
+    };
+    assert_eq!(negotiated(0x83, 0x42), 2);
+    for service in 0..=255 {
+        assert!(!has_encoding_byte(0, service));
+        assert_eq!(
+            has_encoding_byte(FEATURE_STREAM_ENCODING, service),
+            service == 0 || service >= 16
+        );
+    }
+    assert_eq!(
+        choose_encoding(1, 0, true, Mode::Auto, false),
+        Some(Encoding::Deflate)
+    );
+    assert_eq!(
+        choose_encoding(1, 0, true, Mode::Auto, true),
+        Some(Encoding::Plain)
+    );
+    assert_eq!(
+        choose_encoding(1, 0, true, Mode::Force, true),
+        Some(Encoding::Deflate)
+    );
+    assert_eq!(
+        choose_encoding(1, 0, true, Mode::Off, false),
+        Some(Encoding::Plain)
+    );
+    assert_eq!(choose_encoding(1, 1, true, Mode::Force, false), None);
+    assert_eq!(Encoding::try_from(0), Ok(Encoding::Plain));
+    assert_eq!(Encoding::try_from(1), Ok(Encoding::Deflate));
+    for n in 2..=255 {
+        assert!(Encoding::try_from(n).is_err());
+    }
+}
+
+#[tokio::test]
+async fn queue_coalesces_and_keeps_modes_apart() {
+    use keywire::compress::StreamQueue as Queue;
+    let (sink, source) = tokio::io::duplex(1024);
+    let mut q = Queue::new(Writer::new(sink));
+    q.write(b"one ").await.unwrap();
+    q.write(b"two ").await.unwrap();
+    q.set_compression(false);
+    let reader = tokio::spawn(async move {
+        let mut r = Reader::new(source);
+        let mut all = Vec::new();
+        while let Some(data) = r.read_block().await.unwrap() {
+            all.extend(data);
+        }
+        all
+    });
+    q.write(b"secret ").await.unwrap();
+    q.set_compression(true);
+    q.write(b"three").await.unwrap();
+    q.close_write().await.unwrap();
+    q.flush().await.unwrap();
+    assert_eq!(reader.await.unwrap(), b"one two secret three");
+}
+
+#[tokio::test]
+async fn queue_reports_write_errors() {
+    use keywire::compress::{QueueError, StreamQueue as Queue};
+    let (sink, source) = tokio::io::duplex(8);
+    drop(source);
+    let mut q = Queue::new(Writer::new(sink));
+    q.write(b"some data").await.unwrap();
+    assert!(matches!(q.flush().await, Err(QueueError::Writer(_))));
+    assert!(matches!(q.write(b"more").await, Err(QueueError::Writer(_))));
+}
+
+#[tokio::test]
+async fn budget_refuses_decoder_and_writer_falls_back_to_plain() {
+    use keywire::compress::{Budget, CONTEXT_BYTES, DECODE_BLOCK_BYTES, ReadError};
+    let budget = Budget::new(0);
+    let (sink, source) = tokio::io::duplex(128);
+    let mut writer = Writer::new_bounded(sink, budget.clone());
+    writer.write_block(b"the fallback is plain").await.unwrap();
+    writer.shutdown().await.unwrap();
+    let mut reader = Reader::new_bounded(source, budget.clone());
+    assert_eq!(
+        reader.read_block().await.unwrap().unwrap(),
+        b"the fallback is plain"
+    );
+    assert!(reader.read_block().await.unwrap().is_none());
+    assert_eq!(budget.used(), 0);
+    let block = Encoder::new().encode_block(b"compressed").unwrap();
+    let (mut sink, source) = tokio::io::duplex(128);
+    sink.write_all(&block).await.unwrap();
+    sink.shutdown().await.unwrap();
+    let mut reader = Reader::new_bounded(source, budget.clone());
+    assert!(matches!(reader.read_block().await, Err(ReadError::Memory)));
+    assert_eq!(budget.used(), 0);
+
+    let budget = Budget::new(CONTEXT_BYTES + DECODE_BLOCK_BYTES);
+    let (mut sink, source) = tokio::io::duplex(128);
+    sink.write_all(&block).await.unwrap();
+    sink.shutdown().await.unwrap();
+    let mut reader = Reader::new_bounded(source, budget.clone());
+    assert_eq!(reader.read_block().await.unwrap().unwrap(), b"compressed");
+    assert_eq!(budget.used(), CONTEXT_BYTES);
+    assert!(reader.read_block().await.unwrap().is_none());
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn reader_streams_plain_and_reports_truncation() {
+    use keywire::compress::ReadError;
+    let (mut sink, source) = tokio::io::duplex(16);
+    sink.write_all(&[11, b'h', b'e']).await.unwrap();
+    sink.shutdown().await.unwrap();
+    let mut reader = Reader::new(source);
+    let mut buf = [0; 8];
+    assert_eq!(reader.read(&mut buf).await.unwrap(), 2);
+    assert_eq!(&buf[..2], b"he");
+    assert!(matches!(
+        reader.read(&mut buf).await,
+        Err(ReadError::Corrupt(_))
+    ));
+    assert!(matches!(
+        reader.read(&mut buf).await,
+        Err(ReadError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+async fn reader_buffer_and_idle_end() {
+    let block = Encoder::new().encode_block(b"abcdefgh").unwrap();
+    let (mut sink, source) = tokio::io::duplex(128);
+    sink.write_all(&block).await.unwrap();
+    let mut reader = Reader::new(source);
+    let mut first = [0; 3];
+    assert_eq!(reader.read(&mut first).await.unwrap(), 3);
+    assert_eq!(&first, b"abc");
+    assert_eq!(reader.buffered(), 5);
+    assert!(reader.end_if_idle());
+    assert_eq!(reader.read_block().await.unwrap().unwrap(), b"defgh");
+    assert!(reader.read_block().await.unwrap().is_none());
+    reader.close();
+    assert!(matches!(
+        reader.read(&mut first).await,
+        Err(keywire::compress::ReadError::Closed)
+    ));
+}
+
+#[tokio::test]
+async fn bounded_reader_releases_after_truncated_body() {
+    use keywire::compress::{Budget, CONTEXT_BYTES, DECODE_BLOCK_BYTES, ReadError};
+    let budget = Budget::new(CONTEXT_BYTES + DECODE_BLOCK_BYTES);
+    let block = Encoder::new().encode_block(b"hello compression").unwrap();
+    let truncated = &block[..block.len() - 1];
+    let mut reader = Reader::new_bounded(truncated, budget.clone());
+    assert!(matches!(
+        reader.read_block().await,
+        Err(ReadError::Corrupt(_))
+    ));
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn bounded_writer_releases_encoder_after_shutdown() {
+    use keywire::compress::{Budget, ENCODER_BYTES};
+    let budget = Budget::new(ENCODER_BYTES);
+    let sink = tokio::io::sink();
+    let mut writer = Writer::new_bounded(sink, budget.clone());
+    writer.write_block(b"compress this").await.unwrap();
+    assert_eq!(budget.used(), ENCODER_BYTES);
+    writer.shutdown().await.unwrap();
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn budget_handoffs_keep_context_and_decode() {
+    use keywire::compress::{Budget, CONTEXT_BYTES, ENCODER_BYTES};
+    use std::time::Duration;
+    let budget = Budget::with_idle(ENCODER_BYTES + CONTEXT_BYTES, Duration::ZERO);
+    let mut first = Writer::new_bounded(Vec::new(), budget.clone());
+    let mut second = Writer::new_bounded(Vec::new(), budget.clone());
+    let data = b"a repeated phrase a repeated phrase";
+    first.write_block(data).await.unwrap();
+    second.write_block(data).await.unwrap();
+    assert_eq!(budget.used(), ENCODER_BYTES + CONTEXT_BYTES);
+    first.write_block(data).await.unwrap();
+    assert!(budget.used() <= budget.limit());
+    let wire = first.into_inner();
+    let mut reader = Reader::new(wire.as_slice());
+    assert_eq!(reader.read_block().await.unwrap().unwrap(), data);
+    assert_eq!(reader.read_block().await.unwrap().unwrap(), data);
+}
+
+#[tokio::test]
+async fn idle_encoder_returns_to_context_and_is_reused() {
+    use keywire::compress::{Budget, CONTEXT_BYTES, ENCODER_BYTES};
+    use std::time::Duration;
+    let budget = Budget::with_idle(ENCODER_BYTES, Duration::from_millis(10));
+    let mut writer = Writer::new_bounded(Vec::new(), budget.clone());
+    writer
+        .write_block(b"repeated string repeated string")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(budget.used(), CONTEXT_BYTES);
+    writer
+        .write_block(b"repeated string repeated string")
+        .await
+        .unwrap();
+    assert_eq!(budget.used(), ENCODER_BYTES);
+    let wire = writer.into_inner();
+    let mut reader = Reader::new(wire.as_slice());
+    assert_eq!(
+        reader.read_block().await.unwrap().unwrap(),
+        b"repeated string repeated string"
+    );
+    assert_eq!(
+        reader.read_block().await.unwrap().unwrap(),
+        b"repeated string repeated string"
+    );
+}
+
+#[tokio::test]
+async fn writer_skips_incompressible_data_and_probes_again() {
+    let mut x = 0x12345678u32;
+    let mut random = vec![0; 16384];
+    for byte in &mut random {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *byte = x as u8;
+    }
+    let mut writer = Writer::new(Vec::new());
+    writer.write_block(&random).await.unwrap();
+    writer.write_block(&vec![b'x'; 32768]).await.unwrap();
+    writer.write_block(&vec![b'x'; 32768]).await.unwrap();
+    writer.write_block(b"probe").await.unwrap();
+    let wire = writer.into_inner();
+    let mut pos = 0;
+    let mut flags = Vec::new();
+    let mut decoder = Decoder::new();
+    for _ in 0..4 {
+        let head = wire[pos];
+        flags.push(head & 1);
+        let (_, n) = decoder.decode_block(&wire[pos..]).unwrap();
+        pos += n;
+    }
+    assert_eq!(flags, [0, 1, 1, 0]);
+}
+
+#[tokio::test]
+async fn queue_write_deadline_preserves_accepted_prefix() {
+    use keywire::compress::{QueueError, StreamQueue as Queue};
+    use tokio::time::{Duration, Instant};
+    let (sink, source) = tokio::io::duplex(1);
+    let mut queue = Queue::new(Writer::new(sink));
+    let data = vec![42; MAX_BLOCK * 3];
+    queue.set_deadline(Some(Instant::now() + Duration::from_millis(10)));
+    let accepted = match queue.write(&data).await {
+        Err(QueueError::Deadline { written }) => written,
+        other => panic!("unexpected result: {other:?}"),
+    };
+    assert!((MAX_BLOCK..MAX_BLOCK * 3).contains(&accepted));
+    let receive = tokio::spawn(async move {
+        let mut reader = Reader::new(source);
+        let mut received = Vec::new();
+        while let Some(bytes) = reader.read_block().await.unwrap() {
+            received.extend(bytes);
+        }
+        received
+    });
+    queue.set_deadline(None);
+    queue.drain().await.unwrap();
+    queue.close_write().await.unwrap();
+    assert_eq!(receive.await.unwrap(), data[..accepted]);
+}
+
+#[tokio::test]
+async fn reader_accounts_only_context_and_unread_output_after_decode() {
+    use keywire::compress::{Budget, CONTEXT_BYTES, DECODE_BLOCK_BYTES, OUT_BYTES};
+    let budget = Budget::new(CONTEXT_BYTES + DECODE_BLOCK_BYTES);
+    let block = Encoder::new().encode_block(b"buffered output").unwrap();
+    let mut reader = Reader::new_bounded(block.as_slice(), budget.clone());
+    let mut byte = [0];
+    assert_eq!(reader.read(&mut byte).await.unwrap(), 1);
+    assert_eq!(budget.used(), CONTEXT_BYTES + OUT_BYTES);
+    assert!(reader.end_if_idle());
+    assert_eq!(budget.used(), OUT_BYTES);
+    let mut buf = [0; 32];
+    assert_eq!(reader.read(&mut buf).await.unwrap(), 14);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn many_writers_stay_within_budget_and_keep_their_streams_decodable() {
+    use keywire::compress::{Budget, CONTEXT_BYTES, ENCODER_BYTES};
+    use std::time::Duration;
+    let budget = Budget::with_idle(2 * ENCODER_BYTES + 3 * CONTEXT_BYTES, Duration::ZERO);
+    let mut writers: Vec<_> = (0..8)
+        .map(|_| Writer::new_bounded(Vec::new(), budget.clone()))
+        .collect();
+    let mut expected = vec![Vec::new(); 8];
+    let mut random = 0x9e3779b9u32;
+    for seq in 0..500 {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        let i = (random as usize) % 8;
+        let data = format!(
+            "record {seq} category {} repeated words repeated words",
+            i % 3
+        )
+        .into_bytes();
+        writers[i].write_block(&data).await.unwrap();
+        expected[i].extend_from_slice(&data);
+        assert!(budget.used() <= budget.limit());
+    }
+    for (writer, want) in writers.into_iter().zip(expected) {
+        let wire = writer.into_inner();
+        let mut reader = Reader::new(wire.as_slice());
+        let mut actual = Vec::new();
+        while let Some(block) = reader.read_block().await.unwrap() {
+            actual.extend_from_slice(&block);
+        }
+        assert_eq!(actual, want);
+    }
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn handing_off_encoders_preserves_compression_ratio() {
+    use keywire::compress::{Budget, CONTEXT_BYTES, ENCODER_BYTES};
+    use std::time::Duration;
+    let budget = Budget::with_idle(ENCODER_BYTES + 2 * CONTEXT_BYTES, Duration::ZERO);
+    let mut kept = Writer::new(Vec::new());
+    let mut swapped = Writer::new_bounded(Vec::new(), budget.clone());
+    let mut other = Writer::new_bounded(Vec::new(), budget);
+    for seq in 0..350 {
+        let msg = format!(
+            "{{\"sequence\":{seq},\"kind\":\"record\",\"payload\":\"repeated common data repeated common data\"}}"
+        );
+        kept.write_block(msg.as_bytes()).await.unwrap();
+        swapped.write_block(msg.as_bytes()).await.unwrap();
+        other.write_block(msg.as_bytes()).await.unwrap();
+    }
+    let kept = kept.into_inner();
+    let swapped = swapped.into_inner();
+    assert!(
+        swapped.len() <= kept.len() * 101 / 100,
+        "{} vs {}",
+        swapped.len(),
+        kept.len()
+    );
+}
+
+#[test]
+fn handshake_feature_reply_rules() {
+    use keywire::compress::negotiation::{
+        accept_reply_features, responder_features, validate_ik_reply_payload,
+    };
+    assert_eq!(responder_features(3, 0), 0);
+    assert_eq!(responder_features(3, 8), 3);
+    assert_eq!(accept_reply_features(0, 0), Ok(0));
+    assert!(accept_reply_features(0, 1).is_err());
+    assert_eq!(accept_reply_features(3, 6), Ok(2));
+    assert!(validate_ik_reply_payload(0, &[]).is_ok());
+    assert!(validate_ik_reply_payload(0, &[1]).is_err());
+    assert!(validate_ik_reply_payload(1, &[1]).is_ok());
+}
+
+#[tokio::test]
+async fn varint_boundary_distinguishes_truncation_from_long_form() {
+    use keywire::compress::{Error, ReadError};
+    let mut truncated = Reader::new(&[0x80, 0x80, 0x80][..]);
+    assert!(matches!(
+        truncated.read_block().await,
+        Err(ReadError::Corrupt(Error::Corrupt("truncated uvarint")))
+    ));
+    let mut long = Reader::new(&[0x80, 0x80, 0x80, 0][..]);
+    assert!(matches!(
+        long.read_block().await,
+        Err(ReadError::Corrupt(Error::Corrupt("uvarint long")))
+    ));
+}
+
+#[derive(Debug)]
+struct InterruptedSource {
+    data: Vec<u8>,
+    pos: usize,
+    fail_at: usize,
+    failed: bool,
+}
+impl tokio::io::AsyncRead for InterruptedSource {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.failed && self.pos == self.fail_at {
+            self.failed = true;
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "temporary",
+            )));
+        }
+        let end = if self.failed {
+            self.data.len()
+        } else {
+            self.fail_at.min(self.data.len())
+        };
+        let n = (end - self.pos).min(buf.remaining());
+        buf.put_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+#[tokio::test]
+async fn reader_resumes_after_temporary_source_errors_at_every_byte() {
+    use keywire::compress::ReadError;
+    let mut encoder = Encoder::new();
+    let mut wire = encoder.encode_block(b"compressed first").unwrap();
+    wire.extend(encode_plain(b"plain middle").unwrap());
+    wire.extend(encoder.encode_block(b"compressed first again").unwrap());
+    let expected = b"compressed firstplain middlecompressed first again";
+    for fail_at in 0..wire.len() {
+        let source = InterruptedSource {
+            data: wire.clone(),
+            pos: 0,
+            fail_at,
+            failed: false,
+        };
+        let mut reader = Reader::new(source);
+        let mut output = Vec::new();
+        let mut chunk = [0; 7];
+        let mut errors = 0;
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => output.extend_from_slice(&chunk[..n]),
+                Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => errors += 1,
+                Err(e) => panic!("offset {fail_at}: {e}"),
+            }
+        }
+        assert_eq!(errors, 1, "offset {fail_at}");
+        assert_eq!(output, expected, "offset {fail_at}");
+    }
+}
+
+#[test]
+fn inflation_stops_when_output_exceeds_claimed_size() {
+    let block = Encoder::new().encode_block(&vec![b'a'; MAX_BLOCK]).unwrap();
+    fn varint(data: &[u8], pos: &mut usize) -> usize {
+        let mut value = 0;
+        let mut shift = 0;
+        loop {
+            let b = data[*pos];
+            *pos += 1;
+            value |= usize::from(b & 127) << shift;
+            if b < 128 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+    fn put(out: &mut Vec<u8>, mut value: usize) {
+        while value >= 128 {
+            out.push((value as u8) | 128);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    let mut pos = 0;
+    assert_eq!(varint(&block, &mut pos), MAX_BLOCK * 2);
+    let len = varint(&block, &mut pos);
+    assert!(len < 1000);
+    let mut forged = Vec::new();
+    put(&mut forged, 2000);
+    put(&mut forged, len);
+    forged.extend_from_slice(&block[pos..]);
+    assert!(Decoder::new().decode_block(&forged).is_err());
+    assert_eq!(
+        Decoder::new().decode_block(&block).unwrap().0.len(),
+        MAX_BLOCK
+    );
+}
+
+#[test]
+fn malformed_bodies_are_bounded_and_do_not_panic() {
+    fn put(out: &mut Vec<u8>, mut value: usize) {
+        while value >= 128 {
+            out.push((value as u8) | 128);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    let mut x = 0x31415926u32;
+    for _ in 0..5000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let size = 1 + (x as usize % 512);
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let length = 1 + (x as usize % 256);
+        let mut wire = Vec::with_capacity(length + 6);
+        put(&mut wire, size * 2);
+        put(&mut wire, length);
+        for _ in 0..length {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            wire.push(x as u8);
+        }
+        if let Ok((decoded, consumed)) = Decoder::new().decode_block(&wire) {
+            assert_eq!(decoded.len(), size);
+            assert_eq!(consumed, wire.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn closing_reader_mid_body_releases_every_reservation() {
+    use keywire::compress::{Budget, CONTEXT_BYTES, DECODE_BLOCK_BYTES, ReadError};
+    use tokio::time::{Duration, timeout};
+    let block = Encoder::new()
+        .encode_block(b"some compressed content")
+        .unwrap();
+    let mut offset = 0;
+    for _ in 0..2 {
+        loop {
+            let byte = block[offset];
+            offset += 1;
+            if byte < 128 {
+                break;
+            }
+        }
+    }
+    let budget = Budget::new(CONTEXT_BYTES + DECODE_BLOCK_BYTES);
+    let (mut sink, source) = tokio::io::duplex(128);
+    sink.write_all(&block[..offset + 1]).await.unwrap();
+    let mut reader = Reader::new_bounded(source, budget.clone());
+    assert!(
+        timeout(Duration::from_millis(5), reader.read_block())
+            .await
+            .is_err()
+    );
+    assert_eq!(budget.used(), CONTEXT_BYTES + DECODE_BLOCK_BYTES);
+    reader.close();
+    assert_eq!(budget.used(), 0);
+    assert!(matches!(reader.read_block().await, Err(ReadError::Closed)));
+}
