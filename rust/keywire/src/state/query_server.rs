@@ -5,6 +5,7 @@ mod channel_routes;
 mod commands;
 mod log_routes;
 mod row_routes;
+mod sync_routes;
 use super::{
     async_wire,
     authorization::{Authorizer, Kind},
@@ -200,6 +201,7 @@ pub struct QueryServer {
     collections: Mutex<row_routes::Config>,
     channels: Mutex<channel_routes::Config>,
     blobs: Mutex<blob_routes::Config>,
+    sync_routes: Mutex<Option<Arc<sync_routes::SyncRoutes>>>,
 }
 impl std::fmt::Debug for QueryServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -338,7 +340,34 @@ impl QueryServer {
             collections: Mutex::new(row_routes::Config::default()),
             channels: Mutex::new(channel_routes::Config::default()),
             blobs: Mutex::new(blob_routes::Config::default()),
+            sync_routes: Mutex::new(None),
         }))
+    }
+    /// Observe each accepted row or log subscription when its first page is read.
+    ///
+    /// The callback must not block and must be registered before the extension
+    /// is created. Local watches and one-shot log reads do not invoke it.
+    pub fn on_subscribed<F>(&self, observer: F) -> Result<(), Error>
+    where
+        F: Fn(Peer, &str) + Send + Sync + 'static,
+    {
+        let mut config = self.collections.lock().map_err(|_| Error::Poisoned)?;
+        if config.frozen {
+            return Err(registration::Error::Frozen.into());
+        }
+        config.on_subscribed = Some(Arc::new(observer));
+        Ok(())
+    }
+    fn notify_subscribed(&self, peer: Peer, name: &str) {
+        let observer = self
+            .collections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_subscribed
+            .clone();
+        if let Some(observer) = observer {
+            observer(peer, name);
+        }
     }
     /// Attach blob registrations before creating the extension.
     pub fn serve_blobs(&self, blobs: Arc<BlobRoutes>) -> Result<(), Error> {
@@ -370,7 +399,7 @@ impl QueryServer {
         config.routes = Some(channels);
         Ok(())
     }
-    /// Serve owned collections from this state; call before creating the extension.
+    /// Attach local collections to this service; call before creating the extension.
     pub fn serve_collections(
         &self,
         state: Arc<crate::state::owned::OwnedState>,
@@ -385,6 +414,9 @@ impl QueryServer {
         if config.routes.is_some() {
             return Err(registration::Error::Duplicate.into());
         }
+        let sync =
+            sync_routes::SyncRoutes::new(state.clone(), self.service, self.limits, self.timeouts)?;
+        *self.sync_routes.lock().map_err(|_| Error::Poisoned)? = Some(sync);
         config.routes = Some(Arc::new(row_routes::CollectionRoutes::new(
             state,
             self.limits,
@@ -517,6 +549,19 @@ impl QueryServer {
         }
         let server = self.clone();
         let guards = self.guards.clone();
+        let collections = self
+            .collections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .routes
+            .clone();
+        let sync = self
+            .sync_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let connected = sync.clone();
+        let ended = sync.clone();
         Extension::new(self.service, move |conn, stream| {
             let server = server.clone();
             async move {
@@ -524,13 +569,29 @@ impl QueryServer {
             }
         })
         .map(|extension| {
-            extension.on_attach(move |attachment| {
-                if guards.attach(attachment.role) {
-                    Ok(())
-                } else {
-                    Err(AttachError)
-                }
-            })
+            extension
+                .on_attach(move |attachment| {
+                    if let Some(collections) = &collections {
+                        collections
+                            .attach(attachment.clone())
+                            .map_err(|_| AttachError)?;
+                    }
+                    if guards.attach(attachment.role) {
+                        Ok(())
+                    } else {
+                        Err(AttachError)
+                    }
+                })
+                .on_connected(move |conn, dialer| {
+                    if let Some(sync) = &connected {
+                        sync.connected(conn, dialer);
+                    }
+                })
+                .on_ended(move |conn| {
+                    if let Some(sync) = &ended {
+                        sync.ended(conn);
+                    }
+                })
         })
     }
     /// Recheck authorization for active requests and wait for the decisions.
@@ -579,6 +640,19 @@ impl QueryServer {
             let _ = stream.reset(1).await;
             return;
         };
+        if head.body == 11 {
+            let sync = self
+                .sync_routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(sync) = sync {
+                sync.serve(conn, stream.clone(), head).await;
+            } else {
+                let _ = stream.reset(0).await;
+            }
+            return;
+        }
         let Some((Role::Owner, remote)) = conn.admitted() else {
             self.fail(
                 stream.as_ref(),
@@ -749,7 +823,7 @@ impl QueryServer {
             return;
         }
         let (cancel, cancellation) = tokio::sync::watch::channel(false);
-        let admission = if let Some(admit) = &route.admit {
+        let mut admission = if let Some(admit) = &route.admit {
             let Ok(permit) = self.admitting.clone().try_acquire_owned() else {
                 self.guarded_fail(
                     &guard,
@@ -833,11 +907,12 @@ impl QueryServer {
         });
         let read = tokio::select! {
             result = tokio::time::timeout(read_for, head.rest()) => result,
-            _ = guard.denied() => { cancel.send_replace(true); self.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
+            _ = guard.denied() => { cancel.send_replace(true); drop(admission.take()); self.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
         };
         let env = match read {
             Ok(Ok(env)) => env,
             Err(_) if due.is_some_and(|d| Instant::now() >= d) => {
+                drop(admission.take());
                 self.guarded_fail(
                     &guard,
                     stream.as_ref(),
@@ -858,34 +933,37 @@ impl QueryServer {
             return;
         };
         let Ok(_permit) = self.querying.clone().try_acquire_owned() else {
-            self.guarded_fail(
+            self.guarded_query_failure(
                 &guard,
                 stream.as_ref(),
+                due,
+                &mut admission,
                 "busy",
                 "the Node is serving as many of these as it can; try again",
-                vec![],
             )
             .await;
             return;
         };
         if !still_allowed(&conn, allowed) {
-            self.guarded_fail(
+            self.guarded_query_failure(
                 &guard,
                 stream.as_ref(),
+                due,
+                &mut admission,
                 "forbidden",
                 "this peer may not make this request",
-                vec![],
             )
             .await;
             return;
         }
         if due.is_some_and(|deadline| Instant::now() >= deadline) {
-            self.guarded_fail(
+            self.guarded_query_failure(
                 &guard,
                 stream.as_ref(),
+                due,
+                &mut admission,
                 "timeout",
                 "the query took too long",
-                vec![],
             )
             .await;
             return;
@@ -925,88 +1003,183 @@ impl QueryServer {
             .await;
             return;
         }
-        if due.is_some_and(|deadline| Instant::now() >= deadline) {
-            self.guarded_fail(
-                &guard,
+        // The deadline bounds the guard wait too. A timed-out response stays
+        // withheld until the current authorization check has completed.
+        let mut expired = due.is_some_and(|deadline| Instant::now() >= deadline);
+        let write = if expired {
+            drop(admission.take());
+            guard.begin_write().await
+        } else if let Some(deadline) = due {
+            match tokio::time::timeout_at(deadline, guard.begin_write()).await {
+                Ok(write) => write,
+                Err(_) => {
+                    expired = true;
+                    drop(admission.take());
+                    guard.begin_write().await
+                }
+            }
+        } else {
+            guard.begin_write().await
+        };
+        let Some(_write) = write else {
+            self.fail(
                 stream.as_ref(),
-                "timeout",
-                "the query took too long",
+                "forbidden",
+                "this peer may not make this request",
                 vec![],
             )
             .await;
             return;
+        };
+        if !expired && due.is_some_and(|deadline| Instant::now() >= deadline) {
+            expired = true;
+            drop(admission.take());
         }
-        match result {
-            Err(err) if wire::valid_code(&err.code) && wire::valid_message(&err.message) => {
-                self.guarded_fail(&guard, stream.as_ref(), &err.code, &err.message, vec![])
-                    .await
-            }
-            Err(_) if context.is_cancelled() => {
-                self.guarded_fail(
-                    &guard,
-                    stream.as_ref(),
-                    "timeout",
-                    "the query took too long",
-                    vec![],
-                )
-                .await
-            }
-            Err(_) => {
-                self.guarded_fail(
-                    &guard,
-                    stream.as_ref(),
-                    "internal",
-                    "the request failed",
-                    vec![],
-                )
-                .await
-            }
-            Ok(data) if data.len() as u64 > self.limits.max_query_result => {
-                self.guarded_fail(
-                    &guard,
-                    stream.as_ref(),
-                    "internal",
-                    "the request failed",
-                    vec![],
-                )
-                .await
-            }
-            Ok(data) => {
-                let Some(_write) = guard.begin_write().await else {
-                    self.fail(
-                        stream.as_ref(),
-                        "forbidden",
-                        "this peer may not make this request",
-                        vec![],
-                    )
-                    .await;
-                    return;
-                };
-                stream.set_write_compression(route.limits.compressed);
-                let env = state::Envelope {
-                    version: wire::VERSION,
-                    body: Some(Body::QueryResult(state::QueryResult { data: data.into() })),
-                };
-                let sent = if let Some(until) = due {
-                    matches!(
-                        tokio::time::timeout_at(
-                            until,
-                            async_wire::write(stream.as_ref(), &env, self.frame)
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    )
-                } else {
-                    async_wire::write(stream.as_ref(), &env, self.frame)
-                        .await
-                        .is_ok()
-                };
-                if !sent {
-                    let _ = stream.reset(1).await;
-                    return;
+        let body = if expired {
+            Body::Failure(state::Failure {
+                code: "timeout".into(),
+                message: "the query took too long".into(),
+                supported: vec![],
+            })
+        } else {
+            match result {
+                Err(err) if wire::valid_code(&err.code) && wire::valid_message(&err.message) => {
+                    Body::Failure(state::Failure {
+                        code: err.code,
+                        message: err.message,
+                        supported: vec![],
+                    })
                 }
-                let _ = stream.close().await;
+                Err(_) if context.is_cancelled() => Body::Failure(state::Failure {
+                    code: "timeout".into(),
+                    message: "the query took too long".into(),
+                    supported: vec![],
+                }),
+                Err(_) => Body::Failure(state::Failure {
+                    code: "internal".into(),
+                    message: "the request failed".into(),
+                    supported: vec![],
+                }),
+                Ok(data) if data.len() as u64 > self.limits.max_query_result => {
+                    Body::Failure(state::Failure {
+                        code: "internal".into(),
+                        message: "the request failed".into(),
+                        supported: vec![],
+                    })
+                }
+                Ok(data) => {
+                    stream.set_write_compression(route.limits.compressed);
+                    Body::QueryResult(state::QueryResult { data: data.into() })
+                }
             }
+        };
+        let failure = matches!(body, Body::Failure(_));
+        let env = state::Envelope {
+            version: wire::VERSION,
+            body: Some(body),
+        };
+        let sent = if expired {
+            matches!(
+                tokio::time::timeout(
+                    self.timeouts.request,
+                    async_wire::write(stream.as_ref(), &env, self.frame),
+                )
+                .await,
+                Ok(Ok(()))
+            )
+        } else if let Some(deadline) = due {
+            matches!(
+                tokio::time::timeout_at(deadline, async {
+                    async_wire::write(stream.as_ref(), &env, self.frame).await?;
+                    stream.drain().await.map_err(std::io::Error::other)?;
+                    Ok::<(), wire::Error>(())
+                })
+                .await,
+                Ok(Ok(()))
+            )
+        } else if failure {
+            matches!(
+                tokio::time::timeout(
+                    self.timeouts.request,
+                    async_wire::write(stream.as_ref(), &env, self.frame),
+                )
+                .await,
+                Ok(Ok(()))
+            )
+        } else {
+            async_wire::write(stream.as_ref(), &env, self.frame)
+                .await
+                .is_ok()
+        };
+        if !sent {
+            let _ = stream.reset(1).await;
+            return;
+        }
+        let _ = stream.close().await;
+    }
+    async fn guarded_query_failure(
+        &self,
+        guard: &Lease,
+        stream: &Stream,
+        due: Option<Instant>,
+        admission: &mut Option<Arc<Admission>>,
+        code: &str,
+        message: &str,
+    ) {
+        let mut expired = due.is_some_and(|deadline| Instant::now() >= deadline);
+        let write = if expired {
+            drop(admission.take());
+            guard.begin_write().await
+        } else if let Some(deadline) = due {
+            match tokio::time::timeout_at(deadline, guard.begin_write()).await {
+                Ok(write) => write,
+                Err(_) => {
+                    expired = true;
+                    drop(admission.take());
+                    guard.begin_write().await
+                }
+            }
+        } else {
+            guard.begin_write().await
+        };
+        let Some(_write) = write else {
+            self.fail(
+                stream,
+                "forbidden",
+                "this peer may not make this request",
+                vec![],
+            )
+            .await;
+            return;
+        };
+        if expired || due.is_some_and(|deadline| Instant::now() >= deadline) {
+            drop(admission.take());
+            self.fail(stream, "timeout", "the query took too long", vec![])
+                .await;
+        } else if let Some(deadline) = due {
+            let env = state::Envelope {
+                version: wire::VERSION,
+                body: Some(Body::Failure(state::Failure {
+                    code: code.into(),
+                    message: message.into(),
+                    supported: vec![],
+                })),
+            };
+            if matches!(
+                tokio::time::timeout_at(deadline, async {
+                    async_wire::write(stream, &env, self.frame).await?;
+                    stream.drain().await.map_err(std::io::Error::other)?;
+                    Ok::<(), wire::Error>(())
+                })
+                .await,
+                Ok(Ok(()))
+            ) {
+                let _ = stream.close().await;
+            } else {
+                let _ = stream.reset(1).await;
+            }
+        } else {
+            self.fail(stream, code, message, vec![]).await;
         }
     }
     async fn guarded_fail(

@@ -8,10 +8,13 @@ use crate::state::{
     store::Page,
 };
 
+type SubscriptionObserver = Arc<dyn Fn(Peer, &str) + Send + Sync>;
+
 #[derive(Default)]
 pub(super) struct Config {
     pub(super) frozen: bool,
     pub(super) routes: Option<Arc<CollectionRoutes>>,
+    pub(super) on_subscribed: Option<SubscriptionObserver>,
 }
 pub(super) struct CollectionRoutes {
     state: Arc<OwnedState>,
@@ -19,6 +22,12 @@ pub(super) struct CollectionRoutes {
     limits: Limits,
 }
 impl CollectionRoutes {
+    pub(super) fn attach(
+        &self,
+        attachment: crate::network::extension::Attachment,
+    ) -> Result<(), crate::state::owned::Error> {
+        self.state.attach(attachment)
+    }
     pub(super) fn new(state: Arc<OwnedState>, limits: Limits) -> Self {
         Self {
             state,
@@ -146,6 +155,7 @@ impl CollectionRoutes {
         let mut follower = Follower::new(cursor);
         let mut baseline = follower.clone();
         let mut first = true;
+        let mut subscribed = false;
         loop {
             let ticket = tokio::select! { ticket = guard.ticket() => ticket, _ = &mut monitor.0 => break, _ = stream.ended() => break };
             let Some(ticket) = ticket else {
@@ -164,7 +174,7 @@ impl CollectionRoutes {
             let mut current_peer = peer.clone();
             current_peer.role = remote;
             let page = tokio::select! {
-                result = self.read(declaration.clone(), current_peer, name.clone(), follower.after()) => result,
+                result = self.read(declaration.clone(), current_peer.clone(), name.clone(), follower.after()) => result,
                 _ = guard.denied() => { forbidden(server, stream.as_ref(), first).await; break; },
                 _ = &mut monitor.0 => break,
                 _ = stream.ended() => break,
@@ -192,6 +202,10 @@ impl CollectionRoutes {
                     break;
                 }
             };
+            if !subscribed && matches!(step, Step::Batch(_)) {
+                server.notify_subscribed(current_peer, &name);
+                subscribed = true;
+            }
             if conn.admitted() != Some((Role::Owner, remote)) {
                 guard.refresh();
                 follower = baseline.clone();
