@@ -790,3 +790,151 @@ fn shared_purge_keeps_index_and_store_on_commit_failure() {
         1
     );
 }
+
+#[test]
+fn purge_keeps_replaced_live_rows_and_newer_deletions() {
+    use keywire::state::{
+        shared::MergeSource,
+        store::{MemLimits, MemStore, Store},
+    };
+    let store = MemStore::new(MemLimits::default()).unwrap();
+    let limits = SharedLimits::default()
+        .with_defaults(Limits::default())
+        .unwrap();
+    let mut index = Index::new("settings".into(), limits).unwrap();
+    let mut old_a = entry("a", 0);
+    old_a.value.clear();
+    old_a.deleted = true;
+    let mut old_b = old_a.clone();
+    old_b.id = "b".into();
+    shared::merge_batch(
+        &store,
+        &mut index,
+        &[old_a, old_b],
+        MergeSource::Owner,
+        NOW,
+        || true,
+        None,
+    )
+    .unwrap();
+
+    let later = NOW + 2 * limits.retention_ms as i64;
+    let mut live = entry("a", 0);
+    live.time_ms = later as u64;
+    live.value = b"new".to_vec();
+    let mut deletion = entry("b", 0);
+    deletion.time_ms = later as u64;
+    deletion.deleted = true;
+    deletion.value.clear();
+    shared::merge_batch(
+        &store,
+        &mut index,
+        &[live, deletion],
+        MergeSource::Owner,
+        later,
+        || true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(shared::purge_lapsed(&store, &mut index, later).unwrap(), 0);
+    assert_eq!(index.get("a").unwrap().value, b"new");
+    assert!(index.get("b").unwrap().deleted);
+    let mut older = entry("b", 0);
+    older.time_ms = later as u64 - 1;
+    assert_eq!(
+        shared::merge_batch(
+            &store,
+            &mut index,
+            &[older],
+            MergeSource::Owner,
+            later,
+            || true,
+            None
+        )
+        .unwrap(),
+        0
+    );
+    assert!(index.get("b").unwrap().deleted);
+    let rows = store.read_rows("settings", 0, 10, 1024).unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|row| row.id == "a" && row.data == b"new" && !row.deleted)
+    );
+    assert!(rows.iter().any(|row| row.id == "b" && row.deleted));
+}
+
+#[test]
+fn received_deletion_of_unseen_id_survives_reopen_and_beats_older_write() {
+    use keywire::state::{
+        shared::MergeSource,
+        store::{MemLimits, MemStore, Store},
+    };
+    let store = MemStore::new(MemLimits::default()).unwrap();
+    store.open().unwrap();
+    let mut index = Index::new("settings".into(), SharedLimits::default()).unwrap();
+    let mut deletion = entry("unseen", 0);
+    deletion.value.clear();
+    deletion.deleted = true;
+    deletion.writer = [2; 32];
+    assert_eq!(
+        shared::merge_batch(
+            &store,
+            &mut index,
+            &[deletion],
+            MergeSource::Owner,
+            NOW,
+            || true,
+            None
+        )
+        .unwrap(),
+        1
+    );
+    store.close().unwrap();
+    store.open().unwrap();
+    let mut reopened = shared::load(
+        &store,
+        "settings",
+        SharedLimits::default(),
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(reopened.get("unseen").unwrap().deleted);
+    let mut older = entry("unseen", 0);
+    older.time_ms -= 1;
+    older.value = b"old".to_vec();
+    assert_eq!(
+        shared::merge_batch(
+            &store,
+            &mut reopened,
+            &[older],
+            MergeSource::Owner,
+            NOW,
+            || true,
+            None
+        )
+        .unwrap(),
+        0
+    );
+    assert!(reopened.get("unseen").unwrap().deleted);
+    let rows = store.read_rows("settings", 0, 10, 1024).unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].deleted);
+    store.close().unwrap();
+}
+
+#[test]
+fn shared_index_collection_name_obeys_state_limit() {
+    use keywire::state::limits::Limits;
+
+    let state_limits = Limits {
+        max_name: 3,
+        ..Default::default()
+    };
+    assert!(Index::with_state_limits("abc".into(), SharedLimits::default(), state_limits).is_ok());
+    assert!(
+        Index::with_state_limits("abcd".into(), SharedLimits::default(), state_limits).is_err()
+    );
+    assert!(Index::with_state_limits("a\n".into(), SharedLimits::default(), state_limits).is_err());
+    assert!(Index::with_state_limits("éé".into(), SharedLimits::default(), state_limits).is_err());
+}

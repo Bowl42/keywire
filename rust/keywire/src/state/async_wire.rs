@@ -60,6 +60,9 @@ pub async fn read<T: Transport>(
 }
 /// Encode and write one envelope after checking its size.
 pub async fn write<T: Transport>(output: &T, env: &Envelope, bound: usize) -> Result<(), Error> {
+    if let Some(crate::proto::state::envelope::Body::Failure(failure)) = &env.body {
+        super::query_server::observe_refusal(&failure.code, &failure.message);
+    }
     let n = env.encoded_len();
     if n > bound || n > u32::MAX as usize {
         return Err(Error::Frame);
@@ -247,6 +250,18 @@ pub async fn read_head<T: Transport>(
                 return Err(Error::Malformed);
             }
         }
+    }
+    if let Some(envelope) = &env {
+        use crate::proto::state::envelope::Body;
+        name = match &envelope.body {
+            Some(Body::Subscribe(r)) => &r.collection,
+            Some(Body::SubscribeLog(r)) => &r.log,
+            Some(Body::ReadLog(r)) => &r.log,
+            Some(Body::ReadBlob(r)) => &r.name,
+            Some(Body::WriteBlob(r)) => &r.prefix,
+            _ => &name,
+        }
+        .clone();
     }
     Ok(Head {
         input,
