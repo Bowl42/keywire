@@ -82,7 +82,7 @@ async fn queue_drain_deadline_preserves_queued_data() {
     use keywire::compress::{QueueError, StreamQueue as Queue};
     use tokio::time::{Duration, Instant};
     let (sink, source) = tokio::io::duplex(1);
-    let mut queue = Queue::new(Writer::new(sink));
+    let mut queue = Queue::new(Writer::new(sink), || {});
     let data = vec![b'x'; 4096];
     assert_eq!(queue.write(&data).await.unwrap(), data.len());
     queue.set_deadline(Some(Instant::now() + Duration::from_millis(10)));
@@ -145,7 +145,7 @@ fn features_and_stream_encoding() {
 async fn queue_coalesces_and_keeps_modes_apart() {
     use keywire::compress::StreamQueue as Queue;
     let (sink, source) = tokio::io::duplex(1024);
-    let mut q = Queue::new(Writer::new(sink));
+    let mut q = Queue::new(Writer::new(sink), || {});
     q.write(b"one ").await.unwrap();
     q.write(b"two ").await.unwrap();
     q.set_compression(false);
@@ -170,7 +170,7 @@ async fn queue_reports_write_errors() {
     use keywire::compress::{QueueError, StreamQueue as Queue};
     let (sink, source) = tokio::io::duplex(8);
     drop(source);
-    let mut q = Queue::new(Writer::new(sink));
+    let mut q = Queue::new(Writer::new(sink), || {});
     q.write(b"some data").await.unwrap();
     assert!(matches!(q.flush().await, Err(QueueError::Writer(_))));
     assert!(matches!(q.write(b"more").await, Err(QueueError::Writer(_))));
@@ -357,7 +357,7 @@ async fn queue_write_deadline_preserves_accepted_prefix() {
     use keywire::compress::{QueueError, StreamQueue as Queue};
     use tokio::time::{Duration, Instant};
     let (sink, source) = tokio::io::duplex(1);
-    let mut queue = Queue::new(Writer::new(sink));
+    let mut queue = Queue::new(Writer::new(sink), || {});
     let data = vec![42; MAX_BLOCK * 3];
     queue.set_deadline(Some(Instant::now() + Duration::from_millis(10)));
     let accepted = match queue.write(&data).await {
@@ -653,4 +653,219 @@ async fn closing_reader_mid_body_releases_every_reservation() {
     reader.close();
     assert_eq!(budget.used(), 0);
     assert!(matches!(reader.read_block().await, Err(ReadError::Closed)));
+}
+
+#[tokio::test]
+async fn cancelled_block_read_resumes_through_both_apis() {
+    use tokio::time::{Duration, timeout};
+    for wire in [
+        encode_plain(b"abcdefgh").unwrap(),
+        Encoder::new().encode_block(b"abcdefgh").unwrap(),
+    ] {
+        let split = if wire[0] & 1 == 1 { 4 } else { wire.len() - 1 };
+        let (mut sink, source) = tokio::io::duplex(128);
+        sink.write_all(&wire[..split]).await.unwrap();
+        let mut reader = Reader::new(source);
+        assert!(
+            timeout(Duration::from_millis(5), reader.read_block())
+                .await
+                .is_err()
+        );
+        sink.write_all(&wire[split..]).await.unwrap();
+        sink.shutdown().await.unwrap();
+        let mut first = [0; 2];
+        let n = reader.read(&mut first).await.unwrap();
+        let mut all = first[..n].to_vec();
+        while let Some(block) = reader.read_block().await.unwrap() {
+            all.extend(block);
+        }
+        assert_eq!(all, b"abcdefgh");
+    }
+}
+
+#[tokio::test]
+async fn queue_close_and_drop_release_a_blocked_sink() {
+    use keywire::compress::StreamQueue as Queue;
+    use std::{
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll},
+    };
+    use tokio::io::AsyncWrite;
+    #[derive(Debug)]
+    struct Blocked {
+        _marker: Arc<()>,
+    }
+    impl AsyncWrite for Blocked {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+    for close in [true, false] {
+        let marker = Arc::new(());
+        let weak = Arc::downgrade(&marker);
+        let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reset_count = Arc::clone(&resets);
+        let mut queue = Queue::new(Writer::new(Blocked { _marker: marker }), move || {
+            reset_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        queue.write(b"blocked block").await.unwrap();
+        tokio::task::yield_now().await;
+        if close {
+            queue.close();
+        } else {
+            drop(queue);
+        }
+        assert_eq!(resets.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("blocked worker retained its sink");
+    }
+}
+
+#[tokio::test]
+async fn aborting_mux_queue_resets_stream_after_partial_block() {
+    use keywire::{
+        compress::StreamQueue,
+        mux::{Config, RecordTransport, ResetError, Session},
+    };
+    use std::{io, sync::Arc};
+    use tokio::{
+        io::AsyncReadExt,
+        sync::{Mutex, mpsc},
+        time::{Duration, timeout},
+    };
+    #[derive(Debug)]
+    struct Records {
+        tx: mpsc::Sender<Vec<u8>>,
+        rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+    }
+    impl RecordTransport for Records {
+        async fn send_record(&self, data: &[u8]) -> io::Result<()> {
+            self.tx
+                .send(data.to_vec())
+                .await
+                .map_err(|_| io::Error::other("closed"))
+        }
+        async fn receive_record(&self, data: &mut [u8]) -> io::Result<usize> {
+            let record = self
+                .rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::other("closed"))?;
+            if record.len() > data.len() {
+                return Err(io::Error::other("record too large"));
+            }
+            data[..record.len()].copy_from_slice(&record);
+            Ok(record.len())
+        }
+        async fn close(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    for explicit in [true, false] {
+        let (a_tx, b_rx) = mpsc::channel(8);
+        let (b_tx, a_rx) = mpsc::channel(8);
+        let a = Session::new(
+            Arc::new(Records {
+                tx: a_tx,
+                rx: Mutex::new(a_rx),
+            }),
+            Config {
+                dialer: true,
+                service_timeout: Duration::ZERO,
+                max_stream_buffer: 32,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let b = Session::new(
+            Arc::new(Records {
+                tx: b_tx,
+                rx: Mutex::new(b_rx),
+            }),
+            Config {
+                service_timeout: Duration::ZERO,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let stream = a.open_stream().unwrap();
+        let mut local = stream.clone();
+        let mut queue = StreamQueue::new_mux(stream, None);
+        let mut peer = b.accept_stream().await.unwrap();
+        queue.set_compression(false);
+        queue.write(&vec![42; MAX_BLOCK]).await.unwrap();
+        let mut byte = [0];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        if explicit {
+            queue.close();
+        } else {
+            drop(queue);
+        }
+        assert!(local.write_all(b"later").await.is_err());
+        let error = timeout(Duration::from_secs(2), async {
+            let mut bytes = [0; 512];
+            loop {
+                match peer.read(&mut bytes).await {
+                    Err(e) => break e,
+                    Ok(0) => panic!("stream ended without reset"),
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            error.get_ref().and_then(|e| e.downcast_ref::<ResetError>()),
+            Some(&ResetError {
+                code: 0,
+                remote: true
+            })
+        );
+        a.close();
+        b.close();
+    }
+}
+
+#[tokio::test]
+async fn graceful_queue_shutdown_does_not_abort_stream() {
+    use keywire::compress::StreamQueue;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (sink, source) = tokio::io::duplex(128);
+    let resets = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&resets);
+    let mut queue = StreamQueue::new(Writer::new(sink), move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    queue.write(b"complete").await.unwrap();
+    queue.close_write().await.unwrap();
+    queue.flush().await.unwrap();
+    drop(queue);
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+    let mut reader = Reader::new(source);
+    assert_eq!(reader.read_block().await.unwrap().unwrap(), b"complete");
+    assert!(reader.read_block().await.unwrap().is_none());
 }
