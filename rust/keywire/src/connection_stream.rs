@@ -97,6 +97,7 @@ pub struct Stream {
     inner: mux::Stream,
     peer_key: crate::identity::Key,
     peer: Option<crate::network::Peer>,
+    route: (bool, bool),
     guest: Option<crate::guest_server::GuestPeer>,
     read: Arc<Mutex<ReadSide>>,
     write: WriteSide,
@@ -107,6 +108,7 @@ impl Stream {
         stream: mux::Stream,
         peer_key: crate::identity::Key,
         peer: Option<crate::network::Peer>,
+        route: (bool, bool),
         guest: Option<crate::guest_server::GuestPeer>,
         budget: Budget,
         compress_writes: bool,
@@ -153,6 +155,7 @@ impl Stream {
             inner: stream,
             peer_key,
             peer,
+            route,
             guest,
             read,
             write,
@@ -175,6 +178,9 @@ impl Stream {
     /// the local roster or the connection is not tracked by a network.
     pub fn peer(&self) -> Option<&crate::network::Peer> {
         self.peer.as_ref()
+    }
+    pub(crate) fn route(&self) -> (bool, bool) {
+        self.route
     }
     /// Guest identity and grant, for a stream from an accepted guest.
     pub fn guest_peer(&self) -> Option<&crate::guest_server::GuestPeer> {
@@ -202,10 +208,13 @@ impl Stream {
             queue.set_deadline(deadline);
         }
     }
-    /// Read bytes from the peer; zero means that the peer closed its write side.
+    /// Read bytes from the peer; zero means that the peer closed its write side
+    /// or that the supplied buffer is empty. An empty plain-stream read waits
+    /// for data, closure, or an error; an empty compressed-stream read does not.
     pub async fn read(&self, output: &mut [u8]) -> Result<usize, StreamError> {
         let mut read = self.read.lock().await;
         match &mut *read {
+            ReadSide::Plain(stream) if output.is_empty() => Ok(stream.read_empty().await?),
             ReadSide::Plain(stream) => Ok(stream.read(output).await?),
             ReadSide::Compressed(reader) => {
                 // A reset discards decoded data as well as mux input.
@@ -262,9 +271,12 @@ impl Stream {
             WriteSide::Compressed(queue) => Ok(queue.flush().await?),
         }
     }
-    /// Wait until accepted writes have been handed to the connection.
+    /// Wait for queued compressed writes; uncompressed writes need no drain.
     pub async fn drain(&self) -> Result<(), StreamError> {
-        self.flush().await
+        match &self.write {
+            WriteSide::Plain(_) => Ok(()),
+            WriteSide::Compressed(queue) => Ok(queue.drain().await?),
+        }
     }
     /// Finish the sending direction after accepted writes.
     pub async fn close_write(&self) -> Result<(), StreamError> {
@@ -301,5 +313,76 @@ impl Stream {
             reader.close();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::{io::AsyncWriteExt, sync::Notify};
+
+    struct BlockedRecords(Arc<Notify>);
+    impl mux::RecordTransport for BlockedRecords {
+        async fn send_record(&self, _: &[u8]) -> io::Result<()> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+        async fn receive_record(&self, _: &mut [u8]) -> io::Result<usize> {
+            std::future::pending().await
+        }
+        async fn close(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_drain_honors_deadline_while_queue_is_blocked() {
+        let writing = Arc::new(Notify::new());
+        let session = mux::Session::new(
+            Arc::new(BlockedRecords(writing.clone())),
+            mux::Config {
+                dialer: true,
+                encodings: true,
+                max_conn_buffer: 65_540,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), writing.notified())
+            .await
+            .unwrap();
+        let encoded = session
+            .open_encoded_stream(0, mux::ENCODING_DEFLATE)
+            .await
+            .unwrap();
+        let mut filler = session.open_service_stream(0).await.unwrap();
+        filler.write_all(&vec![1; 65_536]).await.unwrap();
+        let stream = Arc::new(Stream::new(
+            encoded,
+            [0; 32],
+            None,
+            (false, false),
+            None,
+            Budget::new(4 << 20),
+            true,
+        ));
+        let first_stream = stream.clone();
+        let first = tokio::spawn(async move { first_stream.write(&[1; 100]).await });
+        tokio::task::yield_now().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), stream.write(&[2; 100]))
+            .await
+            .unwrap()
+            .unwrap();
+        stream.set_write_deadline(Some(Instant::now() + std::time::Duration::from_millis(30)));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), stream.drain())
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(StreamError::Write(compress::QueueError::Deadline { .. }))
+        ));
+        first.abort();
+        session.close();
     }
 }

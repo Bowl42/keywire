@@ -220,6 +220,7 @@ struct Core {
     streams: BTreeMap<u64, Arc<Mutex<StreamState>>>,
     accept: VecDeque<(u64, Arc<Mutex<StreamState>>)>,
     control: VecDeque<Vec<u8>>,
+    resets: VecDeque<Vec<u8>>,
     windows: BTreeMap<u64, u64>,
     send: u64,
     send_buffered: u64,
@@ -413,11 +414,15 @@ impl Shared {
         self.close_transport.notify_one();
     }
     fn queue(core: &mut Core, frame: &Frame<'_>, limit: usize) -> Result<(), SessionError> {
-        if core.control.len() >= limit {
+        let queue = if matches!(frame, Frame::Reset { .. }) {
+            &mut core.resets
+        } else {
+            &mut core.control
+        };
+        if queue.len() >= limit {
             return Err(SessionError::Protocol);
         }
-        core.control
-            .push_back(encode_frame(frame).map_err(|_| SessionError::Protocol)?);
+        queue.push_back(encode_frame(frame).map_err(|_| SessionError::Protocol)?);
         Ok(())
     }
     fn control_limit(&self) -> usize {
@@ -566,6 +571,7 @@ impl Session {
                 streams: BTreeMap::new(),
                 accept: VecDeque::new(),
                 control: VecDeque::new(),
+                resets: VecDeque::new(),
                 windows: BTreeMap::new(),
                 send: CONN_WINDOW,
                 send_buffered: 0,
@@ -955,6 +961,39 @@ impl Stream {
     /// The negotiated stream encoding, or zero when no encoding byte applies.
     pub fn encoding(&self) -> u8 {
         lock_stream(&self.state).encoding
+    }
+    // Go's application stream waits on an empty read until input, EOF, or
+    // an error. Keep this separate from AsyncRead's empty-buffer contract.
+    pub(crate) async fn read_empty(&self) -> io::Result<usize> {
+        let mut stream = self.clone();
+        std::future::poll_fn(|cx| {
+            prepare_wait(&mut stream.read_wait, &stream.read_notify);
+            let core = stream.shared.lock();
+            if let Some(error) = &core.error
+                && core.streams.contains_key(&stream.id)
+            {
+                return Poll::Ready(Err(io_error(error)));
+            }
+            let st = lock_stream(&stream.state);
+            if let Some(reset) = st.reset {
+                return Poll::Ready(Err(io::Error::other(reset)));
+            }
+            if st.read_closed {
+                return Poll::Ready(Err(io::Error::other("mux: stream closed")));
+            }
+            if st.input.is_empty() && st.recv_fin {
+                return Poll::Ready(Ok(0));
+            }
+            if deadline_expired(&mut stream.read_timer, st.read_deadline, cx) {
+                return Poll::Ready(Err(timeout_error()));
+            }
+            if st.input.is_empty() {
+                poll_wait(&mut stream.read_wait, cx);
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(0))
+        })
+        .await
     }
     /// Whether the stream was reset or its session failed while it was open.
     pub fn failed(&self) -> bool {
@@ -1619,11 +1658,7 @@ fn handle_frame(
             core.ids
                 .receive_open(stream)
                 .map_err(|_| SessionError::Protocol)?;
-            let pending_resets = core
-                .control
-                .iter()
-                .filter(|record| matches!(decode_frame(record), Ok((Frame::Reset { .. }, _))))
-                .count();
+            let pending_resets = core.resets.len();
             if pending_resets >= shared.config.max_streams {
                 return Err(SessionError::Protocol);
             }
@@ -1864,6 +1899,8 @@ async fn write_loop<T: RecordTransport>(shared: Arc<Shared>, transport: Arc<T>) 
                     encode_frame(&Frame::Ping(ping.payload)).ok()
                 } else if let Some(pong) = core.pong.take() {
                     encode_frame(&Frame::Pong(pong)).ok()
+                } else if let Some(reset) = core.resets.pop_front() {
+                    Some(reset)
                 } else if let Some(control) = core.control.pop_front() {
                     Some(control)
                 } else if let Some((stream, increment)) = core.windows.pop_first() {
@@ -1968,8 +2005,69 @@ async fn write_loop<T: RecordTransport>(shared: Arc<Shared>, transport: Arc<T>) 
 
 #[cfg(test)]
 mod chunk_tests {
-    use super::data_chunk_len;
-    use std::collections::VecDeque;
+    use super::{Config, Frame, RecordTransport, Session, Shared, data_chunk_len, decode_frame};
+    use std::{collections::VecDeque, io, sync::Arc};
+
+    struct BlockedTransport(tokio::sync::mpsc::Sender<Vec<u8>>);
+    impl RecordTransport for BlockedTransport {
+        async fn send_record(&self, record: &[u8]) -> io::Result<()> {
+            self.0
+                .send(record.to_vec())
+                .await
+                .map_err(|_| io::Error::other("closed"))
+        }
+        async fn receive_record(&self, _: &mut [u8]) -> io::Result<usize> {
+            std::future::pending().await
+        }
+        async fn close(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_is_queued_when_control_is_full() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let prepared = Session::prepare(Arc::new(BlockedTransport(tx)), Config::default()).unwrap();
+        let mut stream = prepared.session.open_stream().unwrap();
+        let stream_id = stream.id();
+        let opened = rx.recv().await.unwrap();
+        let mut remaining = opened.as_slice();
+        let mut found_open = false;
+        while !remaining.is_empty() {
+            let (frame, rest) = decode_frame(remaining).unwrap();
+            found_open |= matches!(frame, Frame::Open { stream } if stream == stream_id);
+            remaining = rest;
+        }
+        assert!(found_open);
+        let shared = &prepared.session.shared;
+        {
+            let mut core = shared.lock();
+            let limit = shared.control_limit();
+            for id in 1..=limit {
+                Shared::queue(
+                    &mut core,
+                    &Frame::Open {
+                        stream: id as u64 + 1000,
+                    },
+                    limit,
+                )
+                .unwrap();
+            }
+        }
+        stream.reset(42).unwrap();
+        let record = rx.recv().await.unwrap();
+        let mut remaining = record.as_slice();
+        let mut found = false;
+        while !remaining.is_empty() {
+            let (frame, used) = decode_frame(remaining).unwrap();
+            found |= matches!(
+                frame,
+                Frame::Reset { stream, code: 42 } if stream == stream_id
+            );
+            remaining = used;
+        }
+        assert!(found);
+    }
 
     #[test]
     fn service_and_encoding_are_not_split() {

@@ -1,0 +1,323 @@
+use keywire::{
+    identity::{Domain, Signer},
+    nodekit::{
+        identity::MemoryIdentity,
+        node::{Node, SelfInfo},
+        renewal::{Config, Renewal},
+    },
+    roster::store::{Grant, GrantKind, MemoryStore},
+    statement::Statement,
+};
+use std::sync::Arc;
+
+#[test]
+fn custom_domain_survives_reopening_and_refuses_other_domains() {
+    let domain = Domain::new("example.alpha").unwrap();
+    let ids = MemoryIdentity::default();
+    let store = Arc::new(MemoryStore::default());
+    let now = 1_800_000_000_000;
+    let info = SelfInfo {
+        name: "Owner".into(),
+        meta: vec![],
+    };
+    let node = Node::open(&ids, store.clone(), &info, &domain, now).unwrap();
+    assert!(node.identity.genesis(&domain));
+    assert!(!node.identity.genesis(&Domain::default()));
+    let reopened = Node::open(&ids, store.clone(), &info, &domain, now).unwrap();
+    let cfg = reopened
+        .network_config("example.test", &domain, Default::default())
+        .unwrap();
+    assert_eq!(cfg.domain.as_str(), domain.as_str());
+    assert!(Node::open(&ids, store, &info, &Domain::default(), now).is_err());
+}
+
+#[test]
+fn renewal_and_keep_preserve_member_signing_authority() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let start = 1_800_000_000_000;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            start,
+        )
+        .unwrap(),
+    );
+    let keys = [[1; 32], [2; 32]];
+    let signers = [Signer::from_seed(&[70; 32]), Signer::from_seed(&[71; 32])];
+    for i in 0..2 {
+        let mut grant = Grant::new(GrantKind::Member);
+        grant.noise = Some(keys[i].into());
+        grant.raw_signing = Some(signers[i].public());
+        grant.name = "member".into();
+        grant.expires_ms = (start + if i == 0 { 20 * DAY } else { DAY / 24 }) as u64;
+        grant.temporary = i == 1;
+        node.roster
+            .grant(&node.identity.signer(), &grant, start)
+            .unwrap();
+    }
+    let renewal = Renewal::new(node.clone(), Config::default()).unwrap();
+    assert!(renewal.keep(keys[1], start).unwrap());
+    let later = start + 6 * DAY;
+    assert!(renewal.renew(keys[0], later).unwrap());
+    let state = node.roster.snapshot().unwrap();
+    for i in 0..2 {
+        let member = state
+            .members(later)
+            .into_iter()
+            .find(|m| m.noise_key == keys[i])
+            .unwrap();
+        assert_eq!(member.signing_key, signers[i].public());
+        assert!(member.expires_ms > (start + 20 * DAY) as u64);
+        let statement = Statement::sign(
+            &signers[i],
+            &node.identity.network,
+            "doc.approve",
+            &[],
+            Domain::default().as_str(),
+        )
+        .unwrap();
+        assert_eq!(
+            state
+                .verify_statement(&statement, "doc.approve", later)
+                .unwrap()
+                .noise,
+            keys[i]
+        );
+    }
+}
+
+#[test]
+fn temporary_member_renewal_obeys_the_due_boundary() {
+    const HOUR: i64 = 60 * 60 * 1000;
+    let start = 1_800_000_000_000;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            start,
+        )
+        .unwrap(),
+    );
+    let key = [3; 32];
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(key.into());
+    grant.name = "temporary".into();
+    grant.expires_ms = (start + 24 * HOUR) as u64;
+    grant.temporary = true;
+    node.roster
+        .grant(&node.identity.signer(), &grant, start)
+        .unwrap();
+    let renewal = Renewal::new(node.clone(), Config::default()).unwrap();
+    assert!(!renewal.renew(key, start).unwrap());
+    assert!(!renewal.renew(key, start + HOUR).unwrap());
+    let later = start + 2 * HOUR;
+    assert!(renewal.renew(key, later).unwrap());
+    let member = node
+        .roster
+        .snapshot()
+        .unwrap()
+        .members(later)
+        .into_iter()
+        .find(|m| m.noise_key == key)
+        .unwrap();
+    assert!(member.temporary);
+    assert_eq!(member.expires_ms, (later + 24 * HOUR) as u64);
+    assert!(renewal.keep(key, later).unwrap());
+    assert!(!renewal.keep(key, later).unwrap());
+    let member = node
+        .roster
+        .snapshot()
+        .unwrap()
+        .members(later)
+        .into_iter()
+        .find(|m| m.noise_key == key)
+        .unwrap();
+    assert!(!member.temporary);
+    assert_eq!(member.expires_ms, (later + 30 * 24 * HOUR) as u64);
+}
+
+#[test]
+fn renewal_preserves_submillisecond_thresholds() {
+    use std::time::Duration;
+    let now = 1_800_000_000_000;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let key = [6; 32];
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(key.into());
+    grant.name = "member".into();
+    grant.expires_ms = (now + 10) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    let renewal = Renewal::new(
+        node,
+        Config {
+            lifetime: Duration::from_millis(10),
+            renew_before: Duration::from_micros(10_500),
+            every: Duration::from_micros(1500),
+            temporary_every: Duration::from_micros(500),
+        },
+    )
+    .unwrap();
+    assert!(renewal.renew(key, now).unwrap());
+    assert!(!renewal.renew(key, now + 1).unwrap());
+    assert!(renewal.renew(key, now + 2).unwrap());
+}
+
+#[test]
+fn failed_renewal_spends_the_attempt_interval() {
+    use keywire::roster::store::{RosterStore, StoreError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[derive(Debug, Default)]
+    struct FailingStore {
+        inner: MemoryStore,
+        fail: AtomicBool,
+    }
+    impl RosterStore for FailingStore {
+        fn load(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+            self.inner.load()
+        }
+        fn save(&self, records: &[Vec<u8>]) -> Result<(), StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Failure("injected failure".into()));
+            }
+            self.inner.save(records)
+        }
+    }
+    let now = 1_800_000_000_000;
+    let store = Arc::new(FailingStore::default());
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            store.clone(),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let key = [8; 32];
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(key.into());
+    grant.name = "member".into();
+    grant.expires_ms = (now + 10_000) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    let renewal = Renewal::new(
+        node,
+        Config {
+            renew_before: Duration::from_secs(20),
+            every: Duration::from_secs(2),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    store.fail.store(true, Ordering::SeqCst);
+    assert!(renewal.renew(key, now).is_err());
+    store.fail.store(false, Ordering::SeqCst);
+    assert!(!renewal.renew(key, now + 1_999).unwrap());
+    assert!(renewal.renew(key, now + 2_000).unwrap());
+}
+
+#[tokio::test]
+async fn renewal_run_only_renews_connected_members() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let keys = [[4; 32], [5; 32]];
+    for key in keys {
+        let mut grant = Grant::new(GrantKind::Member);
+        grant.noise = Some(key.into());
+        grant.name = "member".into();
+        grant.expires_ms = (now + 2 * 60 * 60 * 1000) as u64;
+        node.roster
+            .grant(&node.identity.signer(), &grant, now)
+            .unwrap();
+    }
+    let renewal = Arc::new(
+        Renewal::new(
+            node.clone(),
+            Config {
+                temporary_every: Duration::from_millis(20),
+                ..Config::default()
+            },
+        )
+        .unwrap(),
+    );
+    let task = tokio::spawn(async move {
+        renewal
+            .run(
+                move |key| key == keys[0],
+                |error| panic!("renewal failed: {error}"),
+            )
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let members = node.roster.snapshot().unwrap().members(now);
+            if members
+                .iter()
+                .any(|m| m.noise_key == keys[0] && m.expires_ms > (now + 2 * 60 * 60 * 1000) as u64)
+            {
+                assert_eq!(
+                    members
+                        .iter()
+                        .find(|m| m.noise_key == keys[1])
+                        .unwrap()
+                        .expires_ms,
+                    (now + 2 * 60 * 60 * 1000) as u64
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    let _ = task.await;
+}

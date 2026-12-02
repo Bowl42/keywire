@@ -138,3 +138,655 @@ fn rebuilding_accepts_old_writes_and_enforces_capacity() {
     assert_eq!(index.set(entry("b", 0)), Outcome::Full);
     assert_eq!(index.len(), 1);
 }
+
+#[test]
+fn load_keeps_stamps_and_tombstones_and_enforces_limits() {
+    use keywire::state::{
+        shared::LoadError,
+        store::{MemLimits, MemStore, Row, Stamp, Store},
+    };
+    let store = MemStore::new(MemLimits::default()).unwrap();
+    store
+        .update(&mut |tx| {
+            tx.put(
+                "settings",
+                Row {
+                    id: "a".into(),
+                    data: b"future".to_vec(),
+                    stamp: Stamp {
+                        time_ms: NOW as u64 + 1_000_000,
+                        counter: 7,
+                        writer: [1; 32],
+                    },
+                    ..Row::default()
+                },
+            )?;
+            tx.put(
+                "settings",
+                Row {
+                    id: "b".into(),
+                    deleted: true,
+                    stamp: Stamp {
+                        time_ms: 1,
+                        counter: 2,
+                        writer: [2; 32],
+                    },
+                    ..Row::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let state_limits = Limits {
+        page_entries: 1,
+        ..Limits::default()
+    };
+    let index = shared::load(&store, "settings", SharedLimits::default(), state_limits).unwrap();
+    assert_eq!(index.len(), 2);
+    let a = index.get("a").unwrap();
+    assert_eq!(
+        (a.time_ms, a.counter, a.writer),
+        (NOW as u64 + 1_000_000, 7, [1; 32])
+    );
+    assert_eq!(a.value, b"future");
+    assert!(index.get("b").unwrap().deleted);
+    assert!(matches!(
+        shared::load(
+            &store,
+            "settings",
+            SharedLimits {
+                max_entries: 1,
+                ..SharedLimits::default()
+            },
+            state_limits
+        ),
+        Err(LoadError::Full)
+    ));
+    assert!(matches!(
+        shared::load(
+            &store,
+            "settings",
+            SharedLimits {
+                max_value: 4,
+                ..SharedLimits::default()
+            },
+            state_limits
+        ),
+        Err(LoadError::Invalid)
+    ));
+}
+
+#[test]
+fn load_refuses_unstamped_owned_rows() {
+    use keywire::state::{
+        shared::LoadError,
+        store::{MemLimits, MemStore, Row, Store},
+    };
+    let store = MemStore::new(MemLimits::default()).unwrap();
+    store
+        .update(&mut |tx| {
+            tx.put(
+                "settings",
+                Row {
+                    id: "a".into(),
+                    data: b"owned".to_vec(),
+                    ..Row::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        shared::load(
+            &store,
+            "settings",
+            SharedLimits::default(),
+            Limits::default()
+        ),
+        Err(LoadError::Invalid)
+    ));
+}
+
+#[test]
+fn sync_summary_requires_ordered_names_and_exact_digests() {
+    use keywire::{
+        proto::state::{CollectionDigests, SyncSummary},
+        state::sync::{self, Error},
+    };
+    let collection = |name: &str| CollectionDigests {
+        collection: name.into(),
+        buckets: vec![vec![7; 32].into(); 16],
+    };
+    let good = SyncSummary {
+        collections: vec![collection("a"), collection("b")],
+    };
+    let parsed = sync::read_summary(&good, Limits::default()).unwrap();
+    assert_eq!(
+        parsed
+            .iter()
+            .map(|c| c.collection.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(parsed[0].buckets, [[7; 32]; 16]);
+    for names in [vec!["b", "a"], vec!["a", "a"], vec![""], vec!["a\n"]] {
+        let summary = SyncSummary {
+            collections: names.into_iter().map(collection).collect(),
+        };
+        assert!(matches!(
+            sync::read_summary(&summary, Limits::default()),
+            Err(Error::Collections)
+        ));
+    }
+    assert!(matches!(
+        sync::read_summary(
+            &good,
+            Limits {
+                max_collections: 1,
+                ..Limits::default()
+            }
+        ),
+        Err(Error::Collections)
+    ));
+    for n in [0, 15, 17] {
+        let mut bad = collection("a");
+        bad.buckets = vec![vec![0; 32].into(); n];
+        assert!(matches!(
+            sync::read_summary(
+                &SyncSummary {
+                    collections: vec![bad]
+                },
+                Limits::default()
+            ),
+            Err(Error::Digests)
+        ));
+    }
+    let mut bad = collection("a");
+    bad.buckets[2] = vec![0; 31].into();
+    assert!(matches!(
+        sync::read_summary(
+            &SyncSummary {
+                collections: vec![bad]
+            },
+            Limits::default()
+        ),
+        Err(Error::Digests)
+    ));
+}
+
+#[test]
+fn sync_batches_check_order_bounds_and_do_not_advance_on_refusal() {
+    use keywire::{
+        proto::state::{SharedEntry, SyncBatch},
+        state::sync::BatchReader,
+    };
+    let limits = SharedLimits {
+        max_entries: 2,
+        max_value: 4,
+        max_bytes: 10,
+        ..SharedLimits::default()
+    };
+    let mut reader = BatchReader::new(
+        vec![("a".into(), limits), ("b".into(), limits)],
+        Limits::default(),
+    )
+    .unwrap();
+    let entry = |id: &str| SharedEntry {
+        id: id.into(),
+        value: b"v".to_vec().into(),
+        time_ms: NOW as u64,
+        writer: vec![1; 32].into(),
+        ..Default::default()
+    };
+    let batch = |name: &str, entries: Vec<SharedEntry>| SyncBatch {
+        collection: name.into(),
+        entries,
+    };
+    assert!(reader.read(&batch("a", vec![])).is_err());
+    assert!(reader.read(&batch("unknown", vec![entry("a")])).is_err());
+    assert!(
+        reader
+            .read(&batch("a", vec![entry("b"), entry("a")]))
+            .is_err()
+    );
+    assert_eq!(
+        reader.read(&batch("a", vec![entry("a")])).unwrap()[0].id,
+        "a"
+    );
+    assert!(reader.read(&batch("a", vec![entry("a")])).is_err());
+    let mut bad = entry("b");
+    bad.writer = vec![0; 32].into();
+    assert!(reader.read(&batch("a", vec![bad])).is_err());
+    assert_eq!(
+        reader.read(&batch("a", vec![entry("b")])).unwrap()[0].id,
+        "b"
+    );
+    assert!(reader.read(&batch("a", vec![entry("c")])).is_err());
+    assert!(reader.read(&batch("b", vec![entry("a")])).is_ok());
+    assert!(reader.read(&batch("a", vec![entry("c")])).is_err());
+}
+
+#[test]
+fn sync_batches_refuse_oversized_multi_entry_batches_but_allow_large_single_entry() {
+    use keywire::{
+        proto::state::{SharedEntry, SyncBatch},
+        state::sync::BatchReader,
+    };
+    let entry = |id: &str, size| SharedEntry {
+        id: id.into(),
+        value: vec![3; size].into(),
+        time_ms: NOW as u64,
+        writer: vec![1; 32].into(),
+        ..Default::default()
+    };
+    let limits = SharedLimits {
+        max_value: 100_000,
+        max_bytes: 200_000,
+        ..SharedLimits::default()
+    };
+    let mut reader = BatchReader::new(vec![("kv".into(), limits)], Limits::default()).unwrap();
+    let batch = |entries| SyncBatch {
+        collection: "kv".into(),
+        entries,
+    };
+    assert!(
+        reader
+            .read(&batch(vec![entry("a", 40_000), entry("b", 40_000)]))
+            .is_err()
+    );
+    assert!(reader.read(&batch(vec![entry("a", 80_000)])).is_ok());
+    let entries = (0..61).map(|i| entry(&format!("b{i:02}"), 0)).collect();
+    assert!(reader.read(&batch(entries)).is_err());
+}
+
+#[test]
+fn sync_writer_batches_differing_entries_in_order() {
+    use keywire::state::sync::{BatchReader, BatchWriter};
+    let limits = SharedLimits {
+        max_entries: 200,
+        max_value: 100_000,
+        max_bytes: 200_000,
+        ..SharedLimits::default()
+    };
+    let mut index = Index::new("kv".into(), limits).unwrap();
+    for i in 0..121 {
+        assert_eq!(index.set(entry(&format!("k{i:03}"), i)), Outcome::Applied);
+    }
+    let remote = [[0; 32]; 16];
+    let mut writer = BatchWriter::new(&index, &remote);
+    let mut reader = BatchReader::new(vec![("kv".into(), limits)], Limits::default()).unwrap();
+    let mut ids = Vec::new();
+    let mut sizes = Vec::new();
+    while let Some(batch) = writer.next_batch() {
+        sizes.push(batch.entries.len());
+        ids.extend(reader.read(&batch).unwrap().into_iter().map(|e| e.id));
+    }
+    assert_eq!(sizes, [60, 60, 1]);
+    assert_eq!(
+        ids,
+        index.entries().map(|e| e.id.clone()).collect::<Vec<_>>()
+    );
+    let equal = index.digests();
+    assert!(BatchWriter::new(&index, &equal).next_batch().is_none());
+}
+
+#[test]
+fn sync_writer_sends_large_entries_alone() {
+    use keywire::state::sync::{BatchReader, BatchWriter};
+    let limits = SharedLimits {
+        max_value: 100_000,
+        max_bytes: 300_000,
+        ..SharedLimits::default()
+    };
+    let mut index = Index::new("kv".into(), limits).unwrap();
+    let mut a = entry("a", 0);
+    a.value = vec![4; 40_000];
+    let mut b = entry("b", 0);
+    b.value = vec![5; 80_000];
+    let mut c = entry("c", 0);
+    c.value = vec![6; 40_000];
+    for e in [a, b, c] {
+        assert_eq!(index.set(e), Outcome::Applied);
+    }
+    let remote = [[0; 32]; 16];
+    let mut writer = BatchWriter::new(&index, &remote);
+    let mut reader = BatchReader::new(vec![("kv".into(), limits)], Limits::default()).unwrap();
+    for size in [40_000, 80_000, 40_000] {
+        let batch = writer.next_batch().unwrap();
+        let entries = reader.read(&batch).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value.len(), size);
+    }
+    assert!(writer.next_batch().is_none());
+}
+
+#[test]
+fn sync_negotiates_only_offered_collections() {
+    use keywire::state::sync::{CollectionDigests, check_answer, intersection};
+    let local = vec!["a".to_owned(), "c".to_owned()];
+    let entry = |name: &str| CollectionDigests {
+        collection: name.into(),
+        buckets: [[0; 32]; 16],
+    };
+    let remote = vec![entry("b"), entry("c"), entry("d")];
+    assert_eq!(
+        intersection(&local, &remote)
+            .map(|d| d.collection.as_str())
+            .collect::<Vec<_>>(),
+        ["c"]
+    );
+    assert!(check_answer(&local, &[entry("c")]).is_ok());
+    assert!(check_answer(&local, &remote).is_err());
+    assert!(check_answer(&local, &[]).is_ok());
+    assert_eq!(intersection(&[], &remote).count(), 0);
+}
+
+#[test]
+fn shared_role_generation_refuses_old_replica_after_demotion() {
+    use keywire::{
+        network::extension::RoleState,
+        roster::state::Role,
+        state::{
+            collections::Participants,
+            sync::{may_share, role_allows},
+        },
+    };
+    let mut role = RoleState {
+        role: Some(Role::Owner),
+        generation: 1,
+        owner_since: 1,
+        admitted_since: 1,
+        roster: 1,
+        closed: false,
+    };
+    assert!(role_allows(Participants::Owners, role, 1));
+    role.role = Some(Role::Member);
+    role.generation = 2;
+    assert!(!role_allows(Participants::Owners, role, 1));
+    assert!(role_allows(Participants::Admitted, role, 1));
+    role.role = Some(Role::Owner);
+    role.generation = 3;
+    role.owner_since = 3;
+    assert!(!role_allows(Participants::Owners, role, 1));
+    assert!(role_allows(Participants::Owners, role, 3));
+    role.closed = true;
+    assert!(!role_allows(Participants::Admitted, role, 3));
+    assert!(may_share(Participants::Owners, Role::Owner, Role::Owner));
+    assert!(!may_share(Participants::Owners, Role::Owner, Role::Member));
+    assert!(may_share(Participants::Admitted, Role::Owner, Role::Member));
+}
+
+#[test]
+fn shared_batch_merges_atomically_and_filters_member_writes() {
+    use keywire::state::{
+        collections::Allow,
+        shared::{MergeError, MergeSource},
+        store::{MemLimits, MemStore, Store},
+    };
+    use std::sync::Arc;
+    let store = MemStore::new(MemLimits::default()).unwrap();
+    let mut index = Index::new("settings".into(), SharedLimits::default()).unwrap();
+    let mut foreign = entry("b", 1);
+    foreign.writer = [2; 32];
+    let denied = entry("locked", 1);
+    let policy: Allow = Arc::new(|_, id| id != "locked");
+    assert_eq!(
+        shared::merge_batch(
+            &store,
+            &mut index,
+            &[entry("a", 0), foreign.clone(), denied],
+            MergeSource::Member([1; 32]),
+            NOW,
+            || true,
+            Some(&policy)
+        )
+        .unwrap(),
+        1
+    );
+    assert!(index.get("a").is_some());
+    assert!(index.get("b").is_none());
+    let stored = store.read_rows("settings", 0, 10, 100).unwrap();
+    assert_eq!(stored.rows.len(), 1);
+    assert_eq!(stored.rows[0].stamp.writer, [1; 32]);
+    assert_eq!(
+        shared::merge_batch(
+            &store,
+            &mut index,
+            &[foreign],
+            MergeSource::Owner,
+            NOW,
+            || true,
+            Some(&policy)
+        )
+        .unwrap(),
+        1
+    );
+    assert!(index.get("b").is_some());
+    assert!(matches!(
+        shared::merge_batch(
+            &store,
+            &mut index,
+            &[entry("c", 1)],
+            MergeSource::Owner,
+            NOW,
+            || false,
+            None
+        ),
+        Err(MergeError::Forbidden)
+    ));
+    assert!(index.get("c").is_none());
+    let checks = std::cell::Cell::new(0);
+    assert!(matches!(
+        shared::merge_batch(
+            &store,
+            &mut index,
+            &[entry("c", 1)],
+            MergeSource::Owner,
+            NOW,
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() == 1
+            },
+            None,
+        ),
+        Err(MergeError::Forbidden)
+    ));
+    assert!(index.get("c").is_none());
+    let before = store.read_rows("settings", 0, 10, 100).unwrap();
+    assert_eq!(before.rows.len(), 2);
+    let mut ahead = entry("c", 1);
+    ahead.time_ms = NOW as u64 + 100_000_000;
+    assert_eq!(
+        shared::merge_batch(
+            &store,
+            &mut index,
+            &[ahead],
+            MergeSource::Owner,
+            NOW,
+            || true,
+            None
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        store.read_rows("settings", 0, 10, 100).unwrap().head,
+        before.head
+    );
+}
+
+#[test]
+fn shared_batch_does_not_publish_after_store_failure() {
+    use keywire::state::{
+        shared::MergeSource,
+        store::{
+            CommandKey, MemLimits, MemStore, Outcome as StoredOutcome, Page, Store, StoreError,
+            StoreTx,
+        },
+    };
+    struct RejectCommit(MemStore);
+    impl Store for RejectCommit {
+        fn open(&self) -> Result<[u8; 16], StoreError> {
+            self.0.open()
+        }
+        fn update(
+            &self,
+            f: &mut dyn FnMut(&mut dyn StoreTx) -> Result<(), StoreError>,
+        ) -> Result<(), StoreError> {
+            self.0.update(&mut |tx| {
+                f(tx)?;
+                Err(StoreError::Backend("injected failure".into()))
+            })
+        }
+        fn read_rows(
+            &self,
+            name: &str,
+            after: u64,
+            limit: usize,
+            max_bytes: usize,
+        ) -> Result<Page, StoreError> {
+            self.0.read_rows(name, after, limit, max_bytes)
+        }
+        fn outcome(&self, key: CommandKey) -> Result<Option<StoredOutcome>, StoreError> {
+            self.0.outcome(key)
+        }
+        fn close(&self) -> Result<(), StoreError> {
+            self.0.close()
+        }
+    }
+    let store = RejectCommit(MemStore::new(MemLimits::default()).unwrap());
+    let mut index = Index::new("settings".into(), SharedLimits::default()).unwrap();
+    assert!(
+        shared::merge_batch(
+            &store,
+            &mut index,
+            &[entry("a", 0)],
+            MergeSource::Owner,
+            NOW,
+            || true,
+            None
+        )
+        .is_err()
+    );
+    assert!(index.is_empty());
+    assert!(
+        store
+            .read_rows("settings", 0, 10, 100)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn shared_purge_keeps_recent_tombstones_and_removes_expired_ones() {
+    use keywire::state::{
+        shared::MergeSource,
+        store::{MemLimits, MemStore, Store},
+    };
+    let store = MemStore::new(MemLimits::default()).unwrap();
+    let limits = SharedLimits::default()
+        .with_defaults(Limits::default())
+        .unwrap();
+    let mut index = Index::new("settings".into(), limits).unwrap();
+    let mut old = entry("old", 0);
+    old.value.clear();
+    old.deleted = true;
+    let mut newer = entry("new", 0);
+    newer.value.clear();
+    newer.deleted = true;
+    newer.time_ms += 1;
+    shared::merge_batch(
+        &store,
+        &mut index,
+        &[old, newer],
+        MergeSource::Owner,
+        NOW,
+        || true,
+        None,
+    )
+    .unwrap();
+    let boundary = NOW + limits.retention_ms as i64;
+    assert_eq!(
+        shared::purge_lapsed(&store, &mut index, boundary).unwrap(),
+        0
+    );
+    assert_eq!(
+        shared::purge_lapsed(&store, &mut index, boundary + 1).unwrap(),
+        1
+    );
+    assert!(index.get("old").is_none());
+    assert!(index.get("new").unwrap().deleted);
+    let page = store.read_rows("settings", 0, 10, 100).unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].id, "new");
+    assert!(page.floor > 0);
+}
+
+#[test]
+fn shared_purge_keeps_index_and_store_on_commit_failure() {
+    use keywire::state::{
+        shared::MergeSource,
+        store::{
+            CommandKey, MemLimits, MemStore, Outcome as StoredOutcome, Page, Store, StoreError,
+            StoreTx,
+        },
+    };
+    struct RejectCommit(MemStore);
+    impl Store for RejectCommit {
+        fn open(&self) -> Result<[u8; 16], StoreError> {
+            self.0.open()
+        }
+        fn update(
+            &self,
+            f: &mut dyn FnMut(&mut dyn StoreTx) -> Result<(), StoreError>,
+        ) -> Result<(), StoreError> {
+            self.0.update(&mut |tx| {
+                f(tx)?;
+                Err(StoreError::Backend("injected failure".into()))
+            })
+        }
+        fn read_rows(
+            &self,
+            name: &str,
+            after: u64,
+            limit: usize,
+            max_bytes: usize,
+        ) -> Result<Page, StoreError> {
+            self.0.read_rows(name, after, limit, max_bytes)
+        }
+        fn outcome(&self, key: CommandKey) -> Result<Option<StoredOutcome>, StoreError> {
+            self.0.outcome(key)
+        }
+        fn close(&self) -> Result<(), StoreError> {
+            self.0.close()
+        }
+    }
+    let inner = MemStore::new(MemLimits::default()).unwrap();
+    let limits = SharedLimits::default()
+        .with_defaults(Limits::default())
+        .unwrap();
+    let mut index = Index::new("settings".into(), limits).unwrap();
+    let mut tombstone = entry("old", 0);
+    tombstone.deleted = true;
+    tombstone.value.clear();
+    shared::merge_batch(
+        &inner,
+        &mut index,
+        &[tombstone],
+        MergeSource::Owner,
+        NOW,
+        || true,
+        None,
+    )
+    .unwrap();
+    let store = RejectCommit(inner);
+    assert!(
+        shared::purge_lapsed(&store, &mut index, NOW + limits.retention_ms as i64 + 1).is_err()
+    );
+    assert!(index.get("old").unwrap().deleted);
+    assert_eq!(
+        store.read_rows("settings", 0, 10, 100).unwrap().rows.len(),
+        1
+    );
+}
