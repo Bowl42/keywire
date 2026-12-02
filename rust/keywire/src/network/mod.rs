@@ -1,6 +1,8 @@
 //! Direct-path network management for authenticated devices.
 /// Extension service definitions.
 pub mod extension;
+/// Pairing configuration and network helpers.
+pub mod pair;
 use crate::{
     compress::negotiation::Mode,
     connection::{self, Conn, HandshakeConfig},
@@ -101,6 +103,12 @@ pub enum Error {
     /// A multiplexed stream operation failed.
     #[error(transparent)]
     Session(#[from] mux::SessionError),
+    /// A pairing exchange failed.
+    #[error(transparent)]
+    Pairing(#[from] crate::pair_connection::Error),
+    /// The relay refused or could not establish a pairing session.
+    #[error(transparent)]
+    RelayPairing(#[from] pair::RelayError),
     /// A roster operation failed.
     #[error(transparent)]
     Roster(#[from] store::Error),
@@ -345,6 +353,7 @@ pub(crate) struct Inner {
     reset_scheduler: AtomicBool,
     extension_gate: RwLock<()>,
     feeds: Mutex<FeedState>,
+    pairing: RwLock<Option<Arc<pair::Service>>>,
 }
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -811,6 +820,7 @@ impl Network {
             reset_scheduler: AtomicBool::new(false),
             extension_gate: RwLock::new(()),
             feeds: Mutex::new(feed_state),
+            pairing: RwLock::new(None),
         });
         let weak = Arc::downgrade(&inner);
         let token = inner.cfg.roster.watch(Arc::new(move || {
@@ -1069,27 +1079,49 @@ impl Network {
         self.try_accept()?.accept_path(path).await
     }
     async fn accept_path_inner<P: Path + 'static>(&self, path: P) -> Result<Conn, Error> {
-        let mut admission = Admission {
-            roster: self.0.cfg.roster.clone(),
+        self.accept_path_elapsed(path, Duration::ZERO).await
+    }
+    async fn accept_path_elapsed<P: Path + 'static>(
+        &self,
+        path: P,
+        elapsed: Duration,
+    ) -> Result<Conn, Error> {
+        let remaining = self.0.cfg.limits.handshake_timeout.saturating_sub(elapsed);
+        let first = tokio::select! {
+            result = connection::read_first(&path, remaining) => result?,
+            _ = self.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); }
         };
-        let handshake = self.handshake_config(&path);
-        let (mux_config, ready) = self.mux_config()?;
-        let conn = tokio::select! {
-            result = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| self.configure_peer_mux(peer, config)) => result?,
-            _ = self.wait_closed() => return Err(Error::Closed),
-        };
-        self.track(conn, ready)
+        self.accept_first_elapsed(path, &first, elapsed).await
     }
     async fn accept_first_inner<P: Path + 'static>(
         &self,
         path: P,
         first: &connection::FirstMessage,
     ) -> Result<Conn, Error> {
+        self.accept_first_elapsed(path, first, Duration::ZERO).await
+    }
+    async fn accept_first_elapsed<P: Path + 'static>(
+        &self,
+        path: P,
+        first: &connection::FirstMessage,
+        elapsed: Duration,
+    ) -> Result<Conn, Error> {
+        if matches!(
+            first.pattern(),
+            noise::Pattern::Pair | noise::Pattern::Knock
+        ) {
+            return self
+                .accept_pair_first(path, first, false, true, false, elapsed, "")
+                .await;
+        }
         let mut admission = Admission {
             roster: self.0.cfg.roster.clone(),
         };
         let handshake = self.handshake_config(&path);
-        let remaining = handshake.timeout.saturating_sub(first.elapsed());
+        let remaining = handshake
+            .timeout
+            .saturating_sub(elapsed)
+            .saturating_sub(first.elapsed());
         if remaining.is_zero() {
             let _ = path.close().await;
             return Err(connection::Error::Timeout.into());
@@ -1163,7 +1195,15 @@ impl Network {
             }
         });
     }
-    fn track(&self, mut conn: Conn, ready: watch::Sender<Option<u64>>) -> Result<Conn, Error> {
+    fn track(&self, conn: Conn, ready: watch::Sender<Option<u64>>) -> Result<Conn, Error> {
+        self.track_with_path(conn, ready, false)
+    }
+    fn track_with_path(
+        &self,
+        mut conn: Conn,
+        ready: watch::Sender<Option<u64>>,
+        relayed: bool,
+    ) -> Result<Conn, Error> {
         self.start_admission_checks();
         let key = conn.peer_key();
         conn.configure_compression(
@@ -1172,7 +1212,7 @@ impl Network {
             self.0.cfg.limits.compression_idle,
         );
         let mut state = self.0.lock();
-        let peer = match self.peer(key) {
+        let mut peer = match self.peer(key) {
             Ok(peer) => peer,
             Err(err) => {
                 conn.close();
@@ -1185,6 +1225,8 @@ impl Network {
         }
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
+        peer.forwarded = relayed;
+        peer.relayed = relayed;
         conn.attach_network(Arc::downgrade(&self.0), id, peer);
         let conns = state.conns.entry(key).or_default();
         let evicted = if conns.len() >= self.0.cfg.limits.peer_conns {
@@ -1598,12 +1640,16 @@ impl Network {
                 .get(&key)
                 .is_some_and(|cs| cs.iter().any(|c| c.conn.session().error().is_none()))
     }
-    /// Return the direct path currently selected for new streams, if any.
+    /// Return the path currently selected for new streams, if any.
     pub fn path(&self, key: Key) -> Option<PathInfo> {
         let conn = self.primary(key).ok().flatten()?;
         Some(PathInfo {
-            kind: PathKind::Direct,
-            via: String::new(),
+            kind: if conn.peer().is_some_and(|peer| peer.relayed) {
+                PathKind::Relayed
+            } else {
+                PathKind::Direct
+            },
+            via: conn.via().to_owned(),
             rtt: conn.rtt(),
         })
     }
@@ -1622,8 +1668,12 @@ impl Network {
                 Some(PeerState {
                     peer: conn.conn.peer()?.clone(),
                     path: PathInfo {
-                        kind: PathKind::Direct,
-                        via: String::new(),
+                        kind: if conn.conn.peer().is_some_and(|peer| peer.relayed) {
+                            PathKind::Relayed
+                        } else {
+                            PathKind::Direct
+                        },
+                        via: conn.conn.via().to_owned(),
                         rtt: conn.conn.rtt(),
                     },
                     rtt: conn.conn.rtt(),
@@ -1761,14 +1811,12 @@ impl Network {
                         Err(_) => continue,
                     };
                     tokio::spawn(async move {
-                        let operation = tokio::time::timeout(network.0.cfg.limits.handshake_timeout, async {
-                            let path = WebSocketPath::accept_tcp(socket, MAX_WIRE_MESSAGE).await?;
-                            let mut admission = Admission { roster: network.0.cfg.roster.clone() };
-                            let handshake = network.handshake_config(&path);
-                            let (mux_config, ready) = network.mux_config()?;
-                            let conn = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| network.configure_peer_mux(peer, config)).await?;
-                            network.track(conn, ready)
-                        });
+                        let operation = async {
+                            let started = tokio::time::Instant::now();
+                            let path = tokio::time::timeout(network.0.cfg.limits.handshake_timeout, WebSocketPath::accept_tcp(socket, MAX_WIRE_MESSAGE))
+                                .await.map_err(|_| Error::Timeout)??;
+                            network.accept_path_elapsed(path, started.elapsed()).await
+                        };
                         tokio::select! { result = operation => drop(result), _ = network.wait_closed() => {} }
                         drop(permit);
                     });

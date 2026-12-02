@@ -155,6 +155,7 @@ pub struct Conn {
     loopback: bool,
     network: Option<(Weak<crate::network::Inner>, u64)>,
     peer_details: Option<crate::network::Peer>,
+    via: String,
     hash: [u8; 32],
     dialer: bool,
 }
@@ -186,6 +187,12 @@ impl Conn {
     /// Whether both peers proved they share the same direct loopback socket.
     pub fn loopback(&self) -> bool {
         self.loopback
+    }
+    pub(crate) fn set_via(&mut self, via: &str) {
+        self.via = via.to_owned();
+    }
+    pub(crate) fn via(&self) -> &str {
+        &self.via
     }
     pub(crate) fn attach_network(
         &mut self,
@@ -296,7 +303,7 @@ impl Conn {
         self.session.close();
     }
 }
-async fn setup<P: Path + 'static>(
+pub(crate) async fn setup<P: Path + 'static>(
     path: P,
     mut hs: Handshake,
     peer: Key,
@@ -329,6 +336,7 @@ async fn setup<P: Path + 'static>(
         loopback,
         network: None,
         peer_details: None,
+        via: String::new(),
         hash,
         dialer,
     })
