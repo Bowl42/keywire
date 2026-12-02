@@ -310,9 +310,13 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 		// What the handler sent is gone by the deadline, or the channel
 		// is reset with code 1: on a compressed stream, the encoder may
 		// still hold the last of it, which it sends whatever the write
-		// deadline.
+		// deadline. The drain is a write in progress, as a guarded send's
+		// is: a refusal, or the peer going away, resets the stream, which
+		// ends it at once.
 		_ = x.st.SetWriteDeadline(due)
+		stop := context.AfterFunc(gctx, func() { x.st.Reset(codeRefused) })
 		derr := x.st.Drain()
+		stop()
 		_ = x.st.SetWriteDeadline(time.Time{})
 		if errors.Is(derr, os.ErrDeadlineExceeded) {
 			return errTimedOutSent
