@@ -179,7 +179,7 @@ impl Keypair {
     /// Draws a new X25519 static key pair from the operating system.
     pub fn generate() -> Result<Self, RandomError> {
         let mut private = zeroize::Zeroizing::new([0; 32]);
-        getrandom::getrandom(&mut *private).map_err(|_| RandomError)?;
+        getrandom::fill(&mut *private).map_err(|_| RandomError)?;
         Ok(Self::from_private(*private))
     }
 }
@@ -188,7 +188,7 @@ impl Keypair {
 pub fn generate_node_id() -> Result<NodeId, RandomError> {
     loop {
         let mut id = [0; 16];
-        getrandom::getrandom(&mut id).map_err(|_| RandomError)?;
+        getrandom::fill(&mut id).map_err(|_| RandomError)?;
         if id != [0; 16] {
             return Ok(id);
         }
@@ -253,7 +253,7 @@ impl Signer {
     /// Draws a signing seed from the operating system.
     pub fn generate() -> Result<Self, RandomError> {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
-        getrandom::getrandom(&mut *seed).map_err(|_| RandomError)?;
+        getrandom::fill(&mut *seed).map_err(|_| RandomError)?;
         Ok(Self::from_seed(&seed))
     }
 
