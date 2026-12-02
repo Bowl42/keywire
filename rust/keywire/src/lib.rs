@@ -12,6 +12,8 @@ pub mod compress;
 pub mod discovery;
 /// Keys, identifiers, names and domains.
 pub mod identity;
+/// The stream multiplexer.
+pub mod mux;
 /// Noise handshakes and transport ciphers.
 pub mod noise;
 /// Pairing codes, invites and signing proofs.
