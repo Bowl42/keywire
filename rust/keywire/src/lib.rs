@@ -20,6 +20,8 @@ pub mod mux;
 pub mod noise;
 /// Pairing codes, invites and signing proofs.
 pub mod pairing;
+/// Router port mapping.
+pub mod portmap;
 pub mod proto;
 /// Signed membership: records, rosters, credentials and sync frames.
 pub mod roster;
@@ -27,5 +29,7 @@ pub mod roster;
 pub mod state;
 /// Signed statements.
 pub mod statement;
+/// STUN binding messages and UDP helpers.
+pub mod stun;
 /// URL validation.
 pub mod urls;
