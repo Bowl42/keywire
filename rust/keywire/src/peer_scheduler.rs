@@ -101,7 +101,7 @@ impl Scheduler {
             let mut state = self
                 .states
                 .get(&owner.key)
-                .cloned()
+                .map(|previous| next.get(&owner.key).unwrap_or(previous).clone())
                 .unwrap_or_else(|| State {
                     owner: Owner {
                         key: owner.key,
@@ -205,7 +205,7 @@ fn jitter(delay: Duration, random: f64) -> Duration {
     } else {
         0.5
     };
-    Duration::from_secs_f64(delay.as_secs_f64() * (0.8 + 0.4 * random))
+    Duration::from_nanos((delay.as_nanos() as f64 * (0.8 + 0.4 * random)) as u64)
 }
 fn backoff(state: &mut State, now: Instant, random: f64) {
     state.delay = state
@@ -216,14 +216,122 @@ fn backoff(state: &mut State, now: Instant, random: f64) {
     state.due = now.checked_add(jitter(state.delay, random));
 }
 fn websocket_endpoint(endpoint: &str) -> bool {
-    let Some(authority) = endpoint
-        .strip_prefix("ws://")
-        .or_else(|| endpoint.strip_prefix("wss://"))
-    else {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
         return false;
     };
-    let host = authority.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty() && !endpoint.bytes().any(|b| b <= b' ' || b == 0x7f)
+    if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("wss") {
+        return false;
+    }
+    let (main, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    if main.bytes().any(|byte| byte.is_ascii_control()) {
+        return false;
+    }
+    let before_query = main.split('?').next().unwrap_or("");
+    let (authority, path) = before_query
+        .split_once('/')
+        .map_or((before_query, ""), |(host, path)| (host, path));
+    if !valid_escapes(path) || !valid_escapes(fragment) {
+        return false;
+    }
+    let host = if let Some((user, host)) = authority.rsplit_once('@') {
+        if !user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&byte))
+            || !valid_escapes(user)
+        {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(bracketed) = host.strip_prefix('[') {
+        let Some(end) = bracketed.rfind(']') else {
+            return false;
+        };
+        let (address, suffix) = bracketed.split_at(end);
+        let suffix = &suffix[1..];
+        if !valid_port(suffix) {
+            return false;
+        }
+        let (address, zone) = address
+            .split_once("%25")
+            .map_or((address, None), |(address, zone)| (address, Some(zone)));
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return zone.is_none_or(|zone| !zone.is_empty() && valid_zone(zone));
+    }
+    if host.contains('[') {
+        return false;
+    }
+    let hostname = match host.rfind(':') {
+        Some(index) if valid_port(&host[index..]) => &host[..index],
+        Some(_) => return false,
+        None => host,
+    };
+    valid_host(hostname)
+}
+
+fn valid_port(port: &str) -> bool {
+    port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn valid_escapes(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%'
+            && !(bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                && bytes.next().is_some_and(|b| b.is_ascii_hexdigit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_host_byte(byte: u8) -> bool {
+    byte >= 128 || byte.is_ascii_alphanumeric() || b"!\"$&'()*+,-.:;<=>]_~".contains(&byte)
+}
+
+fn valid_escaped_host(value: &str, zone: bool) -> bool {
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let (Some(high), Some(low)) = (bytes.next(), bytes.next()) else {
+                return false;
+            };
+            let (Some(high), Some(low)) = ((high as char).to_digit(16), (low as char).to_digit(16))
+            else {
+                return false;
+            };
+            let decoded = (high * 16 + low) as u8;
+            if if zone {
+                decoded != b'%' && decoded != b' ' && (decoded >= 128 || !valid_host_byte(decoded))
+            } else {
+                decoded < 128 && decoded != b'%'
+            } {
+                return false;
+            }
+        } else if !valid_host_byte(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_host(host: &str) -> bool {
+    valid_escaped_host(host, false)
+}
+
+fn valid_zone(zone: &str) -> bool {
+    valid_escaped_host(zone, true)
 }
 
 /// An in-flight round and its bounded candidate endpoints.

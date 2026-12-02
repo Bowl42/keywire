@@ -142,6 +142,10 @@ pub(super) async fn pcp_map(
     if granted == 0 || external.port() == 0 {
         return Err(Error::Protocol("PCP granted no mapping"));
     }
+    if let std::net::IpAddr::V6(ip) = external.ip() {
+        let _ = pcp_unmap(gateway, local, external, cfg).await;
+        return Err(Error::PcpIpv6Address(ip));
+    }
     let mapping = Mapping {
         external,
         external_zone: None,
@@ -422,9 +426,7 @@ mod tests {
         });
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40000);
         let result = pcp_map(Ipv4Addr::LOCALHOST, local, 30, &config).await;
-        assert!(
-            matches!(result, Err(Error::DoubleNat(mapping)) if mapping.external == SocketAddr::new(external.into(), 41000))
-        );
+        assert!(matches!(result, Err(Error::PcpIpv6Address(ip)) if ip == external));
         task.await??;
         Ok(())
     }
