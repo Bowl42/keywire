@@ -84,7 +84,7 @@ impl Network {
             result = pair_connection::accept(&path, &options, first, &invites, take_knocks, relayed, &self.0.cfg.roster, &service.signer, now_ms(), |pairing| (service.approve)(pairing.clone())) => result?,
             _ = self.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); }
         };
-        let (mut mux, ready) = self.mux_config()?;
+        let (mut mux, ready, sync) = self.mux_config()?;
         self.configure_peer_mux(completed.peer, &mut mux);
         let mut conn = connection::setup(
             path,
@@ -93,11 +93,11 @@ impl Network {
             completed.features,
             (false, false),
             mux,
-            |session| self.install_forward_accept(session, ready.clone()),
+            |session| self.prepare_services(session, ready.clone(), sync.as_ref()),
         )
         .await?;
         conn.set_via(via);
-        self.track_route(conn, ready, relayed.then(|| (via.to_owned(), true)))
+        self.track_route(conn, ready, relayed.then(|| (via.to_owned(), true)), sync)
     }
     /// Pair on an established path, apply the credentials and retain the connection.
     pub async fn pair_path<P: Path + 'static, F: FnOnce(&str)>(
@@ -156,7 +156,7 @@ impl Network {
             let _ = path.close().await;
             return Err(error.into());
         }
-        let (mut mux, ready) = self.mux_config()?;
+        let (mut mux, ready, sync) = self.mux_config()?;
         self.configure_peer_mux(remote, &mut mux);
         let mut conn = connection::setup(
             path,
@@ -165,11 +165,11 @@ impl Network {
             completed.features,
             (false, true),
             mux,
-            |session| self.install_forward_accept(session, ready.clone()),
+            |session| self.prepare_services(session, ready.clone(), sync.as_ref()),
         )
         .await?;
         conn.set_via(via);
-        let conn = self.track_route(conn, ready, relayed.then(|| (via.to_owned(), true)))?;
+        let conn = self.track_route(conn, ready, relayed.then(|| (via.to_owned(), true)), sync)?;
         Ok((completed.credentials, conn))
     }
     /// Pair with a direct WebSocket endpoint.

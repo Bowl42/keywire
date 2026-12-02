@@ -1,41 +1,20 @@
 //! Bounded forwarding between two authenticated device connections.
-use super::{Inner, Network, Role, now_ms};
-use crate::{connection::Conn, identity::Key, mux};
-use std::sync::{Arc, Weak};
+use super::{Network, Role, now_ms};
+use crate::{connection::Conn, mux};
+use std::sync::Arc;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{Semaphore, watch},
 };
 
-// A forward stays registered until its pipe ends. Roster changes reset both
-// legs synchronously, including a leg opened concurrently with revocation.
-#[derive(Debug)]
-pub(super) struct Legs {
-    pub requester: Key,
-    pub target: Key,
-    streams: Vec<mux::Stream>,
-    revoked: bool,
-}
-impl Legs {
-    pub fn revoke(&mut self) {
-        self.revoked = true;
-        for stream in &mut self.streams {
-            let _ = stream.reset(mux::CODE_REFUSED);
-        }
-    }
-}
 struct ForwardGuard {
-    network: Weak<Inner>,
-    id: u64,
+    _links: crate::roster_revoke::ForwardPair,
     path: Option<mux::Stream>,
 }
 impl Drop for ForwardGuard {
     fn drop(&mut self) {
         if let Some(path) = &mut self.path {
             let _ = path.reset(mux::CODE_CANCEL);
-        }
-        if let Some(inner) = self.network.upgrade() {
-            inner.lock().forwards.remove(&self.id);
         }
     }
 }
@@ -108,7 +87,7 @@ impl Network {
     ) -> Result<Option<(Conn, ForwardGuard)>, ()> {
         let mut target = [0; 32];
         stream.read_exact(&mut target).await.map_err(|_| ())?;
-        let (carrier, id) = {
+        let (carrier, mut links) = {
             let gate = self
                 .0
                 .extension_gate
@@ -122,7 +101,7 @@ impl Network {
                 let _ = stream.reply_and_close(2);
                 return Ok(None);
             }
-            let mut state = self.0.lock();
+            let state = self.0.lock();
             let requester_live = state.conns.get(&requester.peer_key()).is_some_and(|conns| {
                 conns.iter().any(|entry| {
                     entry.conn.network_context().is_some_and(|(_, id)| {
@@ -155,51 +134,29 @@ impl Network {
                 let _ = stream.reply_and_close(3);
                 return Ok(None);
             };
-            let mut id = state.next_forward;
-            while state.forwards.contains_key(&id) {
-                id = id.wrapping_add(1);
-            }
-            state.next_forward = id.wrapping_add(1);
-            let mut streams = Vec::with_capacity(2);
-            streams.push(stream.clone());
-            state.forwards.insert(
-                id,
-                Legs {
-                    requester: requester.peer_key(),
-                    target,
-                    streams,
-                    revoked: false,
-                },
-            );
+            let links = requester
+                .link_forward_between_pending(&carrier, stream.clone())
+                .map_err(|_| ())?;
             drop(state);
             drop(gate);
-            (carrier, id)
+            (carrier, links)
         };
-        let mut guard = ForwardGuard {
-            network: Arc::downgrade(&self.0),
-            id,
-            path: None,
+
+        let mut path = tokio::select! {
+            result = carrier.session().open_service_stream(3) => match result {
+                Ok(path) => path,
+                Err(_) => { let _ = stream.reply_and_close(3); return Ok(None); }
+            },
+            _ = stream.ended() => return Err(()),
         };
-        let mut path = match carrier.session().open_service_stream(3).await {
-            Ok(path) => path,
-            Err(_) => {
-                let _ = stream.reply_and_close(3);
-                return Ok(None);
-            }
-        };
-        {
-            let mut state = self.0.lock();
-            let Some(legs) = state.forwards.get_mut(&id) else {
-                let _ = path.reset(mux::CODE_REFUSED);
-                return Err(());
-            };
-            if legs.revoked {
-                let _ = path.reset(mux::CODE_REFUSED);
-                return Err(());
-            }
-            legs.streams.push(path.clone());
+        if links.attach_right(path.clone()).is_err() {
+            let _ = path.reset(mux::CODE_REFUSED);
+            return Err(());
         }
-        guard.path = Some(path);
+        let guard = ForwardGuard {
+            _links: links,
+            path: Some(path),
+        };
         stream.write_all(&[1]).await.map_err(|_| ())?;
         Ok(Some((carrier, guard)))
     }
