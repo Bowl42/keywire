@@ -18,6 +18,7 @@ pub(super) struct Live {
     bytes: u64,
     max_rows: u64,
     max_bytes: u64,
+    max_collections: usize,
     collections: Arc<BTreeMap<String, Arc<Collection>>>,
 }
 impl Live {
@@ -32,6 +33,7 @@ impl Live {
             bytes: 0,
             max_rows,
             max_bytes,
+            max_collections: i32::MAX as usize,
             collections: Arc::new(BTreeMap::new()),
         })
     }
@@ -90,6 +92,9 @@ impl Live {
             return Err(StoreError::Full);
         }
         let version = self.next()?;
+        if !self.collections.contains_key(name) && self.collections.len() >= self.max_collections {
+            return Err(StoreError::Full);
+        }
         let colls = Arc::make_mut(&mut self.collections);
         let coll = Arc::make_mut(colls.entry(name.to_owned()).or_insert_with(|| {
             Arc::new(Collection {
@@ -148,5 +153,65 @@ impl Live {
             coll.floor = coll.floor.max(version);
             purge -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_limit_refuses_new_names_and_drop_releases_capacity() {
+        let mut live = Live::new(10, 100).unwrap();
+        live.max_collections = 1;
+        let row = |id: &str| Row {
+            id: id.into(),
+            data: vec![1],
+            ..Row::default()
+        };
+        live.put("first", row("a")).unwrap();
+        let head = live.head;
+        assert!(matches!(
+            live.put("second", row("b")),
+            Err(StoreError::Full)
+        ));
+        assert_eq!(live.head, head);
+        assert!(live.get("second", "b").is_none());
+        live.put("first", row("c")).unwrap();
+        live.drop_collection("first").unwrap();
+        live.put("second", row("b")).unwrap();
+        assert_eq!(live.get("second", "b").unwrap().data, vec![1]);
+    }
+
+    #[test]
+    fn version_ceiling_preserves_rows_and_allows_absent_drop() {
+        let mut live = Live::new(10, 100).unwrap();
+        live.put(
+            "held",
+            Row {
+                id: "a".into(),
+                data: vec![1],
+                ..Row::default()
+            },
+        )
+        .unwrap();
+        live.head = i64::MAX as u64;
+        assert!(matches!(
+            live.drop_collection("held"),
+            Err(StoreError::Full)
+        ));
+        assert_eq!(live.get("held", "a").unwrap().data, vec![1]);
+        assert!(matches!(
+            live.put(
+                "held",
+                Row {
+                    id: "b".into(),
+                    ..Row::default()
+                }
+            ),
+            Err(StoreError::Full)
+        ));
+        live.drop_collection("absent").unwrap();
+        assert_eq!(live.head, i64::MAX as u64);
     }
 }

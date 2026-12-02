@@ -329,19 +329,21 @@ impl ChannelRoutes {
                 let _permit = permit;
                 admit(context, admit_peer, name, size).await
             });
-            let decision = tokio::select! {
+            let mut decision = tokio::select! {
                 result = &mut task => match result { Ok(value) => value, Err(_) => { server.guarded_fail(&guard, stream.as_ref(), "internal", "the request failed", vec![]).await; return; } },
                 _ = stream.ended() => { cancel.send_replace(true); return; },
                 _ = guard.denied() => { cancel.send_replace(true); server.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
             };
             if decision.internal || decision.refusal.is_some() {
-                let refusal = decision.refusal.clone();
+                let refusal = decision.refusal.take();
+                let cause = decision.cause.take();
                 drop(decision);
                 match refusal {
                     Some(refusal)
                         if wire::valid_code(&refusal.code)
                             && wire::valid_message(&refusal.message) =>
                     {
+                        mark_application_refusal(&refusal.code, &refusal.message);
                         server
                             .guarded_fail(
                                 &guard,
@@ -352,7 +354,11 @@ impl ChannelRoutes {
                             )
                             .await
                     }
-                    _ => {
+                    invalid => {
+                        let cause = cause.or_else(|| {
+                            invalid.map(|r| Arc::new(r) as Arc<dyn std::error::Error + Send + Sync>)
+                        });
+                        mark_admission_failure(cause);
                         server
                             .guarded_fail(
                                 &guard,
@@ -520,7 +526,15 @@ impl ChannelRoutes {
         });
         let result = tokio::select! {
             result = &mut task => result,
-            _ = stream.ended() => { cancel.send_replace(true); return; },
+            _ = stream.ended() => {
+                cancel.send_replace(true);
+                if guard.refused() {
+                    observe_refusal("forbidden", "this peer may not make this request");
+                } else if due.is_some_and(|deadline| Instant::now() >= deadline) {
+                    observe_timeout("the request took too long");
+                }
+                return;
+            },
             _ = guard.denied() => { cancel.send_replace(true); match task.await { Ok(_) | Err(_) => {} } raw_failure(server, stream.as_ref(), "forbidden", "this peer may not make this request").await; return; },
         };
         let peer_cancelled = *cancel.borrow();
@@ -528,8 +542,13 @@ impl ChannelRoutes {
         reader.0.abort();
         if let Some(due) = due {
             let drained = tokio::select! {
-                result = tokio::time::timeout_at(due, stream.drain()) => matches!(result, Ok(Ok(()))),
-                _ = guard.denied() => false,
+                result = tokio::time::timeout_at(due, stream.drain()) => {
+                    if result.is_err() || (matches!(result, Ok(Err(_))) && Instant::now() >= due) {
+                        observe_timeout("the request took too long");
+                    }
+                    matches!(result, Ok(Ok(())))
+                },
+                _ = guard.denied() => { observe_refusal("forbidden", "this peer may not make this request"); false },
                 _ = stream.ended() => false,
             };
             if !drained {

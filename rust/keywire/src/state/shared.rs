@@ -249,8 +249,9 @@ impl Index {
         limits: SharedLimits,
         state_limits: super::limits::Limits,
     ) -> Result<Self, super::limits::Error> {
+        let state_limits = state_limits.with_defaults()?;
         let limits = limits.with_defaults(state_limits)?;
-        if !valid_name(&collection, u16::MAX as usize) {
+        if !valid_name(&collection, state_limits.max_name as usize) {
             return Err(super::limits::Error::Invalid("collection"));
         }
         Ok(Self {

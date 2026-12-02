@@ -50,7 +50,7 @@ pub enum Error {
     Refused,
     /// The authorization callback supplied a reason for refusing the request.
     #[error("state authorization refused: {0}")]
-    Rejected(Arc<dyn std::error::Error + Send + Sync>),
+    Rejected(#[source] Arc<dyn std::error::Error + Send + Sync>),
     /// The check exceeded its timeout.
     #[error("state authorization timed out")]
     Timeout,
@@ -331,6 +331,7 @@ mod tests {
                 .reason()
                 .is_some_and(|reason| reason.is::<PolicyRefusal>())
         );
+        assert!(std::error::Error::source(&error).is_some());
         let allowed =
             Authorizer::new_with_reason(Limits::default(), Duration::from_secs(1), |_, _| async {
                 Ok::<(), PolicyRefusal>(())

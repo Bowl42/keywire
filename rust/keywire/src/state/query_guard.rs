@@ -1,6 +1,6 @@
 //! Authorization revisions for active query streams.
 use super::{
-    authorization::{AuthRequest, Authorizer, Kind},
+    authorization::{self, AuthRequest, Authorizer, Kind},
     config::Access,
 };
 use crate::{
@@ -32,6 +32,7 @@ enum Status {
 struct Shared {
     target: watch::Sender<u64>,
     status: watch::Sender<Status>,
+    refusal: Mutex<Option<authorization::Error>>,
     stop: watch::Sender<bool>,
     writing: AtomicBool,
     stream: Arc<Stream>,
@@ -113,6 +114,7 @@ impl GuardSet {
         let shared = Arc::new(Shared {
             target,
             status,
+            refusal: Mutex::new(None),
             stop,
             writing: AtomicBool::new(false),
             stream,
@@ -178,7 +180,11 @@ impl Lease {
         loop {
             match *status.borrow_and_update() {
                 Status::Allowed { .. } => return true,
-                Status::Denied | Status::Ended => return false,
+                Status::Denied => {
+                    self.record_refusal();
+                    return false;
+                }
+                Status::Ended => return false,
                 Status::Checking => {}
             }
             if status.changed().await.is_err() {
@@ -189,20 +195,38 @@ impl Lease {
     pub(super) async fn denied(&self) {
         let mut status = self.shared.status.subscribe();
         loop {
-            if matches!(*status.borrow_and_update(), Status::Denied | Status::Ended) {
-                return;
+            match *status.borrow_and_update() {
+                Status::Denied => {
+                    self.record_refusal();
+                    return;
+                }
+                Status::Ended => return,
+                _ => {}
             }
             if status.changed().await.is_err() {
                 return;
             }
         }
     }
+    fn record_refusal(&self) {
+        let reason = self
+            .shared
+            .refusal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        super::query_server::record_authorization_refusal(reason);
+    }
     /// Wait until the latest policy and roster have passed their checks.
     pub(super) async fn check(&self) -> bool {
         self.ready(false).await
     }
     pub(super) fn refused(&self) -> bool {
-        matches!(*self.shared.status.borrow(), Status::Denied)
+        let refused = matches!(*self.shared.status.borrow(), Status::Denied);
+        if refused {
+            self.record_refusal();
+        }
+        refused
     }
     /// Schedule a new check when connection admission changes independently.
     pub(super) fn refresh(&self) {
@@ -325,7 +349,11 @@ impl Lease {
                     }
                     return true;
                 }
-                Status::Denied | Status::Ended => return false,
+                Status::Denied => {
+                    self.record_refusal();
+                    return false;
+                }
+                Status::Ended => return false,
                 _ => {
                     self.shared.status.send_replace(Status::Checking);
                     self.shared.target.send_replace(registry.revision);
@@ -374,7 +402,7 @@ async fn run(owner: Weak<Inner>, id: u64, shared: Arc<Shared>, conn: Conn, check
         let Some(inner) = owner.upgrade() else {
             return;
         };
-        let accepted = if allowed {
+        let authorization = if allowed {
             if let Some(auth) = &inner.authorizer {
                 let request = AuthRequest {
                     peer,
@@ -382,16 +410,17 @@ async fn run(owner: Weak<Inner>, id: u64, shared: Arc<Shared>, conn: Conn, check
                     name: name.clone(),
                 };
                 tokio::select! {
-                    result = auth.ask(request) => result.is_ok(),
+                    result = auth.ask(request) => result,
                     _ = stop.changed() => return,
                     _ = shared.stream.ended() => { shared.status.send_replace(Status::Ended); return; },
                 }
             } else {
-                true
+                Ok(())
             }
         } else {
-            false
+            Err(authorization::Error::Refused)
         };
+        let accepted = authorization.is_ok();
         let current = feed.state();
         let mut retry = false;
         {
@@ -417,6 +446,7 @@ async fn run(owner: Weak<Inner>, id: u64, shared: Arc<Shared>, conn: Conn, check
                     remote,
                 });
             } else {
+                *shared.refusal.lock().unwrap_or_else(|e| e.into_inner()) = authorization.err();
                 shared.status.send_replace(Status::Denied);
             }
         }

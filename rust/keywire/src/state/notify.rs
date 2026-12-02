@@ -62,3 +62,31 @@ impl Drop for Wake {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ended_watches_release_names_and_preserve_other_subscribers() {
+        let wakes = Wakes::new(2);
+        let first = wakes.acquire("first").unwrap();
+        let same = wakes.acquire("first").unwrap();
+        let second = wakes.acquire("second").unwrap();
+        assert!(wakes.acquire("third").is_none());
+        let mut changes = same.sender.subscribe();
+        drop(first);
+        assert!(wakes.acquire("third").is_none());
+        wakes.notify("first");
+        changes.changed().await.unwrap();
+        drop(same);
+        let third = wakes.acquire("third").unwrap();
+        drop(second);
+        drop(third);
+        for index in 0..50 {
+            let wake = wakes.acquire(&format!("prefix/{index}")).unwrap();
+            drop(wake);
+        }
+        assert!(wakes.entries.lock().unwrap().is_empty());
+    }
+}
