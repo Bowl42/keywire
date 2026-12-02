@@ -273,6 +273,10 @@ impl Stream {
             }
         }
     }
+    /// Wait until the stream resets, both directions close, or its session fails.
+    pub async fn ended(&self) {
+        self.inner.ended().await;
+    }
     /// Reset the stream with a protocol or application code.
     pub async fn reset(&self, code: u64) -> Result<(), StreamError> {
         self.inner.clone().reset(code)?;
