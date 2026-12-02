@@ -27,9 +27,13 @@ target=wasm32-unknown-unknown
 cd "$crate"
 sysroot=$(rustc --print sysroot)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# With the rust-src component installed, rustc names the standard
+# library's sources by their path in the sysroot instead of the
+# /rustc/<commit> it uses without; both are written as the latter.
+commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
 # The memory's maximum bounds what the module can ever hold (16 MiB: the
 # pools of keywire/compress need at most about 10); the stack takes 128 KiB.
-RUSTFLAGS="--remap-path-prefix=$crate=/keywire-zlib-wasm --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust -C link-arg=--max-memory=16777216 -C link-arg=-zstack-size=131072" \
+RUSTFLAGS="--remap-path-prefix=$crate=/keywire-zlib-wasm --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit -C link-arg=--max-memory=16777216 -C link-arg=-zstack-size=131072" \
 	cargo build --locked --release --target "$target" --target-dir "$crate/target" --quiet
 wasm=$crate/target/$target/release/keywire_zlib_wasm.wasm
 version=$(sed -n '/^name = "zlib-rs"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)
