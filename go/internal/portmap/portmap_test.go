@@ -110,6 +110,34 @@ func TestMapDoubleNATRemovesMapping(t *testing.T) {
 	}
 }
 
+// A gateway granting an IPv6 external address to an IPv4 request is in
+// error: the mapping is removed, naming that address, without a panic, and
+// Map goes on to the other protocols rather than reporting a second NAT.
+func TestMapIPv6ExternalRemovesMapping(t *testing.T) {
+	testConfig(t)
+	external := netip.MustParseAddrPort("[2001:db8::1234]:41000")
+	srv, port := serveUDP(t, nil, pcpServer(external))
+	cfg.pcpPort = port
+
+	_, err := Map(context.Background(), loopback, local, time.Hour)
+	if err == nil || errors.Is(err, ErrDoubleNAT) || !strings.Contains(err.Error(), "to an IPv4 request") {
+		t.Fatalf("error %v", err)
+	}
+	// The PCP requests: the mapping, then its removal (NAT-PMP's follow).
+	var pcp [][]byte
+	for _, r := range srv.requests() {
+		if len(r) == pcpSize && r[0] == pcpVersion {
+			pcp = append(pcp, r)
+		}
+	}
+	if len(pcp) != 2 || binary.BigEndian.Uint32(pcp[1][4:8]) != 0 {
+		t.Fatal("mapping was not removed")
+	}
+	if got := netip.AddrFrom16([16]byte(pcp[1][44:60])); got != external.Addr() {
+		t.Fatalf("removal named %v, not %v", got, external.Addr())
+	}
+}
+
 func TestMapRejectsOversizedDescription(t *testing.T) {
 	testConfig(t)
 	desc := strings.Replace(igdDescription, "<device>", "<device>"+strings.Repeat(" ", int(cfg.maxBody)), 1)
