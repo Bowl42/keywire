@@ -6,6 +6,8 @@
 //! with the TypeScript implementation, checked by the shared vectors in
 //! `testdata/vectors/`.
 
+/// Per-stream compression.
+pub mod compress;
 /// Discovery wire formats.
 pub mod discovery;
 /// Keys, identifiers, names and domains.
