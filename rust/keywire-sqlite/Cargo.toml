@@ -1,0 +1,21 @@
+[package]
+name = "keywire-sqlite"
+version = "0.0.0"
+description = "SQLite storage for keywire state"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+keywire = { path = "../keywire" }
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
+getrandom = "0.3"
+
+[dev-dependencies]
+keywire = { path = "../keywire", features = ["storetest"] }
+tempfile = "3"
