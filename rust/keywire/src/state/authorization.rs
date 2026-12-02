@@ -7,7 +7,8 @@ use crate::network::Peer;
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
 
-type CheckFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+type Reason = Arc<dyn std::error::Error + Send + Sync>;
+type CheckFuture = Pin<Box<dyn Future<Output = Result<(), Option<Reason>>> + Send>>;
 type Check = Arc<dyn Fn(QueryContext, AuthRequest) -> CheckFuture + Send + Sync>;
 /// The kind of State request being authorized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,11 +43,14 @@ pub struct AuthRequest {
     pub name: String,
 }
 /// An authorization refusal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     /// The callback refused or panicked.
     #[error("state authorization refused")]
     Refused,
+    /// The authorization callback supplied a reason for refusing the request.
+    #[error("state authorization refused: {0}")]
+    Rejected(Arc<dyn std::error::Error + Send + Sync>),
     /// The check exceeded its timeout.
     #[error("state authorization timed out")]
     Timeout,
@@ -56,6 +60,28 @@ pub enum Error {
     /// An invalid concurrency or timeout limit was supplied.
     #[error("invalid authorization limits")]
     Limits,
+}
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Refused, Self::Refused)
+            | (Self::Timeout, Self::Timeout)
+            | (Self::QueueFull, Self::QueueFull)
+            | (Self::Limits, Self::Limits) => true,
+            (Self::Rejected(a), Self::Rejected(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for Error {}
+impl Error {
+    /// Return the callback's original refusal reason, when one was supplied.
+    pub fn reason(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> {
+        match self {
+            Self::Rejected(reason) => Some(reason.as_ref()),
+            _ => None,
+        }
+    }
 }
 /// Runs bounded checks, retaining callback slots until callbacks return.
 pub struct Authorizer {
@@ -78,6 +104,26 @@ impl Authorizer {
         F: Fn(QueryContext, AuthRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
+        Self::from_callback(limits, timeout, Arc::new(move |ctx, request| {
+            let future = callback(ctx, request);
+            Box::pin(async move { if future.await { Ok(()) } else { Err(None) } })
+        }))
+    }
+    /// Construct an authorizer whose callback can retain a refusal reason.
+    ///
+    /// The reason is available locally and is never sent to the peer.
+    pub fn new_with_reason<F, Fut, E>(limits: Limits, timeout: Duration, callback: F) -> Result<Self, Error>
+    where
+        F: Fn(QueryContext, AuthRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self::from_callback(limits, timeout, Arc::new(move |ctx, request| {
+            let future = callback(ctx, request);
+            Box::pin(async move { future.await.map_err(|error| Some(Arc::new(error) as Reason)) })
+        }))
+    }
+    fn from_callback(limits: Limits, timeout: Duration, callback: Check) -> Result<Self, Error> {
         let limits = limits
             .with_defaults()
             .map_err(|_: limits::Error| Error::Limits)?;
@@ -90,7 +136,7 @@ impl Authorizer {
             return Err(Error::Limits);
         }
         Ok(Self {
-            callback: Arc::new(move |ctx, request| Box::pin(callback(ctx, request))),
+            callback,
             timeout,
             slots: Arc::new(Semaphore::new(limits.authorizing as usize)),
             waiting: Arc::new(Semaphore::new(limits.authorize_queue as usize)),
@@ -133,9 +179,10 @@ impl Authorizer {
         cancel.send_replace(true);
         match result {
             Err(_) => Err(Error::Timeout),
-            Ok(Ok(true)) if Instant::now() < due => Ok(()),
-            Ok(Ok(true)) => Err(Error::Timeout),
-            Ok(_) => Err(Error::Refused),
+            Ok(Ok(Ok(()))) if Instant::now() < due => Ok(()),
+            Ok(Ok(Ok(()))) => Err(Error::Timeout),
+            Ok(Ok(Err(Some(reason)))) => Err(Error::Rejected(reason)),
+            Ok(Ok(Err(None))) | Ok(Err(_)) => Err(Error::Refused),
         }
     }
 }
@@ -251,4 +298,24 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn fallible_authorizer_preserves_the_original_reason() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("application policy refused the request")]
+        struct PolicyRefusal;
+        let auth = Authorizer::new_with_reason(Limits::default(), Duration::from_secs(1), |_, _| async {
+            Err::<(), _>(PolicyRefusal)
+        }).unwrap();
+        let error = auth.ask(request()).await.unwrap_err();
+        assert!(error.reason().is_some_and(|reason| reason.is::<PolicyRefusal>()));
+        let allowed = Authorizer::new_with_reason(Limits::default(), Duration::from_secs(1), |_, _| async {
+            Ok::<(), PolicyRefusal>(())
+        }).unwrap();
+        assert_eq!(allowed.ask(request()).await, Ok(()));
+        let refused = Authorizer::new(Limits::default(), Duration::from_secs(1), |_, _| async { false }).unwrap();
+        assert_eq!(refused.ask(request()).await, Err(Error::Refused));
+        assert!(Error::Refused.reason().is_none());
+    }
+
 }

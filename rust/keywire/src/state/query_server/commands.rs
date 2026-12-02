@@ -457,7 +457,7 @@ impl CommandRoutes {
             return;
         }
         let (cancel, cancellation) = tokio::sync::watch::channel(false);
-        let admission = if let Some(admit) = &route.admit {
+        let mut admission = if let Some(admit) = &route.admit {
             let Ok(permit) = server.admitting.clone().try_acquire_owned() else {
                 server
                     .guarded_fail(
@@ -534,11 +534,12 @@ impl CommandRoutes {
         let read = tokio::select! {
             result = tokio::time::timeout(read_for, head.rest()) => result,
             _ = stream.ended() => { cancel.send_replace(true); return; },
-            _ = guard.denied() => { cancel.send_replace(true); server.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
+            _ = guard.denied() => { cancel.send_replace(true); drop(admission.take()); server.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
         };
         let env = match read {
             Ok(Ok(env)) => env,
             Err(_) if due.is_some_and(|d| Instant::now() >= d) => {
+                drop(admission.take());
                 let _ = stream.reset(1).await;
                 return;
             }
@@ -551,18 +552,10 @@ impl CommandRoutes {
             let _ = stream.reset(0).await;
             return;
         };
-        let ready = if let Some(due) = due {
-            match tokio::time::timeout_at(due, guard.check()).await {
-                Ok(ready) => ready,
-                Err(_) => {
-                    let _ = stream.reset(1).await;
-                    return;
-                }
-            }
-        } else {
-            guard.check().await
-        };
-        if !ready {
+        // Once the payload is admitted, a pending recheck withholds the
+        // answer, not the command's transaction. A completed refusal still
+        // prevents a command that has not started.
+        if guard.refused() {
             server
                 .fail(
                     stream.as_ref(),
@@ -579,6 +572,7 @@ impl CommandRoutes {
                 &guard,
                 stream.as_ref(),
                 due,
+                &mut admission,
                 (
                     "busy",
                     "the Node is serving as many of these as it can; try again",
@@ -596,9 +590,10 @@ impl CommandRoutes {
         };
         let payload = request.payload.to_vec();
         let key = CommandKey { peer: peer.key, id };
+        let handler_admission = admission.clone();
         let mut task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let _admission = admission;
+            let _admission = handler_admission;
             commands.execute(
                 Command {
                     key,
@@ -628,6 +623,7 @@ impl CommandRoutes {
                     &guard,
                     stream.as_ref(),
                     due,
+                    &mut admission,
                     ("internal", "the request failed", false),
                 )
                 .await;
@@ -646,6 +642,7 @@ impl CommandRoutes {
                     &guard,
                     stream.as_ref(),
                     due,
+                    &mut admission,
                     ("timeout", "the request took too long", true),
                 )
                 .await;
@@ -657,6 +654,7 @@ impl CommandRoutes {
                     &guard,
                     stream.as_ref(),
                     due,
+                    &mut admission,
                     ("internal", "the request failed", true),
                 )
                 .await;
@@ -670,6 +668,7 @@ impl CommandRoutes {
                     &guard,
                     stream.as_ref(),
                     due,
+                    &mut admission,
                     (
                         "indeterminate",
                         "the Node cannot tell whether the command committed",
@@ -685,6 +684,7 @@ impl CommandRoutes {
                     &guard,
                     stream.as_ref(),
                     due,
+                    &mut admission,
                     (
                         "busy",
                         "the Node is serving as many of these as it can; try again",
@@ -700,6 +700,7 @@ impl CommandRoutes {
                     &guard,
                     stream.as_ref(),
                     due,
+                    &mut admission,
                     (
                         "conflict",
                         "the command id was used for another command",
@@ -715,6 +716,7 @@ impl CommandRoutes {
                     &guard,
                     stream.as_ref(),
                     due,
+                    &mut admission,
                     ("internal", "the request failed", false),
                 )
                 .await;
@@ -763,10 +765,11 @@ impl CommandRoutes {
         };
         let sent = if let Some(due) = due {
             matches!(
-                tokio::time::timeout_at(
-                    due,
-                    async_wire::write(stream.as_ref(), &env, server.frame)
-                )
+                tokio::time::timeout_at(due, async {
+                    async_wire::write(stream.as_ref(), &env, server.frame).await?;
+                    stream.drain().await.map_err(std::io::Error::other)?;
+                    Ok::<(), wire::Error>(())
+                })
                 .await,
                 Ok(Ok(()))
             )
@@ -789,12 +792,17 @@ async fn fail_by(
     guard: &Lease,
     stream: &Stream,
     due: Option<Instant>,
+    admission: &mut Option<Arc<Admission>>,
     failure: (&str, &str, bool),
 ) {
     let (mut code, mut message, uncommitted) = failure;
-    let write = if let Some(due) = due.filter(|_| !uncommitted) {
+    let write = if let Some(due) = due {
         match tokio::time::timeout_at(due, guard.begin_write()).await {
             Ok(write) => write,
+            Err(_) if uncommitted => {
+                drop(admission.take());
+                guard.begin_write().await
+            }
             Err(_) => {
                 let _ = stream.reset(1).await;
                 return;
@@ -832,7 +840,12 @@ async fn fail_by(
             })),
         };
         if matches!(
-            tokio::time::timeout_at(deadline, async_wire::write(stream, &env, server.frame)).await,
+            tokio::time::timeout_at(deadline, async {
+                async_wire::write(stream, &env, server.frame).await?;
+                stream.drain().await.map_err(std::io::Error::other)?;
+                Ok::<(), wire::Error>(())
+            })
+            .await,
             Ok(Ok(()))
         ) {
             let _ = stream.close().await;

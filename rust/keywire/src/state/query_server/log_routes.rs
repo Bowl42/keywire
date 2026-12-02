@@ -371,6 +371,7 @@ impl Exchange<'_> {
         let mut epoch = <[u8; 16]>::try_from(req.epoch.as_ref()).unwrap_or([0; 16]);
         let mut first = true;
         let mut reset = false;
+        let mut subscribed = false;
         let Some(wake) = self.logs.wakes.acquire(&self.name) else {
             self.fail_code(
                 "busy",
@@ -410,7 +411,7 @@ impl Exchange<'_> {
             }
             let mut peer = self.peer.clone();
             peer.role = remote;
-            let read = tokio::select! { result = self.read_page(peer, from, self.logs.limits.page_entries as usize) => result, _ = &mut monitor.0 => break };
+            let read = tokio::select! { result = self.read_page(peer.clone(), from, self.logs.limits.page_entries as usize) => result, _ = &mut monitor.0 => break };
             let page = match read {
                 Ok(page) => page,
                 Err(error) => {
@@ -418,6 +419,10 @@ impl Exchange<'_> {
                     break;
                 }
             };
+            if !subscribed {
+                self.server.notify_subscribed(peer, &self.name);
+                subscribed = true;
+            }
             let resumes = !req.epoch.is_empty()
                 && epoch == page.epoch
                 && from >= page.start

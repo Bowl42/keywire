@@ -97,6 +97,74 @@ pub enum Error {
     Malformed,
 }
 
+/// Failure to rebuild a shared index from a store.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// Collection or State limits are invalid.
+    #[error(transparent)]
+    Limits(#[from] super::limits::Error),
+    /// Reading the store failed.
+    #[error(transparent)]
+    Store(#[from] super::store::StoreError),
+    /// The store returned a page that violates the page contract.
+    #[error("invalid shared collection page")]
+    Page,
+    /// A stored row is not a valid shared entry.
+    #[error("invalid stored shared entry")]
+    Invalid,
+    /// Stored entries exceed the collection's limits.
+    #[error("shared collection is full")]
+    Full,
+}
+
+/// Rebuild a shared index from bounded, version-ordered store pages.
+///
+/// Kept entries are accepted regardless of clock skew or tombstone age;
+/// neither the wall clock nor the writer policy is applied during loading.
+pub fn load(
+    store: &dyn super::store::Store,
+    collection: &str,
+    limits: SharedLimits,
+    state_limits: super::limits::Limits,
+) -> Result<Index, LoadError> {
+    let state_limits = state_limits.with_defaults()?;
+    if !valid_name(collection, state_limits.max_name as usize) {
+        return Err(LoadError::Limits(super::limits::Error::Invalid(
+            "collection",
+        )));
+    }
+    let mut index = Index::with_state_limits(collection.to_owned(), limits, state_limits)?;
+    let mut after = 0;
+    loop {
+        let page = store.read_rows(
+            collection,
+            after,
+            state_limits.page_entries as usize,
+            state_limits.page_bytes as usize,
+        )?;
+        super::follower::check_page(&page, after, state_limits).map_err(|_| LoadError::Page)?;
+        for row in page.rows {
+            after = row.version;
+            let entry = Entry {
+                id: row.id,
+                value: row.data,
+                deleted: row.deleted,
+                time_ms: row.stamp.time_ms,
+                counter: row.stamp.counter,
+                writer: row.stamp.writer,
+            };
+            match index.set(entry) {
+                Outcome::Applied => {}
+                Outcome::Full => return Err(LoadError::Full),
+                _ => return Err(LoadError::Invalid),
+            }
+        }
+        if !page.more {
+            return Ok(index);
+        }
+    }
+}
+
 /// A strictly decoded, validated shared entry.
 pub fn decode(bytes: &[u8], limits: SharedLimits) -> Result<Entry, Error> {
     // Inspect length-delimited fields before prost copies peer-controlled data.
@@ -163,7 +231,7 @@ pub enum Outcome {
 }
 
 /// A bounded shared collection index.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Index {
     collection: String,
     limits: SharedLimits,
@@ -374,4 +442,165 @@ impl Staged<'_> {
         self.index.bytes = self.bytes;
         self.index.entries.extend(self.over);
     }
+}
+
+/// A peer supplying entries in a shared synchronization exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeSource {
+    /// An owner may relay entries written by any device.
+    Owner,
+    /// A member may supply only entries stamped with its own key.
+    Member([u8; 32]),
+}
+
+/// An atomic shared batch merge failure.
+#[derive(Debug, thiserror::Error)]
+pub enum MergeError {
+    /// The connection or collection no longer permits synchronization.
+    #[error("shared synchronization no longer permitted")]
+    Forbidden,
+    /// The batch exceeds the wire's fixed entry count.
+    #[error("shared synchronization batch exceeds the entry limit")]
+    TooMany,
+    /// The store failed or its commit was indeterminate.
+    #[error(transparent)]
+    Store(#[from] super::store::StoreError),
+}
+
+/// Merge one validated peer batch and persist the winning entries atomically.
+///
+/// `still_shares` is checked inside the store update, after any wait for its
+/// transaction lock. Member entries are restricted to the member's own key
+/// and the optional writer policy. Losing, skewed, expired, malformed, and
+/// over-capacity entries are left unchanged. The index is published only
+/// after the store reports a successful commit. Callers must serialize this
+/// operation with all other writes and role changes to this replica, and stop
+/// the State if the store reports an indeterminate commit.
+pub fn merge_batch(
+    store: &dyn super::store::Store,
+    index: &mut Index,
+    entries: &[Entry],
+    source: MergeSource,
+    now_ms: i64,
+    mut still_shares: impl FnMut() -> bool,
+    allow: Option<&super::collections::Allow>,
+) -> Result<usize, MergeError> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    if entries.len() > BATCH_ENTRIES {
+        return Err(MergeError::TooMany);
+    }
+    let collection = index.collection.clone();
+    let limits = index.limits;
+    let mut staged = index.stage();
+    let mut count = 0;
+    let mut invoked = false;
+    let mut forbidden = false;
+    let result = store.update(&mut |tx| {
+        if invoked {
+            return Err(super::store::StoreError::Backend(
+                "shared transaction callback repeated".into(),
+            ));
+        }
+        invoked = true;
+        if !still_shares() {
+            forbidden = true;
+            return Err(super::store::StoreError::Backend(
+                "shared synchronization forbidden".into(),
+            ));
+        }
+        for entry in entries {
+            if let MergeSource::Member(peer) = source
+                && (entry.writer != peer || allow.is_some_and(|check| !check(peer, &entry.id)))
+            {
+                continue;
+            }
+            // Check before cloning any peer-controlled value.
+            if !entry.valid(limits.max_id as usize, limits.max_value as usize) {
+                continue;
+            }
+            if staged.merge(entry.clone(), now_ms, true) != Outcome::Applied {
+                continue;
+            }
+            tx.put(
+                &collection,
+                super::store::Row {
+                    id: entry.id.clone(),
+                    data: entry.value.clone(),
+                    deleted: entry.deleted,
+                    stamp: super::store::Stamp {
+                        time_ms: entry.time_ms,
+                        counter: entry.counter,
+                        writer: entry.writer,
+                    },
+                    ..Default::default()
+                },
+            )?;
+            count += 1;
+        }
+        if !still_shares() {
+            forbidden = true;
+            return Err(super::store::StoreError::Backend(
+                "shared synchronization forbidden".into(),
+            ));
+        }
+        Ok(())
+    });
+    if let Err(e @ super::store::StoreError::Indeterminate(_)) = result {
+        return Err(MergeError::Store(e));
+    }
+    if forbidden {
+        return Err(MergeError::Forbidden);
+    }
+    result?;
+    if !invoked {
+        return Err(MergeError::Store(super::store::StoreError::Backend(
+            "shared transaction callback not invoked".into(),
+        )));
+    }
+    staged.commit();
+    Ok(count)
+}
+
+/// Purge expired tombstones from one replica and its store atomically.
+///
+/// The caller must serialize this operation with replica writes and role
+/// changes. The index is changed only after the store commits. An
+/// indeterminate store commit requires the caller to stop the State.
+pub fn purge_lapsed(
+    store: &dyn super::store::Store,
+    index: &mut Index,
+    now_ms: i64,
+) -> Result<usize, super::store::StoreError> {
+    let count = index.lapsed(now_ms).count();
+    if count == 0 {
+        return Ok(0);
+    }
+    // The index's validated entry limit bounds both the number of identifiers
+    // and their total size before this allocation.
+    let mut ids = Vec::with_capacity(count);
+    ids.extend(index.lapsed(now_ms).map(str::to_owned));
+    let mut invoked = false;
+    store.update(&mut |tx| {
+        if invoked {
+            return Err(super::store::StoreError::Backend(
+                "purge transaction callback repeated".into(),
+            ));
+        }
+        invoked = true;
+        for id in &ids {
+            tx.purge(index.collection(), id)?;
+        }
+        Ok(())
+    })?;
+    if !invoked {
+        return Err(super::store::StoreError::Backend(
+            "purge transaction callback not invoked".into(),
+        ));
+    }
+    for id in ids {
+        index.remove(&id);
+    }
+    Ok(count)
 }
