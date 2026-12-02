@@ -1,0 +1,128 @@
+use keywire::{
+    netcheck::{self, Config},
+    stun,
+};
+use std::{net::SocketAddr, time::Duration};
+use tokio::net::UdpSocket;
+
+async fn server(mapped: SocketAddr) -> (String, tokio::task::JoinHandle<()>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        let mut request = [0; 256];
+        let (n, peer) = socket.recv_from(&mut request).await.unwrap();
+        if n >= 20 {
+            let id: [u8; 12] = request[8..20].try_into().unwrap();
+            socket
+                .send_to(&stun::binding_response(id, mapped), peer)
+                .await
+                .unwrap();
+        }
+    });
+    (address, task)
+}
+#[tokio::test]
+async fn check_compares_ports_and_preserves_order() {
+    let (first, a) = server("192.0.2.1:1001".parse().unwrap()).await;
+    let (second, b) = server("192.0.2.1:1002".parse().unwrap()).await;
+    let config = Config {
+        stun: vec![first.clone(), second.clone()],
+        stun_timeout: Duration::from_secs(1),
+        portmap_timeout: Duration::from_millis(10),
+        ..Config::default()
+    };
+    let report = netcheck::check(&config).await.unwrap();
+    assert_eq!(
+        report
+            .servers
+            .iter()
+            .map(|r| r.server.as_str())
+            .collect::<Vec<_>>(),
+        [first, second]
+    );
+    assert_eq!(report.ports_vary, Some(true));
+    assert_eq!(report.servers[0].ipv4.unwrap().port(), 1001);
+    assert_eq!(report.servers[1].ipv4.unwrap().port(), 1002);
+    assert!(report.servers.iter().all(|r| r.rtt_ms >= 1));
+    a.await.unwrap();
+    b.await.unwrap();
+}
+
+#[tokio::test]
+async fn mapped_ipv6_server_uses_the_ipv4_socket() {
+    let (server, task) = server("192.0.2.4:1234".parse().unwrap()).await;
+    let port = server.parse::<SocketAddr>().unwrap().port();
+    let address = format!("[::ffff:127.0.0.1]:{port}");
+    let config = Config {
+        stun: vec![address],
+        stun_timeout: Duration::from_secs(1),
+        portmap_timeout: Duration::from_millis(10),
+        ..Config::default()
+    };
+    let report = netcheck::check(&config).await.unwrap();
+    assert_eq!(report.servers.len(), 1);
+    assert_eq!(
+        report.servers[0].ipv4,
+        Some("192.0.2.4:1234".parse().unwrap())
+    );
+    assert_eq!(report.servers[0].ipv6, None);
+    task.await.unwrap();
+}
+#[tokio::test]
+async fn check_refuses_excessive_inputs_and_invalid_timeouts() {
+    let cfg = Config {
+        max_servers: 0,
+        stun: vec!["127.0.0.1:1".into()],
+        ..Config::default()
+    };
+    assert!(matches!(
+        netcheck::check(&cfg).await,
+        Err(netcheck::Error::Servers)
+    ));
+    let cfg = Config {
+        stun_timeout: Duration::ZERO,
+        ..Config::default()
+    };
+    assert!(matches!(
+        netcheck::check(&cfg).await,
+        Err(netcheck::Error::Config)
+    ));
+}
+
+#[tokio::test]
+async fn check_reports_equal_ports_and_preserves_failed_server() {
+    let (first, a) = server("192.0.2.1:1001".parse().unwrap()).await;
+    let (second, b) = server("192.0.2.2:1001".parse().unwrap()).await;
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent_address = silent.local_addr().unwrap().to_string();
+    let config = Config {
+        stun: vec![first, silent_address.clone(), second],
+        stun_timeout: Duration::from_millis(100),
+        portmap_timeout: Duration::from_millis(10),
+        ..Config::default()
+    };
+    let report = netcheck::check(&config).await.unwrap();
+    assert_eq!(report.ports_vary, Some(false));
+    assert_eq!(report.servers.len(), 3);
+    assert_eq!(report.servers[1].server, silent_address);
+    assert_eq!(report.servers[1].ipv4, None);
+    assert_eq!(report.servers[1].ipv6, None);
+    assert_eq!(report.servers[1].rtt_ms, 0);
+    a.await.unwrap();
+    b.await.unwrap();
+}
+
+#[tokio::test]
+async fn fewer_than_two_ipv4_answers_leave_port_variation_unknown() {
+    let (address, task) = server("192.0.2.1:1001".parse().unwrap()).await;
+    let config = Config {
+        stun: vec![address],
+        stun_timeout: Duration::from_secs(1),
+        portmap_timeout: Duration::from_millis(10),
+        ..Config::default()
+    };
+    let report = netcheck::check(&config).await.unwrap();
+    assert_eq!(report.servers.len(), 1);
+    assert_eq!(report.ports_vary, None);
+    task.await.unwrap();
+}

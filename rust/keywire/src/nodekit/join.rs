@@ -1,0 +1,351 @@
+//! Join a network as an owner or member and persist the resulting identity.
+
+use super::{
+    identity::{self, Identity, IdentityStore},
+    member::{self, Member, Standing},
+    node::{self, Node, SelfInfo},
+};
+use crate::{
+    compress::negotiation::{FEATURE_STREAM_ENCODING, Mode},
+    connection::HandshakeConfig,
+    identity::{Domain, Key, NetworkId, NodeId},
+    limits::Limits,
+    network::Network,
+    proto::v1::PairRequest,
+    roster::{
+        state::State,
+        store::{self, Grant, GrantKind, MemoryStore, Roster, RosterStore},
+    },
+    roster_sync::{self, Backend, Session, SessionConfig},
+};
+use std::sync::{Arc, Mutex};
+
+/// How to reach a node and identify the joining device.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Application identifier bound into the handshake.
+    pub app: String,
+    /// Signature namespace.
+    pub domain: Domain,
+    /// Direct node or relay URL.
+    pub url: String,
+    /// Expected node Noise key.
+    pub remote: Key,
+    /// Network to join.
+    pub network: NetworkId,
+    /// Target node ID for relay pairing; zero selects direct pairing.
+    pub node: NodeId,
+    /// Invite secret, or none to knock.
+    pub secret: Option<[u8; 32]>,
+    /// Application data included in the pairing request, at most 1024 bytes.
+    pub data: Vec<u8>,
+    /// Name and metadata for the new device.
+    pub info: SelfInfo,
+    /// Publish a member signing key; owners always publish one.
+    pub signing: bool,
+    /// Network bounds and timeouts.
+    pub limits: Limits,
+    /// Permit replacing a network with other retained devices.
+    pub force: bool,
+    /// Current Unix time in milliseconds, for roster checks.
+    pub now_ms: i64,
+}
+/// Joining failed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The retained network contains other devices.
+    #[error("device already holds a network with other devices")]
+    Held,
+    /// A joining request has invalid name, metadata, or data.
+    #[error("invalid joining request")]
+    Invalid,
+    /// Identity persistence failed.
+    #[error(transparent)]
+    Identity(#[from] identity::Error),
+    /// Identity generation failed.
+    #[error(transparent)]
+    Random(#[from] crate::identity::RandomError),
+    /// Persistent roster storage failed.
+    #[error(transparent)]
+    Store(#[from] store::StoreError),
+    /// Roster verification or updates failed.
+    #[error(transparent)]
+    Roster(#[from] store::Error),
+    /// The retained roster could not be restored.
+    #[error(transparent)]
+    Restore(#[from] crate::roster::state::RestoreError),
+    /// The pairing or connection failed.
+    #[error(transparent)]
+    Network(#[from] crate::network::Error),
+    /// The roster pull failed.
+    #[error(transparent)]
+    Sync(#[from] roster_sync::ExchangeError),
+    /// The resulting roster does not admit the new identity.
+    #[error("joined identity was not admitted")]
+    NotAdmitted,
+    /// Opening the saved owner failed.
+    #[error(transparent)]
+    Node(#[from] node::Error),
+    /// Opening the saved member failed.
+    #[error(transparent)]
+    Member(#[from] member::Error),
+    /// Saving the identity failed, and restoring the prior roster also failed.
+    #[error("identity save failed: {identity}; roster rollback failed: {rollback}")]
+    Rollback {
+        /// Identity store error.
+        identity: identity::Error,
+        /// Previous roster could not be restored.
+        rollback: store::StoreError,
+    },
+}
+fn retained(
+    ids: &dyn IdentityStore,
+    records: &[Vec<u8>],
+    domain: &Domain,
+    now_ms: i64,
+) -> Result<(), Error> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let identity = ids.load()?.ok_or(Error::Held)?;
+    let (roster, _) = State::restore(identity.network, domain.as_str(), records, now_ms)?;
+    if roster.records().len() == records.len()
+        && roster.pristine(&identity.signer().public(), &identity.keypair.public())
+    {
+        Ok(())
+    } else {
+        Err(Error::Held)
+    }
+}
+fn prepare(
+    ids: &dyn IdentityStore,
+    store: &dyn RosterStore,
+    options: &Options,
+    member: bool,
+) -> Result<(Identity, Vec<Vec<u8>>), Error> {
+    options.info.validate().map_err(|_| Error::Invalid)?;
+    if options.data.len() > 1024 || (member && !options.info.meta.is_empty()) {
+        return Err(Error::Invalid);
+    }
+    let old = store.load()?;
+    if !options.force {
+        retained(ids, &old, &options.domain, options.now_ms)?;
+    }
+    let mut identity = Identity::generate(&options.domain)?;
+    identity.network = options.network;
+    Ok((identity, old))
+}
+struct SyncMemory {
+    state: Mutex<State>,
+    now_ms: i64,
+}
+impl Backend for SyncMemory {
+    fn snapshot(&self) -> Result<State, store::Error> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| store::Error::Poisoned)?
+            .clone())
+    }
+    fn apply_sync(&self, records: &[Vec<u8>]) -> Result<(), store::Error> {
+        let mut state = self.state.lock().map_err(|_| store::Error::Poisoned)?;
+        let mut next = state.clone();
+        roster_sync::apply_records(&mut next, records, self.now_ms)
+            .map_err(|_| store::Error::Rejected("invalid roster sync"))?;
+        *state = next;
+        Ok(())
+    }
+}
+struct CloseNetwork(Network);
+impl Drop for CloseNetwork {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+async fn pair_and_pull<F: FnOnce(&str)>(
+    identity: &Identity,
+    options: &Options,
+    member: bool,
+    show_code: F,
+) -> Result<Arc<Roster>, Error> {
+    let memory: Arc<dyn RosterStore> = Arc::new(MemoryStore::default());
+    let (roster, _) = Roster::open(
+        options.network,
+        options.domain.as_str(),
+        memory,
+        options.now_ms,
+    )?;
+    let roster = Arc::new(roster);
+    let config = crate::network::Config {
+        handshake: HandshakeConfig {
+            app: options.app.clone(),
+            network: options.network,
+            keypair: identity.keypair.clone(),
+            features: FEATURE_STREAM_ENCODING,
+            timeout: options.limits.handshake_timeout,
+            loopback: None,
+        },
+        host_secret: None,
+        domain: options.domain.clone(),
+        roster: roster.clone(),
+        limits: options.limits.clone(),
+        compression: Mode::Auto,
+        passive: true,
+        extensions: vec![],
+    };
+    let network = CloseNetwork(Network::new(config)?);
+    let signing = !member || options.signing;
+    let request = PairRequest {
+        kind: if member { 1 } else { 2 },
+        name: options.info.name.clone(),
+        signing_key: if signing {
+            identity.signer().public().to_vec().into()
+        } else {
+            Default::default()
+        },
+        data: options.data.clone().into(),
+        ..Default::default()
+    };
+    let seed = signing.then(|| identity.seed());
+    if options.node == [0; 16] {
+        network
+            .0
+            .pair(
+                &options.url,
+                options.remote,
+                options.secret,
+                request,
+                seed,
+                show_code,
+            )
+            .await?;
+    } else {
+        network
+            .0
+            .pair_relay(
+                &options.url,
+                options.node,
+                options.remote,
+                options.secret,
+                request,
+                seed,
+                show_code,
+            )
+            .await?;
+    }
+    let initial = roster.snapshot()?;
+    let owner = initial
+        .owners()
+        .iter()
+        .find(|owner| owner.noise_key == options.remote)
+        .ok_or(Error::NotAdmitted)?;
+    let connection = network.0.node(owner.node_id).connect().await?;
+    let backend = Arc::new(SyncMemory {
+        state: Mutex::new(initial),
+        now_ms: options.now_ms,
+    });
+    Session::new(backend.clone(), SessionConfig::default())?
+        .sync_connection(&connection)
+        .await?;
+    let records = backend.snapshot()?.records();
+    let memory: Arc<dyn RosterStore> = Arc::new(MemoryStore::default());
+    memory.save(&records)?;
+    let (roster, _) = Roster::open(
+        options.network,
+        options.domain.as_str(),
+        memory,
+        options.now_ms,
+    )?;
+    Ok(Arc::new(roster))
+}
+fn persist(
+    ids: &dyn IdentityStore,
+    store: &dyn RosterStore,
+    identity: &Identity,
+    records: &[Vec<u8>],
+    old: &[Vec<u8>],
+) -> Result<(), Error> {
+    store.save(records)?;
+    if let Err(identity_error) = ids.save(identity) {
+        if let Err(rollback) = store.save(old) {
+            return Err(Error::Rollback {
+                identity: identity_error,
+                rollback,
+            });
+        }
+        return Err(Error::Identity(identity_error));
+    }
+    Ok(())
+}
+/// Joins a network as an owner, pulls the roster, then saves roster and identity.
+pub async fn owner<F: FnOnce(&str)>(
+    ids: &dyn IdentityStore,
+    store: Arc<dyn RosterStore>,
+    options: &Options,
+    show_code: F,
+) -> Result<Node, Error> {
+    let (identity, old) = prepare(ids, store.as_ref(), options, false)?;
+    let roster = pair_and_pull(&identity, options, false, show_code).await?;
+    let state = roster.snapshot()?;
+    if !state
+        .admit(&identity.keypair.public(), options.now_ms)
+        .is_some_and(|(role, _)| role == crate::roster::state::Role::Owner)
+        || !state.owners().iter().any(|owner| {
+            owner.noise_key == identity.keypair.public()
+                && owner.signing_key == identity.signer().public()
+        })
+    {
+        return Err(Error::NotAdmitted);
+    }
+    let mut grant = Grant::new(GrantKind::Node);
+    grant.name.clone_from(&options.info.name);
+    grant.meta.clone_from(&options.info.meta);
+    roster.grant(&identity.signer(), &grant, options.now_ms)?;
+    persist(
+        ids,
+        store.as_ref(),
+        &identity,
+        &roster.snapshot()?.records(),
+        &old,
+    )?;
+    Ok(Node::open(
+        ids,
+        store,
+        &options.info,
+        &options.domain,
+        options.now_ms,
+    )?)
+}
+/// Joins a network as a member, pulls the roster, then saves roster and identity.
+pub async fn member<F: FnOnce(&str)>(
+    ids: &dyn IdentityStore,
+    store: Arc<dyn RosterStore>,
+    options: &Options,
+    show_code: F,
+) -> Result<Member, Error> {
+    let (identity, old) = prepare(ids, store.as_ref(), options, true)?;
+    let roster = pair_and_pull(&identity, options, true, show_code).await?;
+    if !roster
+        .snapshot()?
+        .admit(&identity.keypair.public(), options.now_ms)
+        .is_some_and(|(role, _)| role == crate::roster::state::Role::Member)
+    {
+        return Err(Error::NotAdmitted);
+    }
+    persist(
+        ids,
+        store.as_ref(),
+        &identity,
+        &roster.snapshot()?.records(),
+        &old,
+    )?;
+    let member = Member::open(ids, store, &options.domain, options.now_ms)?;
+    if member
+        .status(options.now_ms, std::time::Duration::ZERO)?
+        .standing
+        != Standing::Ok
+    {
+        return Err(Error::NotAdmitted);
+    }
+    Ok(member)
+}

@@ -1,0 +1,150 @@
+//! Concurrent, expiring, one-use pairing invitations.
+
+use crate::pairing::{Invite, MAX_INVITES};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// Minimum invitation lifetime.
+pub const MIN_TTL: Duration = Duration::from_secs(1);
+/// Default maximum invitation lifetime.
+pub const DEFAULT_MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Largest configurable invitation lifetime.
+pub const TTL_CEILING: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Invitation operation failed.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Error {
+    /// A lifetime is outside its permitted range.
+    #[error("invite lifetime out of range")]
+    Ttl,
+    /// All invitation slots are occupied.
+    #[error("too many open invites")]
+    Full,
+    /// Randomness was unavailable or repeated an open identifier or secret.
+    #[error("invalid invitation randomness")]
+    Random,
+    /// Internal lock is poisoned.
+    #[error("invitation lock poisoned")]
+    Poisoned,
+}
+#[derive(Debug)]
+struct OpenInvite {
+    invite: Invite,
+    expires: Instant,
+}
+fn remove(open: &mut Vec<OpenInvite>, mut index: usize) {
+    while index + 1 < open.len() {
+        open.swap(index, index + 1);
+        index += 1;
+    }
+    open.pop();
+}
+fn reclaim(open: &mut Vec<OpenInvite>, now: Instant) {
+    let mut i = 0;
+    while i < open.len() {
+        if now >= open[i].expires {
+            remove(open, i);
+        } else {
+            i += 1;
+        }
+    }
+}
+/// A bounded collection of expiring single-use invitations.
+#[derive(Debug)]
+pub struct Invites {
+    max_ttl: Duration,
+    open: Mutex<Vec<OpenInvite>>,
+}
+impl Invites {
+    /// Creates an empty collection with a bounded maximum TTL.
+    pub fn new(max_ttl: Duration) -> Result<Self, Error> {
+        let max_ttl = if max_ttl.is_zero() {
+            DEFAULT_MAX_TTL
+        } else {
+            max_ttl
+        };
+        if !(MIN_TTL..=TTL_CEILING).contains(&max_ttl) {
+            return Err(Error::Ttl);
+        }
+        Ok(Self {
+            max_ttl,
+            open: Mutex::new(Vec::new()),
+        })
+    }
+    /// Opens an invitation, drawing its identifier and secret from the OS.
+    pub fn open(&self, ttl: Duration) -> Result<(Invite, Instant), Error> {
+        self.open_with(ttl, Instant::now(), |bytes| {
+            getrandom::fill(bytes).map_err(|_| Error::Random)
+        })
+    }
+    /// Opens an invitation with an explicit clock and random source.
+    pub fn open_with(
+        &self,
+        ttl: Duration,
+        now: Instant,
+        mut random: impl FnMut(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<(Invite, Instant), Error> {
+        if !(MIN_TTL..=self.max_ttl).contains(&ttl) {
+            return Err(Error::Ttl);
+        }
+        let expires = now.checked_add(ttl).ok_or(Error::Ttl)?;
+        let mut open = self.open.lock().map_err(|_| Error::Poisoned)?;
+        reclaim(&mut open, now);
+        if open.len() >= MAX_INVITES {
+            return Err(Error::Full);
+        }
+        let mut invite = Invite {
+            id: [0; 16],
+            secret: [0; 32],
+        };
+        random(&mut invite.id)?;
+        random(&mut invite.secret)?;
+        if invite.id == [0; 16]
+            || open
+                .iter()
+                .any(|entry| entry.invite.id == invite.id || entry.invite.secret == invite.secret)
+        {
+            return Err(Error::Random);
+        }
+        open.push(OpenInvite {
+            invite: invite.clone(),
+            expires,
+        });
+        Ok((invite, expires))
+    }
+    /// Spends an unexpired invitation, returning whether it was still open.
+    pub fn use_invite(&self, id: [u8; 16], now: Instant) -> Result<bool, Error> {
+        let mut open = self.open.lock().map_err(|_| Error::Poisoned)?;
+        reclaim(&mut open, now);
+        if let Some(index) = open.iter().position(|entry| entry.invite.id == id) {
+            remove(&mut open, index);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    /// Withdraws an invitation if it is open.
+    pub fn close(&self, id: [u8; 16]) -> Result<(), Error> {
+        let mut open = self.open.lock().map_err(|_| Error::Poisoned)?;
+        if let Some(index) = open.iter().position(|entry| entry.invite.id == id) {
+            remove(&mut open, index);
+        }
+        Ok(())
+    }
+    /// Returns copies of the unexpired invitations in creation order.
+    pub fn list(&self, now: Instant) -> Result<Vec<Invite>, Error> {
+        let mut open = self.open.lock().map_err(|_| Error::Poisoned)?;
+        reclaim(&mut open, now);
+        Ok(open.iter().map(|entry| entry.invite.clone()).collect())
+    }
+}
+impl Default for Invites {
+    fn default() -> Self {
+        Self {
+            max_ttl: DEFAULT_MAX_TTL,
+            open: Mutex::new(Vec::new()),
+        }
+    }
+}
