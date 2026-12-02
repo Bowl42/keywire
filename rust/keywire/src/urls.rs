@@ -99,19 +99,7 @@ pub fn host_port(s: &str) -> bool {
 /// Extracts the network ID from the last path element of a relay dial.
 pub fn relay_url_network(path: &str) -> Option<[u8; 32]> {
     let last = path.rsplit('/').next()?;
-    if last.len() != 64
-        || !last
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    {
-        return None;
-    }
-    let mut id = [0; 32];
-    for (i, pair) in last.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let digit = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
-        id[i] = digit(pair[0]) * 16 + digit(pair[1]);
-    }
-    Some(id)
+    crate::identity::parse_hex(last).ok()
 }
 
 /// Appends a network ID to a valid relay base URL, cleaning its path as Go's JoinPath does.
@@ -141,9 +129,6 @@ pub fn relay_network_url(base: &str, network: &[u8; 32]) -> Option<String> {
         out.push_str(part);
     }
     out.push('/');
-    use std::fmt::Write;
-    for byte in network {
-        write!(out, "{byte:02x}").ok()?;
-    }
+    out.push_str(&crate::identity::key_to_hex(network));
     Some(out)
 }

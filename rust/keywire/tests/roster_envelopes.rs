@@ -87,7 +87,7 @@ fn envelopes() {
 
 #[test]
 fn envelope_state_vectors() {
-    use ed25519_dalek::SigningKey;
+    use keywire::identity::Signer as SigningKey;
     use keywire::{proto::v1::RecordPayload, roster::state::State};
     let vectors: Value = serde_json::from_str(include_str!(
         "../../../testdata/vectors/roster/envelopes.json"
@@ -102,12 +102,12 @@ fn envelope_state_vectors() {
         .try_into()
         .unwrap();
     let noise = hex::decode(vectors["keys"][0]["noise"].as_str().unwrap()).unwrap();
-    let key = SigningKey::from_bytes(&seed);
+    let key = SigningKey::from_seed(&seed);
     let payload = RecordPayload {
         kind: 3,
         seq: 1,
         subject_noise_key: noise.into(),
-        subject_signing_key: key.verifying_key().to_bytes().to_vec().into(),
+        subject_signing_key: key.public().to_vec().into(),
         name: "owner".into(),
         node_id: vec![1; 16].into(),
         ..Default::default()
@@ -143,9 +143,9 @@ fn envelope_state_vectors() {
 
 #[test]
 fn signing_checks_payloads_and_binds_domain_and_network() {
-    use ed25519_dalek::SigningKey;
+    use keywire::identity::Signer as SigningKey;
     use keywire::proto::v1::RecordPayload;
-    let key = SigningKey::from_bytes(&[7; 32]);
+    let key = SigningKey::from_seed(&[7; 32]);
     let network = [8; 32];
     let payload = RecordPayload {
         kind: 2,

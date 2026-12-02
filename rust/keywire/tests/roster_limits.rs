@@ -24,7 +24,13 @@ fn genesis() -> (State, SigningKey, [u8; 32], Vec<u8>) {
         node_id: vec![1; 16].into(),
         ..Default::default()
     };
-    let env = record::sign(&key, &network, &payload, "keywire").unwrap();
+    let env = record::sign(
+        &keywire::identity::Signer::from_seed(&key.to_bytes()),
+        &network,
+        &payload,
+        "keywire",
+    )
+    .unwrap();
     let mut state = State::new(network, "keywire").unwrap();
     state.apply(std::slice::from_ref(&env), NOW).unwrap();
     (state, key, network, env)
@@ -37,7 +43,7 @@ fn noise(n: u32) -> Vec<u8> {
 }
 fn member(key: &SigningKey, network: &[u8; 32], n: u32, expires: u64) -> Vec<u8> {
     record::sign(
-        key,
+        &keywire::identity::Signer::from_seed(&key.to_bytes()),
         network,
         &RecordPayload {
             kind: 1,
@@ -91,7 +97,7 @@ fn owner_limit_is_atomic() {
         .map(|n| {
             let owner = make_key(n);
             record::sign(
-                &key,
+                &keywire::identity::Signer::from_seed(&key.to_bytes()),
                 &network,
                 &RecordPayload {
                     kind: 3,
@@ -118,7 +124,7 @@ fn owner_limit_is_atomic() {
     assert_eq!(state.owners().len(), MAX_OWNERS);
     let extra = make_key(1234);
     let grant = record::sign(
-        &key,
+        &keywire::identity::Signer::from_seed(&key.to_bytes()),
         &network,
         &RecordPayload {
             kind: 3,
@@ -166,7 +172,7 @@ fn restore_validates_limits_and_drops_old_members() {
 
 fn revoke(key: &SigningKey, network: &[u8; 32], n: u32, seq: u64) -> Vec<u8> {
     record::sign(
-        key,
+        &keywire::identity::Signer::from_seed(&key.to_bytes()),
         network,
         &RecordPayload {
             kind: 2,
@@ -225,7 +231,7 @@ fn revocation_retention_boundary_and_subject() {
 
 fn owner_grant(signer: &SigningKey, network: &[u8; 32], subject: &SigningKey, n: u32) -> Vec<u8> {
     record::sign(
-        signer,
+        &keywire::identity::Signer::from_seed(&signer.to_bytes()),
         network,
         &RecordPayload {
             kind: 3,
@@ -406,22 +412,44 @@ fn issued_grants_and_owner_removal_are_atomic() {
     genesis.noise = Some(x25519_dalek::PublicKey::from([1; 32]));
     genesis.signing = Some(root.verifying_key());
     genesis.name = "root".into();
-    roster.grant(&root, &genesis, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&root.to_bytes()),
+            &genesis,
+            NOW,
+        )
+        .unwrap();
     assert_ne!(roster.snapshot().unwrap().owners()[0].node_id, [0; 16]);
     let child = make_key(2);
     let mut grant = Grant::new(GrantKind::OwnerAdd);
     grant.noise = Some(x25519_dalek::PublicKey::from([2; 32]));
     grant.signing = Some(child.verifying_key());
     grant.name = "child".into();
-    roster.grant(&root, &grant, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&root.to_bytes()),
+            &grant,
+            NOW,
+        )
+        .unwrap();
     let mut member = Grant::new(GrantKind::Member);
     member.noise = Some(x25519_dalek::PublicKey::from([3; 32]));
     member.name = "member".into();
     member.expires_ms = NOW as u64 + 10000;
-    roster.grant(&child, &member, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&child.to_bytes()),
+            &member,
+            NOW,
+        )
+        .unwrap();
     assert_eq!(roster.snapshot().unwrap().members(NOW).len(), 1);
     roster
-        .remove_owner(&root, &child.verifying_key(), NOW)
+        .remove_owner(
+            &keywire::identity::Signer::from_seed(&root.to_bytes()),
+            &child.verifying_key(),
+            NOW,
+        )
         .unwrap();
     let state = roster.snapshot().unwrap();
     assert_eq!(state.owners().len(), 1);
@@ -499,7 +527,15 @@ fn retained_record_limit_and_reverse_restore() {
                 name: format!("member-{n}"),
                 ..Default::default()
             };
-            all.push(record::sign(owner, &network, &payload, "keywire").unwrap());
+            all.push(
+                record::sign(
+                    &keywire::identity::Signer::from_seed(&owner.to_bytes()),
+                    &network,
+                    &payload,
+                    "keywire",
+                )
+                .unwrap(),
+            );
         }
     }
     assert_eq!(all.len(), MAX_RECORDS);
@@ -582,7 +618,13 @@ fn concurrent_grants_assign_distinct_sequences() {
             ));
             grant.name = format!("member-{n}");
             grant.expires_ms = NOW as u64 + 10_000;
-            roster.grant(&key, &grant, NOW).unwrap();
+            roster
+                .grant(
+                    &keywire::identity::Signer::from_seed(&key.to_bytes()),
+                    &grant,
+                    NOW,
+                )
+                .unwrap();
         }));
     }
     for thread in threads {
@@ -608,14 +650,32 @@ fn network_rename_supersedes_other_owner_and_survives_restore() {
     add.noise = Some(x25519_dalek::PublicKey::from([2; 32]));
     add.signing = Some(other.verifying_key());
     add.name = "second".into();
-    roster.grant(&root, &add, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&root.to_bytes()),
+            &add,
+            NOW,
+        )
+        .unwrap();
     let mut name = Grant::new(GrantKind::Network);
     name.name = "first".into();
     for _ in 0..3 {
-        roster.grant(&root, &name, NOW).unwrap();
+        roster
+            .grant(
+                &keywire::identity::Signer::from_seed(&root.to_bytes()),
+                &name,
+                NOW,
+            )
+            .unwrap();
     }
     name.name = "renamed".into();
-    roster.grant(&other, &name, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&other.to_bytes()),
+            &name,
+            NOW,
+        )
+        .unwrap();
     assert_eq!(roster.snapshot().unwrap().network_name(), Some("renamed"));
     let (restored, _) = Roster::open(network, "keywire", store, NOW).unwrap();
     assert_eq!(restored.snapshot().unwrap().network_name(), Some("renamed"));
@@ -632,17 +692,35 @@ fn discarded_revocations_do_not_reuse_issued_sequences() {
     add.noise = Some(x25519_dalek::PublicKey::from([1; 32]));
     add.signing = Some(key.verifying_key());
     add.name = "owner".into();
-    roster.grant(&key, &add, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&key.to_bytes()),
+            &add,
+            NOW,
+        )
+        .unwrap();
     let mut revoke = Grant::new(GrantKind::Revoke);
     revoke.noise = Some(x25519_dalek::PublicKey::from([2; 32]));
     for _ in 0..10 {
-        roster.grant(&key, &revoke, NOW).unwrap();
+        roster
+            .grant(
+                &keywire::identity::Signer::from_seed(&key.to_bytes()),
+                &revoke,
+                NOW,
+            )
+            .unwrap();
     }
     let mut member = Grant::new(GrantKind::Member);
     member.noise = Some(x25519_dalek::PublicKey::from([3; 32]));
     member.name = "member".into();
     member.expires_ms = NOW as u64 + 60_000;
-    roster.grant(&key, &member, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&key.to_bytes()),
+            &member,
+            NOW,
+        )
+        .unwrap();
     assert_eq!(
         roster.snapshot().unwrap().members(NOW)[0].seq,
         NOW as u64 + 11
@@ -655,7 +733,7 @@ fn old_revoke_is_retained_when_new_membership_mentions_subject() {
     let later = NOW + 60 * 24 * 60 * 60 * 1000;
     let revocation = revoke(&key, &network, 123, NOW as u64);
     let renewed = record::sign(
-        &key,
+        &keywire::identity::Signer::from_seed(&key.to_bytes()),
         &network,
         &RecordPayload {
             kind: 1,
@@ -695,12 +773,30 @@ fn credential_parent_prefers_shortest_then_highest_grant() {
     let add_d = owner_grant(&c, &network, &d, 4);
     let mut short_payload = record::parse(&add_c, &network, "keywire").unwrap().payload;
     short_payload.seq = NOW as u64 + 100;
-    let short = record::sign(&root, &network, &short_payload, "keywire").unwrap();
+    let short = record::sign(
+        &keywire::identity::Signer::from_seed(&root.to_bytes()),
+        &network,
+        &short_payload,
+        "keywire",
+    )
+    .unwrap();
     short_payload.seq += 1;
-    let newest = record::sign(&root, &network, &short_payload, "keywire").unwrap();
+    let newest = record::sign(
+        &keywire::identity::Signer::from_seed(&root.to_bytes()),
+        &network,
+        &short_payload,
+        "keywire",
+    )
+    .unwrap();
     let mut long_payload = record::parse(&add_b, &network, "keywire").unwrap().payload;
     long_payload.seq = NOW as u64 + 1000;
-    let long = record::sign(&d, &network, &long_payload, "keywire").unwrap();
+    let long = record::sign(
+        &keywire::identity::Signer::from_seed(&d.to_bytes()),
+        &network,
+        &long_payload,
+        "keywire",
+    )
+    .unwrap();
     let membership = member(&c, &network, 77, NOW as u64 + 10000);
     assert!(
         state
@@ -764,12 +860,22 @@ fn owner_removal_save_failure_keeps_original_state() {
     grant.noise = Some(x25519_dalek::PublicKey::from([2; 32]));
     grant.signing = Some(child.verifying_key());
     grant.name = "child".into();
-    roster.grant(&root, &grant, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&root.to_bytes()),
+            &grant,
+            NOW,
+        )
+        .unwrap();
     let before = roster.snapshot().unwrap().records();
     store.fail.store(true, Ordering::SeqCst);
     assert!(
         roster
-            .remove_owner(&root, &child.verifying_key(), NOW)
+            .remove_owner(
+                &keywire::identity::Signer::from_seed(&root.to_bytes()),
+                &child.verifying_key(),
+                NOW
+            )
             .is_err()
     );
     assert_eq!(roster.snapshot().unwrap().records(), before);
@@ -787,7 +893,13 @@ fn superseded_owner_key_does_not_keep_old_revocation() {
         .payload;
     updated.seq += 1;
     updated.subject_noise_key = noise(200).into();
-    let newer = record::sign(&root, &network, &updated, "keywire").unwrap();
+    let newer = record::sign(
+        &keywire::identity::Signer::from_seed(&root.to_bytes()),
+        &network,
+        &updated,
+        "keywire",
+    )
+    .unwrap();
     let later = NOW + 60 * 24 * 60 * 60 * 1000;
     state.apply(&[newer], later).unwrap();
     assert!(!state.revoked(&noise(2).try_into().unwrap()));
@@ -807,7 +919,13 @@ fn alternate_owner_chain_allows_removal_without_regrant() {
     let add_c = owner_grant(&b, &network, &c, 3);
     let mut alternate = record::parse(&add_c, &network, "keywire").unwrap().payload;
     alternate.seq += 100;
-    let alternate = record::sign(&root, &network, &alternate, "keywire").unwrap();
+    let alternate = record::sign(
+        &keywire::identity::Signer::from_seed(&root.to_bytes()),
+        &network,
+        &alternate,
+        "keywire",
+    )
+    .unwrap();
     state.apply(&[add_b, add_c, alternate], NOW).unwrap();
     assert!(
         state
@@ -886,7 +1004,13 @@ fn node_grant_sets_display_and_rejects_invalid_endpoints() {
     node.endpoints = vec!["wss://host.example/path".into()];
     node.relays = vec!["ws://relay.example".into()];
     node.meta = vec![1, 2, 3];
-    roster.grant(&root, &node, NOW).unwrap();
+    roster
+        .grant(
+            &keywire::identity::Signer::from_seed(&root.to_bytes()),
+            &node,
+            NOW,
+        )
+        .unwrap();
     let snapshot = roster.snapshot().unwrap();
     let owner = &snapshot.owners()[0];
     assert_eq!(owner.name, "renamed");
@@ -894,7 +1018,15 @@ fn node_grant_sets_display_and_rejects_invalid_endpoints() {
     assert_eq!(owner.relays, node.relays);
     assert_eq!(owner.meta, node.meta);
     node.endpoints = vec!["https://host.example".into()];
-    assert!(roster.grant(&root, &node, NOW).is_err());
+    assert!(
+        roster
+            .grant(
+                &keywire::identity::Signer::from_seed(&root.to_bytes()),
+                &node,
+                NOW
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -902,7 +1034,7 @@ fn name_proof_excludes_device_credentials_and_honors_bound() {
     let (mut state, root, network, _) = genesis();
     let member = member(&root, &network, 44, NOW as u64 + 1000);
     let name = record::sign(
-        &root,
+        &keywire::identity::Signer::from_seed(&root.to_bytes()),
         &network,
         &RecordPayload {
             kind: 6,

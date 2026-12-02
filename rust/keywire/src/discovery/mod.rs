@@ -354,19 +354,7 @@ struct JsonNode {
 }
 
 fn hex<const N: usize>(s: &str) -> Result<[u8; N], Invalid> {
-    if s.len() != N * 2
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(Invalid);
-    }
-    let mut out = [0; N];
-    for (i, pair) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-        out[i] = digit(pair[0]) * 16 + digit(pair[1]);
-    }
-    Ok(out)
+    identity::parse_hex(s).map_err(|_| Invalid)
 }
 
 fn node(j: JsonNode) -> Result<Node, Invalid> {
@@ -513,7 +501,7 @@ pub fn generate_reach() -> Result<String, identity::RandomError> {
     for c in &mut out {
         loop {
             let mut b = [0];
-            getrandom::fill(&mut b).map_err(|_| identity::RandomError)?;
+            identity::random_fill(&mut b)?;
             if let Some(character) = reach_character(b[0]) {
                 *c = character;
                 break;

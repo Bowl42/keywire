@@ -77,7 +77,7 @@ impl Default for Domain {
 impl Domain {
     /// Validates an explicitly supplied domain.
     pub fn new(s: &str) -> Result<Self, InvalidDomain> {
-        if s.is_empty() || s.len() > MAX_LENGTH || !s.bytes().all(|c| (0x21..=0x7e).contains(&c)) {
+        if !valid_domain(s) {
             return Err(InvalidDomain);
         }
         Ok(Self(s.into()))
@@ -97,6 +97,24 @@ impl Domain {
         h.update(key);
         h.finalize().into()
     }
+}
+
+pub(crate) fn valid_domain(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_LENGTH && s.bytes().all(|c| (0x21..=0x7e).contains(&c))
+}
+
+// Callers validate the domain and bound all parts before constructing the message.
+pub(crate) fn domain_message(domain: &str, suffix: &str, parts: &[&[u8]]) -> Vec<u8> {
+    let mut result = Vec::with_capacity(
+        domain.len() + suffix.len() + 1 + parts.iter().map(|p| p.len()).sum::<usize>(),
+    );
+    result.extend_from_slice(domain.as_bytes());
+    result.extend_from_slice(suffix.as_bytes());
+    result.push(0);
+    for part in parts {
+        result.extend_from_slice(part);
+    }
+    result
 }
 
 /// Reports whether an application identifier is valid.
@@ -127,7 +145,7 @@ pub fn valid_name(b: &[u8]) -> bool {
 }
 
 /// An X25519 static key pair.
-#[derive(zeroize::ZeroizeOnDrop)]
+#[derive(Clone, zeroize::ZeroizeOnDrop)]
 pub struct Keypair {
     private: [u8; 32],
 
@@ -145,6 +163,16 @@ impl std::fmt::Debug for Keypair {
 }
 
 impl Keypair {
+    /// Returns the public key.
+    pub fn public(&self) -> Key {
+        self.public
+    }
+
+    pub(crate) fn clear_private(&mut self) {
+        use zeroize::Zeroize;
+        self.private.zeroize();
+    }
+
     /// Borrows the private key bytes. Keep this value secret.
     pub fn private(&self) -> &[u8; 32] {
         &self.private
@@ -175,11 +203,16 @@ pub fn signing_public_key(seed: &[u8; 32]) -> [u8; 32] {
 #[error("operating-system randomness unavailable")]
 pub struct RandomError;
 
+/// Fills a buffer using operating-system randomness.
+pub fn random_fill(bytes: &mut [u8]) -> Result<(), RandomError> {
+    getrandom::fill(bytes).map_err(|_| RandomError)
+}
+
 impl Keypair {
     /// Draws a new X25519 static key pair from the operating system.
     pub fn generate() -> Result<Self, RandomError> {
         let mut private = zeroize::Zeroizing::new([0; 32]);
-        getrandom::fill(&mut *private).map_err(|_| RandomError)?;
+        random_fill(&mut *private)?;
         Ok(Self::from_private(*private))
     }
 }
@@ -188,7 +221,7 @@ impl Keypair {
 pub fn generate_node_id() -> Result<NodeId, RandomError> {
     loop {
         let mut id = [0; 16];
-        getrandom::fill(&mut id).map_err(|_| RandomError)?;
+        random_fill(&mut id)?;
         if id != [0; 16] {
             return Ok(id);
         }
@@ -224,9 +257,17 @@ pub fn valid_signing_key(key: &[u8; 32]) -> bool {
 }
 
 /// Verifies an Ed25519 signature using the protocol's key checks and equation.
-pub fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+pub fn verify_signature(key: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
     use ed25519_dalek::Verifier;
+    let Ok(signature) = <&[u8; 64]>::try_from(signature) else {
+        return false;
+    };
+    const ORDER: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+    ];
     valid_signing_key(key)
+        && signature[32..].iter().rev().cmp(ORDER.iter().rev()) == std::cmp::Ordering::Less
         && ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|k| {
             k.verify(message, &ed25519_dalek::Signature::from_bytes(signature))
                 .is_ok()
@@ -253,7 +294,7 @@ impl Signer {
     /// Draws a signing seed from the operating system.
     pub fn generate() -> Result<Self, RandomError> {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
-        getrandom::fill(&mut *seed).map_err(|_| RandomError)?;
+        random_fill(&mut *seed)?;
         Ok(Self::from_seed(&seed))
     }
 
@@ -310,7 +351,7 @@ fn to_hex(bytes: &[u8]) -> String {
     result
 }
 
-fn parse_hex<const N: usize>(s: &str) -> Result<[u8; N], InvalidHex> {
+pub(crate) fn parse_hex<const N: usize>(s: &str) -> Result<[u8; N], InvalidHex> {
     if s.len() != N * 2 {
         return Err(InvalidHex);
     }
@@ -344,4 +385,28 @@ pub fn node_id_to_hex(id: &NodeId) -> String {
 /// Parses a node identifier from exactly 32 lowercase hexadecimal characters.
 pub fn parse_node_id_hex(s: &str) -> Result<NodeId, InvalidHex> {
     parse_hex(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Signer, verify_signature};
+
+    #[test]
+    fn signature_verification_rejects_wrong_length_and_noncanonical_scalar() {
+        let signer = Signer::from_seed(&[9; 32]);
+        let public = signer.public();
+        let signature = signer.sign(b"message");
+        assert!(verify_signature(&public, b"message", &signature));
+        assert!(!verify_signature(&public, b"message", &signature[..63]));
+        let mut long = signature.to_vec();
+        long.push(0);
+        assert!(!verify_signature(&public, b"message", &long));
+        let mut noncanonical = signature;
+        noncanonical[32..].copy_from_slice(&[
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        ]);
+        assert!(!verify_signature(&public, b"message", &noncanonical));
+        assert!(!verify_signature(&[0; 32], b"message", &signature));
+    }
 }

@@ -106,16 +106,14 @@ impl Decoder {
     }
 }
 fn varint(input: &[u8], pos: &mut usize) -> Result<usize> {
-    let mut value = 0;
-    for i in 0..3 {
+    let start = *pos;
+    for _ in 0..3 {
         let b = *input.get(*pos).ok_or(Error::Corrupt("truncated uvarint"))?;
         *pos += 1;
-        value |= usize::from(b & 127) << (7 * i);
         if b < 128 {
-            if i > 0 && b == 0 {
-                return corrupt("uvarint form");
-            }
-            return Ok(value);
+            return crate::proto::varint(&input[start..*pos])
+                .map(|(value, _)| value as usize)
+                .ok_or(Error::Corrupt("uvarint form"));
         }
     }
     if input.get(*pos).is_none() {

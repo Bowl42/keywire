@@ -1,3 +1,4 @@
+use keywire::identity::Keypair;
 use keywire::pairing::{Invite, InviteError, code, validate_invites};
 use serde::Deserialize;
 
@@ -90,7 +91,7 @@ fn array32(s: &str) -> [u8; 32] {
 }
 #[test]
 fn invite_vectors_and_replay() {
-    use keywire::noise::{Config, Handshake, Keypair, NoisePattern};
+    use keywire::noise::{Config, Handshake, NoisePattern};
     use keywire::pairing::InviteTrial;
     let v: InviteVectors = serde_json::from_str(include_str!(
         "../../../testdata/vectors/pairing/invites.json"
@@ -248,7 +249,7 @@ fn request_validation_and_proofs() {
 
 #[test]
 fn snapshot_padding_and_concurrent_trials() {
-    use keywire::noise::{Config, Handshake, Keypair, NoisePattern};
+    use keywire::noise::{Config, Handshake, NoisePattern};
     use keywire::pairing::InviteTrial;
     use std::sync::Arc;
     let secret = [11; 32];
@@ -330,7 +331,7 @@ fn snapshot_padding_and_concurrent_trials() {
 
 #[test]
 fn pairing_message_validation_and_binding() {
-    use keywire::noise::{Config, Handshake, Keypair, NoisePattern};
+    use keywire::noise::{Config, Handshake, NoisePattern};
     use keywire::pairing::{
         encode_request, read_first_message, read_request, read_second_message, sign_request_proof,
     };
@@ -403,7 +404,7 @@ fn pairing_message_validation_and_binding() {
 
 #[test]
 fn invite_request_proof_is_bound_to_message_two() {
-    use keywire::noise::{Config, Handshake, Keypair, NoisePattern};
+    use keywire::noise::{Config, Handshake, NoisePattern};
     use keywire::pairing::{InviteTrial, encode_request, read_second_message, sign_request_proof};
     use keywire::proto::v1::PairRequest;
     let secret = [7; 32];
@@ -581,7 +582,7 @@ fn request_rejects_small_order_and_noncanonical_signing_keys() {
 
 #[test]
 fn pairing_ack_consumes_responder_transport_nonce_zero() {
-    use keywire::noise::{Config, Handshake, Keypair, NoisePattern, encode_payload};
+    use keywire::noise::{Config, Handshake, NoisePattern, encode_payload};
     use keywire::pairing::{
         ExpectedGrant, PairKind, PairingCredentialVerifier, RequestError, verify_confirmation,
     };

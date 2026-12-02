@@ -1,4 +1,4 @@
-use ed25519_dalek::SigningKey;
+use keywire::identity::Signer as SigningKey;
 use keywire::statement::Statement;
 use serde::Deserialize;
 
@@ -30,7 +30,7 @@ fn signed_vectors() {
         let expected = hex::decode(v.statement).unwrap();
         let domain = v.domain.as_deref().unwrap_or("keywire");
         let statement = Statement::sign(
-            &SigningKey::from_bytes(&seed),
+            &SigningKey::from_seed(&seed),
             &network,
             &v.purpose,
             &data,
@@ -160,7 +160,7 @@ fn roster_and_proof_vectors() {
 #[test]
 fn statement_signing_and_encoding_bounds() {
     use keywire::statement::{Error, MAX_DATA, MAX_PURPOSE};
-    let key = SigningKey::from_bytes(&[4; 32]);
+    let key = SigningKey::from_seed(&[4; 32]);
     let network = [5; 32];
     for purpose in ["", "A", "with space", "a/b"] {
         assert_eq!(
