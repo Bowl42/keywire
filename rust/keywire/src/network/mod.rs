@@ -269,6 +269,28 @@ async fn refuse_busy(mut socket: TcpStream) -> std::io::Result<()> {
     }
 }
 #[derive(Debug, Clone)]
+struct PathOrigin {
+    kind: PathKind,
+    via: String,
+}
+impl PathOrigin {
+    fn carried(kind: PathKind, via: &str) -> Result<Self, Error> {
+        if kind == PathKind::Direct || via.is_empty() || via.len() > crate::urls::MAX_ENDPOINT {
+            return Err(Error::Configuration);
+        }
+        if kind == PathKind::Relayed && !crate::urls::endpoint(via) {
+            return Err(Error::Configuration);
+        }
+        Ok(Self {
+            kind,
+            via: via.to_owned(),
+        })
+    }
+    fn route(self) -> Option<(String, bool)> {
+        (self.kind != PathKind::Direct).then(|| (self.via, self.kind == PathKind::Relayed))
+    }
+}
+#[derive(Debug, Clone)]
 struct Tracked {
     id: u64,
     conn: Conn,
@@ -479,6 +501,7 @@ fn admissions_digest(snapshot: &state::State, now: i64) -> [u8; 32] {
 #[derive(Debug)]
 pub(crate) struct Inner {
     cfg: Config,
+    relay_manager: Mutex<Option<crate::relay::manager::WeakManager>>,
     state: Mutex<State>,
     ready: Notify,
     changed: Mutex<Option<watch::Sender<u64>>>,
@@ -986,6 +1009,60 @@ impl AcceptPermit {
         drop(permit);
         result
     }
+    /// Authenticate a delivered path and record its forwarding origin.
+    pub async fn accept_carried<P: Path + 'static>(
+        self,
+        path: P,
+        kind: PathKind,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(kind, via)?;
+        let Self { network, permit } = self;
+        let result = network.accept_path_route(path, origin.route()).await;
+        drop(permit);
+        result
+    }
+    pub(crate) async fn accept_paired<P: Path + 'static>(
+        self,
+        path: P,
+        handshake: crate::noise::Handshake,
+        peer: Key,
+        features: u64,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(PathKind::Relayed, via)?;
+        let Self { network, permit } = self;
+        if handshake.remote_static() != Some(peer) {
+            let _ = path.close().await;
+            return Err(Error::Configuration);
+        }
+        network.peer(peer)?;
+        let (mut config, ready) = network.mux_config()?;
+        network.configure_peer_mux(peer, &mut config);
+        let conn = tokio::select! {
+            result = connection::setup(path, handshake, peer, features, (false, false), config, |session| network.install_forward_accept(session, ready.clone())) => result?,
+            _ = network.wait_closed() => return Err(Error::Closed),
+        };
+        let result = network.track_route(conn, ready, origin.route());
+        drop(permit);
+        result
+    }
+    /// Accept a delivered IK first message and record its forwarding origin.
+    pub async fn accept_first_carried<P: Path + 'static>(
+        self,
+        path: P,
+        first: &connection::FirstMessage,
+        kind: PathKind,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(kind, via)?;
+        let Self { network, permit } = self;
+        let result = network
+            .accept_first_route(path, first, origin.route())
+            .await;
+        drop(permit);
+        result
+    }
     /// Accept a previously dispatched IK message on a forwarded path.
     ///
     /// The carrier must have authenticated the forwarding node or relay.
@@ -1082,6 +1159,7 @@ impl Network {
             forwards: Arc::new(Semaphore::new(cfg.limits.forwards_per_network)),
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             cfg,
+            relay_manager: Mutex::new(None),
             state: Mutex::new(State::default()),
             ready: Notify::new(),
             changed: Mutex::new(Some(changed)),
@@ -1262,6 +1340,20 @@ impl Network {
                 }
             }
         });
+    }
+    pub(crate) fn local_features(&self) -> u64 {
+        self.0.cfg.handshake.features
+    }
+    pub(crate) fn application(&self) -> &str {
+        &self.0.cfg.handshake.app
+    }
+    /// The local device's public Noise key.
+    pub fn local_key(&self) -> Key {
+        self.0.cfg.handshake.keypair.public
+    }
+    /// The identifier of this network.
+    pub fn network_id(&self) -> crate::identity::NetworkId {
+        self.0.cfg.handshake.network
     }
     /// The synchronized roster used for admission.
     pub fn roster(&self) -> &Arc<Roster> {
@@ -1555,6 +1647,67 @@ impl Network {
             _ = self.wait_closed() => Err(Error::Closed),
         }
     }
+    /// Dial a peer on a path carried by a Node or relay.
+    pub async fn dial_carried_path<P: Path + 'static>(
+        &self,
+        path: P,
+        key: Key,
+        kind: PathKind,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = match PathOrigin::carried(kind, via) {
+            Ok(origin) => origin,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
+        self.start();
+        if self.is_closed() || key == self.local_key() {
+            let _ = path.close().await;
+            return Err(if self.is_closed() {
+                Error::Closed
+            } else {
+                Error::SelfPeer
+            });
+        }
+        tokio::select! {
+            result = self.dial_path_route(path, key, origin.route()) => result,
+            _ = self.wait_closed() => Err(Error::Closed),
+        }
+    }
+    pub(crate) async fn dial_paired<P: Path + 'static>(
+        &self,
+        path: P,
+        handshake: crate::noise::Handshake,
+        peer: Key,
+        features: u64,
+        via: &str,
+    ) -> Result<Conn, Error> {
+        let origin = PathOrigin::carried(PathKind::Relayed, via)?;
+        self.start();
+        if self.is_closed() || handshake.remote_static() != Some(peer) {
+            let _ = path.close().await;
+            return Err(if self.is_closed() {
+                Error::Closed
+            } else {
+                Error::Configuration
+            });
+        }
+        let (mut config, ready) = self.mux_config()?;
+        self.configure_peer_mux(peer, &mut config);
+        let conn = connection::setup(
+            path,
+            handshake,
+            peer,
+            features,
+            (false, true),
+            config,
+            |session| self.install_forward_accept(session, ready.clone()),
+        )
+        .await?;
+        self.track_route(conn, ready, origin.route())
+    }
     async fn dial_path_inner<P: Path + 'static>(&self, path: P, key: Key) -> Result<Conn, Error> {
         self.dial_path_route(path, key, None).await
     }
@@ -1677,24 +1830,34 @@ impl Network {
         {
             return Err(Error::Unreachable);
         }
-        let stream = carrier.session().open_service_stream(2).await?;
-        let mut forward = ForwardStream(Some(stream));
-        let stream = forward.0.as_mut().ok_or(Error::Closed)?;
-        stream.write_all(&target).await?;
-        let mut status = [0u8; 1];
-        stream.read_exact(&mut status).await?;
-        let cause = match status[0] {
-            1 => return Ok(forward),
-            2 => Error::NotAdmitted,
-            3 => Error::Unreachable,
-            4 => Error::Busy,
-            5 => Error::Refused,
-            other => Error::UnknownForwardStatus(other),
-        };
-        Err(Error::Forward {
-            target: key_hex(&target),
-            source: Box::new(cause),
-        })
+        match crate::forward::request(
+            carrier.session(),
+            &target,
+            self.0.cfg.limits.handshake_timeout,
+        )
+        .await
+        {
+            Ok(stream) => Ok(ForwardStream(Some(stream))),
+            Err(error) => {
+                let cause = match error {
+                    crate::forward::Error::NotAdmitted => Error::NotAdmitted,
+                    crate::forward::Error::Unreachable => Error::Unreachable,
+                    crate::forward::Error::Busy => Error::Busy,
+                    crate::forward::Error::Refused => Error::Refused,
+                    crate::forward::Error::UnknownStatus(status) => {
+                        Error::UnknownForwardStatus(status)
+                    }
+                    crate::forward::Error::Timeout => return Err(Error::Timeout),
+                    crate::forward::Error::Mux(error) => return Err(error.into()),
+                    crate::forward::Error::Handshake(error) => return Err(error.into()),
+                    crate::forward::Error::Io(error) => return Err(error.into()),
+                };
+                Err(Error::Forward {
+                    target: key_hex(&target),
+                    source: Box::new(cause),
+                })
+            }
+        }
     }
     /// Ask an authenticated owner node to forward a connection to `target`.
     ///
@@ -2216,6 +2379,31 @@ impl Network {
             .and_then(|cs| primary_tracked(cs, self.0.cfg.limits.suspect_after))
             .map(|c| c.conn.clone()))
     }
+    pub(crate) fn handshake_timeout(&self) -> Duration {
+        self.0.cfg.limits.handshake_timeout
+    }
+    pub(crate) fn attach_relay_manager(&self, manager: crate::relay::manager::WeakManager) {
+        *self
+            .0
+            .relay_manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(manager);
+    }
+    pub(crate) fn carrier(&self, key: Key) -> Option<Conn> {
+        let state = self.0.lock();
+        state
+            .conns
+            .get(&key)?
+            .iter()
+            .filter(|entry| {
+                entry.conn.error().is_none()
+                    && !entry.conn.session().going_away()
+                    && !entry.silent(self.0.cfg.limits.suspect_after)
+                    && (!entry.conn.forwarded() || entry.conn.relayed())
+            })
+            .max_by_key(|entry| (entry.class(), entry.id))
+            .map(|entry| entry.conn.clone())
+    }
     fn forwarders(&self, target: Key) -> Result<Vec<Conn>, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
         let owners = snapshot.owners();
@@ -2291,18 +2479,33 @@ impl Network {
         include_forwarders: bool,
     ) -> Result<Conn, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
-        let endpoints = snapshot
+        let owner = snapshot
             .owners()
             .iter()
             .find(|owner| owner.noise_key == key && !owner.conflict)
-            .map(|owner| owner.endpoints.clone())
+            .cloned()
             .ok_or(Error::Unreachable)?;
+        let endpoints = owner.endpoints;
+        let relay = if self.primary(key)?.is_none() {
+            owner.relays.first().cloned()
+        } else {
+            None
+        };
+        let manager = self
+            .0
+            .relay_manager
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|manager| manager.upgrade());
         let carriers = if include_forwarders {
             self.forwarders(key)?
         } else {
             Vec::new()
         };
-        let mut candidates = Vec::with_capacity(endpoints.len() + carriers.len());
+        let mut candidates = Vec::with_capacity(
+            endpoints.len() + carriers.len() + usize::from(relay.is_some() && manager.is_some()),
+        );
         for endpoint in endpoints {
             let network = self.clone();
             candidates.push(race::Candidate {
@@ -2331,6 +2534,20 @@ impl Network {
                         }
                     })
                 }),
+            });
+        }
+        if let (Some(url), Some(manager)) = (relay, manager) {
+            let network = self.clone();
+            let node = owner.node_id;
+            candidates.push(race::Candidate {
+                indirect: true,
+                dial: Box::new(move |mut cancelled| Box::pin(async move {
+                    tokio::select! {
+                        biased;
+                        result = crate::relay::network::dial_with_manager(&network, &manager, &url, node, key, network.0.cfg.limits.handshake_timeout) => result.map_err(|_| Error::Unreachable),
+                        _ = cancelled.changed() => Err(Error::Closed),
+                    }
+                })),
             });
         }
         if candidates.is_empty() {

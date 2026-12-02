@@ -1,0 +1,684 @@
+//! Bounded HTTP and WebSocket hosting for the relay.
+//!
+//! Optional discovery endpoints are the host's concern.
+
+use crate::{
+    discovery,
+    identity::NetworkId,
+    relay::{
+        discovery::Directory,
+        server::{self, Relay},
+        websocket::RelayPath,
+    },
+    urls,
+};
+use std::{
+    io,
+    net::IpAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::TcpListener,
+    sync::Semaphore,
+    task::JoinSet,
+};
+
+/// Maximum HTTP request header size, matching the standard Go HTTP default.
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 1 << 20;
+/// Maximum simultaneously accepted HTTP connections by default.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 2048;
+
+/// Limits and Network admission for the HTTP host.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Networks served, or an empty list to serve all Networks.
+    pub networks: Vec<NetworkId>,
+    /// Maximum concurrent connections, including live sessions.
+    pub max_connections: usize,
+    /// Maximum bytes read while parsing HTTP headers.
+    pub max_header_bytes: usize,
+    /// Maximum time to read and upgrade the request.
+    pub header_timeout: Duration,
+    /// Discovery directory, when endpoints and client-address resolution are enabled.
+    pub discovery: Option<Arc<Directory>>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            networks: Vec::new(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            header_timeout: Duration::from_secs(10),
+            discovery: None,
+        }
+    }
+}
+
+/// An HTTP host configuration or listener error.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A configured bound is invalid.
+    #[error("invalid relay HTTP configuration")]
+    Config,
+    /// The listener failed.
+    #[error("relay HTTP listener: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// A bounded HTTP host for a relay.
+#[derive(Debug, Clone)]
+pub struct Host {
+    relay: Relay,
+    config: Arc<Config>,
+    connections: Arc<Semaphore>,
+}
+impl Host {
+    /// Construct a host with fixed limits and a Network allowlist.
+    pub fn new(relay: Relay, config: Config) -> Result<Self, Error> {
+        if config.max_connections == 0
+            || config.max_connections > Semaphore::MAX_PERMITS
+            || config.max_header_bytes < 1024
+            || config.max_header_bytes > 16 * 1024 * 1024
+            || config.header_timeout.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(config.header_timeout)
+                .is_none()
+        {
+            return Err(Error::Config);
+        }
+        let connections = Arc::new(Semaphore::new(config.max_connections));
+        Ok(Self {
+            relay,
+            config: Arc::new(config),
+            connections,
+        })
+    }
+    /// Serve a bound TCP listener until the relay closes or the listener fails.
+    ///
+    /// Closing the relay also interrupts pending handshakes and active sessions.
+    pub async fn serve(&self, listener: TcpListener) -> Result<(), Error> {
+        let mut closed = self.relay.shutdown();
+        let mut tasks = JoinSet::new();
+        loop {
+            if *closed.borrow() {
+                break;
+            }
+            let permit = tokio::select! {
+                _ = closed.changed() => break,
+                permit = self.connections.clone().acquire_owned() => match permit { Ok(p) => p, Err(_) => break },
+            };
+            let accepted = tokio::select! {
+                _ = closed.changed() => break,
+                result = listener.accept() => result?,
+            };
+            let host = self.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                host.connection(accepted.0, accepted.1.ip()).await;
+            });
+            while tasks.try_join_next().is_some() {}
+        }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+    /// Serve TLS connections on a bound listener until the relay closes.
+    pub async fn serve_tls(
+        &self,
+        listener: TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> Result<(), Error> {
+        let mut closed = self.relay.shutdown();
+        let mut tasks = JoinSet::new();
+        loop {
+            if *closed.borrow() {
+                break;
+            }
+            let permit = tokio::select! {
+                _ = closed.changed() => break,
+                permit = self.connections.clone().acquire_owned() => match permit { Ok(p) => p, Err(_) => break },
+            };
+            let accepted = tokio::select! {
+                _ = closed.changed() => break,
+                result = listener.accept() => result?,
+            };
+            let host = self.clone();
+            let acceptor = acceptor.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                if let Ok(Ok(stream)) =
+                    tokio::time::timeout(host.config.header_timeout, acceptor.accept(accepted.0))
+                        .await
+                {
+                    host.connection(stream, accepted.1.ip()).await;
+                }
+            });
+            while tasks.try_join_next().is_some() {}
+        }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+    async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        mut stream: S,
+        peer: IpAddr,
+    ) {
+        let read = tokio::time::timeout(
+            self.config.header_timeout,
+            read_header(&mut stream, self.config.max_header_bytes),
+        )
+        .await;
+        let data = match read {
+            Ok(Ok(data)) => data,
+            _ => return,
+        };
+        let mut headers = [httparse::EMPTY_HEADER; 128];
+        let mut request = httparse::Request::new(&mut headers);
+        let header_end = match request.parse(&data) {
+            Ok(httparse::Status::Complete(end)) => end,
+            _ => return,
+        };
+        let (Some(method), Some(target)) = (request.method, request.path) else {
+            return;
+        };
+        let raw_path = target.split('?').next().unwrap_or("");
+        let path = match percent_encoding::percent_decode_str(raw_path).decode_utf8() {
+            Ok(path) => path,
+            Err(_) => {
+                let _ = response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "no network\n",
+                    "text/plain; charset=utf-8",
+                    false,
+                )
+                .await;
+                return;
+            }
+        };
+        if method == "GET" && path == "/healthz" {
+            let body = format!(
+                "{{\"ok\":true,\"version\":\"dev\",\"sessions\":{}}}\n",
+                self.relay.sessions()
+            );
+            let _ = response(&mut stream, 200, "OK", &body, "application/json", true).await;
+            return;
+        }
+        if let Some(directory) = &self.config.discovery
+            && (path == "/reach" || path == "/nearby")
+        {
+            discovery_request(
+                &mut stream,
+                directory,
+                peer,
+                method,
+                &path,
+                request.headers,
+                &data[header_end..],
+            )
+            .await;
+            return;
+        }
+        let from = self
+            .config
+            .discovery
+            .as_ref()
+            .and_then(|directory| directory.client_address(peer, request.headers));
+        let permit = match self.relay.try_reserve() {
+            Ok(permit) => permit,
+            Err(server::Error::Closed) => {
+                let _ = response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "closed\n",
+                    "text/plain; charset=utf-8",
+                    false,
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                let _ = response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "busy\n",
+                    "text/plain; charset=utf-8",
+                    false,
+                )
+                .await;
+                return;
+            }
+        };
+        let Some(network) = urls::relay_url_network(&path) else {
+            let _ = response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "no network\n",
+                "text/plain; charset=utf-8",
+                false,
+            )
+            .await;
+            return;
+        };
+        if !self.config.networks.is_empty() && !self.config.networks.contains(&network) {
+            let _ = response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "network not served\n",
+                "text/plain; charset=utf-8",
+                false,
+            )
+            .await;
+            return;
+        }
+        let prefixed = Prefixed {
+            inner: stream,
+            prefix: data,
+            offset: 0,
+        };
+        let result =
+            tokio::time::timeout(self.config.header_timeout, RelayPath::accept(prefixed)).await;
+        if let Ok(Ok(path)) = result {
+            let replacement = path.clone();
+            let _ = self
+                .relay
+                .serve_reserved(
+                    path,
+                    network,
+                    permit,
+                    from,
+                    Some(Box::pin(async move { replacement.replace().await })),
+                )
+                .await;
+        }
+    }
+}
+
+async fn discovery_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    directory: &Directory,
+    peer: IpAddr,
+    method: &str,
+    path: &str,
+    headers: &[httparse::Header<'_>],
+    prefix: &[u8],
+) {
+    let origin = directory.allowed_origin(headers);
+    let options = directory.options();
+    let Some(address) = directory.client_address(peer, headers) else {
+        discovery_response(
+            stream,
+            options.write_timeout,
+            400,
+            "Bad Request",
+            b"bad request\n",
+            false,
+            origin.as_deref(),
+            None,
+        )
+        .await;
+        return;
+    };
+    let Some(_permit) = directory.slot() else {
+        discovery_response(
+            stream,
+            options.write_timeout,
+            503,
+            "Service Unavailable",
+            b"busy\n",
+            false,
+            origin.as_deref(),
+            None,
+        )
+        .await;
+        return;
+    };
+    let expected = if path == "/reach" { "POST" } else { "GET" };
+    if method == "OPTIONS" {
+        let extra = format!(
+            "Access-Control-Allow-Methods: {expected}\r\nAccess-Control-Allow-Headers: Content-Type\r\n"
+        );
+        discovery_response(
+            stream,
+            options.write_timeout,
+            204,
+            "No Content",
+            b"",
+            false,
+            origin.as_deref(),
+            Some(&extra),
+        )
+        .await;
+        return;
+    }
+    if method != expected {
+        let extra = format!("Allow: {expected}, OPTIONS\r\n");
+        discovery_response(
+            stream,
+            options.write_timeout,
+            405,
+            "Method Not Allowed",
+            b"method not allowed\n",
+            false,
+            origin.as_deref(),
+            Some(&extra),
+        )
+        .await;
+        return;
+    }
+    let is_reach = path == "/reach";
+    if !directory.count(address, is_reach) {
+        discovery_response(
+            stream,
+            options.write_timeout,
+            429,
+            "Too Many Requests",
+            b"busy\n",
+            false,
+            origin.as_deref(),
+            None,
+        )
+        .await;
+        return;
+    }
+    if !is_reach {
+        match discovery::encode_nearby(&directory.nearby(Some(address))) {
+            Ok(body) => {
+                discovery_response(
+                    stream,
+                    options.write_timeout,
+                    200,
+                    "OK",
+                    &body,
+                    true,
+                    origin.as_deref(),
+                    None,
+                )
+                .await
+            }
+            Err(_) => {
+                discovery_response(
+                    stream,
+                    options.write_timeout,
+                    500,
+                    "Internal Server Error",
+                    b"internal\n",
+                    false,
+                    origin.as_deref(),
+                    None,
+                )
+                .await
+            }
+        }
+        return;
+    }
+    let body = tokio::time::timeout(
+        options.body_timeout,
+        read_http_body(stream, headers, prefix),
+    )
+    .await;
+    let typed = body
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|body| discovery::reach_body(&body).ok().map(str::to_owned));
+    let Some(typed) = typed else {
+        discovery_response(
+            stream,
+            options.write_timeout,
+            400,
+            "Bad Request",
+            b"bad request\n",
+            false,
+            origin.as_deref(),
+            None,
+        )
+        .await;
+        return;
+    };
+    let node = discovery::normalize_reach(&typed).and_then(|code| directory.reach(&code));
+    let Some(node) = node else {
+        discovery_response(
+            stream,
+            options.write_timeout,
+            404,
+            "Not Found",
+            b"not found\n",
+            false,
+            origin.as_deref(),
+            None,
+        )
+        .await;
+        return;
+    };
+    match discovery::encode_node(&node) {
+        Ok(body) => {
+            discovery_response(
+                stream,
+                options.write_timeout,
+                200,
+                "OK",
+                &body,
+                true,
+                origin.as_deref(),
+                None,
+            )
+            .await
+        }
+        Err(_) => {
+            discovery_response(
+                stream,
+                options.write_timeout,
+                500,
+                "Internal Server Error",
+                b"internal\n",
+                false,
+                origin.as_deref(),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discovery_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    timeout: Duration,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    json: bool,
+    origin: Option<&str>,
+    extra: Option<&str>,
+) {
+    let _ = tokio::time::timeout(timeout, async {
+        let content = if json { "application/json" } else { "text/plain; charset=utf-8" };
+        let mut header = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+        if let Some(origin) = origin { header.push_str("Access-Control-Allow-Origin: "); header.push_str(origin); header.push_str("\r\nVary: Origin\r\n"); }
+        if let Some(extra) = extra { header.push_str(extra); }
+        header.push_str("\r\n");
+        stream.write_all(header.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.shutdown().await
+    }).await;
+}
+
+async fn read_http_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    headers: &[httparse::Header<'_>],
+    prefix: &[u8],
+) -> io::Result<Vec<u8>> {
+    let mut transfer = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("transfer-encoding"));
+    let encoding = transfer
+        .next()
+        .map(|h| std::str::from_utf8(h.value).unwrap_or(""));
+    if transfer.next().is_some() {
+        return Err(io::Error::other("invalid transfer encoding"));
+    }
+    let mut lengths = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("content-length"));
+    let length = lengths.next().map(|h| {
+        std::str::from_utf8(h.value)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+    });
+    if lengths.next().is_some() || length == Some(None) || encoding.is_some() && length.is_some() {
+        return Err(io::Error::other("invalid content length"));
+    }
+    let mut reader = Prefixed {
+        inner: stream,
+        prefix: prefix.to_vec(),
+        offset: 0,
+    };
+    if let Some(encoding) = encoding {
+        if !encoding.eq_ignore_ascii_case("chunked") {
+            return Err(io::Error::other("invalid transfer encoding"));
+        }
+        let mut body = Vec::with_capacity(discovery::MAX_REACH_BODY);
+        loop {
+            let line = read_line(&mut reader, 1024).await?;
+            let size_text = line.split(|b| *b == b';').next().unwrap_or(&[]);
+            let text = std::str::from_utf8(size_text).map_err(io::Error::other)?;
+            let size = usize::from_str_radix(text, 16).map_err(io::Error::other)?;
+            if size > discovery::MAX_REACH_BODY - body.len() {
+                return Err(io::Error::other("body too large"));
+            }
+            if size == 0 {
+                for _ in 0..128 {
+                    if read_line(&mut reader, 8192).await?.is_empty() {
+                        return Ok(body);
+                    }
+                }
+                return Err(io::Error::other("too many trailers"));
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            reader.read_exact(&mut body[start..]).await?;
+            let mut end = [0; 2];
+            reader.read_exact(&mut end).await?;
+            if end != *b"\r\n" {
+                return Err(io::Error::other("invalid chunk"));
+            }
+        }
+    }
+    let length = length.flatten().unwrap_or(0);
+    if length > discovery::MAX_REACH_BODY {
+        return Err(io::Error::other("body too large"));
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await?;
+    Ok(body)
+}
+async fn read_line<S: AsyncRead + Unpin>(stream: &mut S, limit: usize) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    while line.len() < limit {
+        let byte = stream.read_u8().await?;
+        if byte == b'\r' {
+            if stream.read_u8().await? == b'\n' {
+                return Ok(line);
+            }
+            return Err(io::Error::other("invalid line"));
+        }
+        line.push(byte);
+    }
+    Err(io::Error::other("line too large"))
+}
+
+async fn read_header<S: AsyncRead + Unpin>(stream: &mut S, limit: usize) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut chunk = [0; 4096];
+    let mut scanned = 0;
+    loop {
+        if data[scanned..].windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(data);
+        }
+        scanned = data.len().saturating_sub(3);
+        let remaining = limit.saturating_sub(data.len());
+        if remaining == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP header too large",
+            ));
+        }
+        let allowed = remaining.min(chunk.len());
+        let count = stream.read(&mut chunk[..allowed]).await?;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete HTTP header",
+            ));
+        }
+        data.extend_from_slice(&chunk[..count]);
+    }
+}
+async fn response(
+    stream: &mut (impl AsyncWrite + Unpin),
+    status: u16,
+    reason: &str,
+    body: &str,
+    content_type: &str,
+    no_store: bool,
+) -> io::Result<()> {
+    let cache = if no_store {
+        "Cache-Control: no-store\r\n"
+    } else {
+        ""
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n{cache}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+/// Replays the bounded HTTP prefix to the WebSocket handshake parser.
+struct Prefixed<S> {
+    inner: S,
+    prefix: Vec<u8>,
+    offset: usize,
+}
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let count = buf.remaining().min(self.prefix.len() - self.offset);
+            buf.put_slice(&self.prefix[self.offset..self.offset + count]);
+            self.offset += count;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
