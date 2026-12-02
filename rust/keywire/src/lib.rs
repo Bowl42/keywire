@@ -6,15 +6,20 @@
 //! with the TypeScript implementation, checked by the shared vectors in
 //! `testdata/vectors/`.
 
-pub mod noise;
-pub mod pairing;
-pub mod proto;
-
 /// Discovery wire formats.
 pub mod discovery;
-/// Device and network identities.
+/// Keys, identifiers, names and domains.
 pub mod identity;
+/// Noise handshakes and transport ciphers.
+pub mod noise;
+/// Pairing codes, invites and signing proofs.
+pub mod pairing;
+pub mod proto;
+/// Signed membership: records, rosters, credentials and sync frames.
+pub mod roster;
 /// State wire primitives.
 pub mod state;
+/// Signed statements.
+pub mod statement;
 /// URL validation.
 pub mod urls;
