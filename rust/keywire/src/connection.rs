@@ -153,6 +153,7 @@ pub struct Conn {
     budget: Budget,
     mode: Mode,
     loopback: bool,
+    forward_links: Arc<crate::roster_revoke::ForwardLinks>,
     network: Option<(Weak<crate::network::Inner>, u64)>,
     peer_details: Option<crate::network::Peer>,
     forwarded: bool,
@@ -198,6 +199,9 @@ impl Conn {
     pub(crate) fn set_via(&mut self, via: &str) {
         self.via = via.to_owned();
     }
+    pub(crate) fn set_forward_limit(&mut self, limit: usize) {
+        self.forward_links = Arc::new(crate::roster_revoke::ForwardLinks::new(limit));
+    }
     pub(crate) fn attach_network(
         &mut self,
         network: Weak<crate::network::Inner>,
@@ -221,6 +225,28 @@ impl Conn {
     }
     pub(crate) fn network_context(&self) -> Option<(&Weak<crate::network::Inner>, u64)> {
         self.network.as_ref().map(|(network, id)| (network, *id))
+    }
+    pub(crate) fn matches_sync_context(
+        &self,
+        roster: &Arc<crate::roster::store::Roster>,
+        local: Key,
+    ) -> bool {
+        self.network
+            .as_ref()
+            .and_then(|(network, _)| network.upgrade())
+            .is_some_and(|network| network.matches_sync_context(roster, local))
+    }
+    pub(crate) fn install_revoke_handler(
+        &self,
+        handler: crate::network::RevokeHandler,
+    ) -> Result<(), crate::network::Error> {
+        if let Some((network, id)) = &self.network {
+            network
+                .upgrade()
+                .ok_or(crate::network::Error::Closed)?
+                .install_revoke_handler(*id, handler)?;
+        }
+        Ok(())
     }
     /// Current local and remote roster roles, if both devices remain admitted.
     pub fn admitted(&self) -> Option<(crate::roster::state::Role, crate::roster::state::Role)> {
@@ -247,6 +273,64 @@ impl Conn {
             result => result?,
         }
         Ok(self.open_service(service, compressed).await?)
+    }
+    /// Link both legs of an active forward to this connection's revocation.
+    ///
+    /// Keep the returned registration until the forward finishes. Dropping it
+    /// unlinks the streams; revoking or closing this connection resets both.
+    /// On refusal, both supplied streams are reset with the refusal code.
+    pub fn link_forward(
+        &self,
+        left: mux::Stream,
+        right: mux::Stream,
+    ) -> Result<crate::roster_revoke::ForwardLink, crate::roster_revoke::LinkError> {
+        if self.error().is_some() {
+            self.forward_links.revoke();
+        }
+        self.forward_links.link(left, Some(right))
+    }
+    /// Link the first leg while the other leg is being established.
+    ///
+    /// Complete the registration with [`crate::roster_revoke::ForwardLink::attach_right`].
+    /// On refusal, the supplied stream is reset with the refusal code.
+    pub fn link_forward_pending(
+        &self,
+        left: mux::Stream,
+    ) -> Result<crate::roster_revoke::ForwardLink, crate::roster_revoke::LinkError> {
+        if self.error().is_some() {
+            self.forward_links.revoke();
+        }
+        self.forward_links.link(left, None)
+    }
+    /// Link both legs to two connections whose revocation must stop a forward.
+    ///
+    /// Keep the returned registration until the forward finishes. If either
+    /// registration fails, both supplied streams are reset.
+    pub fn link_forward_between(
+        &self,
+        other: &Self,
+        left: mux::Stream,
+        right: mux::Stream,
+    ) -> Result<crate::roster_revoke::ForwardPair, crate::roster_revoke::LinkError> {
+        let first = self.link_forward(left.clone(), right.clone())?;
+        let second = other.link_forward(left, right)?;
+        Ok(crate::roster_revoke::ForwardPair::new(first, second))
+    }
+    /// Link a forward under construction to both dependent connections.
+    ///
+    /// Complete the registration with [`crate::roster_revoke::ForwardPair::attach_right`].
+    /// If either registration fails, the supplied stream is reset.
+    pub fn link_forward_between_pending(
+        &self,
+        other: &Self,
+        left: mux::Stream,
+    ) -> Result<crate::roster_revoke::ForwardPair, crate::roster_revoke::LinkError> {
+        let first = self.link_forward_pending(left.clone())?;
+        let second = other.link_forward_pending(left)?;
+        Ok(crate::roster_revoke::ForwardPair::new(first, second))
+    }
+    pub(crate) fn revoke_forwards(&self) {
+        self.forward_links.revoke();
     }
     /// The underlying multiplexing session.
     pub fn session(&self) -> &Session {
@@ -319,9 +403,12 @@ impl Conn {
     }
     /// Stop the connection.
     pub fn close(&self) {
+        self.revoke_forwards();
         self.session.close();
     }
 }
+pub(crate) type SessionSetup = Arc<dyn Fn(&Session) + Send + Sync>;
+
 pub(crate) async fn setup<
     P: Path + 'static,
     F: FnOnce(&Session) -> Result<(), mux::SessionError>,
@@ -363,6 +450,7 @@ pub(crate) async fn setup<
         budget: Budget::default(),
         mode: Mode::default(),
         loopback,
+        forward_links: Arc::new(crate::roster_revoke::ForwardLinks::default()),
         network: None,
         peer_details: None,
         forwarded: false,
