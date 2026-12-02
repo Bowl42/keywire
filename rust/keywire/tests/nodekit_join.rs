@@ -1,0 +1,525 @@
+use keywire::{
+    compress::negotiation::Mode,
+    connection::HandshakeConfig,
+    identity::Domain,
+    limits::Limits,
+    network::{Config, Network, pair::Service},
+    nodekit::{
+        identity::{IdentityStore, MemoryIdentity},
+        join::{self, Options},
+        member::Standing,
+        node::{Node, SelfInfo},
+    },
+    pair_connection::Approval,
+    roster::{
+        state::State,
+        store::{self, MemoryStore, Roster, RosterStore},
+    },
+    roster_sync::{Backend, SessionConfig},
+    roster_sync_trigger::{Coordinator, TriggerConfig},
+};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::net::TcpListener;
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+struct HostBackend(Arc<Roster>);
+impl Backend for HostBackend {
+    fn snapshot(&self) -> Result<State, store::Error> {
+        self.0.snapshot()
+    }
+    fn apply_sync(&self, records: &[Vec<u8>]) -> Result<(), store::Error> {
+        self.0.apply(records, now())?;
+        Ok(())
+    }
+}
+async fn host() -> (Node, Network, Coordinator<HostBackend>, String) {
+    let ids = MemoryIdentity::default();
+    let roster = Arc::new(MemoryStore::default());
+    let node = Node::open(
+        &ids,
+        roster,
+        &SelfInfo {
+            name: "host".into(),
+            meta: vec![],
+        },
+        &Domain::default(),
+        now(),
+    )
+    .unwrap();
+    let config = Config {
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network: node.identity.network,
+            keypair: node.identity.keypair.clone(),
+            features: 1,
+            timeout: std::time::Duration::from_secs(10),
+            loopback: None,
+        },
+        host_secret: None,
+        domain: Domain::default(),
+        roster: node.roster.clone(),
+        limits: Limits::default(),
+        compression: Mode::Auto,
+        passive: true,
+        extensions: vec![],
+    };
+    let network = Network::new(config).unwrap();
+    let backend = Arc::new(HostBackend(node.roster.clone()));
+    let coordinator = Coordinator::new(
+        node.roster.clone(),
+        backend,
+        node.identity.keypair.public(),
+        SessionConfig::default(),
+        TriggerConfig::default(),
+    )
+    .unwrap();
+    coordinator.bind(&network).unwrap();
+    network.set_pairing(Some(Service {
+        signer: Arc::new(node.identity.signer()),
+        invites: Arc::new(Vec::new),
+        approve: Arc::new(|_| {
+            Box::pin(async {
+                Approval {
+                    allow: true,
+                    ..Default::default()
+                }
+            })
+        }),
+        knocks: true,
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let serving = network.clone();
+    tokio::spawn(async move {
+        let _ = serving.listen(listener).await;
+    });
+    (node, network, coordinator, url)
+}
+fn options(host: &Node, url: String, name: &str) -> Options {
+    Options {
+        app: "example.test".into(),
+        domain: Domain::default(),
+        url,
+        remote: host.identity.keypair.public(),
+        network: host.identity.network,
+        node: [0; 16],
+        secret: None,
+        data: vec![1, 2],
+        info: SelfInfo {
+            name: name.into(),
+            meta: vec![],
+        },
+        signing: true,
+        limits: Limits::default(),
+        force: false,
+        now_ms: now(),
+    }
+}
+#[tokio::test]
+async fn joins_member_and_owner_and_retains_roster() {
+    let (host, network, _coordinator, url) = host().await;
+    let ids = MemoryIdentity::default();
+    let store = Arc::new(MemoryStore::default());
+    let member = join::member(
+        &ids,
+        store.clone(),
+        &options(&host, url.clone(), "device"),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        member
+            .status(now(), std::time::Duration::ZERO)
+            .unwrap()
+            .standing,
+        Standing::Ok
+    );
+    assert!(ids.load().unwrap().is_some());
+    assert!(!store.load().unwrap().is_empty());
+    let owner_ids = MemoryIdentity::default();
+    let owner_store = Arc::new(MemoryStore::default());
+    let mut owner_opts = options(&host, url, "other");
+    owner_opts.info.meta = vec![3];
+    let joined = join::owner(&owner_ids, owner_store, &owner_opts, |_| {})
+        .await
+        .unwrap();
+    assert!(joined.is_owner(now()).unwrap());
+    assert!(
+        joined
+            .roster
+            .snapshot()
+            .unwrap()
+            .owners()
+            .iter()
+            .any(|owner| owner.name == "other" && owner.meta == [3])
+    );
+    network.close();
+}
+
+#[tokio::test]
+async fn member_statements_require_the_joined_signing_key() {
+    let (host, network, _coordinator, url) = host().await;
+    for signing in [true, false] {
+        let mut opts = options(&host, url.clone(), "signing device");
+        opts.signing = signing;
+        let member = join::member(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &opts,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let statement = member.sign_statement("doc.approve", b"v1").unwrap();
+        let checked =
+            host.roster
+                .snapshot()
+                .unwrap()
+                .verify_statement(&statement, "doc.approve", now());
+        if signing {
+            assert_eq!(checked.unwrap().noise, member.identity.keypair.public());
+        } else {
+            assert!(checked.is_err());
+        }
+    }
+    network.close();
+}
+#[tokio::test]
+async fn refuses_held_network_and_invalid_member_metadata_without_writes() {
+    let ids = MemoryIdentity::default();
+    let store = Arc::new(MemoryStore::default());
+    let original = Node::open(
+        &ids,
+        store.clone(),
+        &SelfInfo {
+            name: "owner".into(),
+            meta: vec![],
+        },
+        &Domain::default(),
+        now(),
+    )
+    .unwrap();
+    let other_key = keywire::identity::Keypair::from_private([9; 32]);
+    let mut grant = store::Grant::new(store::GrantKind::Member);
+    grant.noise = Some(other_key.public().into());
+    grant.name = "other".into();
+    grant.expires_ms = (now() + 60_000) as u64;
+    original
+        .roster
+        .grant(&original.identity.signer(), &grant, now())
+        .unwrap();
+    let original_records = store.load().unwrap();
+    let mut opts = options(&original, "ws://127.0.0.1:1".into(), "new");
+    assert!(matches!(
+        join::member(&ids, store.clone(), &opts, |_| {}).await,
+        Err(join::Error::Held)
+    ));
+    assert_eq!(store.load().unwrap(), original_records);
+    opts.info.meta.push(1);
+    assert!(matches!(
+        join::member(&ids, store.clone(), &opts, |_| {}).await,
+        Err(join::Error::Invalid)
+    ));
+    assert_eq!(store.load().unwrap(), original_records);
+}
+
+#[tokio::test]
+async fn identity_save_failure_restores_old_roster() {
+    use keywire::nodekit::identity::{self, Identity};
+    #[derive(Debug)]
+    struct Failing;
+    impl IdentityStore for Failing {
+        fn load(&self) -> Result<Option<Identity>, identity::Error> {
+            Ok(None)
+        }
+        fn save(&self, _: &Identity) -> Result<(), identity::Error> {
+            Err(identity::Error::Poisoned)
+        }
+    }
+    let (host, network, _coordinator, url) = host().await;
+    let store = Arc::new(MemoryStore::default());
+    let result = join::member(
+        &Failing,
+        store.clone(),
+        &options(&host, url, "device"),
+        |_| {},
+    )
+    .await;
+    assert!(matches!(result, Err(join::Error::Identity(_))));
+    assert!(store.load().unwrap().is_empty());
+    network.close();
+}
+
+#[tokio::test]
+async fn one_invite_admits_only_one_concurrent_join() {
+    use keywire::{nodekit::invites::Invites, noise::Pattern};
+    use std::time::{Duration, Instant};
+
+    let (host, network, _coordinator, url) = host().await;
+    let invitations = Arc::new(Invites::default());
+    let (invite, _) = invitations.open(Duration::from_secs(60)).unwrap();
+    let snapshot = invitations.clone();
+    let spend = invitations.clone();
+    network.set_pairing(Some(Service {
+        signer: Arc::new(host.identity.signer()),
+        invites: Arc::new(move || snapshot.list(Instant::now()).unwrap()),
+        approve: Arc::new(move |pairing| {
+            let spend = spend.clone();
+            Box::pin(async move {
+                Approval {
+                    allow: pairing.pattern == Pattern::Pair
+                        && spend.use_invite(pairing.invite, Instant::now()).unwrap(),
+                    temporary: true,
+                    ..Default::default()
+                }
+            })
+        }),
+        knocks: false,
+    }));
+    let mut first = options(&host, url.clone(), "first");
+    first.secret = Some(invite.secret);
+    let mut second = options(&host, url, "second");
+    second.secret = Some(invite.secret);
+    let first_ids = MemoryIdentity::default();
+    let second_ids = MemoryIdentity::default();
+    let first_store = Arc::new(MemoryStore::default());
+    let second_store = Arc::new(MemoryStore::default());
+    let (a, b) = tokio::join!(
+        join::member(&first_ids, first_store, &first, |_| {}),
+        join::member(&second_ids, second_store, &second, |_| {})
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(invitations.list(Instant::now()).unwrap().is_empty());
+    network.close();
+}
+
+#[tokio::test]
+async fn refused_invitation_preserves_stores_and_remains_open() {
+    use keywire::nodekit::invites::Invites;
+    use std::time::{Duration, Instant};
+
+    let (host, network, _coordinator, url) = host().await;
+    let invites = Arc::new(Invites::default());
+    let (invite, _) = invites.open(Duration::from_secs(60)).unwrap();
+    let snapshot = invites.clone();
+    network.set_pairing(Some(Service {
+        signer: Arc::new(host.identity.signer()),
+        invites: Arc::new(move || snapshot.list(Instant::now()).unwrap()),
+        approve: Arc::new(|_| Box::pin(async { Approval::default() })),
+        knocks: false,
+    }));
+    let mut opts = options(&host, url, "refused owner");
+    opts.secret = Some(invite.secret);
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    assert!(
+        join::owner(&ids, records.clone(), &opts, |_| {})
+            .await
+            .is_err()
+    );
+    assert!(ids.load().unwrap().is_none());
+    assert!(records.load().unwrap().is_empty());
+    assert_eq!(invites.list(Instant::now()).unwrap().len(), 1);
+    network.close();
+}
+
+#[tokio::test]
+async fn forced_join_replaces_a_held_network() {
+    let (host, network, _coordinator, url) = host().await;
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    let old = Node::open(
+        &ids,
+        records.clone(),
+        &SelfInfo {
+            name: "old owner".into(),
+            meta: vec![],
+        },
+        &Domain::default(),
+        now(),
+    )
+    .unwrap();
+    let other_key = keywire::identity::Keypair::from_private([9; 32]);
+    let mut grant = store::Grant::new(store::GrantKind::Member);
+    grant.noise = Some(other_key.public().into());
+    grant.name = "other".into();
+    grant.expires_ms = (now() + 60_000) as u64;
+    old.roster
+        .grant(&old.identity.signer(), &grant, now())
+        .unwrap();
+    let mut opts = options(&host, url, "new owner");
+    assert!(matches!(
+        join::owner(&ids, records.clone(), &opts, |_| {}).await,
+        Err(join::Error::Held)
+    ));
+    opts.force = true;
+    let joined = join::owner(&ids, records.clone(), &opts, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(joined.identity.network, host.identity.network);
+    assert_ne!(joined.identity.network, old.identity.network);
+    assert_eq!(ids.load().unwrap().unwrap().network, host.identity.network);
+    assert!(
+        Node::open(&ids, records, &opts.info, &opts.domain, now())
+            .unwrap()
+            .is_owner(now())
+            .unwrap()
+    );
+    network.close();
+}
+
+#[tokio::test]
+async fn owner_knock_is_refused_during_cooldown_then_accepted() {
+    use keywire::nodekit::{knock_gate::KnockGate, pairings::Pairings};
+    use std::time::Duration;
+
+    let (host, network, _coordinator, url) = host().await;
+    let gate = Arc::new(KnockGate::new(Duration::from_secs(2)));
+    let pending = Pairings::default();
+    let mut changes = pending.watch();
+    let approver = pending.clone();
+    network.set_pairing(Some(Service {
+        signer: Arc::new(host.identity.signer()),
+        invites: Arc::new(Vec::new),
+        approve: Arc::new(move |pairing| {
+            let gate = gate.clone();
+            let approver = approver.clone();
+            Box::pin(async move {
+                gate.approve(pairing, |pairing| async move {
+                    approver.approve(pairing, None).await
+                })
+                .await
+            })
+        }),
+        knocks: true,
+    }));
+    let opts = options(&host, url, "knocking owner");
+    let first_ids = MemoryIdentity::default();
+    let first_store = Arc::new(MemoryStore::default());
+    let first = join::owner(&first_ids, first_store, &opts, |_| {});
+    let answer = async {
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = pending.list().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(pending.answer(requests[0].id, false).unwrap());
+    };
+    let (result, ()) = tokio::join!(first, answer);
+    assert!(result.is_err());
+    assert!(first_ids.load().unwrap().is_none());
+    assert!(
+        join::owner(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &opts,
+            |_| {}
+        )
+        .await
+        .is_err()
+    );
+    assert!(pending.list().unwrap().is_empty());
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let _ = changes.borrow_and_update();
+    let answer = async {
+        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = pending.list().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(pending.answer(requests[0].id, true).unwrap());
+    };
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    let (joined, ()) = tokio::join!(join::owner(&ids, records, &opts, |_| {}), answer);
+    assert!(joined.unwrap().is_owner(now()).unwrap());
+    network.close();
+}
+
+#[tokio::test]
+async fn joins_member_through_relay() {
+    use keywire::{
+        identity::Keypair,
+        relay::{
+            http::{self, Host},
+            network::{Client, ClientConfig, PairingService},
+            pair::responder,
+            server::{Config as RelayConfig, Relay},
+        },
+    };
+    use std::{sync::RwLock, time::Duration};
+    let (host, network, _coordinator, _) = host().await;
+    let relay = Relay::new(RelayConfig::new(Keypair::from_private([33; 32]))).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = Host::new(relay.clone(), http::Config::default()).unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+    let service = PairingService {
+        responder: responder::Config {
+            app: "example.test".into(),
+            network: host.identity.network,
+            keypair: host.identity.keypair.clone(),
+            signer: host.identity.signer(),
+            domain: Domain::default(),
+            roster: host.roster.clone(),
+            invites: Arc::new(RwLock::new(Vec::new())),
+            knocks: true,
+            features: 1,
+            handshake_timeout: Duration::from_secs(5),
+            pair_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(1),
+        },
+        approve: Arc::new(|_| {
+            Box::pin(async {
+                responder::Approval {
+                    allow: true,
+                    ..Default::default()
+                }
+            })
+        }),
+    };
+    let mut config = ClientConfig {
+        pairing: Some(Arc::new(service)),
+        ..Default::default()
+    };
+    config.incoming.knocks = true;
+    let client = Client::new(
+        network.clone(),
+        host.identity.keypair.clone(),
+        vec![url.clone()],
+        config,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !client.manager().status()[0].connected || relay.sessions() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut opts = options(&host, url, "relay device");
+    opts.node = host.roster.snapshot().unwrap().owners()[0].node_id;
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    let member = join::member(&ids, records, &opts, |_| {}).await.unwrap();
+    assert_eq!(
+        member.status(now(), Duration::ZERO).unwrap().standing,
+        Standing::Ok
+    );
+    client.close();
+    network.close();
+    relay.close();
+    server_task.abort();
+}

@@ -4,6 +4,42 @@ use std::time::Duration;
 #[test]
 fn defaults_and_zero_values() {
     let defaults = Limits::default();
+    let zero = Limits {
+        pending_handshakes: 0,
+        unadmitted_conns: 0,
+        forwards_per_conn: 0,
+        forwards_per_network: 0,
+        forward_setup_timeout: Duration::ZERO,
+        forwarded_per_conn: 0,
+        guest_handshakes: 0,
+        guest_conns: 0,
+        guest_conns_per_network: 0,
+        accept_queue: 0,
+        admission_check: Duration::ZERO,
+        handshake_timeout: Duration::ZERO,
+        probe_timeout: Duration::ZERO,
+        suspect_after: Duration::ZERO,
+        node_watch_interval: Duration::ZERO,
+        direct_attempt: Duration::ZERO,
+        race_head_start: Duration::ZERO,
+        indirect_attempt: Duration::ZERO,
+        pair_timeout: Duration::ZERO,
+        pair_idle: Duration::ZERO,
+        max_streams: 0,
+        accept_backlog: 0,
+        extension_streams: 0,
+        peer_conns: 0,
+        keep_alive: Duration::ZERO,
+        idle_timeout: Duration::ZERO,
+        stall_timeout: Duration::ZERO,
+        relay_pairings: 0,
+        max_guest_networks: 0,
+        compression_memory: 0,
+        compression_idle: Duration::ZERO,
+        stream_window: 0,
+        conn_window: 0,
+    };
+    assert_eq!(zero.normalized().unwrap(), defaults);
     assert_eq!(defaults.unadmitted_conns, 64);
     assert_eq!(defaults.forwarded_per_conn, 32);
     assert_eq!(defaults.forwards_per_conn, 8);
@@ -27,6 +63,34 @@ fn defaults_and_zero_values() {
     let config = defaults.mux_config().unwrap();
     assert_eq!(config.max_streams, 256);
     assert_eq!(config.stream_window, mux::STREAM_WINDOW);
+}
+
+#[test]
+fn largest_windows_and_valid_custom_limits_are_preserved() {
+    let limits = Limits {
+        stream_window: mux::MAX_STREAM_WINDOW,
+        conn_window: mux::MAX_CONN_WINDOW,
+        max_streams: 19,
+        accept_backlog: 7,
+        extension_streams: 5,
+        keep_alive: Duration::from_secs(2),
+        idle_timeout: Duration::from_secs(3),
+        stall_timeout: Duration::from_secs(4),
+        pair_idle: Duration::from_secs(8),
+        pair_timeout: Duration::from_secs(9),
+        max_guest_networks: 1 << 20,
+        ..Limits::default()
+    };
+    assert_eq!(limits.clone().normalized().unwrap(), limits);
+    let config = limits.mux_config().unwrap();
+    assert_eq!(config.stream_window, mux::MAX_STREAM_WINDOW);
+    assert_eq!(config.conn_window, mux::MAX_CONN_WINDOW);
+    assert_eq!(config.max_streams, 19);
+    assert_eq!(config.accept_backlog, 7);
+    assert_eq!(config.max_extension_streams, 5);
+    assert_eq!(config.keep_alive, Duration::from_secs(2));
+    assert_eq!(config.timeout, Duration::from_secs(3));
+    assert_eq!(config.stall_timeout, Duration::from_secs(4));
 }
 #[test]
 fn refuses_invalid_windows_and_timers() {

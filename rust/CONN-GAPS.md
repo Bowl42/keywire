@@ -2,6 +2,66 @@
 
 Inventory extracted from the Go source. This is not a completed behavioral audit: unchecked limits, refusals, and test parity must be reviewed before closing the task.
 
+## Follow-up findings
+
+- Mux resets now have a bounded queue independent of other control frames,
+  so a full control queue cannot discard a reset. A regression test fills the
+  control queue and checks that the writer sends the reset.
+- Automatic owner dialing includes advertised relays and rotates through them
+  across failed rounds. On-demand owner dialing races all advertised relays;
+  integration tests use a dead first relay and a reachable second relay.
+  A failed relay attempt retains its URL and underlying error in the
+  unreachable error chain.
+- `connection_fuzz.rs` covers the pairing request, roster frame and relay path
+  seed cases in `go/fuzz_test.go`, including invalid lengths and unknown
+  protobuf fields. It also covers the encrypted credential and relay hello
+  seeds in `go/handshake_fuzz_test.go`, checking that admission is tied to the
+  authenticated key and that the empty guest hello is refused.
+- The direct-dial credential-chain test starts the receiver with an empty
+  roster, sends a delegated owner's member grant, and checks both peer
+  metadata and admission after reopening the receiver's store. Removing the
+  dialer's credentials causes the test to fail.
+- `accept_stream` accepts peers unknown at connection time and reports their
+  authenticated key, unknown role, and route in `StreamPeer`. The older
+  `accept_any_stream` retains its optional admitted-peer metadata.
+- `peers` includes a live peer unknown at connection time, with its unknown
+  role and route, matching Go's presence reporting. Direct and forwarded
+  connections are covered.
+- Two independent member devices sharing one key retain both of their
+  inbound connections, as in `TestDeviceConnectionsAreNotRedundantPaths`.
+- `TestConnectionsToOneKeyAreBounded` is covered with three independent
+  member processes sharing a key and a limit of two: the oldest connection
+  closes and the two retained connections both carry streams. The test fails
+  if eviction is delayed until the limit has already been exceeded.
+- When two busy paths are already draining, a better incoming path no longer
+  causes a third busy local path to drain. The path-ranking integration test
+  reproduces this case and fails with the earlier retirement logic.
+- Rejected carried paths are explicitly closed, and their accept permits are
+  released. Network shutdown and expiration of a dispatched handshake also
+  explicitly close the path, even when a custom path does not close on drop.
+  Regression tests cover both direct and relayed outbound paths and an
+  incoming responder stalled while writing its reply.
+- Relay status reports the live session's measured RTT; the relay network
+  regression waits for a measurement and compares it with the session value.
+- `Stream::drain` now follows the Go behavior: plain streams return
+  immediately, while compressed streams honor the write deadline. Tests cover
+  an expired deadline, a reset plain stream, and a blocked compressed queue.
+- Roster sync receives all batches before calling `Backend::apply_sync` and
+  documents the atomicity requirement, but the library does not provide an
+  implementation for the persistent roster store. Implementing that backend
+  requires a store operation that applies all chunks to one private snapshot,
+  saves once and publishes once while holding the roster mutation lock.
+- Network-change probes cover tracked device connections, guest relay carriers,
+  and configured relay-manager registrations, with silent relay regressions.
+  Registration snapshots currently use a temporary watch, so probing these
+  registrations is skipped if all 16 watch slots are occupied. On-demand
+  manager sessions are also absent from this watch. A bounded manager snapshot
+  independent of watch slots is needed to finish matching
+  `TestNetworkChangedProbesConnectionsAndRelays`.
+- The remaining entries below are the previous inventory, not a completed
+  audit. Statements about relay, roster sync, pairing and guest work being
+  absent or concurrent may be stale and must be verified against current code.
+
 ## go/app.go
 
 Exported declarations:
@@ -28,16 +88,16 @@ Exported declarations:
 Forwarded mux streams can now be authenticated and tracked with their carrier
 identity; path selection and retirement rank direct, forwarded, then relayed
 connections. Owner and member dialing can request forwarding over existing
-eligible owner connections, with bounded races and cancellation. Relay
-dialing remains absent and is concurrent work. The owner forwarding service
+eligible owner connections, with bounded races and cancellation. Owner dialing
+also uses advertised relays through an attached relay manager. The owner forwarding service
 now implements admission, limits, cancellation, revocation and bidirectional
 piping between existing device connections. Direct dials can retain a peer
 not yet in the local roster, subject to a configurable bound. They survive
 unrelated roster changes, become admitted when their grant arrives, and end
 on revocation. `accept_any_stream` and `peer_connections` expose their optional
-connection-time metadata. The existing `accept_stream` refuses streams from
-such connections because its return type requires an admitted `Peer`; Go
-returns a peer with an unknown role. Roster sync remains concurrent work.
+connection-time metadata. `accept_stream` returns a `StreamPeer` with an
+unknown role for these connections. Roster sync still needs a persistent
+backend with atomic multi-batch application.
 `Network::serve_path` and `AcceptPermit::serve_path` tie an incoming path to
 a caller-supplied shutdown future, including handshake cancellation and
 closing an established connection, as the Go HTTP request context does.
@@ -48,7 +108,8 @@ Further options and error parity require audit.
 Exported declarations:
 - None found by declaration scan.
 
-Rust implementation exists in the assigned modules; detailed options, limits, behaviors and tests remain to be audited.
+Rust races direct WebSocket, forwarding and relay paths. Detailed options,
+limits, behaviors and tests remain to be audited.
 
 ## go/network_accept.go
 
@@ -68,7 +129,13 @@ Exported declarations:
 - `func (n *Network) Peers() []PeerState {`
 - `func (n *Network) Watch(ctx context.Context, f func([]PeerState)) {`
 
-Rust has connected, path, peers, and watch; detailed behavior still needs comparison.
+Rust has connected, path, peers, and watch. Presence includes peers unknown at
+connection time, as Go does; tests cover their direct and forwarded paths.
+The silent-owner test checks that an unresponsive path stops being selected
+without closing the connection, that recovery notifies the watcher, and that
+a newly available relay path replaces it after an unanswered probe. Relay RTT
+reporting is covered separately. Further watch and latency behavior still
+needs comparison.
 
 ## go/network_probe.go
 
@@ -78,8 +145,9 @@ Exported declarations:
 Existing paths are probed before ranking. When the bounded probe pool is
 occupied, pending peer rankings are now coalesced in a bounded queue instead
 of being discarded. The saturation regression test covers a blocked probe to
-one peer while a second peer acquires duplicate connections. Relay probing
-remains part of the absent relay integration.
+one peer while a second peer acquires duplicate connections. Network-change
+probes also cover guest relay carriers and configured manager registrations;
+on-demand sessions and exhausted manager watch slots still need handling.
 
 ## go/network_race.go
 
@@ -89,14 +157,19 @@ Exported declarations:
 The bounded race now implements direct head start, early indirect fallback,
 per-attempt deadlines, cancellation and late completion. Owner dialing races
 direct endpoints against eligible forwarding nodes; member dialing races
-forward requests and resets the losers. Automatic relay dialing is absent.
+forward requests and resets the losers. Automatic owner dialing tries one relay
+per round in rotation; on-demand owner dialing races the advertised relays.
 
 ## go/network_watch.go
 
 Exported declarations:
 - None found by declaration scan.
 
-Rust implementation exists in the assigned modules; detailed options, limits, behaviors and tests remain to be audited.
+Owner connections use the shorter node keepalive interval. The watcher marks
+silent owner paths unavailable, notifies presence subscribers on changes in
+either direction, and wakes the owner dialer when a path first goes silent.
+`passive_network_watches_silent_owner_paths_and_recovery` covers silence,
+recovery, watcher notification and replacement by a newly available path.
 
 ## go/conn.go
 
@@ -124,14 +197,22 @@ Rust implementation exists in the assigned modules; detailed options, limits, be
 Exported declarations:
 - `func (n *Network) SyncRoster(ctx context.Context, key Key) error {`
 
-Roster sync belongs to concurrent work; connection-side integration needs review.
+The explicit sync API selects a tracked connection and rejects self and
+unavailable targets. Tests exercise cancellation, waiting for all record
+batches, the three-node ring and revocation. Unit tests cover the Go slot-wait
+timeout; an integration test covers cancellation and slot reuse. The
+persistent atomic backend described above is still missing.
 
 ## go/handshake.go
 
 Exported declarations:
 - None found by declaration scan.
 
-Rust implementation exists in the assigned modules; detailed options, limits, behaviors and tests remain to be audited.
+The legacy IK dialer test sends an empty, malformed, and otherwise valid
+feature-bearing second-message payload, checking that only the empty reply is
+accepted when features were not offered. Encrypted credential seed cases cover
+admission of the authenticated key. Further behavior and test parity remain to
+be audited.
 
 ## go/peer.go
 
@@ -178,12 +259,30 @@ reachable only through another node is refused. A mixed saturation test holds
 31 established connections and one handshake against the shared carrier limit. Relay integration remains open.
 Other options and error behavior still need comparison.
 
+Plain application-stream empty reads now wait for data, EOF or an error as
+Go's mux stream does, without consuming data; compressed empty reads return
+immediately. A regression checks both encodings, deadline and EOF behavior.
+The lower-level Rust `AsyncRead` implementation retains its empty-buffer
+convention.
+
 ## go/peers.go
 
 Exported declarations:
 - None found by declaration scan.
 
-Rust implementation exists in the assigned modules; detailed options, limits, behaviors and tests remain to be audited.
+Automatic owner dialing and relay rotation are implemented. Go also offers
+WebRTC upgrades over indirect paths, including delayed, bounded and retried
+offers for members. Rust has no WebRTC path or signaling implementation, so
+those upgrades and their tests are still missing. Detailed behavior and test
+parity for the remaining peer dialer also require audit. A regression based on
+`TestPeerDialerCloseCancelsAttempt` verifies that network shutdown interrupts
+an automatic dial stalled during WebSocket upgrade and closes its socket; it
+fails if the dial ignores shutdown. Unlike Go's blocking `Close`, Rust's
+synchronous `close` signals asynchronous workers rather than joining them.
+`TestPeerDialerUnlessPassive` is covered through an advertised endpoint: a
+passive network starts no automatic dial, including after a network-change
+notification, while an explicit stream open still connects and carries data.
+The test fails if passive mode starts the automatic scheduler.
 
 ## go/extension.go
 
@@ -201,6 +300,15 @@ peer is refused until admitted; the first subsequent incoming extension starts
 the connected callback before serving, and closing invokes the ended callback.
 Role-feed refreshes read the roster under the feed lock, preventing concurrent
 notifications from restoring an older snapshot after a newer one.
+Network extension handlers now retain a shared per-connection permit until
+the handler returns, including after a peer resets its stream. A regression
+covers refusal across services, continued progress of the first handler, and
+reuse after it returns. Guest server dispatch still needs the same handler
+lifetime bound in `guest_server.rs`; its current mux stream limit releases a
+slot when a stream resets even if its handler remains active. Network dispatch
+uses handler permits independently of the mux's total stream bound, so a handler
+that returns with its stream still open releases its extension slot; a regression
+keeps that stream open while another handler starts.
 
 ## go/service.go
 
@@ -220,6 +328,8 @@ IK feature intersection, legacy empty payloads, strict credentials and reply
 decoding, and loopback view and proof checks are implemented in connection,
 noise and compress. Their valid and refused vectors and connection handshake
 tests cover the supported IK path; pairing and guest handshakes remain theirs.
+The network handshake also has a save-failure regression: credentials that
+cannot be persisted are refused without publishing the roster change.
 
 ## go/stream_compress.go
 
@@ -235,7 +345,11 @@ Exported declarations:
 Connection streams implement optional block encoding, write-side toggling,
 bounded memory, deadlines and malformed-data resets. Compression vectors and
 the connection stream tests cover plain and encoded traffic, memory refusal,
-corruption, deadline and closure. Pairing and guest integration remain open.
+corruption, deadline and closure. The Go mixed-feature cases are covered in
+both stream directions; a raw-wire test verifies that compression-off cannot
+be overridden by a caller on a compressed stream opened by the peer. Both
+tests fail when their respective feature intersection or off-policy check is
+removed. Pairing and guest integration remain open.
 
 ## go/msg_path.go
 
@@ -286,14 +400,23 @@ cover signing keys, domains and identifiers.
 Exported declarations:
 - None found by declaration scan.
 
-Rust implementation exists in the assigned modules; detailed options, limits, behaviors and tests remain to be audited.
+Rust lazily loads or creates one 32-byte file and caches the result, including
+failure. The host name is bound into loopback proofs. The Unix test covers
+concurrent creators, permissions and short files, matching the core of Go's
+`TestHostSecret`. An empty configured host name resolves lazily from the
+operating system, and lookup failure permits an empty name as in Go. A real
+loopback handshake verifies the name resolution, and a unit test checks that
+a failed file load stays cached. Rust bounds host names to 255 bytes, unlike Go.
 
 ## go/hostsecret_unix.go
 
 Exported declarations:
 - None found by declaration scan.
 
-Rust implementation exists in the assigned modules; detailed options, limits, behaviors and tests remain to be audited.
+Rust checks regular-file type, exact size and group/other permission bits,
+creates a private temporary file and atomically links it into place. The Unix
+creation and refusal test covers these paths, but does not exercise every
+possible filesystem failure.
 
 ## go/hostsecret_windows.go
 
@@ -357,4 +480,6 @@ Connection closures now also enter a bounded, coalescing scheduler queue,
 including closures before a live state has been observed. Unit tests check
 backoff and queue bounds, and an integration test checks a rapidly closing
 owner does not trigger immediate repeated dials.
-Integration with forwarding and relays remains open.
+Integration with relay scheduling now includes alternating relays and
+on-demand racing, as covered by the network relay regression tests. Further
+comparison with the peer-dialer Go tests remains open.

@@ -1,0 +1,203 @@
+use keywire::discovery::{
+    self,
+    client::{Client, Error},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+async fn server(status: u16, body: Vec<u8>) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ignored", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; 1024];
+        let n = stream.read(&mut request).await.unwrap();
+        request.truncate(n);
+        let header = format!(
+            "HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(header.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        request
+    });
+    (url, task)
+}
+fn node() -> discovery::Node {
+    discovery::Node {
+        network: [1; 32],
+        node: [2; 16],
+        key: [3; 32],
+        name: "desk".into(),
+        network_name: "".into(),
+        info: vec![1, 2, 3],
+    }
+}
+#[tokio::test]
+async fn nearby_and_reach_requests_and_refusals() {
+    let client = Client::with_defaults().unwrap();
+    let wanted = node();
+    let (url, task) = server(
+        200,
+        discovery::encode_nearby(std::slice::from_ref(&wanted)).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        client.nearby(&url).await.unwrap().as_slice(),
+        std::slice::from_ref(&wanted)
+    );
+    assert!(
+        String::from_utf8(task.await.unwrap())
+            .unwrap()
+            .starts_with("GET /nearby HTTP/1.1\r\n")
+    );
+    let (url, task) = server(200, discovery::encode_node(&wanted).unwrap()).await;
+    assert_eq!(client.reach(&url, "2345-6789").await.unwrap(), Some(wanted));
+    let request = String::from_utf8(task.await.unwrap()).unwrap();
+    assert!(request.starts_with("POST /reach HTTP/1.1\r\n"));
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("content-type: application/json")
+    );
+    assert!(
+        client
+            .reach("ws://127.0.0.1:1", "bad")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        client.reach("https://example.org", "bad").await,
+        Err(Error::Url)
+    ));
+    for status in [429, 503] {
+        let (url, _) = server(status, vec![]).await;
+        assert!(matches!(client.nearby(&url).await, Err(Error::Busy)));
+    }
+    let (url, _) = server(404, vec![]).await;
+    assert!(matches!(
+        client.nearby(&url).await,
+        Err(Error::NearbyUnavailable)
+    ));
+    let (url, _) = server(404, vec![]).await;
+    assert!(client.reach(&url, "23456789").await.unwrap().is_none());
+    for status in [302, 418] {
+        let (url, _) = server(status, vec![]).await;
+        assert!(matches!(client.nearby(&url).await, Err(Error::Status(_))));
+    }
+    for body in [
+        b"null".to_vec(),
+        b"{}".to_vec(),
+        vec![b' '; discovery::MAX_ANSWER + 1],
+    ] {
+        let (url, _) = server(200, body).await;
+        assert!(matches!(client.nearby(&url).await, Err(Error::Answer)));
+    }
+}
+
+#[tokio::test]
+async fn largest_shared_answer_is_accepted() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/vectors/discovery/answers.json"
+    ))
+    .unwrap();
+    let answer = fixture["answer"].as_str().unwrap().as_bytes().to_vec();
+    let (url, task) = server(200, answer).await;
+    assert_eq!(
+        Client::with_defaults()
+            .unwrap()
+            .nearby(&url)
+            .await
+            .unwrap()
+            .len(),
+        16
+    );
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_reach_and_nearby_answers_are_refused() {
+    let client = Client::with_defaults().unwrap();
+    let good = String::from_utf8(discovery::encode_node(&node()).unwrap()).unwrap();
+    let replacements = [
+        ("\"name\":\"desk\"", "\"name\":1".to_string()),
+        ("\"name\":\"desk\"", "\"name\":\" desk\"".to_string()),
+        ("\"info\":\"AQID\"", "\"info\":\"AQ==\"".to_string()),
+        ("\"info\":\"AQID\"", "\"info\":\"AQJ\"".to_string()),
+        ("\"info\":\"AQID\"", "\"info\":\"+/8\"".to_string()),
+        (
+            "\"info\":\"AQID\"",
+            format!("\"info\":\"{}\"", "A".repeat(88)),
+        ),
+        (
+            "\"node\":\"02020202020202020202020202020202\"",
+            "\"node\":\"0202\"".to_string(),
+        ),
+        (
+            "\"node\":\"02020202020202020202020202020202\"",
+            "\"node\":\"CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD\"".to_string(),
+        ),
+    ];
+    let mut invalid = vec![
+        b"[]".to_vec(),
+        b"null".to_vec(),
+        b"{".to_vec(),
+        b"{}".to_vec(),
+    ];
+    invalid.push(format!("{good}x").into_bytes());
+    invalid.push(format!("{},\"extra\":\"\"}}", good.trim_end_matches('}')).into_bytes());
+    for (from, to) in replacements {
+        assert!(good.contains(from));
+        invalid.push(good.replacen(from, &to, 1).into_bytes());
+    }
+    let mut bad_utf8 = good
+        .replace("\"name\":\"desk\"", "\"name\":\"!\"")
+        .into_bytes();
+    let index = bad_utf8.iter().position(|&byte| byte == b'!').unwrap();
+    bad_utf8[index] = 0xff;
+    invalid.push(bad_utf8);
+    for body in invalid {
+        let (url, task) = server(200, body).await;
+        assert!(matches!(
+            client.reach(&url, "23456789").await,
+            Err(Error::Answer)
+        ));
+        task.await.unwrap();
+    }
+    for body in [
+        format!("[{}]", vec![good.as_str(); 17].join(",")),
+        good.clone(),
+        format!("[{good},null]"),
+    ] {
+        let (url, task) = server(200, body.into_bytes()).await;
+        assert!(matches!(client.nearby(&url).await, Err(Error::Answer)));
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn chunked_answer_is_bounded_without_content_length() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        let _ = stream.read(&mut request).await.unwrap();
+        let body = vec![b' '; discovery::MAX_ANSWER + 1];
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+    });
+    assert!(matches!(
+        Client::with_defaults().unwrap().nearby(&url).await,
+        Err(Error::Answer)
+    ));
+    task.await.unwrap();
+}

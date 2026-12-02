@@ -1,0 +1,536 @@
+use keywire::{
+    identity::Keypair,
+    relay::{
+        discovery::{Config as DirectoryConfig, Directory},
+        http::{self, Host},
+        server::{Config as RelayConfig, Relay},
+    },
+};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+
+async fn serve(directory: DirectoryConfig) -> (Relay, SocketAddr, JoinHandle<()>) {
+    let directory = Arc::new(Directory::new(directory).unwrap());
+    let mut config = RelayConfig::new(Keypair::from_private([44; 32]));
+    config.service = Some(directory.clone());
+    let relay = Relay::new(config).unwrap();
+    let host = Host::new(
+        relay.clone(),
+        http::Config {
+            discovery: Some(directory),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { host.serve(listener).await.unwrap() });
+    (relay, address, task)
+}
+
+async fn request(address: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        stream.take(16_384).read_to_end(&mut bytes),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[tokio::test]
+async fn cors_preflight_methods_and_fixed_window_limits() {
+    let (relay, address, task) = serve(DirectoryConfig {
+        origins: vec!["https://site.example".into()],
+        nearby_per_minute: 2,
+        reach_per_minute: 1,
+        ..Default::default()
+    })
+    .await;
+    let good = request(
+        address,
+        "GET /nearby HTTP/1.1\r\nHost: relay\r\nOrigin: https://site.example\r\n\r\n",
+    )
+    .await;
+    assert!(good.starts_with("HTTP/1.1 200"));
+    assert!(good.contains("Access-Control-Allow-Origin: https://site.example"));
+    assert!(good.contains("Cache-Control: no-store"));
+    let other = request(
+        address,
+        "GET /nearby HTTP/1.1\r\nHost: relay\r\nOrigin: https://site.example/\r\n\r\n",
+    )
+    .await;
+    assert!(other.starts_with("HTTP/1.1 200"));
+    assert!(!other.contains("Access-Control-Allow-Origin:"));
+    assert!(
+        request(address, "GET /nearby HTTP/1.1\r\nHost: relay\r\n\r\n")
+            .await
+            .starts_with("HTTP/1.1 429")
+    );
+    let preflight = request(
+        address,
+        "OPTIONS /reach HTTP/1.1\r\nHost: relay\r\nOrigin: https://site.example\r\n\r\n",
+    )
+    .await;
+    assert!(preflight.starts_with("HTTP/1.1 204"));
+    assert!(preflight.contains("Access-Control-Allow-Methods: POST"));
+    assert!(preflight.contains("Access-Control-Allow-Headers: Content-Type"));
+    assert!(
+        request(address, "GET /reach HTTP/1.1\r\nHost: relay\r\n\r\n")
+            .await
+            .starts_with("HTTP/1.1 405")
+    );
+    assert!(
+        request(
+            address,
+            "POST /reach HTTP/1.1\r\nHost: relay\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        .await
+        .starts_with("HTTP/1.1 400")
+    );
+    assert!(
+        request(
+            address,
+            "POST /reach HTTP/1.1\r\nHost: relay\r\nContent-Length: 20\r\n\r\n"
+        )
+        .await
+        .starts_with("HTTP/1.1 429")
+    );
+    relay.close();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn slow_reach_body_is_cut_and_request_slot_is_released() {
+    let (relay, address, task) = serve(DirectoryConfig {
+        requests: 1,
+        body_timeout: Duration::from_millis(100),
+        ..Default::default()
+    })
+    .await;
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    slow.write_all(b"POST /reach HTTP/1.1\r\nHost: relay\r\nContent-Length: 20\r\n\r\n{\"code\"")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        request(address, "GET /nearby HTTP/1.1\r\nHost: relay\r\n\r\n")
+            .await
+            .starts_with("HTTP/1.1 503")
+    );
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        slow.take(1024).read_to_end(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.is_empty() || response.starts_with(b"HTTP/1.1 400"));
+    assert!(
+        request(address, "GET /nearby HTTP/1.1\r\nHost: relay\r\n\r\n")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    relay.close();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn trusted_proxy_address_is_required_and_counted_only_when_valid() {
+    let (relay, address, task) = serve(DirectoryConfig {
+        client_ip_header: Some("X-Client-IP".into()),
+        trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+        nearby_per_minute: 1,
+        addresses: 2,
+        ..Default::default()
+    })
+    .await;
+    for header in [
+        "",
+        "X-Client-IP: invalid\r\n",
+        "X-Client-IP: 198.51.100.7, 198.51.100.8\r\n",
+        "X-Client-IP: 198.51.100.7\r\nX-Client-IP: 198.51.100.8\r\n",
+    ] {
+        let response = request(
+            address,
+            &format!("GET /nearby HTTP/1.1\r\nHost: relay\r\n{header}\r\n"),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+    let client =
+        |ip: &str| format!("GET /nearby HTTP/1.1\r\nHost: relay\r\nX-Client-IP: {ip}\r\n\r\n");
+    assert!(
+        request(address, &client("198.51.100.7"))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        request(address, &client("198.51.100.7"))
+            .await
+            .starts_with("HTTP/1.1 429")
+    );
+    assert!(
+        request(address, &client("198.51.100.8"))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        request(address, &client("198.51.100.9"))
+            .await
+            .starts_with("HTTP/1.1 429")
+    );
+    relay.close();
+    task.await.unwrap();
+}
+
+#[test]
+fn discovery_limits_and_proxy_options_are_validated() {
+    let configs = [
+        DirectoryConfig {
+            requests: 0,
+            ..Default::default()
+        },
+        DirectoryConfig {
+            requests: 4097,
+            ..Default::default()
+        },
+        DirectoryConfig {
+            reach_per_minute: 1001,
+            ..Default::default()
+        },
+        DirectoryConfig {
+            nearby_per_minute: 1001,
+            ..Default::default()
+        },
+        DirectoryConfig {
+            addresses: (1 << 20) + 1,
+            ..Default::default()
+        },
+        DirectoryConfig {
+            listings_per_minute: 601,
+            ..Default::default()
+        },
+        DirectoryConfig {
+            body_timeout: Duration::from_millis(1),
+            ..Default::default()
+        },
+        DirectoryConfig {
+            write_timeout: Duration::from_secs(61),
+            ..Default::default()
+        },
+        DirectoryConfig {
+            listing_timeout: Duration::from_millis(1),
+            ..Default::default()
+        },
+        DirectoryConfig {
+            client_ip_header: Some("X-Client-IP".into()),
+            ..Default::default()
+        },
+        DirectoryConfig {
+            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            ..Default::default()
+        },
+        DirectoryConfig {
+            origins: vec!["https://site.example".into(), "https://site.example".into()],
+            ..Default::default()
+        },
+    ];
+    for config in configs {
+        assert!(Directory::new(config).is_err());
+    }
+}
+
+#[tokio::test]
+async fn stalled_listing_is_refused_and_reach_expires_while_reading_body() {
+    use keywire::{
+        discovery::{self, Listing, Status},
+        identity::Signer,
+        mux,
+        path::{MAX_WIRE_MESSAGE, WebSocketPath},
+        proto::v1::{RecordPayload, RelayHello},
+        relay::client,
+        roster::{network_id, record},
+    };
+    let signer = Signer::from_seed(&[9; 32]);
+    let network = network_id(&signer.public(), "keywire").unwrap();
+    let owner = Keypair::from_private([1; 32]);
+    let genesis = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: 1,
+            subject_noise_key: owner.public().to_vec().into(),
+            subject_signing_key: signer.public().to_vec().into(),
+            name: "owner".into(),
+            node_id: vec![1; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let (relay, address, task) = serve(DirectoryConfig {
+        listing_timeout: Duration::from_millis(100),
+        body_timeout: Duration::from_secs(2),
+        ..Default::default()
+    })
+    .await;
+    let url = format!("ws://{address}/relay/{}", hex::encode(network));
+    let path = WebSocketPath::dial(&url, MAX_WIRE_MESSAGE).await.unwrap();
+    let session = client::connect(
+        path,
+        network,
+        owner,
+        Duration::from_secs(2),
+        |_| RelayHello {
+            records: vec![genesis.into()],
+            ..Default::default()
+        },
+        mux::Config::default(),
+    )
+    .await
+    .unwrap()
+    .start();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while relay.sessions() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut stalled = session.open_service_stream(6).await.unwrap();
+    stalled.write_all(&[0, 0]).await.unwrap();
+    let size = tokio::time::timeout(Duration::from_secs(2), stalled.read_u32())
+        .await
+        .unwrap()
+        .unwrap() as usize;
+    assert!(size <= discovery::MAX_RESULT);
+    let mut result = vec![0; size];
+    stalled.read_exact(&mut result).await.unwrap();
+    assert_eq!(
+        discovery::decode_result(&result).unwrap().0,
+        Status::Invalid
+    );
+
+    let listing = Listing {
+        reach: "23456789".into(),
+        reach_ttl_ms: 700,
+        ..Default::default()
+    };
+    let mut stream = session.open_service_stream(6).await.unwrap();
+    stream
+        .write_all(&discovery::frame(&listing.encode().unwrap(), discovery::MAX_LISTING).unwrap())
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    let size = stream.read_u32().await.unwrap() as usize;
+    assert!(size <= discovery::MAX_RESULT);
+    let mut result = vec![0; size];
+    stream.read_exact(&mut result).await.unwrap();
+    assert_eq!(discovery::decode_result(&result).unwrap().0, Status::Ok);
+
+    let body = b"{\"code\":\"23456789\"}";
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    slow.write_all(
+        format!(
+            "POST /reach HTTP/1.1\r\nHost: relay\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    slow.write_all(&body[..8]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(850)).await;
+    slow.write_all(&body[8..]).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        slow.take(1024).read_to_end(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        response.starts_with(b"HTTP/1.1 404"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    relay.close();
+    task.await.unwrap();
+    session.close();
+}
+
+#[tokio::test]
+async fn name_proofs_and_malformed_listings_preserve_the_previous_listing() {
+    use keywire::{
+        discovery::{self, Listing, Status},
+        identity::Signer,
+        mux::{self, Session},
+        path::{MAX_WIRE_MESSAGE, WebSocketPath},
+        proto::v1::{RecordPayload, RelayHello},
+        relay::client,
+        roster::{network_id, record},
+    };
+
+    async fn send(session: &Session, raw: &[u8]) -> Status {
+        let mut stream = session.open_service_stream(6).await.unwrap();
+        stream.write_all(raw).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let size = tokio::time::timeout(Duration::from_secs(2), stream.read_u32())
+            .await
+            .unwrap()
+            .unwrap() as usize;
+        assert!(size <= discovery::MAX_RESULT);
+        let mut result = vec![0; size];
+        stream.read_exact(&mut result).await.unwrap();
+        discovery::decode_result(&result).unwrap().0
+    }
+    fn frame(listing: &Listing) -> Vec<u8> {
+        discovery::frame(&listing.encode().unwrap(), discovery::MAX_LISTING).unwrap()
+    }
+
+    let signer = Signer::from_seed(&[9; 32]);
+    let network = network_id(&signer.public(), "keywire").unwrap();
+    let owner = Keypair::from_private([1; 32]);
+    let genesis = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: 1,
+            subject_noise_key: owner.public().to_vec().into(),
+            subject_signing_key: signer.public().to_vec().into(),
+            name: "owner".into(),
+            node_id: vec![1; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let name = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 6,
+            seq: 2,
+            name: "Synthetic network".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let other = Signer::from_seed(&[10; 32]);
+    let foreign_network = network_id(&other.public(), "keywire").unwrap();
+    let foreign = record::sign(
+        &other,
+        &foreign_network,
+        &RecordPayload {
+            kind: 6,
+            seq: 2,
+            name: "Other network".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let (relay, address, task) = serve(DirectoryConfig {
+        listings_per_minute: 60,
+        ..Default::default()
+    })
+    .await;
+    let url = format!("ws://{address}/relay/{}", hex::encode(network));
+    let path = WebSocketPath::dial(&url, MAX_WIRE_MESSAGE).await.unwrap();
+    let credentials = genesis.clone();
+    let session = client::connect(
+        path,
+        network,
+        owner,
+        Duration::from_secs(2),
+        |_| RelayHello {
+            records: vec![credentials.into()],
+            ..Default::default()
+        },
+        mux::Config::default(),
+    )
+    .await
+    .unwrap()
+    .start();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while relay.sessions() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let valid = Listing {
+        nearby: true,
+        reach: "23456789".into(),
+        reach_ttl_ms: 60_000,
+        info: vec![1, 2, 3],
+        name_records: vec![name.clone()],
+    };
+    assert_eq!(send(&session, &frame(&valid)).await, Status::Ok);
+    let mut tampered = name.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    for proof in [
+        foreign,
+        tampered,
+        vec![1; discovery::MIN_NAME_RECORD_SIZE],
+        genesis,
+    ] {
+        let invalid = Listing {
+            name_records: vec![proof],
+            ..Default::default()
+        };
+        assert_eq!(send(&session, &frame(&invalid)).await, Status::Invalid);
+    }
+    let nearby = Listing {
+        nearby: true,
+        ..Default::default()
+    };
+    let good_frame = frame(&nearby);
+    let mut trailing = good_frame.clone();
+    trailing.push(0);
+    let mut two = good_frame.clone();
+    two.extend_from_slice(&good_frame);
+    let invalid_frames = [
+        ((discovery::MAX_LISTING + 1) as u32).to_be_bytes().to_vec(),
+        trailing,
+        discovery::frame(&[0xff, 0xff], discovery::MAX_LISTING).unwrap(),
+        good_frame[..4].to_vec(),
+        two,
+    ];
+    for invalid in invalid_frames {
+        assert_eq!(send(&session, &invalid).await, Status::Invalid);
+    }
+    let response = request(address, "GET /nearby HTTP/1.1\r\nHost: relay\r\n\r\n").await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let nodes =
+        discovery::decode_nearby(response.split_once("\r\n\r\n").unwrap().1.as_bytes()).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].network_name, "Synthetic network");
+    assert_eq!(nodes[0].info, [1, 2, 3]);
+    let response = request(
+        address,
+        "POST /reach HTTP/1.1\r\nHost: relay\r\nContent-Length: 19\r\n\r\n{\"code\":\"23456789\"}",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    relay.close();
+    task.await.unwrap();
+    session.close();
+}
