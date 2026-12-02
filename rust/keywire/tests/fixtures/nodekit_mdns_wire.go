@@ -24,11 +24,15 @@ func run() error {
 	const host = "kw-0202020202020202.local."
 	var ptr, srv, txt, addr bool
 	for _, answer := range incoming.Answer {
+		if answer.Header().Class != dns.ClassINET || answer.Header().Ttl != 120 {
+			return fmt.Errorf("Rust advertisement has invalid record class or TTL")
+		}
 		switch value := answer.(type) {
 		case *dns.PTR:
 			ptr = value.Hdr.Name == service && value.Ptr == instance
 		case *dns.SRV:
-			srv = value.Hdr.Name == instance && value.Target == host && value.Port == 7878
+			srv = value.Hdr.Name == instance && value.Target == host && value.Port == 7878 &&
+				value.Priority == 10 && value.Weight == 1
 		case *dns.TXT:
 			txt = value.Hdr.Name == instance && len(value.Txt) == 7 &&
 				value.Txt[0] == "v=1" &&

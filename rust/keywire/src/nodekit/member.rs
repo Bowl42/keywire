@@ -192,20 +192,78 @@ impl Member {
         if tokio::time::Instant::now().checked_add(interval).is_none() {
             return Err(Error::Timing);
         }
-        let mut last = None;
-        loop {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-            let status = self.status(now, lapsing)?;
-            if last != Some(status) {
-                last = Some(status);
-                changed(status);
-            }
-            let deadline = tokio::time::Instant::now()
-                .checked_add(interval)
-                .ok_or(Error::Timing)?;
-            tokio::select! { _ = rx.recv() => {}, _ = tokio::time::sleep_until(deadline) => {} }
+        watch_loop(
+            &mut rx,
+            interval,
+            || {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                self.status(now, lapsing)
+            },
+            &mut changed,
+        )
+        .await
+    }
+}
+
+async fn watch_loop(
+    rx: &mut tokio::sync::mpsc::Receiver<()>,
+    interval: Duration,
+    mut status: impl FnMut() -> Result<Status, Error>,
+    mut changed: impl FnMut(Status),
+) -> Result<(), Error> {
+    let start = tokio::time::Instant::now()
+        .checked_add(interval)
+        .ok_or(Error::Timing)?;
+    let mut ticks = tokio::time::interval_at(start, interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last = None;
+    loop {
+        let next = status()?;
+        if last != Some(next) {
+            last = Some(next);
+            changed(next);
         }
+        tokio::select! { _ = rx.recv() => {}, _ = ticks.tick() => {} }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn roster_notifications_do_not_restart_the_clock() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let task = tokio::spawn(async move {
+            watch_loop(
+                &mut rx,
+                Duration::from_secs(10),
+                || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(Status {
+                        standing: Standing::Ok,
+                        expires_ms: None,
+                        lapsing: false,
+                    })
+                },
+                |_| {},
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tx.send(()).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        task.abort();
     }
 }

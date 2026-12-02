@@ -61,6 +61,58 @@ fn roster_file_strict_round_trip() {
     assert!(store.load().is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn identity_file_is_created_with_a_protected_owner_acl() {
+    use keywire::{
+        identity::Domain,
+        nodekit::identity::{Identity, IdentityFile, IdentityStore},
+    };
+    use windows_permissions::{
+        LocalBox, Sid,
+        constants::{SeObjectType, SecurityInformation},
+        utilities, wrappers,
+    };
+
+    let dir = Temp::new();
+    let path = dir.0.join("identity.json");
+    let store = IdentityFile::new(&path);
+    store
+        .save(&Identity::generate(&Domain::default()).unwrap())
+        .unwrap();
+    let file = fs::File::open(&path).unwrap();
+    let descriptor = wrappers::GetSecurityInfo(
+        &file,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl,
+    )
+    .unwrap();
+    let sddl = wrappers::ConvertSecurityDescriptorToStringSecurityDescriptor(
+        &descriptor,
+        SecurityInformation::Dacl,
+    )
+    .unwrap();
+    let text = sddl.to_str().unwrap();
+    assert!(text.starts_with("D:P"), "{text}");
+    let user = utilities::current_process_sid().unwrap();
+    let system: LocalBox<Sid> = "S-1-5-18".parse().unwrap();
+    let admins: LocalBox<Sid> = "S-1-5-32-544".parse().unwrap();
+    let entries: Vec<_> = text.split('(').skip(1).collect();
+    assert_eq!(entries.len(), 3, "{text}");
+    for entry in entries {
+        let entry = entry.strip_suffix(')').unwrap();
+        let fields: Vec<_> = entry.split(';').collect();
+        assert_eq!(fields.len(), 6);
+        assert_eq!(fields[0], "A");
+        let sid: LocalBox<Sid> = fields[5].parse().unwrap();
+        assert!(
+            *sid == *user || *sid == *system || *sid == *admins,
+            "{text}"
+        );
+    }
+    assert!(store.load().unwrap().is_some());
+}
+
 #[test]
 fn guest_store_round_trip_and_fail_closed() {
     let dir = Temp::new();

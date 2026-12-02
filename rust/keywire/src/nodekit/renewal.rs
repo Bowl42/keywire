@@ -100,7 +100,12 @@ impl Renewal {
     pub fn renew(&self, key: [u8; 32], now_ms: i64) -> Result<bool, Error> {
         let mut attempted = self.attempted.lock().map_err(|_| Error::Poisoned)?;
         let members = self.node.roster.snapshot()?.members(now_ms);
-        attempted.retain(|k, _| members.iter().any(|m| &m.noise_key == k));
+        if attempted.len() > members.len() {
+            attempted.retain(|k, _| members.iter().any(|m| &m.noise_key == k));
+        }
+        if now_ms < 0 {
+            return Ok(false);
+        }
         let Some(member) = members
             .iter()
             .find(|m| m.noise_key == key && m.expires_ms > now_ms.max(0) as u64)
@@ -132,6 +137,9 @@ impl Renewal {
     pub fn keep(&self, key: [u8; 32], now_ms: i64) -> Result<bool, Error> {
         let _guard = self.attempted.lock().map_err(|_| Error::Poisoned)?;
         let members = self.node.roster.snapshot()?.members(now_ms);
+        if now_ms < 0 {
+            return Ok(false);
+        }
         let Some(member) = members
             .iter()
             .find(|m| m.noise_key == key && m.temporary && m.expires_ms > now_ms.max(0) as u64)
@@ -144,8 +152,14 @@ impl Renewal {
     /// Periodically renews connected members until the future is dropped.
     pub async fn run(&self, connected: impl Fn([u8; 32]) -> bool, mut failed: impl FnMut(Error)) {
         let interval = self.temporary_every;
+        let Some(start) = tokio::time::Instant::now().checked_add(interval) else {
+            failed(Error::Config);
+            return;
+        };
+        let mut ticks = tokio::time::interval_at(start, interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::time::sleep(interval).await;
+            ticks.tick().await;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
