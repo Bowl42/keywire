@@ -532,6 +532,11 @@ impl<T: RecordTransport + 'static> PreparedSession<T> {
     }
 }
 impl Session {
+    /// Whether two handles refer to the same session.
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Start a session on the current Tokio runtime.
     pub fn new<T: RecordTransport + 'static>(
         transport: Arc<T>,

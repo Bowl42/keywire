@@ -250,6 +250,9 @@ impl<P: Path> mux::RecordTransport for NoiseTransport<P> {
         let mut message = vec![0; noise::MAX_MESSAGE];
         let result = async {
             let len = self.path.receive(&mut message).await?;
+            if len > message.len() {
+                return Err(oversized());
+            }
             message.truncate(len);
             cipher
                 .decrypt_in_place(&[], &mut message)

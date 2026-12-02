@@ -47,10 +47,7 @@ impl HostSecret {
         #[cfg(target_os = "macos")]
         let cache = PathBuf::from(home?).join("Library/Caches");
         #[cfg(all(unix, not(target_os = "macos")))]
-        let cache = match std::env::var_os("XDG_CACHE_HOME") {
-            Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
-            _ => PathBuf::from(home?).join(".cache"),
-        };
+        let cache = unix_cache_dir(std::env::var_os("XDG_CACHE_HOME"), home)?;
         #[cfg(not(unix))]
         let cache = {
             let _ = home;
@@ -77,6 +74,18 @@ impl HostSecret {
                 LoopbackSecret::new(*key, host).ok()
             })
             .clone()
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), all(test, unix)))]
+fn unix_cache_dir(
+    cache: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    match cache.filter(|path| !path.is_empty()) {
+        Some(path) if Path::new(&path).is_absolute() => Some(PathBuf::from(path)),
+        Some(_) => None,
+        None => Some(PathBuf::from(home.filter(|path| !path.is_empty())?).join(".cache")),
     }
 }
 
@@ -462,6 +471,27 @@ mod tests {
         getrandom::fill(&mut bytes).unwrap();
         let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         std::env::temp_dir().join(format!("keywire-hostsecret-{suffix}"))
+    }
+    #[test]
+    fn unix_default_cache_requires_absolute_nonempty_xdg_path() {
+        let home = std::env::temp_dir().join("home");
+        let cache = std::env::temp_dir().join("cache");
+        let home_value = Some(home.clone().into_os_string());
+        assert_eq!(
+            unix_cache_dir(Some(cache.clone().into_os_string()), None),
+            Some(cache)
+        );
+        assert_eq!(
+            unix_cache_dir(None, home_value.clone()),
+            Some(home.join(".cache"))
+        );
+        assert_eq!(
+            unix_cache_dir(Some("".into()), home_value.clone()),
+            Some(home.join(".cache"))
+        );
+        assert_eq!(unix_cache_dir(Some("relative".into()), home_value), None);
+        assert_eq!(unix_cache_dir(None, Some("".into())), None);
+        assert_eq!(unix_cache_dir(None, None), None);
     }
     #[test]
     fn concurrent_creation_and_refusals() {

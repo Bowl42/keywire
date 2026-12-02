@@ -8,6 +8,23 @@ use crate::{
 };
 use std::{future::Future, pin::Pin};
 
+fn incompatible_path_error(error: &std::io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<crate::path::WebSocketError>()),
+        Some(crate::path::WebSocketError::IncompatibleVersion)
+    )
+}
+
+fn relay_path_error(error: std::io::Error) -> Error {
+    if incompatible_path_error(&error) {
+        Error::Handshake(connection::Error::IncompatibleVersion)
+    } else {
+        Error::Io(error)
+    }
+}
+
 /// Asynchronous application decision for one authenticated pairing.
 pub type Decision = Pin<Box<dyn Future<Output = Approval> + Send>>;
 /// Supplies the current bounded invite snapshot.
@@ -144,7 +161,13 @@ impl Network {
         options.handshake.timeout = options.handshake.timeout.saturating_sub(elapsed);
         options.pair_timeout = options.pair_timeout.saturating_sub(elapsed);
         let completed = tokio::select! {
-            result = pair_connection::dial(&path, &options, remote, secret, request, signer_seed, now_ms(), show_code) => result?,
+            result = pair_connection::dial(&path, &options, remote, secret, request, signer_seed, now_ms(), show_code) => result.map_err(|error| {
+                if matches!(&error, pair_connection::Error::Path(source) if incompatible_path_error(source)) {
+                    Error::Handshake(connection::Error::IncompatibleVersion)
+                } else {
+                    Error::Pairing(error)
+                }
+            })?,
             _ = self.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); }
         };
         let records: Vec<Vec<u8>> = completed
@@ -430,9 +453,9 @@ impl Network {
                 let first = hs.write_message(&[]).map_err(|_| RelayError::Handshake)?;
                 let first = noise::first_message(noise::Pattern::Relay, &network, &first)
                     .map_err(|_| RelayError::Handshake)?;
-                path.send(&first).await?;
+                path.send(&first).await.map_err(relay_path_error)?;
                 let mut buf = vec![0; noise::MAX_MESSAGE];
-                let len = path.receive(&mut buf).await?;
+                let len = path.receive(&mut buf).await.map_err(relay_path_error)?;
                 let second = buf.get(..len).ok_or(RelayError::Handshake)?;
                 let welcome = hs.read_message(second).map_err(|_| RelayError::Handshake)?;
                 let _: crate::proto::v1::RelayWelcome =
@@ -446,7 +469,7 @@ impl Network {
                 let last = hs
                     .write_message(&hello)
                     .map_err(|_| RelayError::Handshake)?;
-                path.send(&last).await?;
+                path.send(&last).await.map_err(relay_path_error)?;
                 let (send, receive) = hs.ciphers().ok_or(RelayError::Handshake)?;
                 let transport = Arc::new(crate::path::NoiseTransport::new(
                     path,
