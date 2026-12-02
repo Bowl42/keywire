@@ -54,8 +54,14 @@ func pcpRequest(local netip.AddrPort, nonce [12]byte, suggest netip.AddrPort, li
 	b[36] = ipProtoUDP
 	binary.BigEndian.PutUint16(b[40:42], local.Port())
 	binary.BigEndian.PutUint16(b[42:44], suggest.Port())
-	ext := netip.AddrFrom4(suggest.Addr().Unmap().As4()).As16() // ::ffff:0.0.0.0 when unset
-	copy(b[44:60], ext[:])
+	// An IPv4 address is written IPv4-mapped (::ffff:0.0.0.0 when unset);
+	// an IPv6 one, which only a removal names, as it is.
+	ext := suggest.Addr().Unmap()
+	if ext.Is4() {
+		ext = netip.AddrFrom16(ext.As16())
+	}
+	addr := ext.As16()
+	copy(b[44:60], addr[:])
 	return b
 }
 
@@ -125,6 +131,12 @@ func pcpMap(ctx context.Context, gateway netip.Addr, local netip.AddrPort, lifet
 		External: res.external,
 		Protocol: ProtocolPCP,
 		Expires:  time.Now().Add(time.Duration(res.lifetime) * time.Second),
+	}
+	// Only an IPv4 mapping was asked for: an IPv6 one is the gateway's
+	// error, not a second NAT, so it is removed and the next protocol tried.
+	if !res.external.Addr().Is4() {
+		_ = pcpUnmap(ctx, gateway, local, res.external)
+		return Mapping{}, fmt.Errorf("portmap: PCP granted %v to an IPv4 request", res.external.Addr())
 	}
 	if !reachable(res.external.Addr()) {
 		_ = pcpUnmap(ctx, gateway, local, res.external)
