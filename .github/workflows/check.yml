@@ -50,7 +50,7 @@ jobs:
   ts:
     name: TypeScript, generated code and examples
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +96,13 @@ jobs:
         working-directory: ts/packages/keywire
         run: pnpm exec playwright install --with-deps chromium firefox webkit
 
+      - name: Install the Rust peer toolchain
+        working-directory: rust
+        run: rustup toolchain install
+
       - run: make generated lint-ts optional test-ts test-examples
+
+      - run: make test-rust-peer
 
       - run: buf lint
 
