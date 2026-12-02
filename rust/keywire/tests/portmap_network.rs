@@ -144,6 +144,54 @@ async fn natpmp_fallback_and_unmap() -> Result<(), Box<dyn std::error::Error>> {
     task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn ipv6_pcp_grant_is_removed_before_natpmp_fallback() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (sock, silent) = sockets().await?;
+    let SocketAddr::V4(ssdp) = silent.local_addr()? else {
+        return Err("not IPv4".into());
+    };
+    let cfg = config(sock.local_addr()?.port(), ssdp);
+    let external: std::net::Ipv6Addr = "2001:db8::1234".parse()?;
+    let (tx, mut rx) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        let mut b = [0; 1100];
+        while let Ok((n, from)) = sock.recv_from(&mut b).await {
+            let req = &b[..n];
+            let answer = if req.len() == 60 && req[0] == 2 {
+                let _ = tx.send(req.to_vec()).await;
+                let Some(mut r) = pcp_reply(req, EXTERNAL) else {
+                    continue;
+                };
+                r[44..60].copy_from_slice(&external.octets());
+                r
+            } else if req == [0, 0] {
+                let mut r = vec![0, 0x80, 0, 0, 0, 0, 0, 1];
+                r.extend_from_slice(&EXTERNAL.octets());
+                r
+            } else if req.len() == 12 && req[0] == 0 {
+                let mut r = vec![0; 16];
+                r[1] = 0x81;
+                r[8..10].copy_from_slice(&req[4..6]);
+                r[10..12].copy_from_slice(&41000u16.to_be_bytes());
+                r[12..16].copy_from_slice(&req[8..12]);
+                r
+            } else {
+                continue;
+            };
+            let _ = sock.send_to(&answer, from).await;
+        }
+    });
+    let mapping = portmap::map(IpAddr::V4(IP), local(), Duration::from_secs(30), &cfg).await?;
+    assert_eq!(mapping.protocol, Protocol::NatPmp);
+    let _request = rx.recv().await.ok_or("missing PCP request")?;
+    let removal = rx.recv().await.ok_or("missing PCP removal")?;
+    assert_eq!(&removal[4..8], &[0; 4]);
+    assert_eq!(&removal[44..60], &external.octets());
+    task.abort();
+    Ok(())
+}
 #[tokio::test]
 async fn ignores_pcp_answers_from_wrong_source() -> Result<(), Box<dyn std::error::Error>> {
     let (sock, other) = sockets().await?;

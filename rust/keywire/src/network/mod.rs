@@ -1,6 +1,8 @@
 //! Direct-path network management for authenticated devices.
 /// Extension service definitions.
 pub mod extension;
+mod forward;
+mod race;
 use crate::{
     compress::negotiation::Mode,
     connection::{self, Conn, HandshakeConfig},
@@ -18,6 +20,7 @@ use crate::{
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::Future,
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -30,7 +33,7 @@ use tokio::{
     sync::{Notify, Semaphore, watch},
 };
 
-/// Configuration for a network using authenticated direct paths.
+/// Configuration for a network using authenticated paths.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// IK application, network identifier, local key, features and host secret.
@@ -89,6 +92,21 @@ pub enum Error {
     /// The pending handshake limit has been reached.
     #[error("too many pending handshakes")]
     Busy,
+    /// A forwarding node refused the request.
+    #[error("forward refused")]
+    Refused,
+    /// A forwarding node returned an unrecognized status byte.
+    #[error("unknown forward status {0}")]
+    UnknownForwardStatus(u8),
+    /// A forwarding node refused a request to the named device.
+    #[error("forwarding to {target}: {source}")]
+    Forward {
+        /// Target Noise key, encoded as lowercase hexadecimal.
+        target: String,
+        /// Status returned by the forwarding node.
+        #[source]
+        source: Box<Error>,
+    },
     /// A path or socket failed.
     #[error("path: {0}")]
     Io(#[from] std::io::Error),
@@ -149,10 +167,35 @@ fn roster_peer(roster: &state::State, key: Key, role: Role, name: &str) -> Peer 
 pub enum PathKind {
     /// The connection uses a direct path of its own.
     Direct,
-    /// A future forwarding extension carries the connection.
+    /// A forwarding node carries the connection.
     Forwarded,
-    /// A future relay extension carries the connection.
+    /// A relay carries the connection.
     Relayed,
+}
+/// The carrier of an already established forwarded mux stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardVia {
+    /// A forwarding node identified by its Noise public key.
+    Node(Key),
+    /// A relay identified by its base WebSocket URL.
+    Relay(String),
+}
+impl ForwardVia {
+    fn into_route(self) -> Result<(String, bool), Error> {
+        match self {
+            Self::Node(key) => Ok((key_hex(&key), false)),
+            Self::Relay(url) if crate::urls::endpoint(&url) => Ok((url, true)),
+            Self::Relay(_) => Err(Error::Configuration),
+        }
+    }
+}
+fn key_hex(key: &Key) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(64);
+    for byte in key {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
 }
 /// The path used for new streams and its measured latency.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +207,19 @@ pub struct PathInfo {
     /// Smoothed round-trip time, zero until measured.
     pub rtt: Duration,
 }
-/// A connected peer's current direct-path state.
+/// The selected connection to a peer, including one not yet in the local roster.
+#[derive(Debug, Clone)]
+pub struct PeerConnectionState {
+    /// The peer's authenticated Noise key.
+    pub key: Key,
+    /// Peer details at connection time, or `None` when not admitted then.
+    pub peer: Option<Peer>,
+    /// Path selected for new streams.
+    pub path: PathInfo,
+    /// When the selected connection was established.
+    pub since: Instant,
+}
+/// A connected peer's current path state.
 #[derive(Debug, Clone)]
 pub struct PeerState {
     /// The admitted device.
@@ -210,6 +265,7 @@ struct Tracked {
     id: u64,
     conn: Conn,
     since: Instant,
+    ever_admitted: bool,
     extensions: Arc<Mutex<ExtensionState>>,
     start_lock: Arc<tokio::sync::Mutex<()>>,
     suspect: Arc<AtomicBool>,
@@ -226,6 +282,57 @@ impl Tracked {
             .peer()
             .is_some_and(|peer| peer.role == Role::Owner)
             && self.conn.silence() > after
+    }
+    fn class(&self) -> u8 {
+        if self.conn.relayed() {
+            1
+        } else if self.conn.forwarded() {
+            2
+        } else {
+            3
+        }
+    }
+}
+
+fn primary_tracked(conns: &VecDeque<Tracked>, suspect_after: Duration) -> Option<&Tracked> {
+    conns
+        .iter()
+        .filter(|tracked| {
+            tracked.conn.error().is_none()
+                && !tracked.conn.session().going_away()
+                && !tracked.silent(suspect_after)
+        })
+        .max_by_key(|tracked| (tracked.class(), tracked.id))
+}
+
+fn path_info(conn: &Conn) -> PathInfo {
+    let kind = if conn.relayed() {
+        PathKind::Relayed
+    } else if conn.forwarded() {
+        PathKind::Forwarded
+    } else {
+        PathKind::Direct
+    };
+    PathInfo {
+        kind,
+        via: conn.via().to_owned(),
+        rtt: conn.rtt(),
+    }
+}
+
+// A requested forward must be reset on refusal, timeout, cancellation, or
+// when a different carrier wins a member race.
+struct ForwardStream(Option<mux::Stream>);
+impl ForwardStream {
+    fn take(&mut self) -> Result<mux::Stream, Error> {
+        self.0.take().ok_or(Error::Closed)
+    }
+}
+impl Drop for ForwardStream {
+    fn drop(&mut self) {
+        if let Some(stream) = &mut self.0 {
+            let _ = stream.reset(mux::CODE_CANCEL);
+        }
     }
 }
 #[derive(Debug)]
@@ -264,7 +371,7 @@ impl<T> Inbox<T> {
         self.total += 1;
         Ok(())
     }
-    fn pop(&mut self) -> Option<(Key, T)> {
+    fn pop(&mut self) -> Option<(Key, u64, T)> {
         let key = self.turns.pop_front()?;
         let queue = self.queues.get_mut(&key)?;
         let entry = queue.pop_front()?;
@@ -274,7 +381,7 @@ impl<T> Inbox<T> {
             self.turns.push_back(key);
         }
         self.total -= 1;
-        Some((key, entry.item))
+        Some((key, entry.conn, entry.item))
     }
     fn remove(&mut self, key: Key, conn: Option<u64>) {
         if let Some(queue) = self.queues.get_mut(&key) {
@@ -301,6 +408,8 @@ struct State {
     conns: BTreeMap<Key, VecDeque<Tracked>>,
     dialing: BTreeMap<Key, watch::Sender<DialResult>>,
     inbox: Inbox<Stream>,
+    next_forward: u64,
+    forwards: BTreeMap<u64, forward::Legs>,
 }
 #[derive(Debug)]
 struct FeedState {
@@ -311,6 +420,37 @@ struct FeedState {
 struct ProbeWork {
     running: bool,
     pending: bool,
+}
+#[derive(Debug, Default)]
+struct RetirementWork {
+    running: bool,
+    pending: BTreeMap<Key, u64>,
+}
+// Nine failures are sufficient to reach the five-minute backoff cap.
+// Keep at most one bounded counter for each owner in the roster.
+#[derive(Debug, Default)]
+struct ClosedOwners(BTreeMap<Key, u8>);
+impl ClosedOwners {
+    fn record(&mut self, key: Key) {
+        if self.0.len() < crate::peer_scheduler::MAX_OWNERS || self.0.contains_key(&key) {
+            let count = self.0.entry(key).or_default();
+            *count = count.saturating_add(1).min(9);
+        }
+    }
+    fn apply(
+        &mut self,
+        scheduler: &mut crate::peer_scheduler::Scheduler,
+        now: Instant,
+        mut random: impl FnMut() -> f64,
+    ) -> BTreeMap<Key, u8> {
+        let closed = std::mem::take(&mut self.0);
+        for (key, count) in &closed {
+            for _ in 0..*count {
+                scheduler.closed(key, now, random());
+            }
+        }
+        closed
+    }
 }
 fn admissions_digest(snapshot: &state::State, now: i64) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -335,11 +475,14 @@ pub(crate) struct Inner {
     ready: Notify,
     changed: Mutex<Option<watch::Sender<u64>>>,
     pending: Arc<Semaphore>,
+    forwards: Arc<Semaphore>,
     probes: Arc<Semaphore>,
     watcher: Mutex<Option<u64>>,
     checking: AtomicBool,
     probe_work: Mutex<ProbeWork>,
     probe_notify: Notify,
+    retirement_work: Mutex<RetirementWork>,
+    closed_owners: Mutex<ClosedOwners>,
     scheduling: AtomicBool,
     watching: AtomicBool,
     reset_scheduler: AtomicBool,
@@ -360,9 +503,31 @@ impl Inner {
             changed.send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
-    fn update_feeds(&self, snapshot: &state::State, now: i64) {
+    fn owner_closed(&self, conn: &Conn) {
+        if self.cfg.passive || conn.error() == Some(mux::SessionError::Drained) {
+            return;
+        }
+        let key = conn.peer_key();
+        let Ok(snapshot) = self.cfg.roster.snapshot() else {
+            return;
+        };
+        let owners = snapshot.owners();
+        if !owners.iter().any(|owner| owner.noise_key == key) {
+            return;
+        }
+        let mut pending = self.closed_owners.lock().unwrap_or_else(|e| e.into_inner());
+        pending
+            .0
+            .retain(|key, _| owners.iter().any(|owner| owner.noise_key == *key));
+        pending.record(key);
+    }
+    fn update_feeds(&self) -> Result<(), store::Error> {
         let mut feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
-        let digest = admissions_digest(snapshot, now);
+        // Obtain the snapshot while holding the feed lock: otherwise a slow
+        // older notification can overwrite a newer role and admission view.
+        let snapshot = self.cfg.roster.snapshot()?;
+        let now = now_ms();
+        let digest = admissions_digest(&snapshot, now);
         let changed = digest != feeds.digest;
         feeds.digest = digest;
         let role = snapshot
@@ -371,6 +536,7 @@ impl Inner {
         for feed in feeds.feeds.iter().flatten() {
             feed.set(role, changed);
         }
+        Ok(())
     }
     fn end_feeds(&self) {
         let feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,25 +554,47 @@ impl Inner {
             return;
         };
         let now = now_ms();
-        let removed: Vec<_> = state
-            .conns
-            .keys()
-            .filter(|key| snapshot.admit(key, now).is_none())
-            .copied()
-            .collect();
-        let mut ended = Vec::new();
-        for key in removed {
-            if let Some(conns) = state.conns.remove(&key) {
-                for conn in conns {
-                    conn.conn.close();
-                    ended.push(conn);
-                }
+        let keys: Vec<_> = state.conns.keys().copied().collect();
+        for legs in state.forwards.values_mut() {
+            if snapshot.admit(&legs.requester, now).is_none()
+                || snapshot.admit(&legs.target, now).is_none()
+            {
+                legs.revoke();
             }
-            state.inbox.remove(key, None);
+        }
+        let mut ended = Vec::new();
+        for key in keys {
+            let admitted = snapshot.admit(&key, now).is_some();
+            let revoked = snapshot.revoked(&key);
+            let mut removed = Vec::new();
+            let mut empty = false;
+            if let Some(conns) = state.conns.get_mut(&key) {
+                conns.retain_mut(|tracked| {
+                    if admitted {
+                        tracked.ever_admitted = true;
+                        true
+                    } else if tracked.ever_admitted || revoked {
+                        removed.push(tracked.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                empty = conns.is_empty();
+            }
+            if empty {
+                state.conns.remove(&key);
+            }
+            for tracked in removed {
+                tracked.conn.close();
+                self.owner_closed(&tracked.conn);
+                state.inbox.remove(key, Some(tracked.id));
+                ended.push(tracked);
+            }
         }
         drop(state);
         drop(_gate);
-        self.update_feeds(&snapshot, now);
+        let _ = self.update_feeds();
         for conn in ended {
             self.notify_ended(conn);
         }
@@ -420,6 +608,9 @@ impl Inner {
             .get(&key)
             .and_then(|cs| cs.iter().find(|c| c.id == id))
             .cloned();
+        if let Some(tracked) = &tracked {
+            self.owner_closed(&tracked.conn);
+        }
         if let Some(conns) = state.conns.get_mut(&key) {
             conns.retain(|c| c.id != id);
             if conns.is_empty() {
@@ -537,6 +728,18 @@ impl Inner {
         self.extension_roles(id)?;
         Ok(())
     }
+    fn tracked_connection(&self, id: u64) -> Option<Conn> {
+        let state = self.lock();
+        if state.closed {
+            return None;
+        }
+        state
+            .conns
+            .values()
+            .flat_map(|conns| conns.iter())
+            .find(|tracked| tracked.id == id && tracked.conn.error().is_none())
+            .map(|tracked| tracked.conn.clone())
+    }
     fn extension_connection(&self, id: u64) -> Option<Conn> {
         let _gate = self
             .extension_gate
@@ -566,7 +769,7 @@ impl Inner {
         let valid = state
             .conns
             .get(&key)
-            .is_some_and(|conns| conns.iter().any(|c| c.id == id));
+            .is_some_and(|conns| conns.iter().any(|c| c.id == id && c.conn.error().is_none()));
         if state.closed || !valid {
             return Some(stream);
         }
@@ -655,6 +858,24 @@ impl CredentialRoster for Admission {
 /// A bounded set of authenticated connections to a network's devices.
 #[derive(Debug, Clone)]
 pub struct Network(Arc<Inner>);
+
+// Keep a handle to the path while an incoming handshake is being cancelled,
+// so cancellation can explicitly close paths without relying on their Drop.
+struct SharedPath<P>(Arc<P>);
+impl<P: Path> Path for SharedPath<P> {
+    async fn send(&self, message: &[u8]) -> std::io::Result<()> {
+        self.0.send(message).await
+    }
+    async fn receive(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.0.receive(buffer).await
+    }
+    fn loopback_view(&self) -> Option<crate::compress::loopback::View> {
+        self.0.loopback_view()
+    }
+    async fn close(&self) -> std::io::Result<()> {
+        self.0.close().await
+    }
+}
 /// A node identifier resolved against the network's current roster.
 ///
 /// Resolving on each operation allows a node's owner and endpoints to change
@@ -716,6 +937,32 @@ impl AcceptPermit {
         drop(permit);
         result
     }
+    /// Serve an upgraded path until it closes or its request is cancelled.
+    ///
+    /// This retains the pre-upgrade reservation through the handshake and
+    /// closes the established connection when `shutdown` completes.
+    pub async fn serve_path<P, F>(self, path: P, shutdown: F) -> Result<(), Error>
+    where
+        P: Path + 'static,
+        F: Future<Output = ()> + Send,
+    {
+        let path = Arc::new(path);
+        tokio::pin!(shutdown);
+        let conn = tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                let _ = path.close().await;
+                return Ok(());
+            }
+            result = self.accept_path(SharedPath(path.clone())) => result?,
+        };
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => conn.close(),
+            _ = conn.closed() => {},
+        }
+        Ok(())
+    }
     /// Accept an IK message already read by a handshake dispatcher.
     ///
     /// The reservation remains held through admission and tracking. Other
@@ -727,6 +974,27 @@ impl AcceptPermit {
     ) -> Result<Conn, Error> {
         let Self { network, permit } = self;
         let result = network.accept_first_inner(path, first).await;
+        drop(permit);
+        result
+    }
+    /// Accept a previously dispatched IK message on a forwarded path.
+    ///
+    /// The carrier must have authenticated the forwarding node or relay.
+    pub async fn accept_forwarded_first<P: Path + 'static>(
+        self,
+        path: P,
+        first: &connection::FirstMessage,
+        via: ForwardVia,
+    ) -> Result<Conn, Error> {
+        let Self { network, permit } = self;
+        let route = match via.into_route() {
+            Ok(route) => route,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
+        let result = network.accept_first_route(path, first, Some(route)).await;
         drop(permit);
         result
     }
@@ -756,10 +1024,15 @@ impl Network {
             *slot = true;
         }
         if cfg.limits.pending_handshakes > Semaphore::MAX_PERMITS
+            || cfg.limits.forwarded_per_conn > Semaphore::MAX_PERMITS
+            || cfg.limits.forwards_per_conn > Semaphore::MAX_PERMITS
+            || cfg.limits.forwards_per_network > Semaphore::MAX_PERMITS
+            || cfg.limits.max_streams > Semaphore::MAX_PERMITS
             || cfg
                 .limits
                 .peer_conns
                 .checked_mul(state::MAX_OWNERS + state::MAX_MEMBERS)
+                .and_then(|count| count.checked_add(cfg.limits.unadmitted_conns))
                 .is_none()
             || !cfg.handshake.keypair.valid()
         {
@@ -797,6 +1070,7 @@ impl Network {
         let (changed, _) = watch::channel(0);
         let inner = Arc::new(Inner {
             pending: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
+            forwards: Arc::new(Semaphore::new(cfg.limits.forwards_per_network)),
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             cfg,
             state: Mutex::new(State::default()),
@@ -806,6 +1080,8 @@ impl Network {
             checking: AtomicBool::new(false),
             probe_work: Mutex::new(ProbeWork::default()),
             probe_notify: Notify::new(),
+            retirement_work: Mutex::new(RetirementWork::default()),
+            closed_owners: Mutex::new(ClosedOwners::default()),
             scheduling: AtomicBool::new(false),
             watching: AtomicBool::new(false),
             reset_scheduler: AtomicBool::new(false),
@@ -821,8 +1097,7 @@ impl Network {
         }))?;
         *inner.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
         let network = Self(inner);
-        let snapshot = network.0.cfg.roster.snapshot()?;
-        network.0.update_feeds(&snapshot, now_ms());
+        network.0.update_feeds()?;
         let feeds = network
             .0
             .feeds
@@ -879,21 +1154,34 @@ impl Network {
                     .owners()
                     .iter()
                     .filter(|owner| !owner.conflict)
-                    .map(|owner| crate::peer_scheduler::Owner {
-                        key: owner.noise_key,
-                        endpoints: owner.endpoints.clone(),
-                        live: network.primary(owner.noise_key).ok().flatten().is_some(),
-                        indirect: false,
-                        relays: Vec::new(),
+                    .map(|owner| {
+                        let selected = network.primary(owner.noise_key).ok().flatten();
+                        let indirect = selected.as_ref().is_some_and(Conn::forwarded);
+                        crate::peer_scheduler::Owner {
+                            key: owner.noise_key,
+                            endpoints: owner.endpoints.clone(),
+                            live: selected.is_some() && !indirect,
+                            indirect,
+                            relays: Vec::new(),
+                        }
                     })
                     .collect();
                 let now = Instant::now();
                 let random = jitter_random();
+                let closed = network
+                    .0
+                    .closed_owners
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply(&mut scheduler, now, jitter_random);
                 let moved = owners
                     .iter()
                     .any(|owner| live.get(&owner.key).is_some_and(|was| *was != owner.live));
                 for owner in &owners {
-                    if live.get(&owner.key) == Some(&true) && !owner.live {
+                    if live.get(&owner.key) == Some(&true)
+                        && !owner.live
+                        && !closed.contains_key(&owner.key)
+                    {
                         scheduler.closed(&owner.key, now, random);
                     }
                 }
@@ -913,7 +1201,10 @@ impl Network {
                     let network = network.clone();
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        let success = network.connect(round.key).await.is_ok();
+                        let success = network
+                            .dial_owner_with_forwarding(round.key, false)
+                            .await
+                            .is_ok();
                         let _ = tx.send((round.key, success)).await;
                     });
                 }
@@ -1047,6 +1338,54 @@ impl Network {
         }
         Ok((config, ready))
     }
+    fn install_forward_accept(
+        &self,
+        session: &mux::Session,
+        ready: watch::Sender<Option<u64>>,
+    ) -> Result<(), mux::SessionError> {
+        self.install_forward_service(session, ready.clone())?;
+        let weak = Arc::downgrade(&self.0);
+        let slots = Arc::new(Semaphore::new(self.0.cfg.limits.forwarded_per_conn));
+        session.register_service(3, move |mut stream| {
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                let _ = stream.reset(mux::CODE_CANCEL);
+                return;
+            };
+            let weak = weak.clone();
+            let mut ready = ready.subscribe();
+            tokio::spawn(async move {
+                let id = loop {
+                    if let Some(id) = *ready.borrow_and_update() { break id; }
+                    tokio::select! {
+                        _ = stream.ended() => return,
+                        result = ready.changed() => if result.is_err() { let _ = stream.reset(mux::CODE_CANCEL); return; },
+                    }
+                };
+                let Some(inner) = weak.upgrade() else { let _ = stream.reset(mux::CODE_CANCEL); return; };
+                let Some(carrier) = inner.tracked_connection(id) else { let _ = stream.reset(mux::CODE_CANCEL); return; };
+                let admitted_owner = inner.cfg.roster.snapshot().ok().is_some_and(|roster| roster.admit(&carrier.peer_key(), now_ms()).is_some_and(|(role, _)| role == Role::Owner));
+                if !admitted_owner || (carrier.forwarded() && !carrier.relayed()) {
+                    let _ = stream.reset(mux::CODE_CANCEL);
+                    return;
+                }
+                let network = Network(inner);
+                let Ok(pending) = network.permit() else { let _ = stream.reset(mux::CODE_CANCEL); return; };
+                let via = key_hex(&carrier.peer_key());
+                let path = crate::path::FramedStream::from_mux(stream);
+                let result = network.accept_path_route(path, Some((via, false))).await;
+                drop(pending);
+                if let Ok(conn) = result {
+                    tokio::select! {
+                        _ = conn.closed() => {},
+                        _ = carrier.closed() => {},
+                        _ = network.wait_closed() => {},
+                    }
+                    conn.close();
+                }
+                drop(slot);
+            });
+        })
+    }
     fn configure_peer_mux(&self, key: Key, config: &mut mux::Config) {
         if self.peer(key).is_ok_and(|peer| peer.role == Role::Owner) {
             config.keep_alive = config.keep_alive.min(self.0.cfg.limits.node_watch_interval);
@@ -1066,25 +1405,78 @@ impl Network {
     }
     /// Accept an incoming IK handshake on a message path.
     pub async fn accept_path<P: Path + 'static>(&self, path: P) -> Result<Conn, Error> {
-        self.try_accept()?.accept_path(path).await
+        match self.try_accept() {
+            Ok(permit) => permit.accept_path(path).await,
+            Err(error) => {
+                let _ = path.close().await;
+                Err(error)
+            }
+        }
+    }
+    /// Serve one incoming path until it closes or the supplied shutdown future
+    /// completes. This binds an HTTP request's lifetime to its connection.
+    ///
+    /// Cancellation during the handshake closes the path and releases its
+    /// handshake slot. Cancellation after admission closes the connection.
+    pub async fn serve_path<P, F>(&self, path: P, shutdown: F) -> Result<(), Error>
+    where
+        P: Path + 'static,
+        F: Future<Output = ()> + Send,
+    {
+        match self.try_accept() {
+            Ok(permit) => permit.serve_path(path, shutdown).await,
+            Err(error) => {
+                let _ = path.close().await;
+                Err(error)
+            }
+        }
     }
     async fn accept_path_inner<P: Path + 'static>(&self, path: P) -> Result<Conn, Error> {
+        self.accept_path_route(path, None).await
+    }
+    async fn accept_path_route<P: Path + 'static>(
+        &self,
+        path: P,
+        route: Option<(String, bool)>,
+    ) -> Result<Conn, Error> {
+        if self.is_closed() {
+            let _ = path.close().await;
+            return Err(Error::Closed);
+        }
         let mut admission = Admission {
             roster: self.0.cfg.roster.clone(),
         };
         let handshake = self.handshake_config(&path);
-        let (mux_config, ready) = self.mux_config()?;
+        let (mux_config, ready) = match self.mux_config() {
+            Ok(config) => config,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         let conn = tokio::select! {
-            result = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| self.configure_peer_mux(peer, config)) => result?,
+            result = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| self.configure_peer_mux(peer, config), |session| self.install_forward_accept(session, ready.clone())) => result?,
             _ = self.wait_closed() => return Err(Error::Closed),
         };
-        self.track(conn, ready)
+        self.track_route(conn, ready, route)
     }
     async fn accept_first_inner<P: Path + 'static>(
         &self,
         path: P,
         first: &connection::FirstMessage,
     ) -> Result<Conn, Error> {
+        self.accept_first_route(path, first, None).await
+    }
+    async fn accept_first_route<P: Path + 'static>(
+        &self,
+        path: P,
+        first: &connection::FirstMessage,
+        route: Option<(String, bool)>,
+    ) -> Result<Conn, Error> {
+        if self.is_closed() {
+            let _ = path.close().await;
+            return Err(Error::Closed);
+        }
         let mut admission = Admission {
             roster: self.0.cfg.roster.clone(),
         };
@@ -1094,20 +1486,29 @@ impl Network {
             let _ = path.close().await;
             return Err(connection::Error::Timeout.into());
         }
-        let (mux_config, ready) = self.mux_config()?;
+        let (mux_config, ready) = match self.mux_config() {
+            Ok(config) => config,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         let conn = tokio::select! {
-            result = tokio::time::timeout(remaining, connection::accept_first_with(path, &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config))) => result.map_err(|_| connection::Error::Timeout)??,
+            result = tokio::time::timeout(remaining, connection::accept_first_with(path, &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config), |session| self.install_forward_accept(session, ready.clone()))) => result.map_err(|_| connection::Error::Timeout)??,
             _ = self.wait_closed() => return Err(Error::Closed),
         };
-        self.track(conn, ready)
+        self.track_route(conn, ready, route)
     }
-    /// Dial an admitted peer over an established path.
+    /// Dial a peer over an established path using its pinned Noise key.
+    /// The local roster need not yet admit the peer.
     pub async fn dial_path<P: Path + 'static>(&self, path: P, key: Key) -> Result<Conn, Error> {
         self.start();
         if self.is_closed() {
+            let _ = path.close().await;
             return Err(Error::Closed);
         }
         if key == self.0.cfg.handshake.keypair.public {
+            let _ = path.close().await;
             return Err(Error::SelfPeer);
         }
         tokio::select! {
@@ -1116,17 +1517,169 @@ impl Network {
         }
     }
     async fn dial_path_inner<P: Path + 'static>(&self, path: P, key: Key) -> Result<Conn, Error> {
-        self.peer(key)?;
-        let snapshot = self.0.cfg.roster.snapshot()?;
+        self.dial_path_route(path, key, None).await
+    }
+    async fn dial_path_route<P: Path + 'static>(
+        &self,
+        path: P,
+        key: Key,
+        route: Option<(String, bool)>,
+    ) -> Result<Conn, Error> {
+        let snapshot = match self.0.cfg.roster.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error.into());
+            }
+        };
         let records = snapshot.credentials(&self.0.cfg.handshake.keypair.public, now_ms());
         let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
         let handshake = self.handshake_config(&path);
-        let (mut mux_config, ready) = self.mux_config()?;
+        let (mut mux_config, ready) = match self.mux_config() {
+            Ok(config) => config,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         self.configure_peer_mux(key, &mut mux_config);
-        let conn = connection::dial(path, &handshake, key, &refs, mux_config).await?;
-        self.track(conn, ready)
+        let conn = connection::dial_with(path, &handshake, key, &refs, mux_config, |session| {
+            self.install_forward_accept(session, ready.clone())
+        })
+        .await?;
+        self.track_route(conn, ready, route)
     }
-    /// Dial an admitted peer's direct WebSocket endpoint.
+    /// Authenticate a peer over an established forwarded mux stream.
+    ///
+    /// The stream must already have been accepted by the forwarding carrier.
+    /// The caller must authenticate and authorize that carrier before handoff.
+    /// It is reset if the handshake fails or the connection later closes.
+    pub fn dial_forwarded_stream(
+        &self,
+        stream: mux::Stream,
+        key: Key,
+        via: ForwardVia,
+    ) -> impl std::future::Future<Output = Result<Conn, Error>> + Send + '_ {
+        let path = crate::path::FramedStream::from_mux(stream);
+        async move {
+            let route = match via.into_route() {
+                Ok(route) => route,
+                Err(error) => {
+                    let _ = path.close().await;
+                    return Err(error);
+                }
+            };
+            self.start();
+            if self.is_closed() {
+                let _ = path.close().await;
+                return Err(Error::Closed);
+            }
+            if key == self.0.cfg.handshake.keypair.public {
+                let _ = path.close().await;
+                return Err(Error::SelfPeer);
+            }
+            tokio::select! {
+                result = self.dial_path_route(path, key, Some(route)) => result,
+                _ = self.wait_closed() => Err(Error::Closed),
+            }
+        }
+    }
+    /// Accept an authenticated device over an established forwarded mux stream.
+    ///
+    /// A pending-handshake slot is held until admission and tracking complete.
+    /// The caller must authenticate and authorize the carrier before handoff.
+    pub fn accept_forwarded_stream(
+        &self,
+        stream: mux::Stream,
+        via: ForwardVia,
+    ) -> impl std::future::Future<Output = Result<Conn, Error>> + Send + '_ {
+        let path = crate::path::FramedStream::from_mux(stream);
+        async move {
+            let route = match via.into_route() {
+                Ok(route) => route,
+                Err(error) => {
+                    let _ = path.close().await;
+                    return Err(error);
+                }
+            };
+            self.start();
+            let permit = match self.permit() {
+                Ok(permit) => permit,
+                Err(error) => {
+                    let _ = path.close().await;
+                    return Err(error);
+                }
+            };
+            let result = self.accept_path_route(path, Some(route)).await;
+            drop(permit);
+            result
+        }
+    }
+    async fn request_forward(&self, carrier: &Conn, target: Key) -> Result<ForwardStream, Error> {
+        let (network, id) = carrier.network_context().ok_or(Error::NotAdmitted)?;
+        let network = network.upgrade().ok_or(Error::Closed)?;
+        if !Arc::ptr_eq(&network, &self.0) {
+            return Err(Error::NotAdmitted);
+        }
+        let tracked = network.tracked_connection(id).ok_or(Error::NotAdmitted)?;
+        if tracked.peer_key() != carrier.peer_key() {
+            return Err(Error::NotAdmitted);
+        }
+        let roster = network.cfg.roster.snapshot()?;
+        let remote = roster
+            .admit(&carrier.peer_key(), now_ms())
+            .map(|(role, _)| role);
+        if remote != Some(Role::Owner) || (carrier.forwarded() && !carrier.relayed()) {
+            return Err(Error::Refused);
+        }
+        if carrier.error().is_some()
+            || carrier.session().going_away()
+            || carrier.silence() > self.0.cfg.limits.suspect_after
+        {
+            return Err(Error::Unreachable);
+        }
+        let stream = carrier.session().open_service_stream(2).await?;
+        let mut forward = ForwardStream(Some(stream));
+        let stream = forward.0.as_mut().ok_or(Error::Closed)?;
+        stream.write_all(&target).await?;
+        let mut status = [0u8; 1];
+        stream.read_exact(&mut status).await?;
+        let cause = match status[0] {
+            1 => return Ok(forward),
+            2 => Error::NotAdmitted,
+            3 => Error::Unreachable,
+            4 => Error::Busy,
+            5 => Error::Refused,
+            other => Error::UnknownForwardStatus(other),
+        };
+        Err(Error::Forward {
+            target: key_hex(&target),
+            source: Box::new(cause),
+        })
+    }
+    /// Ask an authenticated owner node to forward a connection to `target`.
+    ///
+    /// The forwarding request and end-to-end handshake share the configured
+    /// handshake timeout. A refused or cancelled request resets its stream.
+    pub async fn dial_via_node(&self, carrier: &Conn, target: Key) -> Result<Conn, Error> {
+        if target == self.0.cfg.handshake.keypair.public {
+            return Err(Error::SelfPeer);
+        }
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        let operation = async {
+            let mut stream = self.request_forward(carrier, target).await?;
+            self.dial_forwarded_stream(stream.take()?, target, ForwardVia::Node(carrier.peer_key()))
+                .await
+        };
+        tokio::select! {
+            result = tokio::time::timeout(self.0.cfg.limits.handshake_timeout, operation) => result.map_err(|_| Error::Timeout)?,
+            _ = self.wait_closed() => Err(Error::Closed),
+        }
+    }
+    /// Dial a peer's direct WebSocket endpoint using its pinned Noise key.
+    /// The local roster need not yet admit the peer.
     pub async fn dial_endpoint(&self, url: &str, key: Key) -> Result<Conn, Error> {
         self.start();
         if key == self.0.cfg.handshake.keypair.public {
@@ -1163,8 +1716,38 @@ impl Network {
             }
         });
     }
-    fn track(&self, mut conn: Conn, ready: watch::Sender<Option<u64>>) -> Result<Conn, Error> {
+    fn track(&self, conn: Conn, ready: watch::Sender<Option<u64>>) -> Result<Conn, Error> {
+        self.track_route(conn, ready, None)
+    }
+    fn track_route(
+        &self,
+        mut conn: Conn,
+        ready: watch::Sender<Option<u64>>,
+        route: Option<(String, bool)>,
+    ) -> Result<Conn, Error> {
         self.start_admission_checks();
+        if conn.is_dialer() {
+            // Reap ended unknown connections before counting the bounded pool;
+            // their asynchronous stream workers may not have run yet.
+            let stale: Vec<_> = {
+                let state = self.0.lock();
+                state
+                    .conns
+                    .iter()
+                    .flat_map(|(key, conns)| {
+                        conns
+                            .iter()
+                            .filter(|tracked| {
+                                !tracked.ever_admitted && tracked.conn.error().is_some()
+                            })
+                            .map(|tracked| (*key, tracked.id))
+                    })
+                    .collect()
+            };
+            for (key, id) in stale {
+                self.0.remove(key, id);
+            }
+        }
         let key = conn.peer_key();
         conn.configure_compression(
             self.0.cfg.compression,
@@ -1172,20 +1755,56 @@ impl Network {
             self.0.cfg.limits.compression_idle,
         );
         let mut state = self.0.lock();
-        let peer = match self.peer(key) {
-            Ok(peer) => peer,
-            Err(err) => {
-                conn.close();
-                return Err(err);
-            }
-        };
         if state.closed {
             conn.close();
             return Err(Error::Closed);
         }
-        let id = state.next_id;
-        state.next_id = state.next_id.wrapping_add(1);
-        conn.attach_network(Arc::downgrade(&self.0), id, peer);
+        let snapshot = match self.0.cfg.roster.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                conn.close();
+                return Err(error.into());
+            }
+        };
+        let mut peer = snapshot
+            .admit(&key, now_ms())
+            .map(|(role, name)| roster_peer(&snapshot, key, role, name));
+        if peer.is_none() && (!conn.is_dialer() || snapshot.revoked(&key)) {
+            conn.close();
+            return Err(Error::NotAdmitted);
+        }
+        if peer.is_none() {
+            let count = state
+                .conns
+                .values()
+                .flatten()
+                .filter(|tracked| !tracked.ever_admitted)
+                .count();
+            let replacing = state.conns.get(&key).is_some_and(|conns| {
+                conns.len() >= self.0.cfg.limits.peer_conns
+                    && conns.front().is_some_and(|old| !old.ever_admitted)
+            });
+            if count >= self.0.cfg.limits.unadmitted_conns && !replacing {
+                conn.close();
+                return Err(Error::Busy);
+            }
+        }
+        let mut id = state.next_id;
+        while state
+            .conns
+            .values()
+            .flatten()
+            .any(|tracked| tracked.id == id)
+        {
+            id = id.wrapping_add(1);
+        }
+        state.next_id = id.wrapping_add(1);
+        if let (Some(peer), Some((_, relayed))) = (&mut peer, &route) {
+            peer.forwarded = true;
+            peer.relayed = *relayed;
+        }
+        let ever_admitted = peer.is_some();
+        conn.attach_network(Arc::downgrade(&self.0), id, peer, route);
         let conns = state.conns.entry(key).or_default();
         let evicted = if conns.len() >= self.0.cfg.limits.peer_conns {
             conns.pop_front()
@@ -1194,11 +1813,13 @@ impl Network {
         };
         if let Some(old) = &evicted {
             old.conn.close();
+            self.0.owner_closed(&old.conn);
         }
         conns.push_back(Tracked {
             id,
             conn: conn.clone(),
             since: Instant::now(),
+            ever_admitted,
             extensions: Arc::new(Mutex::new(ExtensionState {
                 ended: false,
                 services: [0; 256],
@@ -1206,6 +1827,9 @@ impl Network {
             start_lock: Arc::new(tokio::sync::Mutex::new(())),
             suspect: Arc::new(AtomicBool::new(false)),
         });
+        if let Some(old) = &evicted {
+            state.inbox.remove(key, Some(old.id));
+        }
         drop(state);
         if let Some(old) = evicted {
             self.0.notify_ended(old);
@@ -1258,19 +1882,98 @@ impl Network {
         Ok(conn)
     }
     fn probe_peer(&self, key: Key, newest: u64) {
-        let Ok(permit) = self.0.probes.clone().try_acquire_owned() else {
+        match self.0.probes.clone().try_acquire_owned() {
+            Ok(permit) => self.probe_peer_with_permit(key, newest, permit),
+            Err(tokio::sync::TryAcquireError::Closed) => {}
+            Err(tokio::sync::TryAcquireError::NoPermits) => self.defer_probe_peer(key, newest),
+        }
+    }
+    fn defer_probe_peer(&self, key: Key, newest: u64) {
+        // Only peers still tracked can need ranking. Prune stale entries before
+        // inserting so roster churn cannot grow this queue beyond its bound.
+        let state = self.0.lock();
+        if state.closed || !state.conns.contains_key(&key) {
             return;
-        };
-        let older: Vec<_> = {
+        }
+        let mut work = self
+            .0
+            .retirement_work
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        work.pending
+            .retain(|peer, _| state.conns.contains_key(peer));
+        if work.pending.len()
+            >= state::MAX_OWNERS + state::MAX_MEMBERS + self.0.cfg.limits.unadmitted_conns
+            && !work.pending.contains_key(&key)
+        {
+            return;
+        }
+        work.pending
+            .entry(key)
+            .and_modify(|id| *id = (*id).max(newest))
+            .or_insert(newest);
+        if work.running {
+            return;
+        }
+        work.running = true;
+        drop(work);
+        drop(state);
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else { return };
+                let permit = match inner.probes.clone().acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let mut work = inner
+                            .retirement_work
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        work.pending.clear();
+                        work.running = false;
+                        return;
+                    }
+                };
+                let next = {
+                    let mut work = inner
+                        .retirement_work
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match work.pending.pop_first() {
+                        Some(next) => next,
+                        None => {
+                            work.running = false;
+                            return;
+                        }
+                    }
+                };
+                Network(inner).probe_peer_with_permit(next.0, next.1, permit);
+            }
+        });
+    }
+    fn probe_peer_with_permit(
+        &self,
+        key: Key,
+        newest: u64,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let (newest, older): (u64, Vec<_>) = {
             let state = self.0.lock();
-            state
-                .conns
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .filter(|c| c.id < newest)
-                .cloned()
-                .collect()
+            let Some(conns) = state.conns.get(&key) else {
+                return;
+            };
+            if state.closed {
+                return;
+            }
+            let newest = if conns.iter().any(|conn| conn.id == newest) {
+                newest
+            } else if let Some(conn) = conns.back() {
+                conn.id
+            } else {
+                return;
+            };
+            let older = conns.iter().filter(|c| c.id < newest).cloned().collect();
+            (newest, older)
         };
         if older.is_empty() {
             self.retire(key, newest);
@@ -1309,6 +2012,7 @@ impl Network {
             && conns
                 .iter()
                 .find(|conn| conn.id == newest)
+                .or_else(|| conns.back())
                 .and_then(|conn| conn.conn.peer())
                 .is_some_and(|peer| peer.role == Role::Owner);
         let live: Vec<_> = conns
@@ -1325,12 +2029,12 @@ impl Network {
             .iter()
             .copied()
             .filter(|c| !c.silent(self.0.cfg.limits.suspect_after))
-            .max_by_key(|c| c.conn.handshake_hash())
+            .max_by_key(|c| (c.class(), c.conn.handshake_hash()))
             .or_else(|| {
                 eligible
                     .iter()
                     .copied()
-                    .max_by_key(|c| c.conn.handshake_hash())
+                    .max_by_key(|c| (c.class(), c.conn.handshake_hash()))
             });
         let Some(best) = best else { return };
         let retiring: Vec<_> = eligible
@@ -1359,8 +2063,24 @@ impl Network {
         }
         self.0.changed();
     }
-    /// Receive an application stream, serving peers in round-robin order.
+    /// Receive an application stream from a peer admitted at connection time.
+    /// Streams from peers that were unknown at connection time are refused;
+    /// use [`Self::accept_any_stream`] to accept those streams as well.
     pub async fn accept_stream(&self) -> Result<(Peer, Stream), Error> {
+        loop {
+            let (peer, stream) = self.accept_any_stream().await?;
+            if let Some(peer) = peer {
+                return Ok((peer, stream));
+            }
+            let _ = stream.reset(mux::CODE_REFUSED).await;
+        }
+    }
+    /// Receive an application stream in round-robin order, including streams
+    /// on connections dialed before their peer was locally admitted.
+    ///
+    /// The peer is `None` when it was unknown at connection time; its
+    /// authenticated key remains available through [`Stream::peer_key`].
+    pub async fn accept_any_stream(&self) -> Result<(Option<Peer>, Stream), Error> {
         loop {
             let notified = self.0.ready.notified();
             tokio::pin!(notified);
@@ -1370,11 +2090,18 @@ impl Network {
                 if state.closed {
                     return Err(Error::Closed);
                 }
-                state.inbox.pop()
+                state.inbox.pop().map(|(key, id, stream)| {
+                    let live = state.conns.get(&key).is_some_and(|conns| {
+                        conns
+                            .iter()
+                            .any(|conn| conn.id == id && conn.conn.error().is_none())
+                    });
+                    (live, stream)
+                })
             };
-            if let Some((_key, stream)) = found {
-                if let Some(peer) = stream.peer().cloned() {
-                    return Ok((peer, stream));
+            if let Some((live, stream)) = found {
+                if live {
+                    return Ok((stream.peer().cloned(), stream));
                 }
                 let _ = stream.reset(mux::CODE_REFUSED).await;
                 continue;
@@ -1409,13 +2136,7 @@ impl Network {
             if let Some(conn) = state
                 .conns
                 .get(&key)
-                .and_then(|cs| {
-                    cs.iter().rev().find(|c| {
-                        c.conn.session().error().is_none()
-                            && !c.conn.session().going_away()
-                            && !c.silent(self.0.cfg.limits.suspect_after)
-                    })
-                })
+                .and_then(|cs| primary_tracked(cs, self.0.cfg.limits.suspect_after))
                 .map(|c| c.conn.clone())
             {
                 return Ok(conn);
@@ -1431,7 +2152,7 @@ impl Network {
                 let network = self.clone();
                 tokio::spawn(async move {
                     let result = tokio::select! {
-                        result = network.dial_owner(key) => result.map_err(Arc::new),
+                        result = network.dial_peer(key) => result.map_err(Arc::new),
                         _ = network.wait_closed() => Err(Arc::new(Error::Closed)),
                     };
                     network.0.lock().dialing.remove(&key);
@@ -1456,16 +2177,83 @@ impl Network {
         Ok(state
             .conns
             .get(&key)
-            .and_then(|cs| {
-                cs.iter().rev().find(|c| {
-                    c.conn.session().error().is_none()
-                        && !c.conn.session().going_away()
-                        && !c.silent(self.0.cfg.limits.suspect_after)
-                })
-            })
+            .and_then(|cs| primary_tracked(cs, self.0.cfg.limits.suspect_after))
             .map(|c| c.conn.clone()))
     }
-    async fn dial_owner(&self, key: Key) -> Result<Conn, Error> {
+    fn forwarders(&self, target: Key) -> Result<Vec<Conn>, Error> {
+        let snapshot = self.0.cfg.roster.snapshot()?;
+        let owners = snapshot.owners();
+        let state = self.0.lock();
+        let mut result = Vec::with_capacity(owners.len().min(crate::peer_scheduler::MAX_OWNERS));
+        for owner in owners {
+            if owner.conflict
+                || owner.noise_key == target
+                || owner.noise_key == self.0.cfg.handshake.keypair.public
+            {
+                continue;
+            }
+            let Some(conns) = state.conns.get(&owner.noise_key) else {
+                continue;
+            };
+            let carrier = conns
+                .iter()
+                .filter(|tracked| {
+                    tracked.conn.error().is_none()
+                        && !tracked.conn.session().going_away()
+                        && !tracked.silent(self.0.cfg.limits.suspect_after)
+                        && (!tracked.conn.forwarded() || tracked.conn.relayed())
+                })
+                .max_by_key(|tracked| (tracked.class(), tracked.id));
+            if let Some(carrier) = carrier {
+                result.push(carrier.conn.clone());
+            }
+        }
+        Ok(result)
+    }
+    async fn dial_peer(&self, key: Key) -> Result<Conn, Error> {
+        let snapshot = self.0.cfg.roster.snapshot()?;
+        match snapshot.admit(&key, now_ms()).map(|(role, _)| role) {
+            Some(Role::Owner) => self.dial_owner_with_forwarding(key, true).await,
+            Some(Role::Member) => self.dial_member(key).await,
+            None => Err(Error::Unreachable),
+        }
+    }
+    async fn dial_member(&self, key: Key) -> Result<Conn, Error> {
+        let carriers = self.forwarders(key)?;
+        if carriers.is_empty() {
+            return Err(Error::Unreachable);
+        }
+        let timeout = self.0.cfg.limits.handshake_timeout;
+        let attempt = async {
+            let mut candidates = Vec::with_capacity(carriers.len());
+            for carrier in carriers {
+                let network = self.clone();
+                candidates.push(race::Candidate {
+                    indirect: false,
+                    dial: Box::new(move |mut cancelled| Box::pin(async move {
+                        tokio::select! {
+                            biased;
+                            result = network.request_forward(&carrier, key) => result.map(|stream| (carrier, stream)),
+                            _ = cancelled.changed() => Err(Error::Closed),
+                        }
+                    })),
+                });
+            }
+            let (carrier, mut stream) = race::race(candidates, Duration::ZERO, timeout, timeout)
+                .await
+                .map_err(|error| Error::UnreachableCause(Box::new(error)))?;
+            self.dial_forwarded_stream(stream.take()?, key, ForwardVia::Node(carrier.peer_key()))
+                .await
+        };
+        tokio::time::timeout(timeout, attempt)
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+    async fn dial_owner_with_forwarding(
+        &self,
+        key: Key,
+        include_forwarders: bool,
+    ) -> Result<Conn, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
         let endpoints = snapshot
             .owners()
@@ -1473,49 +2261,55 @@ impl Network {
             .find(|owner| owner.noise_key == key && !owner.conflict)
             .map(|owner| owner.endpoints.clone())
             .ok_or(Error::Unreachable)?;
-        if endpoints.is_empty() {
-            return Err(Error::Unreachable);
-        }
-        // Each completed handshake must be allowed to register its connection,
-        // even when another endpoint wins the race at the same time.
-        let (cancel, _) = tokio::sync::watch::channel(false);
-        let (results, mut received) = tokio::sync::mpsc::channel(endpoints.len());
+        let carriers = if include_forwarders {
+            self.forwarders(key)?
+        } else {
+            Vec::new()
+        };
+        let mut candidates = Vec::with_capacity(endpoints.len() + carriers.len());
         for endpoint in endpoints {
             let network = self.clone();
-            let mut cancelled = cancel.subscribe();
-            let results = results.clone();
-            tokio::spawn(async move {
-                let attempt = tokio::time::timeout(
-                    network.0.cfg.limits.direct_attempt,
-                    network.dial_endpoint(&endpoint, key),
-                );
-                tokio::select! {
-                    biased;
-                    result = attempt => {
-                        let result = result.unwrap_or(Err(Error::Timeout));
-                        let _ = results.try_send(result);
-                    }
-                    _ = cancelled.changed() => {}
-                }
+            candidates.push(race::Candidate {
+                indirect: false,
+                dial: Box::new(move |mut cancelled| {
+                    Box::pin(async move {
+                        tokio::select! {
+                            biased;
+                            result = network.dial_endpoint(&endpoint, key) => result,
+                            _ = cancelled.changed() => Err(Error::Closed),
+                        }
+                    })
+                }),
             });
         }
-        drop(results);
-        let mut last = None;
-        while let Some(result) = received.recv().await {
-            match result {
-                Ok(conn) => {
-                    cancel.send_replace(true);
-                    return Ok(conn);
-                }
-                Err(error) => last = Some(error),
-            }
+        for carrier in carriers {
+            let network = self.clone();
+            candidates.push(race::Candidate {
+                indirect: true,
+                dial: Box::new(move |mut cancelled| {
+                    Box::pin(async move {
+                        tokio::select! {
+                            biased;
+                            result = network.dial_via_node(&carrier, key) => result,
+                            _ = cancelled.changed() => Err(Error::Closed),
+                        }
+                    })
+                }),
+            });
         }
-        Err(match last {
-            Some(error) => Error::UnreachableCause(Box::new(error)),
-            None => Error::Unreachable,
-        })
+        if candidates.is_empty() {
+            return Err(Error::Unreachable);
+        }
+        race::race(
+            candidates,
+            self.0.cfg.limits.race_head_start,
+            self.0.cfg.limits.direct_attempt,
+            self.0.cfg.limits.indirect_attempt,
+        )
+        .await
+        .map_err(|error| Error::UnreachableCause(Box::new(error)))
     }
-    /// Open a stream to an admitted peer, racing its direct endpoints when needed.
+    /// Open a stream over an existing connection, or connect to an admitted peer.
     pub async fn open_stream(&self, key: Key, compressed: bool) -> Result<Stream, Error> {
         if key == self.0.cfg.handshake.keypair.public {
             return Err(Error::SelfPeer);
@@ -1598,14 +2392,10 @@ impl Network {
                 .get(&key)
                 .is_some_and(|cs| cs.iter().any(|c| c.conn.session().error().is_none()))
     }
-    /// Return the direct path currently selected for new streams, if any.
+    /// Return the path currently selected for new streams, if any.
     pub fn path(&self, key: Key) -> Option<PathInfo> {
         let conn = self.primary(key).ok().flatten()?;
-        Some(PathInfo {
-            kind: PathKind::Direct,
-            via: String::new(),
-            rtt: conn.rtt(),
-        })
+        Some(path_info(&conn))
     }
     /// Return connected admitted peers ordered by Noise key.
     pub fn peers(&self) -> Vec<PeerState> {
@@ -1614,19 +2404,29 @@ impl Network {
             .conns
             .values()
             .filter_map(|cs| {
-                let conn = cs.iter().rev().find(|c| {
-                    c.conn.session().error().is_none()
-                        && !c.conn.session().going_away()
-                        && !c.silent(self.0.cfg.limits.suspect_after)
-                })?;
+                let conn = primary_tracked(cs, self.0.cfg.limits.suspect_after)?;
                 Some(PeerState {
                     peer: conn.conn.peer()?.clone(),
-                    path: PathInfo {
-                        kind: PathKind::Direct,
-                        via: String::new(),
-                        rtt: conn.conn.rtt(),
-                    },
+                    path: path_info(&conn.conn),
                     rtt: conn.conn.rtt(),
+                    since: conn.since,
+                })
+            })
+            .collect()
+    }
+    /// Return selected connections in key order, including peers that were
+    /// not locally admitted when their connections were dialed.
+    pub fn peer_connections(&self) -> Vec<PeerConnectionState> {
+        let state = self.0.lock();
+        state
+            .conns
+            .iter()
+            .filter_map(|(key, conns)| {
+                let conn = primary_tracked(conns, self.0.cfg.limits.suspect_after)?;
+                Some(PeerConnectionState {
+                    key: *key,
+                    peer: conn.conn.peer().cloned(),
+                    path: path_info(&conn.conn),
                     since: conn.since,
                 })
             })
@@ -1668,8 +2468,9 @@ impl Network {
         tokio::spawn(async move {
             let mut probes = FuturesUnordered::new();
             let mut active = BTreeSet::new();
-            let max_probes =
-                network.0.cfg.limits.peer_conns * (state::MAX_OWNERS + state::MAX_MEMBERS);
+            let max_probes = network.0.cfg.limits.peer_conns
+                * (state::MAX_OWNERS + state::MAX_MEMBERS)
+                + network.0.cfg.limits.unadmitted_conns;
             loop {
                 let refresh = {
                     let mut work = network
@@ -1766,7 +2567,7 @@ impl Network {
                             let mut admission = Admission { roster: network.0.cfg.roster.clone() };
                             let handshake = network.handshake_config(&path);
                             let (mux_config, ready) = network.mux_config()?;
-                            let conn = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| network.configure_peer_mux(peer, config)).await?;
+                            let conn = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| network.configure_peer_mux(peer, config), |session| network.install_forward_accept(session, ready.clone())).await?;
                             network.track(conn, ready)
                         });
                         tokio::select! { result = operation => drop(result), _ = network.wait_closed() => {} }
@@ -1829,12 +2630,12 @@ mod inbox_tests {
         assert_eq!(inbox.push(one, 1, 12, 2, 3), Err(12));
         assert_eq!(inbox.push(two, 2, 20, 2, 3), Ok(()));
         assert_eq!(inbox.push(three, 3, 30, 2, 3), Err(30));
-        assert_eq!(inbox.pop(), Some((one, 10)));
-        assert_eq!(inbox.pop(), Some((two, 20)));
-        assert_eq!(inbox.pop(), Some((one, 11)));
+        assert_eq!(inbox.pop(), Some((one, 1, 10)));
+        assert_eq!(inbox.pop(), Some((two, 2, 20)));
+        assert_eq!(inbox.pop(), Some((one, 1, 11)));
         assert_eq!(inbox.pop(), None);
         assert_eq!(inbox.push(three, 3, 30, 2, 3), Ok(()));
-        assert_eq!(inbox.pop(), Some((three, 30)));
+        assert_eq!(inbox.pop(), Some((three, 3, 30)));
     }
 
     #[test]
@@ -1849,11 +2650,172 @@ mod inbox_tests {
         inbox.remove(two, Some(3));
         assert_eq!(inbox.total, 1);
         assert_eq!(inbox.turns.len(), 1);
-        assert_eq!(inbox.pop(), Some((one, 20)));
+        assert_eq!(inbox.pop(), Some((one, 2, 20)));
         assert_eq!(inbox.pop(), None);
         assert_eq!(inbox.push(one, 2, 21, 4, 8), Ok(()));
         inbox.remove(one, None);
         assert_eq!(inbox.total, 0);
         assert_eq!(inbox.pop(), None);
+    }
+}
+
+#[cfg(test)]
+mod closed_owner_tests {
+    use super::ClosedOwners;
+    use crate::peer_scheduler::{MAX_OWNERS, Owner, Scheduler};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn short_lived_connection_backs_off_before_it_is_observed_live() {
+        let now = Instant::now();
+        let key = [1; 32];
+        let owner = Owner {
+            key,
+            endpoints: vec!["ws://example.test/".into()],
+            live: false,
+            indirect: false,
+            relays: vec![],
+        };
+        let mut scheduler = Scheduler::new([0; 32]);
+        scheduler.update(&[owner], now, 0.5).unwrap();
+        assert_eq!(scheduler.due(now).0.len(), 1);
+        let mut pending = ClosedOwners::default();
+        pending.record(key);
+        assert_eq!(
+            pending.apply(&mut scheduler, now, || 0.5).get(&key),
+            Some(&1)
+        );
+        scheduler.complete(&key, true, now, 0.5);
+        let (due, next) = scheduler.due(now);
+        assert!(due.is_empty());
+        assert_eq!(next, Some(now + Duration::from_secs(2)));
+        assert_eq!(scheduler.due(now + Duration::from_secs(2)).0.len(), 1);
+    }
+
+    #[test]
+    fn closure_queue_is_bounded_and_backoff_counts_saturate() {
+        let mut pending = ClosedOwners::default();
+        for byte in 1..=(MAX_OWNERS as u8 + 1) {
+            pending.record([byte; 32]);
+        }
+        assert_eq!(pending.0.len(), MAX_OWNERS);
+        assert!(!pending.0.contains_key(&[MAX_OWNERS as u8 + 1; 32]));
+        for _ in 0..100 {
+            pending.record([1; 32]);
+        }
+        assert_eq!(pending.0.get(&[1; 32]), Some(&9));
+    }
+}
+
+#[cfg(test)]
+mod feed_order_tests {
+    use super::*;
+    use crate::{
+        identity::{Keypair, Signer},
+        proto::v1::RecordPayload,
+        roster::{network_id, record, store::MemoryStore},
+    };
+
+    #[test]
+    fn waiting_feed_update_reads_the_latest_roster() {
+        let signer = Signer::from_seed(&[9; 32]);
+        let network_id = network_id(&signer.public(), "keywire").unwrap();
+        let local = Keypair::from_private([1; 32]);
+        let owner = Keypair::from_private([2; 32]);
+        let genesis = record::sign(
+            &signer,
+            &network_id,
+            &RecordPayload {
+                kind: 3,
+                seq: 1,
+                subject_noise_key: owner.public.to_vec().into(),
+                subject_signing_key: signer.public().to_vec().into(),
+                name: "owner".into(),
+                node_id: vec![1; 16].into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        let grant = record::sign(
+            &signer,
+            &network_id,
+            &RecordPayload {
+                kind: 1,
+                seq: now_ms() as u64,
+                subject_noise_key: local.public.to_vec().into(),
+                expires_ms: (now_ms() + 3_600_000) as u64,
+                name: "member".into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        let (roster, _) = Roster::open(
+            network_id,
+            "keywire",
+            Arc::new(MemoryStore::default()),
+            now_ms(),
+        )
+        .unwrap();
+        roster.apply(&[genesis], now_ms()).unwrap();
+        let roster = Arc::new(roster);
+        let captured = Arc::new(Mutex::new(None));
+        let captured_feed = captured.clone();
+        let extension = extension::Extension::new(16, |_, _| async {})
+            .unwrap()
+            .on_attach(move |attachment| {
+                *captured_feed.lock().unwrap() = Some(attachment.role);
+                Ok(())
+            });
+        let local_key = local.public;
+        let network = Network::new(Config {
+            handshake: HandshakeConfig {
+                app: "example.test".into(),
+                network: network_id,
+                keypair: local,
+                features: 1,
+                timeout: Duration::from_secs(10),
+                loopback: None,
+            },
+            roster: roster.clone(),
+            domain: Default::default(),
+            host_secret: None,
+            limits: Limits::default(),
+            compression: Mode::Auto,
+            passive: true,
+            extensions: vec![extension],
+        })
+        .unwrap();
+        let feeds = network.0.feeds.lock().unwrap();
+        let (started, waiting) = std::sync::mpsc::sync_channel(1);
+        let inner = network.0.clone();
+        let updater = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            inner.update_feeds().unwrap();
+        });
+        waiting.recv().unwrap();
+        let changing_roster = roster.clone();
+        let applying = std::thread::spawn(move || {
+            changing_roster.apply(&[grant], now_ms()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while roster
+            .snapshot()
+            .unwrap()
+            .admit(&local_key, now_ms())
+            .is_none()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(feeds);
+        updater.join().unwrap();
+        applying.join().unwrap();
+        let feed = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(feed.state().role, Some(Role::Member));
+        assert_eq!(feed.state().generation, 2);
+        assert_eq!(feed.state().roster, 2);
+        network.close();
     }
 }

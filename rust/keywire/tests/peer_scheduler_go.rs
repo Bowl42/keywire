@@ -146,3 +146,74 @@ fn indirect_upgrade_and_owner_limits() {
     o.endpoints = vec!["x".into(); 7];
     assert!(s.update(&[o], now, 0.5).is_err());
 }
+
+#[test]
+fn endpoint_selection_uses_go_url_parsing() {
+    let cases = [
+        ("ws://host/space here", true),
+        ("WS://host", true),
+        ("ws://%zz", false),
+        ("ws://bad:port/", false),
+        ("ws://[::1", false),
+        ("ws://user@/path", false),
+        ("ws://host/%zz", false),
+        ("ws://host/?a=%zz", true),
+        ("ws://host/#%zz", false),
+        ("ws://user@:80", true),
+        ("ws://@host", true),
+        ("ws://host:99999", true),
+        ("ws://a b", false),
+        ("ws://host\\x", false),
+        ("ws://[not-ip]", false),
+        ("ws://host:0", true),
+        ("wss://host/#a b", true),
+        ("ws://host/#\n", true),
+        ("ws://host/a\n", false),
+        ("ws://[::1%25%FF]/", false),
+        ("ws://[::1%25foo%25bar]/", true),
+    ];
+    let now = Instant::now();
+    for (url, accepted) in cases {
+        let mut scheduler = Scheduler::new([0; 32]);
+        let mut peer = owner(1);
+        peer.endpoints = vec![url.into()];
+        scheduler.update(&[peer], now, 0.5).unwrap();
+        let (mut rounds, _) = scheduler.due(now);
+        assert_eq!(!rounds.is_empty(), accepted, "{url}");
+        if accepted {
+            assert_eq!(rounds[0].next_endpoint(false), Some(url));
+        }
+    }
+}
+
+#[test]
+fn duplicate_owner_updates_retain_transitions_for_existing_state() {
+    let now = Instant::now();
+    let mut scheduler = Scheduler::new([0; 32]);
+    let mut peer = owner(1);
+    peer.endpoints.clear();
+    scheduler.update(&[peer.clone()], now, 0.5).unwrap();
+    let mut indirect = peer.clone();
+    indirect.indirect = true;
+    peer.endpoints.push("ws://node.test/".into());
+    scheduler.update(&[indirect, peer], now, 0.5).unwrap();
+    let (rounds, retry) = scheduler.due(now);
+    assert!(rounds.is_empty());
+    assert_eq!(retry.unwrap().duration_since(now), Duration::from_secs(2));
+}
+
+#[test]
+fn retry_jitter_truncates_fractional_nanoseconds_like_go() {
+    let now = Instant::now();
+    let mut scheduler = Scheduler::new([0; 32]);
+    let peer = owner(1);
+    scheduler
+        .update(std::slice::from_ref(&peer), now, 0.5)
+        .unwrap();
+    assert_eq!(scheduler.due(now).0.len(), 1);
+    scheduler.complete(&peer.key, false, now, 0.333333333333);
+    assert_eq!(
+        scheduler.due(now).1.unwrap().duration_since(now),
+        Duration::from_nanos(1_866_666_666)
+    );
+}

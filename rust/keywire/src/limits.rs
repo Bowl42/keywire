@@ -7,6 +7,16 @@ use std::time::Duration;
 pub struct Limits {
     /// Pending ordinary handshakes.
     pub pending_handshakes: usize,
+    /// Simultaneous dialed connections whose peer has not been admitted.
+    pub unadmitted_conns: usize,
+    /// Simultaneous forward requests accepted from one connection.
+    pub forwards_per_conn: usize,
+    /// Simultaneous forward requests served by this network.
+    pub forwards_per_network: usize,
+    /// Time allowed to set up a forward request.
+    pub forward_setup_timeout: Duration,
+    /// Simultaneous forwarded connections accepted from one carrier.
+    pub forwarded_per_conn: usize,
     /// Pending guest handshakes.
     pub guest_handshakes: usize,
     /// Simultaneous guest connections.
@@ -27,6 +37,10 @@ pub struct Limits {
     pub node_watch_interval: Duration,
     /// Timeout for each direct path attempt.
     pub direct_attempt: Duration,
+    /// Head start for direct paths before indirect attempts begin.
+    pub race_head_start: Duration,
+    /// Timeout for each indirect path attempt.
+    pub indirect_attempt: Duration,
     /// Time allowed for a pairing decision.
     pub pair_timeout: Duration,
     /// Pairing keepalive timeout.
@@ -62,6 +76,11 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             pending_handshakes: 64,
+            unadmitted_conns: 64,
+            forwards_per_conn: 8,
+            forwards_per_network: 64,
+            forward_setup_timeout: Duration::from_secs(5),
+            forwarded_per_conn: 32,
             guest_handshakes: 16,
             guest_conns: 64,
             guest_conns_per_network: 8,
@@ -72,6 +91,8 @@ impl Default for Limits {
             suspect_after: Duration::from_secs(6),
             node_watch_interval: Duration::from_secs(2),
             direct_attempt: Duration::from_secs(5),
+            race_head_start: Duration::from_millis(1500),
+            indirect_attempt: Duration::from_secs(10),
             pair_timeout: Duration::from_secs(120),
             pair_idle: Duration::from_secs(15),
             max_streams: 256,
@@ -102,6 +123,9 @@ pub enum LimitsError {
     /// A keepalive or pairing timeout is not shorter than its deadline.
     #[error("incompatible timeouts")]
     Timeouts,
+    /// A duration cannot be represented by the reference implementation or clock.
+    #[error("duration exceeds supported range")]
+    Duration,
 }
 impl Limits {
     /// Replace zero fields with defaults and validate the resulting bounds.
@@ -113,6 +137,11 @@ impl Limits {
         macro_rules! default_zero { ($($field:ident),* $(,)?) => { $(if is_zero(&self.$field) { self.$field = d.$field; })* }; }
         default_zero!(
             pending_handshakes,
+            unadmitted_conns,
+            forwards_per_conn,
+            forwards_per_network,
+            forward_setup_timeout,
+            forwarded_per_conn,
             guest_handshakes,
             guest_conns,
             guest_conns_per_network,
@@ -120,6 +149,8 @@ impl Limits {
             admission_check,
             handshake_timeout,
             direct_attempt,
+            race_head_start,
+            indirect_attempt,
             probe_timeout,
             suspect_after,
             node_watch_interval,
@@ -139,6 +170,30 @@ impl Limits {
             stream_window,
             conn_window
         );
+        let now = std::time::Instant::now();
+        if [
+            self.admission_check,
+            self.handshake_timeout,
+            self.forward_setup_timeout,
+            self.probe_timeout,
+            self.suspect_after,
+            self.node_watch_interval,
+            self.direct_attempt,
+            self.race_head_start,
+            self.indirect_attempt,
+            self.pair_timeout,
+            self.pair_idle,
+            self.keep_alive,
+            self.idle_timeout,
+            self.stall_timeout,
+            self.compression_idle,
+        ]
+        .into_iter()
+        .any(|duration| {
+            duration.as_nanos() > i64::MAX as u128 || now.checked_add(duration).is_none()
+        }) {
+            return Err(LimitsError::Duration);
+        }
         if !(mux::STREAM_WINDOW..=mux::MAX_STREAM_WINDOW).contains(&self.stream_window)
             || !(mux::CONN_WINDOW..=mux::MAX_CONN_WINDOW).contains(&self.conn_window)
         {

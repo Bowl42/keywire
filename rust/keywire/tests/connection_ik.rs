@@ -797,6 +797,23 @@ async fn connection_inside_a_framed_mux_stream_resets_the_outer_stream() {
             remote: true
         }))
     ));
+    let (wire, remote_wire) = tokio::join!(
+        outer.session().open_encoded_stream(0, mux::ENCODING_NONE),
+        remote_outer.session().accept_stream()
+    );
+    let path = FramedStream::from_mux(wire.unwrap());
+    let remote_wire = remote_wire.unwrap();
+    drop(path);
+    tokio::time::timeout(Duration::from_secs(2), remote_wire.ended())
+        .await
+        .unwrap();
+    assert!(matches!(
+        remote_wire.write_error(),
+        Some(mux::ReservationError::Reset(mux::ResetError {
+            code: mux::CODE_CANCEL,
+            remote: true
+        }))
+    ));
     outer.close();
     remote_outer.close();
 }
