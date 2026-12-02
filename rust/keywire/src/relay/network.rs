@@ -287,6 +287,8 @@ impl Client {
                                                     let remaining = timeout.saturating_sub(started.elapsed());
                                                     let request = GuestRequest { path, first, relay_url: url };
                                                     let _ = tokio::time::timeout(remaining, (guest.accept)(request)).await;
+                                                } else {
+                                                    let _ = permit.accept_first_carried(path, &first, PathKind::Relayed, &url).await;
                                                 }
                                             }
                                             _ => {}

@@ -275,7 +275,48 @@ impl Relay {
                 return Err(error);
             }
         };
-        self.serve_reserved(path, network, permit, from, None).await
+        self.serve_reserved(path, network, permit, from, None, None)
+            .await
+    }
+
+    /// Admit a path and return its session once it is registered.
+    /// The relay retains the session until it closes or expires.
+    pub async fn start<P: Path + 'static>(
+        &self,
+        path: P,
+        network: NetworkId,
+    ) -> Result<Session, Error> {
+        let permit = match self.try_reserve() {
+            Ok(permit) => permit,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let relay = self.clone();
+        let mut worker = tokio::spawn(async move {
+            relay
+                .serve_reserved(path, network, permit, None, None, Some(sender))
+                .await
+        });
+        struct Abort(tokio::task::AbortHandle, bool);
+        impl Drop for Abort {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.abort();
+                }
+            }
+        }
+        let mut guard = Abort(worker.abort_handle(), true);
+        let result = tokio::select! {
+            result = receiver => match result { Ok(session) => Ok(session), Err(_) => match worker.await { Ok(Err(error)) => Err(error), _ => Err(Error::Closed) } },
+            result = &mut worker => match result { Ok(Err(error)) => Err(error), _ => Err(Error::Closed) },
+        };
+        if result.is_ok() {
+            guard.1 = false;
+        }
+        result
     }
 
     pub(crate) fn try_reserve(&self) -> Result<OwnedSemaphorePermit, Error> {
@@ -302,6 +343,7 @@ impl Relay {
         permit: OwnedSemaphorePermit,
         from: Option<IpAddr>,
         replacement: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+        started: Option<tokio::sync::oneshot::Sender<Session>>,
     ) -> Result<(), Error> {
         let mut shutdown = self.0.shutdown.subscribe();
         if *shutdown.borrow() {
@@ -460,6 +502,9 @@ impl Relay {
             guard.registration = Some((service, registration));
         }
         let session = prepared.start();
+        if let Some(started) = started {
+            let _ = started.send(session.clone());
+        }
         if let Some(old) = replaced {
             old.replaced.send_replace(true);
         }
