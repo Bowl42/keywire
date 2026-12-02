@@ -199,24 +199,30 @@ impl Stream {
         let mut read = self.read.lock().await;
         match &mut *read {
             ReadSide::Plain(stream) => Ok(stream.read(output).await?),
-            ReadSide::Compressed(reader) => match reader.read(output).await {
-                Ok(n) => {
-                    if self.inner.drained() {
-                        reader.end_if_idle();
+            ReadSide::Compressed(reader) => {
+                // A reset discards decoded data as well as mux input.
+                if self.inner.clone().read(&mut []).await? != 0 {
+                    return Err(io::Error::other("invalid empty read").into());
+                }
+                match reader.read(output).await {
+                    Ok(n) => {
+                        if self.inner.drained() {
+                            reader.end_if_idle();
+                        }
+                        Ok(n)
                     }
-                    Ok(n)
+                    Err(compress::ReadError::Corrupt(_)) => {
+                        let _ = self.inner.clone().reset(mux::CODE_CANCEL);
+                        Err(StreamError::Compression)
+                    }
+                    Err(compress::ReadError::Memory) => {
+                        let _ = self.inner.clone().reset(mux::CODE_REFUSED);
+                        Err(StreamError::CompressionMemory)
+                    }
+                    Err(compress::ReadError::Io(e)) => Err(StreamError::Io(e)),
+                    Err(compress::ReadError::Closed) => Ok(self.inner.clone().read(output).await?),
                 }
-                Err(compress::ReadError::Corrupt(_)) => {
-                    let _ = self.inner.clone().reset(mux::CODE_CANCEL);
-                    Err(StreamError::Compression)
-                }
-                Err(compress::ReadError::Memory) => {
-                    let _ = self.inner.clone().reset(mux::CODE_REFUSED);
-                    Err(StreamError::CompressionMemory)
-                }
-                Err(compress::ReadError::Io(e)) => Err(StreamError::Io(e)),
-                Err(compress::ReadError::Closed) => Ok(self.inner.clone().read(output).await?),
-            },
+            }
         }
     }
     /// Write bytes, returning the number accepted.

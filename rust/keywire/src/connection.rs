@@ -153,6 +153,7 @@ pub struct Conn {
     budget: Budget,
     mode: Mode,
     loopback: bool,
+    forward_links: Arc<crate::roster_revoke::ForwardLinks>,
     network: Option<(Weak<crate::network::Inner>, u64)>,
     peer_details: Option<crate::network::Peer>,
     hash: [u8; 32],
@@ -196,6 +197,28 @@ impl Conn {
         self.network = Some((network, id));
         self.peer_details = Some(peer);
     }
+    pub(crate) fn matches_sync_context(
+        &self,
+        roster: &Arc<crate::roster::store::Roster>,
+        local: Key,
+    ) -> bool {
+        self.network
+            .as_ref()
+            .and_then(|(network, _)| network.upgrade())
+            .is_some_and(|network| network.matches_sync_context(roster, local))
+    }
+    pub(crate) fn install_revoke_handler(
+        &self,
+        handler: crate::network::RevokeHandler,
+    ) -> Result<(), crate::network::Error> {
+        if let Some((network, id)) = &self.network {
+            network
+                .upgrade()
+                .ok_or(crate::network::Error::Closed)?
+                .install_revoke_handler(*id, handler)?;
+        }
+        Ok(())
+    }
     /// Current local and remote roster roles, if both devices remain admitted.
     pub fn admitted(&self) -> Option<(crate::roster::state::Role, crate::roster::state::Role)> {
         let (network, id) = self.network.as_ref()?;
@@ -221,6 +244,64 @@ impl Conn {
             result => result?,
         }
         Ok(self.open_service(service, compressed).await?)
+    }
+    /// Link both legs of an active forward to this connection's revocation.
+    ///
+    /// Keep the returned registration until the forward finishes. Dropping it
+    /// unlinks the streams; revoking or closing this connection resets both.
+    /// On refusal, both supplied streams are reset with the refusal code.
+    pub fn link_forward(
+        &self,
+        left: mux::Stream,
+        right: mux::Stream,
+    ) -> Result<crate::roster_revoke::ForwardLink, crate::roster_revoke::LinkError> {
+        if self.error().is_some() {
+            self.forward_links.revoke();
+        }
+        self.forward_links.link(left, Some(right))
+    }
+    /// Link the first leg while the other leg is being established.
+    ///
+    /// Complete the registration with [`crate::roster_revoke::ForwardLink::attach_right`].
+    /// On refusal, the supplied stream is reset with the refusal code.
+    pub fn link_forward_pending(
+        &self,
+        left: mux::Stream,
+    ) -> Result<crate::roster_revoke::ForwardLink, crate::roster_revoke::LinkError> {
+        if self.error().is_some() {
+            self.forward_links.revoke();
+        }
+        self.forward_links.link(left, None)
+    }
+    /// Link both legs to two connections whose revocation must stop a forward.
+    ///
+    /// Keep the returned registration until the forward finishes. If either
+    /// registration fails, both supplied streams are reset.
+    pub fn link_forward_between(
+        &self,
+        other: &Self,
+        left: mux::Stream,
+        right: mux::Stream,
+    ) -> Result<crate::roster_revoke::ForwardPair, crate::roster_revoke::LinkError> {
+        let first = self.link_forward(left.clone(), right.clone())?;
+        let second = other.link_forward(left, right)?;
+        Ok(crate::roster_revoke::ForwardPair::new(first, second))
+    }
+    /// Link a forward under construction to both dependent connections.
+    ///
+    /// Complete the registration with [`crate::roster_revoke::ForwardPair::attach_right`].
+    /// If either registration fails, the supplied stream is reset.
+    pub fn link_forward_between_pending(
+        &self,
+        other: &Self,
+        left: mux::Stream,
+    ) -> Result<crate::roster_revoke::ForwardPair, crate::roster_revoke::LinkError> {
+        let first = self.link_forward_pending(left.clone())?;
+        let second = other.link_forward_pending(left)?;
+        Ok(crate::roster_revoke::ForwardPair::new(first, second))
+    }
+    pub(crate) fn revoke_forwards(&self) {
+        self.forward_links.revoke();
     }
     /// The underlying multiplexing session.
     pub fn session(&self) -> &Session {
@@ -293,18 +374,31 @@ impl Conn {
     }
     /// Stop the connection.
     pub fn close(&self) {
+        self.revoke_forwards();
         self.session.close();
     }
 }
+pub(crate) type SessionSetup = Arc<dyn Fn(&Session) + Send + Sync>;
+
+struct SetupOptions {
+    mux: mux::Config,
+    dialer: bool,
+    before_read: Option<SessionSetup>,
+}
+
 async fn setup<P: Path + 'static>(
     path: P,
     mut hs: Handshake,
     peer: Key,
     features: u64,
     loopback: bool,
-    mut config: mux::Config,
-    dialer: bool,
+    options: SetupOptions,
 ) -> Result<Conn, Error> {
+    let SetupOptions {
+        mux: mut config,
+        dialer,
+        before_read,
+    } = options;
     let hash = hs.hash();
     let Some((send, recv)) = hs.ciphers() else {
         let _ = path.close().await;
@@ -313,13 +407,17 @@ async fn setup<P: Path + 'static>(
     let transport = Arc::new(NoiseTransport::new(path, send.clone(), recv.clone()));
     config.dialer = dialer;
     config.encodings = features & FEATURE_ENCODINGS != 0;
-    let session = match Session::new(Arc::clone(&transport), config) {
+    let prepared = match Session::prepare(Arc::clone(&transport), config) {
         Ok(session) => session,
         Err(error) => {
             let _ = mux::RecordTransport::close(transport.as_ref()).await;
             return Err(error.into());
         }
     };
+    if let Some(install) = before_read {
+        install(prepared.session());
+    }
+    let session = prepared.start();
     Ok(Conn {
         session,
         peer,
@@ -327,6 +425,7 @@ async fn setup<P: Path + 'static>(
         budget: Budget::default(),
         mode: Mode::default(),
         loopback,
+        forward_links: Arc::new(crate::roster_revoke::ForwardLinks::default()),
         network: None,
         peer_details: None,
         hash,
@@ -357,6 +456,17 @@ pub async fn dial<P: Path + 'static>(
     remote: Key,
     credentials: &[&[u8]],
     mux_config: mux::Config,
+) -> Result<Conn, Error> {
+    dial_with(path, cfg, remote, credentials, mux_config, None).await
+}
+
+pub(crate) async fn dial_with<P: Path + 'static>(
+    path: P,
+    cfg: &HandshakeConfig,
+    remote: Key,
+    credentials: &[&[u8]],
+    mux_config: mux::Config,
+    before_read: Option<SessionSetup>,
 ) -> Result<Conn, Error> {
     let operation = async {
         let claim = if cfg.features != 0 {
@@ -420,7 +530,19 @@ pub async fn dial<P: Path + 'static>(
         .and_then(|r| r);
     match result {
         Ok((hs, features, loopback)) => {
-            setup(path, hs, remote, features, loopback, mux_config, true).await
+            setup(
+                path,
+                hs,
+                remote,
+                features,
+                loopback,
+                SetupOptions {
+                    mux: mux_config,
+                    dialer: true,
+                    before_read,
+                },
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;
@@ -493,7 +615,7 @@ pub async fn accept<P: Path + 'static, R: CredentialRoster>(
     roster: &mut R,
     mux_config: mux::Config,
 ) -> Result<Conn, Error> {
-    accept_with(path, cfg, roster, mux_config, |_, _| {}).await
+    accept_with(path, cfg, roster, mux_config, |_, _| {}, None).await
 }
 
 pub(crate) async fn accept_with<P, R, F>(
@@ -502,6 +624,7 @@ pub(crate) async fn accept_with<P, R, F>(
     roster: &mut R,
     mut mux_config: mux::Config,
     configure: F,
+    before_read: Option<SessionSetup>,
 ) -> Result<Conn, Error>
 where
     P: Path + 'static,
@@ -522,7 +645,19 @@ where
     match result {
         Ok((hs, peer, features, loopback)) => {
             configure(peer, &mut mux_config);
-            setup(path, hs, peer, features, loopback, mux_config, false).await
+            setup(
+                path,
+                hs,
+                peer,
+                features,
+                loopback,
+                SetupOptions {
+                    mux: mux_config,
+                    dialer: false,
+                    before_read,
+                },
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;
@@ -540,7 +675,7 @@ pub async fn accept_first<P: Path + 'static, R: CredentialRoster>(
     first: &[u8],
     mux_config: mux::Config,
 ) -> Result<Conn, Error> {
-    accept_first_with(path, cfg, roster, first, mux_config, |_, _| {}).await
+    accept_first_with(path, cfg, roster, first, mux_config, |_, _| {}, None).await
 }
 
 pub(crate) async fn accept_first_with<P, R, F>(
@@ -550,6 +685,7 @@ pub(crate) async fn accept_first_with<P, R, F>(
     first: &[u8],
     mut mux_config: mux::Config,
     configure: F,
+    before_read: Option<SessionSetup>,
 ) -> Result<Conn, Error>
 where
     P: Path + 'static,
@@ -563,7 +699,19 @@ where
     match result {
         Ok((hs, peer, features, loopback)) => {
             configure(peer, &mut mux_config);
-            setup(path, hs, peer, features, loopback, mux_config, false).await
+            setup(
+                path,
+                hs,
+                peer,
+                features,
+                loopback,
+                SetupOptions {
+                    mux: mux_config,
+                    dialer: false,
+                    before_read,
+                },
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;

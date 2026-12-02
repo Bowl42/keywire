@@ -205,6 +205,17 @@ async fn refuse_busy(mut socket: TcpStream) -> std::io::Result<()> {
         }
     }
 }
+pub(crate) type RevokeCompletion = Box<dyn FnOnce() + Send + 'static>;
+pub(crate) type RevokeHandler = Arc<dyn Fn(RevokeCompletion) + Send + Sync>;
+
+#[derive(Default)]
+struct RevokeSlot(Mutex<Option<RevokeHandler>>);
+impl std::fmt::Debug for RevokeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevokeSlot").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Tracked {
     id: u64,
@@ -213,6 +224,7 @@ struct Tracked {
     extensions: Arc<Mutex<ExtensionState>>,
     start_lock: Arc<tokio::sync::Mutex<()>>,
     suspect: Arc<AtomicBool>,
+    revoke: Arc<RevokeSlot>,
 }
 #[derive(Debug)]
 struct ExtensionState {
@@ -293,10 +305,40 @@ impl<T> Inbox<T> {
         self.total = 0;
     }
 }
+pub(crate) type SyncStreamHandler = Arc<dyn Fn(mux::Stream) + Send + Sync>;
+pub(crate) type SyncAttach = Arc<dyn Fn(Conn) -> Result<SyncStreamHandler, ()> + Send + Sync>;
+pub(crate) type SyncRequest = Arc<
+    dyn Fn(
+            Network,
+            Key,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), crate::roster_sync::ExchangeError>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+#[derive(Clone, Default)]
+struct SyncBinding(Option<(SyncAttach, usize, SyncRequest)>);
+impl std::fmt::Debug for SyncBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SyncBinding")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+type MuxSetup = (mux::Config, watch::Sender<Option<u64>>, Option<SyncSetup>);
+struct SyncSetup {
+    ready: watch::Sender<Option<SyncStreamHandler>>,
+    hook: connection::SessionSetup,
+}
 type DialResult = Option<Result<Conn, Arc<Error>>>;
 #[derive(Debug, Default)]
 struct State {
     closed: bool,
+    sync_binding: SyncBinding,
+    sync_setup_started: bool,
     next_id: u64,
     conns: BTreeMap<Key, VecDeque<Tracked>>,
     dialing: BTreeMap<Key, watch::Sender<DialResult>>,
@@ -334,6 +376,7 @@ pub(crate) struct Inner {
     state: Mutex<State>,
     ready: Notify,
     changed: Mutex<Option<watch::Sender<u64>>>,
+    scheduler_changed: watch::Sender<u64>,
     pending: Arc<Semaphore>,
     probes: Arc<Semaphore>,
     watcher: Mutex<Option<u64>>,
@@ -347,10 +390,14 @@ pub(crate) struct Inner {
     feeds: Mutex<FeedState>,
 }
 impl Inner {
+    pub(crate) fn matches_sync_context(&self, roster: &Arc<Roster>, local: Key) -> bool {
+        Arc::ptr_eq(&self.cfg.roster, roster) && self.cfg.handshake.keypair.public == local
+    }
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn changed(&self) {
+        self.wake_scheduler();
         if let Some(changed) = self
             .changed
             .lock()
@@ -360,9 +407,17 @@ impl Inner {
             changed.send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
-    fn update_feeds(&self, snapshot: &state::State, now: i64) {
+    fn wake_scheduler(&self) {
+        self.scheduler_changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+    fn update_feeds(&self) -> Result<(), crate::roster::store::Error> {
         let mut feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
-        let digest = admissions_digest(snapshot, now);
+        // Serialize taking the snapshot with publishing it. A roster watcher
+        // can otherwise publish a newer snapshot before an older refresh.
+        let snapshot = self.cfg.roster.snapshot()?;
+        let now = now_ms();
+        let digest = admissions_digest(&snapshot, now);
         let changed = digest != feeds.digest;
         feeds.digest = digest;
         let role = snapshot
@@ -371,6 +426,7 @@ impl Inner {
         for feed in feeds.feeds.iter().flatten() {
             feed.set(role, changed);
         }
+        Ok(())
     }
     fn end_feeds(&self) {
         let feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,7 +434,7 @@ impl Inner {
             feed.end();
         }
     }
-    fn reconcile(&self) {
+    fn reconcile(self: &Arc<Self>) {
         let _gate = self
             .extension_gate
             .write()
@@ -398,20 +454,45 @@ impl Inner {
         for key in removed {
             if let Some(conns) = state.conns.remove(&key) {
                 for conn in conns {
-                    conn.conn.close();
-                    ended.push(conn);
+                    conn.conn.revoke_forwards();
+                    // A full mux control queue can interrupt restriction after
+                    // resetting one stream. Retry within the stream bound so
+                    // every remaining local stream is reset before returning.
+                    for _ in 0..=self.cfg.limits.max_streams {
+                        if conn.conn.session().restrict_to_roster().is_ok() {
+                            break;
+                        }
+                    }
+                    let handler = conn
+                        .revoke
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if handler.is_none() {
+                        conn.conn.close();
+                    }
+                    ended.push((conn, handler));
                 }
             }
             state.inbox.remove(key, None);
         }
         drop(state);
         drop(_gate);
-        self.update_feeds(&snapshot, now);
-        for conn in ended {
-            self.notify_ended(conn);
+        let _ = self.update_feeds();
+        let moved = !ended.is_empty();
+        for (conn, handler) in ended {
+            if let Some(handler) = handler {
+                let inner = Arc::clone(self);
+                handler(Box::new(move || inner.notify_ended(conn)));
+            } else {
+                self.notify_ended(conn);
+            }
         }
-        self.ready.notify_waiters();
-        self.changed();
+        if moved {
+            self.ready.notify_waiters();
+            self.changed();
+        }
     }
     fn remove(&self, key: Key, id: u64) {
         let mut state = self.lock();
@@ -429,9 +510,10 @@ impl Inner {
         state.inbox.remove(key, Some(id));
         drop(state);
         if let Some(tracked) = tracked {
+            tracked.conn.revoke_forwards();
             self.notify_ended(tracked);
+            self.changed();
         }
-        self.changed();
     }
     fn notify_ended(&self, tracked: Tracked) {
         let callbacks = {
@@ -501,6 +583,25 @@ impl Inner {
                 }
             }
         }
+    }
+    pub(crate) fn install_revoke_handler(
+        &self,
+        id: u64,
+        handler: RevokeHandler,
+    ) -> Result<(), Error> {
+        let state = self.lock();
+        let tracked = state
+            .conns
+            .values()
+            .flatten()
+            .find(|conn| conn.id == id)
+            .ok_or(Error::NotAdmitted)?;
+        let mut slot = tracked.revoke.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Err(Error::Configuration);
+        }
+        *slot = Some(handler);
+        Ok(())
     }
     pub(crate) fn extension_roles(&self, id: u64) -> Result<(Role, Role), Error> {
         let _gate = self
@@ -795,6 +896,7 @@ impl Network {
             cfg.host_secret = crate::hostsecret::HostSecret::user_default().map(Arc::new);
         }
         let (changed, _) = watch::channel(0);
+        let (scheduler_changed, _) = watch::channel(0);
         let inner = Arc::new(Inner {
             pending: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
@@ -802,6 +904,7 @@ impl Network {
             state: Mutex::new(State::default()),
             ready: Notify::new(),
             changed: Mutex::new(Some(changed)),
+            scheduler_changed,
             watcher: Mutex::new(None),
             checking: AtomicBool::new(false),
             probe_work: Mutex::new(ProbeWork::default()),
@@ -817,12 +920,12 @@ impl Network {
             if let Some(inner) = weak.upgrade() {
                 inner.reset_scheduler.store(true, Ordering::Release);
                 inner.reconcile();
+                inner.wake_scheduler();
             }
         }))?;
         *inner.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
         let network = Self(inner);
-        let snapshot = network.0.cfg.roster.snapshot()?;
-        network.0.update_feeds(&snapshot, now_ms());
+        network.0.update_feeds()?;
         let feeds = network
             .0
             .feeds
@@ -848,6 +951,9 @@ impl Network {
     /// Start automatic owner dialing on the current Tokio runtime.
     /// Calling this again is harmless; passive networks do not dial automatically.
     pub fn start(&self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.start_admission_checks();
+        }
         self.start_path_watch();
         if self.0.cfg.passive
             || tokio::runtime::Handle::try_current().is_err()
@@ -856,7 +962,7 @@ impl Network {
             return;
         }
         let weak = Arc::downgrade(&self.0);
-        let mut changes = self.watch();
+        let mut changes = self.0.scheduler_changed.subscribe();
         let local = self.0.cfg.handshake.keypair.public;
         tokio::spawn(async move {
             let mut scheduler = crate::peer_scheduler::Scheduler::new(local);
@@ -962,6 +1068,9 @@ impl Network {
             }
         });
     }
+    pub(crate) fn local_key(&self) -> Key {
+        self.0.cfg.handshake.keypair.public
+    }
     /// The synchronized roster used for admission.
     pub fn roster(&self) -> &Arc<Roster> {
         &self.0.cfg.roster
@@ -1011,7 +1120,50 @@ impl Network {
         }
         Ok(())
     }
-    fn mux_config(&self) -> Result<(mux::Config, watch::Sender<Option<u64>>), Error> {
+    pub(crate) fn install_sync(
+        &self,
+        attach: SyncAttach,
+        concurrent: usize,
+        request: SyncRequest,
+    ) -> Result<(), Error> {
+        let mut state = self.0.lock();
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        if state.sync_binding.0.is_some()
+            || state.sync_setup_started
+            || !state.conns.is_empty()
+            || !state.dialing.is_empty()
+        {
+            return Err(Error::Configuration);
+        }
+        state.sync_binding.0 = Some((attach, concurrent, request));
+        Ok(())
+    }
+    /// Waits for a complete roster exchange with an admitted peer.
+    ///
+    /// A roster sync coordinator must be bound before network operations start.
+    /// The best existing connection is used, or a new one is established.
+    /// Dropping this future cancels an exchange that has already started.
+    pub async fn sync_roster(&self, key: Key) -> Result<(), crate::roster_sync::ExchangeError> {
+        if key == self.local_key() {
+            return Err(Error::SelfPeer.into());
+        }
+        let request = {
+            let state = self.0.lock();
+            if state.closed {
+                return Err(Error::Closed.into());
+            }
+            state
+                .sync_binding
+                .0
+                .as_ref()
+                .map(|binding| binding.2.clone())
+                .ok_or(crate::roster_sync::ExchangeError::Unavailable)?
+        };
+        request(self.clone(), key).await
+    }
+    fn mux_config(&self) -> Result<MuxSetup, Error> {
         let mut config = self.0.cfg.limits.mux_config()?;
         let (ready, _) = watch::channel(None);
         if !self.0.cfg.extensions.is_empty() {
@@ -1045,7 +1197,41 @@ impl Network {
             }
             config.extensions = Some(table);
         }
-        Ok((config, ready))
+        let concurrent = {
+            let mut state = self.0.lock();
+            state.sync_setup_started = true;
+            state.sync_binding.0.as_ref().map(|binding| binding.1)
+        };
+        let sync = if let Some(concurrent) = concurrent {
+            let (sender, receiver) = watch::channel::<Option<SyncStreamHandler>>(None);
+            let slots = Arc::new(Semaphore::new(concurrent));
+            let hook: connection::SessionSetup = Arc::new(move |session| {
+                let receiver = receiver.clone();
+                let slots = slots.clone();
+                let _ = session.register_service(1, move |mut stream| {
+                    let Ok(permit) = slots.clone().try_acquire_owned() else { let _ = stream.reset(mux::CODE_CANCEL); return; };
+                    let mut receiver = receiver.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        loop {
+                            let handler = receiver.borrow_and_update().clone();
+                            if let Some(handler) = handler { handler(stream); return; }
+                            tokio::select! {
+                                _ = stream.ended() => return,
+                                result = receiver.changed() => if result.is_err() { let _ = stream.reset(mux::CODE_CANCEL); return; },
+                            }
+                        }
+                    });
+                });
+            });
+            Some(SyncSetup {
+                ready: sender,
+                hook,
+            })
+        } else {
+            None
+        };
+        Ok((config, ready, sync))
     }
     fn configure_peer_mux(&self, key: Key, config: &mut mux::Config) {
         if self.peer(key).is_ok_and(|peer| peer.role == Role::Owner) {
@@ -1073,12 +1259,13 @@ impl Network {
             roster: self.0.cfg.roster.clone(),
         };
         let handshake = self.handshake_config(&path);
-        let (mux_config, ready) = self.mux_config()?;
+        let (mux_config, ready, sync) = self.mux_config()?;
+        let before_read = sync.as_ref().map(|setup| setup.hook.clone());
         let conn = tokio::select! {
-            result = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| self.configure_peer_mux(peer, config)) => result?,
+            result = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| self.configure_peer_mux(peer, config), before_read) => result?,
             _ = self.wait_closed() => return Err(Error::Closed),
         };
-        self.track(conn, ready)
+        self.track(conn, ready, sync)
     }
     async fn accept_first_inner<P: Path + 'static>(
         &self,
@@ -1094,12 +1281,13 @@ impl Network {
             let _ = path.close().await;
             return Err(connection::Error::Timeout.into());
         }
-        let (mux_config, ready) = self.mux_config()?;
+        let (mux_config, ready, sync) = self.mux_config()?;
+        let before_read = sync.as_ref().map(|setup| setup.hook.clone());
         let conn = tokio::select! {
-            result = tokio::time::timeout(remaining, connection::accept_first_with(path, &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config))) => result.map_err(|_| connection::Error::Timeout)??,
+            result = tokio::time::timeout(remaining, connection::accept_first_with(path, &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config), before_read)) => result.map_err(|_| connection::Error::Timeout)??,
             _ = self.wait_closed() => return Err(Error::Closed),
         };
-        self.track(conn, ready)
+        self.track(conn, ready, sync)
     }
     /// Dial an admitted peer over an established path.
     pub async fn dial_path<P: Path + 'static>(&self, path: P, key: Key) -> Result<Conn, Error> {
@@ -1121,10 +1309,12 @@ impl Network {
         let records = snapshot.credentials(&self.0.cfg.handshake.keypair.public, now_ms());
         let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
         let handshake = self.handshake_config(&path);
-        let (mut mux_config, ready) = self.mux_config()?;
+        let (mut mux_config, ready, sync) = self.mux_config()?;
+        let before_read = sync.as_ref().map(|setup| setup.hook.clone());
         self.configure_peer_mux(key, &mut mux_config);
-        let conn = connection::dial(path, &handshake, key, &refs, mux_config).await?;
-        self.track(conn, ready)
+        let conn =
+            connection::dial_with(path, &handshake, key, &refs, mux_config, before_read).await?;
+        self.track(conn, ready, sync)
     }
     /// Dial an admitted peer's direct WebSocket endpoint.
     pub async fn dial_endpoint(&self, url: &str, key: Key) -> Result<Conn, Error> {
@@ -1163,7 +1353,12 @@ impl Network {
             }
         });
     }
-    fn track(&self, mut conn: Conn, ready: watch::Sender<Option<u64>>) -> Result<Conn, Error> {
+    fn track(
+        &self,
+        mut conn: Conn,
+        ready: watch::Sender<Option<u64>>,
+        sync: Option<SyncSetup>,
+    ) -> Result<Conn, Error> {
         self.start_admission_checks();
         let key = conn.peer_key();
         conn.configure_compression(
@@ -1205,10 +1400,30 @@ impl Network {
             })),
             start_lock: Arc::new(tokio::sync::Mutex::new(())),
             suspect: Arc::new(AtomicBool::new(false)),
+            revoke: Arc::new(RevokeSlot::default()),
         });
+        let attach = state
+            .sync_binding
+            .0
+            .as_ref()
+            .map(|binding| binding.0.clone());
         drop(state);
         if let Some(old) = evicted {
             self.0.notify_ended(old);
+        }
+        if let Some(attach) = attach {
+            match attach(conn.clone()) {
+                Ok(handler) => {
+                    if let Some(sync) = sync {
+                        sync.ready.send_replace(Some(handler));
+                    }
+                }
+                Err(()) => {
+                    conn.close();
+                    self.0.remove(key, id);
+                    return Err(Error::Configuration);
+                }
+            }
         }
         let weak_for_ready = Arc::downgrade(&self.0);
         tokio::spawn(async move {
@@ -1393,7 +1608,7 @@ impl Network {
             }
         }
     }
-    async fn connect(&self, key: Key) -> Result<Conn, Error> {
+    pub(crate) async fn connect(&self, key: Key) -> Result<Conn, Error> {
         if key == self.0.cfg.handshake.keypair.public {
             return Err(Error::SelfPeer);
         }
@@ -1448,7 +1663,7 @@ impl Network {
             result.changed().await.map_err(|_| Error::Closed)?;
         }
     }
-    fn primary(&self, key: Key) -> Result<Option<Conn>, Error> {
+    pub(crate) fn primary(&self, key: Key) -> Result<Option<Conn>, Error> {
         let state = self.0.lock();
         if state.closed {
             return Err(Error::Closed);
@@ -1632,7 +1847,7 @@ impl Network {
             })
             .collect()
     }
-    /// Subscribe to coalesced connection or roster change notifications.
+    /// Subscribe to coalesced connection and path change notifications.
     /// The channel closes when the network closes.
     pub fn watch(&self) -> watch::Receiver<u64> {
         let changed = self.0.changed.lock().unwrap_or_else(|e| e.into_inner());
@@ -1765,9 +1980,10 @@ impl Network {
                             let path = WebSocketPath::accept_tcp(socket, MAX_WIRE_MESSAGE).await?;
                             let mut admission = Admission { roster: network.0.cfg.roster.clone() };
                             let handshake = network.handshake_config(&path);
-                            let (mux_config, ready) = network.mux_config()?;
-                            let conn = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| network.configure_peer_mux(peer, config)).await?;
-                            network.track(conn, ready)
+                            let (mux_config, ready, sync) = network.mux_config()?;
+                            let before_read = sync.as_ref().map(|setup| setup.hook.clone());
+                            let conn = connection::accept_with(path, &handshake, &mut admission, mux_config, |peer, config| network.configure_peer_mux(peer, config), before_read).await?;
+                            network.track(conn, ready, sync)
                         });
                         tokio::select! { result = operation => drop(result), _ = network.wait_closed() => {} }
                         drop(permit);
@@ -1783,12 +1999,14 @@ impl Network {
             return;
         }
         state.closed = true;
+        let binding = state.sync_binding.0.take();
         let conns = std::mem::take(&mut state.conns);
         for conn in conns.values().flatten() {
             conn.conn.close();
         }
         state.inbox.clear();
         drop(state);
+        drop(binding);
         self.0.end_feeds();
         for conn in conns.into_values().flatten() {
             self.0.notify_ended(conn);
