@@ -1,4 +1,4 @@
-.PHONY: check gen wasm build generated test test-go test-ts test-rust lint-rust test-examples fuzz lint lint-go lint-ts names optional
+.PHONY: check gen wasm build generated test test-go test-ts test-rust test-rust-peer lint-rust test-examples fuzz lint lint-go lint-ts names optional
 
 check: names generated lint optional test
 
@@ -40,6 +40,11 @@ test-go:
 # build and start the Go peer.
 test-ts: wasm
 	cd ts && pnpm test
+
+# test-rust-peer runs the TypeScript and relay suites against the Rust peer.
+test-rust-peer: wasm
+	cd rust && cargo build --locked --release --bin keywire-peer
+	cd ts && KEYWIRE_PEER="$(CURDIR)/rust/target/release/keywire-peer" pnpm test
 
 # test-examples runs the chat examples: Go and TypeScript devices joining a
 # Go host directly and through a relay; and a Worker built from the
