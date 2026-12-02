@@ -6,4 +6,6 @@
 //! with the TypeScript implementation, checked by the shared vectors in
 //! `testdata/vectors/`.
 
+pub mod noise;
+pub mod pairing;
 pub mod proto;
