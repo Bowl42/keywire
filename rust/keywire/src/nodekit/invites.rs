@@ -5,6 +5,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
+use zeroize::Zeroize;
 
 /// Minimum invitation lifetime.
 pub const MIN_TTL: Duration = Duration::from_secs(1);
@@ -34,11 +35,17 @@ struct OpenInvite {
     invite: Invite,
     expires: Instant,
 }
-fn remove(open: &mut Vec<OpenInvite>, mut index: usize) {
+fn clear_removed(open: &mut [OpenInvite], mut index: usize) {
     while index + 1 < open.len() {
         open.swap(index, index + 1);
         index += 1;
     }
+    if let Some(last) = open.last_mut() {
+        last.invite.zeroize();
+    }
+}
+fn remove(open: &mut Vec<OpenInvite>, index: usize) {
+    clear_removed(open, index);
     open.pop();
 }
 fn reclaim(open: &mut Vec<OpenInvite>, now: Instant) {
@@ -70,7 +77,7 @@ impl Invites {
         }
         Ok(Self {
             max_ttl,
-            open: Mutex::new(Vec::new()),
+            open: Mutex::new(Vec::with_capacity(MAX_INVITES)),
         })
     }
     /// Opens an invitation, drawing its identifier and secret from the OS.
@@ -144,7 +151,89 @@ impl Default for Invites {
     fn default() -> Self {
         Self {
             max_ttl: DEFAULT_MAX_TTL,
-            open: Mutex::new(Vec::new()),
+            open: Mutex::new(Vec::with_capacity(MAX_INVITES)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removed_slot_is_cleared_before_shrinking() {
+        let now = Instant::now();
+        let mut open = Vec::with_capacity(MAX_INVITES);
+        for byte in 1..=4 {
+            open.push(OpenInvite {
+                invite: Invite {
+                    id: [byte; 16],
+                    secret: [byte + 10; 32],
+                },
+                expires: now,
+            });
+        }
+        clear_removed(&mut open, 1);
+        assert_eq!(
+            open.iter()
+                .map(|entry| entry.invite.id[0])
+                .collect::<Vec<_>>(),
+            [1, 3, 4, 0]
+        );
+        assert_eq!(open.last().unwrap().invite.secret, [0; 32]);
+        open.pop();
+        clear_removed(&mut open, 0);
+        assert_eq!(
+            open.iter()
+                .map(|entry| entry.invite.id[0])
+                .collect::<Vec<_>>(),
+            [3, 4, 0]
+        );
+        assert_eq!(open.last().unwrap().invite.secret, [0; 32]);
+    }
+
+    #[test]
+    fn failed_or_repeated_randomness_does_not_open_invites() {
+        let invites = Invites::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(30);
+        assert_eq!(
+            invites
+                .open_with(ttl, now, |_| Err(Error::Random))
+                .unwrap_err(),
+            Error::Random
+        );
+        assert!(invites.list(now).unwrap().is_empty());
+        let first = invites
+            .open_with(ttl, now, |bytes| {
+                bytes.fill(5);
+                Ok(())
+            })
+            .unwrap()
+            .0;
+        assert_eq!(
+            invites
+                .open_with(ttl, now, |bytes| {
+                    bytes.fill(5);
+                    Ok(())
+                })
+                .unwrap_err(),
+            Error::Random
+        );
+        let open = invites.list(now).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, first.id);
+        let mut draws = 0;
+        assert_eq!(
+            invites
+                .open_with(ttl, now, |bytes| {
+                    draws += 1;
+                    bytes.fill(if draws == 1 { 7 } else { 5 });
+                    Ok(())
+                })
+                .unwrap_err(),
+            Error::Random
+        );
+        assert_eq!(invites.list(now).unwrap().len(), 1);
     }
 }

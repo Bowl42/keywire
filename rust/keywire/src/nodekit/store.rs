@@ -13,9 +13,11 @@ use serde::{
     Deserialize, Serialize,
     de::{self, DeserializeSeed, SeqAccess, Visitor},
 };
+#[cfg(not(windows))]
+use std::{fs::OpenOptions, io::Write};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -143,24 +145,100 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     temp_name.push(".");
     temp_name.push(suffix);
     let temp = dir.join(temp_name);
+    let mut created = false;
     let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
+        #[cfg(not(windows))]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp)?;
+            created = true;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
         }
-        let mut file = options.open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
+        #[cfg(windows)]
+        windows::write_temp(&temp, bytes, &mut created)?;
         fs::rename(&temp, path)
     })();
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::{io, path::Path};
+    use windows_permissions::{LocalBox, SecurityDescriptor, utilities, wrappers};
+    use winsafe::{self as win, co};
+
+    fn win_error(error: co::ERROR) -> io::Error {
+        io::Error::from_raw_os_error(error.raw() as i32)
+    }
+
+    pub(super) fn write_temp(path: &Path, bytes: &[u8], created: &mut bool) -> io::Result<()> {
+        let expected = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file is too large"))?;
+        let user = utilities::current_process_sid()?;
+        let user = wrappers::ConvertSidToStringSid(&user)?;
+        let user = user
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid user SID"))?;
+        let sddl = format!("D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)");
+        let relative: LocalBox<SecurityDescriptor> = sddl.parse()?;
+        let acl = wrappers::GetSecurityDescriptorDacl(&relative)?
+            .ok_or_else(|| io::Error::other("missing file ACL"))?;
+        let mut descriptor = win::InitializeSecurityDescriptor().map_err(win_error)?;
+        descriptor.Control = co::SE::DACL_PRESENT | co::SE::DACL_PROTECTED;
+        descriptor.Dacl = std::ptr::from_ref(acl).cast::<win::ACL>().cast_mut();
+        let mut attributes = win::SECURITY_ATTRIBUTES::default();
+        attributes.set_lpSecurityDescriptor(Some(&mut descriptor));
+        let name = path
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid file path"))?;
+        let (file, _) = win::HFILE::CreateFile(
+            name,
+            co::GENERIC::READ | co::GENERIC::WRITE,
+            None,
+            Some(&attributes),
+            co::DISPOSITION::CREATE_NEW,
+            co::FILE_ATTRIBUTE::NORMAL,
+            Some(co::FILE_FLAG::WRITE_THROUGH),
+            None,
+            None,
+        )
+        .map_err(win_error)?;
+        *created = true;
+        let count = file.WriteFile(bytes).map_err(win_error)?;
+        if count != expected {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "short file write"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn collision_does_not_claim_the_existing_file() {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).unwrap();
+            let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let path = std::env::temp_dir().join(format!("keywire-collision-{name}"));
+            std::fs::write(&path, b"existing").unwrap();
+            let mut created = false;
+            assert!(write_temp(&path, b"replacement", &mut created).is_err());
+            assert!(!created);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 }
 /// File-backed roster store. A missing file loads as an empty roster.
 #[derive(Debug, Clone)]

@@ -71,7 +71,7 @@ impl Drop for Changes {
 /// Opens the native route notification source and returns a coalescing stream.
 pub fn changes() -> Result<Changes, Error> {
     use rustix::net::{self, AddressFamily, SocketType};
-    let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::Runtime)?;
+    tokio::runtime::Handle::try_current().map_err(|_| Error::Runtime)?;
     #[cfg(target_os = "linux")]
     let fd = {
         let fd =
@@ -81,6 +81,26 @@ pub fn changes() -> Result<Changes, Error> {
     };
     #[cfg(not(target_os = "linux"))]
     let fd = net::socket(AddressFamily::ROUTE, SocketType::RAW, None).map_err(io::Error::from)?;
+    #[cfg(target_os = "linux")]
+    let changed = |_: &[u8]| true;
+    #[cfg(not(target_os = "linux"))]
+    let changed = route_changed;
+    watch_socket(fd, changed)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn watch_socket(
+    fd: std::os::fd::OwnedFd,
+    changed: impl Fn(&[u8]) -> bool + Send + 'static,
+) -> Result<Changes, Error> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::Runtime)?;
     let flags = rustix::fs::fcntl_getfl(&fd).map_err(io::Error::from)?;
     rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK).map_err(io::Error::from)?;
     rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).map_err(io::Error::from)?;
@@ -104,14 +124,7 @@ pub fn changes() -> Result<Changes, Error> {
             }
             match rustix::io::read(&fd, &mut buffer[..]) {
                 Ok(n) => {
-                    #[cfg(target_os = "linux")]
-                    let changed = {
-                        let _ = n;
-                        true
-                    };
-                    #[cfg(not(target_os = "linux"))]
-                    let changed = route_changed(&buffer[..n]);
-                    if changed {
+                    if changed(&buffer[..n]) {
                         let _ = sender.try_send(());
                     }
                 }
@@ -320,6 +333,52 @@ mod watcher_tests {
                 task: Some(task),
             },
         )
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    #[tokio::test]
+    async fn socket_reader_coalesces_without_blocking_and_stops_on_drop() {
+        use std::os::unix::net::UnixDatagram;
+
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let captured = seen.clone();
+        let weak = Arc::downgrade(&captured);
+        let mut changes = watch_socket(reader.into(), move |_| {
+            captured.fetch_add(1, Ordering::SeqCst);
+            true
+        })
+        .unwrap();
+        for _ in 0..10 {
+            writer.send(&[1]).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen.load(Ordering::SeqCst) != 10 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(changes.receiver.try_recv(), Ok(()));
+        assert!(matches!(
+            changes.receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(changes);
+        drop(seen);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while weak.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
     #[tokio::test(start_paused = true)]
     async fn debounces_bursts_and_caps_delay() {
