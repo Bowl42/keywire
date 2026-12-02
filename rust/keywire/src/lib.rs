@@ -7,3 +7,6 @@
 //! `testdata/vectors/`.
 
 pub mod proto;
+
+/// State wire primitives.
+pub mod state;
