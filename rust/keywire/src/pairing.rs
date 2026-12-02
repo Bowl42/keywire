@@ -71,7 +71,8 @@ pub fn code(hash: &[u8]) -> String {
     format!("{value:06}")
 }
 
-use crate::noise::{Config, Handshake, Keypair, MAX_MESSAGE, NoiseError, NoisePattern};
+use crate::identity::Keypair;
+use crate::noise::{Config, Handshake, MAX_MESSAGE, NoiseError, NoisePattern};
 
 /// Failure to initialize or match an invite handshake.
 #[derive(Debug, thiserror::Error)]
@@ -133,7 +134,7 @@ impl InviteTrial {
             prologue,
             static_key,
             message1,
-            Keypair::generate()?,
+            Keypair::generate().map_err(|_| NoiseError::Random)?,
         )
     }
     /// Capture a validated list using an explicit ephemeral key for reproducible replay.
@@ -191,7 +192,7 @@ impl InviteTrial {
     /// Try exactly eight candidates, using random padding, and retain the match.
     pub fn match_message(&self, message3: &[u8]) -> Result<InviteMatch, TrialError> {
         self.match_with_random(message3, |bytes| {
-            getrandom::fill(bytes).map_err(|_| NoiseError::Random)
+            crate::identity::random_fill(bytes).map_err(|_| NoiseError::Random)
         })
     }
     /// Try exactly eight candidates, obtaining padding from a supplied random source.
@@ -240,48 +241,8 @@ impl InviteTrial {
 #[error("invalid pairing request")]
 pub struct RequestError;
 
-fn valid_signing_key(key: &[u8; 32]) -> bool {
-    let mut y = *key;
-    y[31] &= 0x7f;
-    let mut prime = [0xff; 32];
-    prime[0] = 0xed;
-    prime[31] = 0x7f;
-    if y.iter().rev().cmp(prime.iter().rev()) != std::cmp::Ordering::Less {
-        return false;
-    }
-    const EIGHT: [u8; 32] = [
-        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
-        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
-        0xfc, 0x05,
-    ];
-    const OTHER: [u8; 32] = [
-        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
-        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
-        0x03, 0x7a,
-    ];
-    let mut one = [0; 32];
-    one[0] = 1;
-    let mut minus_one = prime;
-    minus_one[0] = 0xec;
-    y != [0; 32] && y != one && y != minus_one && y != EIGHT && y != OTHER
-}
 fn validate_request(request: &crate::proto::v1::PairRequest) -> Result<(), RequestError> {
-    use unicode_general_category::{GeneralCategory, get_general_category};
-    let name = &request.name;
-    if name.is_empty()
-        || name.len() > 64
-        || name.trim() != name
-        || name.chars().any(|ch| {
-            matches!(
-                get_general_category(ch),
-                GeneralCategory::Control
-                    | GeneralCategory::Format
-                    | GeneralCategory::LineSeparator
-                    | GeneralCategory::ParagraphSeparator
-            )
-        })
-        || request.data.len() > 1024
-    {
+    if !crate::identity::valid_name(request.name.as_bytes()) || request.data.len() > 1024 {
         return Err(RequestError);
     }
     if request.signing_key.is_empty() {
@@ -294,7 +255,7 @@ fn validate_request(request: &crate::proto::v1::PairRequest) -> Result<(), Reque
             .as_ref()
             .try_into()
             .map_err(|_| RequestError)?;
-        if !valid_signing_key(key)
+        if !crate::identity::valid_signing_key(key)
             || request.signing_proof.len() != 64
             || !matches!(request.kind, 1 | 2)
         {
@@ -323,16 +284,14 @@ fn proof_message(
     binding: &[u8; 32],
     noise_key: &[u8; 32],
 ) -> Result<Vec<u8>, RequestError> {
-    if domain.is_empty() || domain.len() > 64 || !domain.bytes().all(|b| (0x21..=0x7e).contains(&b))
-    {
+    if !crate::identity::valid_domain(domain) {
         return Err(RequestError);
     }
-    let mut message = Vec::with_capacity(domain.len() + 16 + 64);
-    message.extend_from_slice(domain.as_bytes());
-    message.extend_from_slice(b" signing key v1\0");
-    message.extend_from_slice(binding);
-    message.extend_from_slice(noise_key);
-    Ok(message)
+    Ok(crate::identity::domain_message(
+        domain,
+        crate::identity::SIGNING_KEY_DOMAIN,
+        &[binding, noise_key],
+    ))
 }
 /// Verify a request's proof against the second-message binding and peer key.
 pub fn verify_request_proof(
@@ -350,13 +309,15 @@ pub fn verify_request_proof(
         .as_ref()
         .try_into()
         .map_err(|_| RequestError)?;
-    let verifying = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|_| RequestError)?;
-    let signature =
-        ed25519_dalek::Signature::from_slice(&request.signing_proof).map_err(|_| RequestError)?;
-    use ed25519_dalek::Verifier;
-    verifying
-        .verify(&proof_message(domain, binding, noise_key)?, &signature)
-        .map_err(|_| RequestError)
+    if crate::identity::verify_signature(
+        key,
+        &proof_message(domain, binding, noise_key)?,
+        &request.signing_proof,
+    ) {
+        Ok(())
+    } else {
+        Err(RequestError)
+    }
 }
 /// Sign a request's proof with an Ed25519 seed matching its stated key.
 pub fn sign_request_proof(
@@ -366,13 +327,12 @@ pub fn sign_request_proof(
     binding: &[u8; 32],
     noise_key: &[u8; 32],
 ) -> Result<(), RequestError> {
-    use ed25519_dalek::Signer;
-    let signing = ed25519_dalek::SigningKey::from_bytes(seed);
-    if request.signing_key.as_ref() != signing.verifying_key().as_bytes() {
+    let signing = crate::identity::Signer::from_seed(seed);
+    if request.signing_key.as_ref() != signing.public() {
         return Err(RequestError);
     }
     let proof = signing.sign(&proof_message(domain, binding, noise_key)?);
-    request.signing_proof = proof.to_bytes().to_vec().into();
+    request.signing_proof = proof.to_vec().into();
     validate_request(request)
 }
 

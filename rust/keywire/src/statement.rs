@@ -1,5 +1,5 @@
 //! Domain-separated signed statements.
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use crate::identity::{self, Signer};
 use sha2::{Digest, Sha256};
 
 /// Wire version of a statement.
@@ -75,25 +75,26 @@ pub fn valid_purpose(purpose: &str) -> bool {
 }
 
 fn message(domain: &str, network: &[u8; 32], purpose: &str, data: &[u8]) -> Result<Vec<u8>, Error> {
-    if domain.is_empty() || domain.len() > 64 || !domain.bytes().all(|b| (0x21..=0x7e).contains(&b))
-    {
+    if !identity::valid_domain(domain) {
         return Err(Error::Domain);
     }
-    let mut b = Vec::with_capacity(domain.len() + 15 + 32 + purpose.len() + data.len());
-    b.extend_from_slice(domain.as_bytes());
-    b.extend_from_slice(b" statement v1\0");
-    b.push(1);
-    b.extend_from_slice(network);
-    b.push(purpose.len() as u8);
-    b.extend_from_slice(purpose.as_bytes());
-    b.extend_from_slice(data);
-    Ok(b)
+    Ok(identity::domain_message(
+        domain,
+        identity::STATEMENT_DOMAIN,
+        &[
+            &[1],
+            network,
+            &[purpose.len() as u8],
+            purpose.as_bytes(),
+            data,
+        ],
+    ))
 }
 
 impl Statement {
     /// Signs a statement with an application domain (use `keywire` for the default).
     pub fn sign(
-        key: &SigningKey,
+        key: &Signer,
         network: &[u8; 32],
         purpose: &str,
         data: &[u8],
@@ -105,11 +106,9 @@ impl Statement {
         if data.len() > MAX_DATA {
             return Err(Error::Data);
         }
-        let signature = key
-            .sign(&message(domain, network, purpose, data)?)
-            .to_bytes();
+        let signature = key.sign(&message(domain, network, purpose, data)?);
         Ok(Self {
-            signer: key.verifying_key().to_bytes(),
+            signer: key.public(),
             purpose: purpose.to_owned(),
             data: data.to_vec(),
             signature,
@@ -174,14 +173,17 @@ impl Statement {
         if self.data.len() > MAX_DATA {
             return Err(Error::Data);
         }
-        if !crate::roster::record::valid_signing_key(&self.signer) {
+        if !identity::valid_signing_key(&self.signer) {
             return Err(Error::SignerKey);
         }
-        let key = VerifyingKey::from_bytes(&self.signer).map_err(|_| Error::Signature)?;
-        key.verify(
+        if identity::verify_signature(
+            &self.signer,
             &message(domain, network, &self.purpose, &self.data)?,
-            &Signature::from_bytes(&self.signature),
-        )
-        .map_err(|_| Error::Signature)
+            &self.signature,
+        ) {
+            Ok(())
+        } else {
+            Err(Error::Signature)
+        }
     }
 }

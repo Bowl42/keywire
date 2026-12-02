@@ -188,16 +188,9 @@ pub fn decode_records(mut input: &[u8]) -> Result<(Vec<Vec<u8>>, usize), FrameEr
 /// Derives a network identifier from its genesis Ed25519 public key and
 /// signature domain. Use `keywire` for the default domain.
 pub fn network_id(genesis: &[u8; 32], domain: &str) -> Result<[u8; 32], DomainError> {
-    use sha2::{Digest, Sha256};
-    if domain.is_empty() || domain.len() > 64 || !domain.bytes().all(|b| (0x21..=0x7e).contains(&b))
-    {
-        return Err(DomainError::Invalid);
-    }
-    let mut hash = Sha256::new();
-    hash.update(domain.as_bytes());
-    hash.update(b" network v1\0");
-    hash.update(genesis);
-    Ok(hash.finalize().into())
+    crate::identity::Domain::new(domain)
+        .map(|domain| domain.network_id(genesis))
+        .map_err(|_| DomainError::Invalid)
 }
 
 /// A signature domain is outside the allowed printable ASCII form.
@@ -210,25 +203,7 @@ pub enum DomainError {
 
 /// Reports whether a UTF-8 device or network name meets roster rules.
 pub fn valid_name(bytes: &[u8]) -> bool {
-    use unicode_general_category::{GeneralCategory, get_general_category};
-    if bytes.is_empty() || bytes.len() > 64 {
-        return false;
-    }
-    let Ok(name) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    if name.trim() != name {
-        return false;
-    }
-    !name.chars().any(|c| {
-        matches!(
-            get_general_category(c),
-            GeneralCategory::Control
-                | GeneralCategory::Format
-                | GeneralCategory::LineSeparator
-                | GeneralCategory::ParagraphSeparator
-        )
-    })
+    crate::identity::valid_name(bytes)
 }
 
 /// Caller-selected bounds for roster sync frames, at most the wire maxima.

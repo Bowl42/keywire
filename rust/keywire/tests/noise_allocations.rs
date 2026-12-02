@@ -1,4 +1,5 @@
-use keywire::noise::{Config, Handshake, Keypair, NoisePattern};
+use keywire::identity::Keypair;
+use keywire::noise::{Config, Handshake, NoisePattern};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use std::alloc::System;
 

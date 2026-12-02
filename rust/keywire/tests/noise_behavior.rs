@@ -1,6 +1,5 @@
-use keywire::noise::{
-    self, Config, Handshake, Keypair, MAX_MESSAGE, NoiseError, NoisePattern, Pattern,
-};
+use keywire::identity::Keypair;
+use keywire::noise::{self, Config, Handshake, MAX_MESSAGE, NoiseError, NoisePattern, Pattern};
 use serde::Deserialize;
 fn pair(
     pattern: NoisePattern,

@@ -177,15 +177,14 @@ impl<R: Read> HeadParser<'_, R> {
         Ok(&self.bytes[at..])
     }
     fn varint(&mut self) -> Result<u64, Error> {
-        let mut v = 0;
-        for i in 0..10 {
+        let mut encoded = [0; 10];
+        for i in 0..encoded.len() {
             let c = self.take(1)?[0];
-            if (i == 9 && c > 1) || (i > 0 && c == 0) {
-                return Err(Error::Malformed);
-            }
-            v |= u64::from(c & 127) << (7 * i);
-            if c < 128 {
-                return Ok(v);
+            encoded[i] = c;
+            if c < 128 || i == 9 {
+                return crate::proto::varint(&encoded[..=i])
+                    .map(|(value, _)| value)
+                    .ok_or(Error::Malformed);
             }
         }
         Err(Error::Malformed)

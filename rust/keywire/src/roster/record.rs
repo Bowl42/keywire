@@ -1,6 +1,6 @@
 //! Signed roster record envelopes and canonical payloads.
+use crate::identity::{self, Signer};
 use crate::proto::{self, v1::RecordPayload};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message;
 use sha2::{Digest, Sha256};
 
@@ -38,31 +38,8 @@ pub struct Record {
     pub payload: RecordPayload,
 }
 
-pub(crate) fn valid_signing_key(key: &[u8; 32]) -> bool {
-    let mut y = *key;
-    y[31] &= 0x7f;
-    let mut prime = [0xff; 32];
-    prime[0] = 0xed;
-    prime[31] = 0x7f;
-    if y.iter().rev().cmp(prime.iter().rev()) != std::cmp::Ordering::Less {
-        return false;
-    }
-    match VerifyingKey::from_bytes(key) {
-        Ok(k) => !k.is_weak(),
-        Err(_) => true,
-    }
-}
-
-fn domain_ok(domain: &str) -> bool {
-    !domain.is_empty() && domain.len() <= 64 && domain.bytes().all(|c| (0x21..=0x7e).contains(&c))
-}
 fn signed_message(domain: &str, network: &[u8; 32], payload: &[u8]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(domain.len() + 12 + 32 + payload.len());
-    msg.extend_from_slice(domain.as_bytes());
-    msg.extend_from_slice(b" roster v1\0\x01");
-    msg.extend_from_slice(network);
-    msg.extend_from_slice(payload);
-    msg
+    identity::domain_message(domain, identity::ROSTER_DOMAIN, &[&[1], network, payload])
 }
 
 /// Verifies and decodes an envelope for the specified network and domain.
@@ -73,22 +50,21 @@ pub fn parse(envelope: &[u8], network: &[u8; 32], domain: &str) -> Result<Record
     if envelope[0] != 1 {
         return Err(Error::Code("version"));
     }
-    if !domain_ok(domain) {
+    if !identity::valid_domain(domain) {
         return Err(Error::Code("domain"));
     }
     let mut signer = [0; 32];
     signer.copy_from_slice(&envelope[1..33]);
-    if !valid_signing_key(&signer) {
+    if !identity::valid_signing_key(&signer) {
         return Err(Error::Code("signer_key"));
     }
-    let key = VerifyingKey::from_bytes(&signer).map_err(|_| Error::Code("signature"))?;
-    let signature =
-        Signature::from_slice(&envelope[33..97]).map_err(|_| Error::Code("signature"))?;
-    key.verify(
+    if !identity::verify_signature(
+        &signer,
         &signed_message(domain, network, &envelope[97..]),
-        &signature,
-    )
-    .map_err(|_| Error::Code("signature"))?;
+        &envelope[33..97],
+    ) {
+        return Err(Error::Code("signature"));
+    }
     let payload = scan(&envelope[97..])?;
     Ok(Record {
         id: Sha256::digest(envelope).into(),
@@ -100,7 +76,7 @@ pub fn parse(envelope: &[u8], network: &[u8; 32], domain: &str) -> Result<Record
 
 /// Validates, encodes and signs a payload.
 pub fn sign(
-    key: &SigningKey,
+    key: &Signer,
     network: &[u8; 32],
     payload: &RecordPayload,
     domain: &str,
@@ -109,7 +85,7 @@ pub fn sign(
     if n == 0 || n > MAX_PAYLOAD_SIZE {
         return Err(Error::Code("size"));
     }
-    if !domain_ok(domain) {
+    if !identity::valid_domain(domain) {
         return Err(Error::Code("domain"));
     }
     let bytes = payload.encode_to_vec();
@@ -117,101 +93,24 @@ pub fn sign(
     let signature = key.sign(&signed_message(domain, network, &bytes));
     let mut out = Vec::with_capacity(97 + n);
     out.push(1);
-    out.extend_from_slice(key.verifying_key().as_bytes());
-    out.extend_from_slice(&signature.to_bytes());
+    out.extend_from_slice(&key.public());
+    out.extend_from_slice(&signature);
     out.extend_from_slice(&bytes);
     Ok(out)
 }
 
 fn varint(b: &[u8]) -> Result<(u64, usize), Error> {
-    let mut v = 0u64;
-    for i in 0..10 {
-        let c = *b.get(i).ok_or(Error::Code("trailing"))?;
-        if i == 9 && c > 1 {
-            return Err(Error::Code("varint"));
+    proto::varint(b).ok_or_else(|| {
+        if b.len() < 10 && b.iter().all(|c| c & 0x80 != 0) {
+            Error::Code("trailing")
+        } else {
+            Error::Code("varint")
         }
-        v |= u64::from(c & 127) << (7 * i);
-        if c < 128 {
-            if i > 0 && c == 0 {
-                return Err(Error::Code("varint"));
-            }
-            return Ok((v, i + 1));
-        }
-    }
-    Err(Error::Code("varint"))
+    })
 }
 
 fn endpoint(bytes: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    if !(6..=128).contains(&s.len()) {
-        return false;
-    }
-    let Some(rest) = s.strip_prefix("ws://").or_else(|| s.strip_prefix("wss://")) else {
-        return false;
-    };
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if !path
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"-._~/".contains(&c))
-    {
-        return false;
-    }
-    let (host, port) = if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            return false;
-        };
-        let text = &authority[1..end];
-        let Ok(addr) = text.parse::<std::net::Ipv6Addr>() else {
-            return false;
-        };
-        if addr.to_ipv4_mapped().is_some() || addr.to_string() != text {
-            return false;
-        }
-        (&authority[..=end], &authority[end + 1..])
-    } else {
-        let (host, port) = authority.split_once(':').map_or((authority, ""), |(h, p)| {
-            (h, &authority[h.len()..h.len() + p.len() + 1])
-        });
-        if host.is_empty() || host.len() > 253 {
-            return false;
-        }
-        let mut last = "";
-        for label in host.split('.') {
-            if label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            {
-                return false;
-            }
-            last = label;
-        }
-        if last.bytes().all(|c| c.is_ascii_digit())
-            && !host
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|a| a.to_string() == host)
-        {
-            return false;
-        }
-        (host, port)
-    };
-    let _ = host;
-    if port.is_empty() {
-        return true;
-    }
-    let Some(port) = port.strip_prefix(':') else {
-        return false;
-    };
-    !port.is_empty()
-        && port.len() <= 5
-        && !port.starts_with('0')
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|p| p > 0)
+    std::str::from_utf8(bytes).is_ok_and(crate::urls::endpoint)
 }
 
 /// Checks and decodes the strict canonical roster payload form.
@@ -365,7 +264,7 @@ pub fn scan(bytes: &[u8]) -> Result<RecordPayload, Error> {
     if let Some(s) = signing {
         let mut k = [0; 32];
         k.copy_from_slice(s);
-        if !valid_signing_key(&k) {
+        if !identity::valid_signing_key(&k) {
             return Err(Error::Code("key"));
         }
     }

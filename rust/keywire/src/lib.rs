@@ -1,5 +1,5 @@
 //! keywire: device identity, signed membership, pairing, Noise channels,
-//! path selection and stream multiplexing.
+//! discovery, state and compression primitives.
 //!
 //! The protocol is specified in `spec/` at the repository root; the Go
 //! implementation is the reference. This crate interoperates with it and

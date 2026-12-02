@@ -104,38 +104,7 @@ pub enum NoisePattern {
     XxPsk3,
 }
 
-/// A static or ephemeral X25519 key pair.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct Keypair {
-    private: [u8; 32],
-    public: [u8; 32],
-}
-impl std::fmt::Debug for Keypair {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Keypair")
-            .field("public", &self.public)
-            .finish_non_exhaustive()
-    }
-}
-impl Keypair {
-    /// Construct a key pair from an X25519 private key.
-    pub fn from_private(private: [u8; 32]) -> Self {
-        let public = PublicKey::from(&StaticSecret::from(private)).to_bytes();
-        Self { private, public }
-    }
-    /// Generate a key pair using the system random source.
-    pub fn generate() -> Result<Self, NoiseError> {
-        let mut private = [0; 32];
-        getrandom::fill(&mut private).map_err(|_| NoiseError::Random)?;
-        let result = Self::from_private(private);
-        private.zeroize();
-        Ok(result)
-    }
-    /// Return the public key.
-    pub fn public(&self) -> [u8; 32] {
-        self.public
-    }
-}
+use crate::identity::Keypair;
 
 /// Configuration for a Noise handshake.
 pub struct Config {
@@ -486,7 +455,7 @@ impl Handshake {
             self.config
                 .ephemeral
                 .as_ref()
-                .map(|k| k.private)
+                .map(|k| *k.private())
                 .ok_or(NoiseError::State)
         };
         let rs = || self.remote_static.ok_or(NoiseError::State);
@@ -494,10 +463,10 @@ impl Handshake {
         let (mut private, public) = match token {
             Ee => (local_e()?, re()?),
             Es if self.config.initiator => (local_e()?, rs()?),
-            Es => (self.config.static_key.private, re()?),
-            Se if self.config.initiator => (self.config.static_key.private, re()?),
+            Es => (*self.config.static_key.private(), re()?),
+            Se if self.config.initiator => (*self.config.static_key.private(), re()?),
             Se => (local_e()?, rs()?),
-            Ss => (self.config.static_key.private, rs()?),
+            Ss => (*self.config.static_key.private(), rs()?),
             Psk => {
                 return self
                     .symmetric
@@ -531,7 +500,7 @@ impl Handshake {
             } else {
                 (b, a)
             });
-            self.config.static_key.private.zeroize();
+            self.config.static_key.clear_private();
             self.config.ephemeral = None;
             if let Some(mut psk) = self.config.psk.take() {
                 psk.zeroize();
@@ -572,7 +541,8 @@ impl Handshake {
                 match token {
                     E => {
                         if self.config.ephemeral.is_none() {
-                            self.config.ephemeral = Some(Keypair::generate()?);
+                            self.config.ephemeral =
+                                Some(Keypair::generate().map_err(|_| NoiseError::Random)?);
                         }
                         let e = self
                             .config
@@ -728,21 +698,6 @@ pub(crate) fn check_field<M: prost::Message + prost::Name + Default>(
     }
     let descriptor = crate::proto::descriptor(&M::full_name()).ok_or(PayloadError)?;
     crate::proto::check(bytes, &descriptor).map_err(|_| PayloadError)?;
-    fn varint(bytes: &[u8], pos: &mut usize) -> Result<u64, PayloadError> {
-        let mut out = 0u64;
-        for shift in (0..70).step_by(7) {
-            let byte = *bytes.get(*pos).ok_or(PayloadError)?;
-            *pos += 1;
-            if shift == 63 && byte > 1 {
-                return Err(PayloadError);
-            }
-            out |= u64::from(byte & 127) << shift;
-            if byte & 128 == 0 {
-                return Ok(out);
-            }
-        }
-        Err(PayloadError)
-    }
     let mut pos = 0;
     let mut count = 0;
     while pos < bytes.len() {
@@ -954,23 +909,15 @@ pub fn decode_guest_reply(
     Ok(reply)
 }
 
+fn varint(bytes: &[u8], pos: &mut usize) -> Result<u64, PayloadError> {
+    let (value, len) =
+        crate::proto::varint(bytes.get(*pos..).ok_or(PayloadError)?).ok_or(PayloadError)?;
+    *pos += len;
+    Ok(value)
+}
+
 // Called only after the descriptor-based check has validated the wire form.
 fn nested_message(bytes: &[u8], field: u64) -> Result<Option<&[u8]>, PayloadError> {
-    fn varint(bytes: &[u8], pos: &mut usize) -> Result<u64, PayloadError> {
-        let mut value = 0u64;
-        for shift in (0..70).step_by(7) {
-            let byte = *bytes.get(*pos).ok_or(PayloadError)?;
-            *pos += 1;
-            if shift == 63 && byte > 1 {
-                return Err(PayloadError);
-            }
-            value |= u64::from(byte & 127) << shift;
-            if byte & 128 == 0 {
-                return Ok(value);
-            }
-        }
-        Err(PayloadError)
-    }
     let mut pos = 0usize;
     while pos < bytes.len() {
         let tag = varint(bytes, &mut pos)?;
@@ -1060,7 +1007,7 @@ mod tests {
         let m = a.write_message(&[]).unwrap();
         b.read_message(&m).unwrap();
         for hs in [&a, &b] {
-            assert_eq!(hs.config.static_key.private, [0; 32]);
+            assert_eq!(*hs.config.static_key.private(), [0; 32]);
             assert!(hs.config.ephemeral.is_none());
             assert!(hs.config.psk.is_none());
         }

@@ -315,14 +315,14 @@ impl Roster {
     /// Signs and applies an owner grant, preserving monotonically issued sequences.
     pub fn grant(
         &self,
-        key: &ed25519_dalek::SigningKey,
+        key: &crate::identity::Signer,
         grant: &Grant,
         now: i64,
     ) -> Result<(), Error> {
         use crate::proto::v1::RecordPayload;
         let (watchers, result) = {
             let mut inner = self.inner.lock().map_err(|_| Error::Poisoned)?;
-            let public = key.verifying_key().to_bytes();
+            let public = key.public();
             let mut seq = *inner.issued.get(&public).unwrap_or(&0);
             for digest in inner.state.digests() {
                 if digest.signer == public || grant.kind == GrantKind::Network {
@@ -371,7 +371,7 @@ impl Roster {
                     let mut node = grant.node_id;
                     if node == [0; 16] {
                         loop {
-                            getrandom::fill(&mut node).map_err(|_| Error::Random)?;
+                            crate::identity::random_fill(&mut node).map_err(|_| Error::Random)?;
                             if node != [0; 16]
                                 && inner.state.owners().iter().all(|o| o.node_id != node)
                             {
@@ -461,13 +461,13 @@ impl Roster {
     /// Atomically publishes replacement grants and an owner removal.
     pub fn remove_owner(
         &self,
-        key: &ed25519_dalek::SigningKey,
+        key: &crate::identity::Signer,
         target: &ed25519_dalek::VerifyingKey,
         now: i64,
     ) -> Result<(), Error> {
         let watchers = {
             let mut inner = self.inner.lock().map_err(|_| Error::Poisoned)?;
-            let public = key.verifying_key().to_bytes();
+            let public = key.public();
             let mut payloads = inner
                 .state
                 .removal_grants(&public, target.as_bytes(), now)?;
