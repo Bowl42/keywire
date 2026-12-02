@@ -513,7 +513,7 @@ pub fn generate_reach() -> Result<String, identity::RandomError> {
     for c in &mut out {
         loop {
             let mut b = [0];
-            getrandom::getrandom(&mut b).map_err(|_| identity::RandomError)?;
+            getrandom::fill(&mut b).map_err(|_| identity::RandomError)?;
             if let Some(character) = reach_character(b[0]) {
                 *c = character;
                 break;
