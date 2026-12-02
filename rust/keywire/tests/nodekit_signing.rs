@@ -248,6 +248,121 @@ fn failed_renewal_spends_the_attempt_interval() {
     assert!(renewal.renew(key, now + 2_000).unwrap());
 }
 
+#[test]
+fn renewal_retains_attempts_until_the_reference_prune_threshold() {
+    use keywire::roster::store::{RosterStore, StoreError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[derive(Debug, Default)]
+    struct FailingStore {
+        inner: MemoryStore,
+        fail: AtomicBool,
+    }
+    impl RosterStore for FailingStore {
+        fn load(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+            self.inner.load()
+        }
+        fn save(&self, records: &[Vec<u8>]) -> Result<(), StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Failure("injected failure".into()));
+            }
+            self.inner.save(records)
+        }
+    }
+    let now = 1_800_000_000_000;
+    let store = Arc::new(FailingStore::default());
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            store.clone(),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let keys = [[8; 32], [9; 32]];
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.name = "member".into();
+    grant.noise = Some(keys[0].into());
+    grant.expires_ms = (now + 1_000) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    grant.noise = Some(keys[1].into());
+    grant.expires_ms = (now + 3_600_000) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    let renewal = Renewal::new(
+        node.clone(),
+        Config {
+            renew_before: Duration::from_secs(20),
+            every: Duration::from_secs(3_600),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    store.fail.store(true, Ordering::SeqCst);
+    assert!(renewal.renew(keys[0], now).is_err());
+    store.fail.store(false, Ordering::SeqCst);
+    let later = now + 360_000;
+    assert!(!renewal.renew(keys[1], later).unwrap());
+    grant.noise = Some(keys[0].into());
+    grant.expires_ms = (later + 1_000) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, later)
+        .unwrap();
+    assert!(!renewal.renew(keys[0], later).unwrap());
+}
+
+#[test]
+fn renewal_and_keep_refuse_pre_epoch_clock() {
+    use std::time::Duration;
+    let now = 1_000;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.name = "member".into();
+    grant.noise = Some([8; 32].into());
+    grant.expires_ms = 10_000;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    grant.noise = Some([9; 32].into());
+    grant.temporary = true;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    let renewal = Renewal::new(
+        node,
+        Config {
+            renew_before: Duration::from_secs(20),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    assert!(!renewal.renew([8; 32], -1).unwrap());
+    assert!(!renewal.keep([9; 32], -1).unwrap());
+    assert!(renewal.renew([8; 32], now).unwrap());
+    assert!(renewal.keep([9; 32], now).unwrap());
+}
+
 #[tokio::test]
 async fn renewal_run_only_renews_connected_members() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -320,4 +435,66 @@ async fn renewal_run_only_renews_connected_members() {
     .unwrap();
     task.abort();
     let _ = task.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewal_ticks_stay_on_schedule_after_delay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some([8; 32].into());
+    grant.name = "member".into();
+    grant.expires_ms = (now + 60_000) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    let renewal = Arc::new(
+        Renewal::new(
+            node,
+            Config {
+                temporary_every: Duration::from_secs(10),
+                ..Config::default()
+            },
+        )
+        .unwrap(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let task = tokio::spawn(async move {
+        renewal
+            .run(
+                move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    false
+                },
+                |_| {},
+            )
+            .await;
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(35)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    task.abort();
 }
