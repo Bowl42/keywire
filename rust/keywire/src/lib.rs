@@ -7,3 +7,10 @@
 //! `testdata/vectors/`.
 
 pub mod proto;
+
+/// Discovery wire formats.
+pub mod discovery;
+/// Device and network identities.
+pub mod identity;
+/// URL validation.
+pub mod urls;
