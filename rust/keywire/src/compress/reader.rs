@@ -238,6 +238,12 @@ impl<R: AsyncRead + Unpin> Reader<R> {
                 return Ok(0);
             }
             if let Phase::Plain { remaining } = self.phase {
+                if !self.wire.is_empty() {
+                    let n = out.len().min(self.wire.len());
+                    out[..n].copy_from_slice(&self.wire[..n]);
+                    self.wire.drain(..n);
+                    return Ok(n);
+                }
                 let limit = remaining.min(out.len());
                 let n = self.source.read(&mut out[..limit]).await?;
                 if n == 0 {
