@@ -1,4 +1,4 @@
-.PHONY: check gen wasm build generated test test-go test-ts test-examples fuzz lint lint-go lint-ts names optional
+.PHONY: check gen wasm build generated test test-go test-ts test-rust lint-rust test-examples fuzz lint lint-go lint-ts names optional
 
 check: names generated lint optional test
 
@@ -26,7 +26,7 @@ GENERATED := go/internal/wirepb go/internal/statepb go/internal/discoverypb ts/p
 generated: gen wasm
 	@git diff --quiet -- $(GENERATED) && test -z "$$(git ls-files --others --exclude-standard -- $(GENERATED))" || { git status --short -- $(GENERATED); echo "generated code is stale: run make gen and stage it"; exit 1; }
 
-test: test-go test-ts test-examples
+test: test-go test-ts test-rust test-examples
 
 # go/state/sqlitestore is a module of its own (so the core requires no
 # SQLite driver); it is tested and linted beside the core.
@@ -53,7 +53,7 @@ test-examples: build
 fuzz:
 	scripts/fuzz.sh
 
-lint: lint-go lint-ts
+lint: lint-go lint-ts lint-rust
 	buf lint
 
 lint-go:
@@ -71,3 +71,11 @@ names:
 # that do not import it.
 optional: wasm
 	scripts/check-optional.sh
+
+# The Rust crate compiles proto/ itself (build.rs), so it has no generated
+# code to check.
+test-rust:
+	cd rust && cargo test --locked
+
+lint-rust:
+	cd rust && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings

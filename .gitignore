@@ -25,3 +25,6 @@ dist/
 
 # What cargo builds of the zlib WebAssembly module (scripts/build-wasm.sh).
 /ts/packages/keywire/wasm/target/
+
+# What cargo builds of the Rust crate.
+/rust/target/

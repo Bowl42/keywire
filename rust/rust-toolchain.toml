@@ -1,0 +1,6 @@
+# Pinned, as the WebAssembly module's toolchain is, so lints do not change
+# under a build.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
