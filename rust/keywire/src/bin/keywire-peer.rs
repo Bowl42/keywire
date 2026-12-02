@@ -102,7 +102,15 @@ fn deflate(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = BufWriter::new(io::stdout().lock());
-    let options = options(std::env::args().skip(1))?;
+    let options = match options(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(error) => {
+            let mut stderr = io::stderr().lock();
+            writeln!(stderr, "{error}")?;
+            print_usage(&mut stderr, &std::env::args().next().unwrap_or_default())?;
+            std::process::exit(2);
+        }
+    };
     if options.help {
         print_usage(
             &mut io::stderr().lock(),
@@ -241,9 +249,12 @@ mod tests {
         .unwrap();
         let mut invalid = signed.clone();
         *invalid.last_mut().unwrap() ^= 1;
+        let mut wrong_version = signed.clone();
+        wrong_version[0] = 2;
         for (input, expected) in [
             (signed, format!("ok 2 {}", hex(&owner_key.public))),
             (invalid, "error signature".to_owned()),
+            (wrong_version, "error version".to_owned()),
             (vec![0], "error size".to_owned()),
         ] {
             let stream = conn.open_extension_stream(18, false).await.unwrap();
@@ -260,6 +271,35 @@ mod tests {
             }
             assert_eq!(answer, expected.as_bytes());
         }
+        // The handler reads at most MaxStatementSize + 1 bytes and must
+        // answer an oversized statement without waiting for end-of-stream.
+        let oversized = conn.open_extension_stream(18, false).await.unwrap();
+        write_all(&oversized, &vec![0; keywire::statement::MAX_SIZE + 1])
+            .await
+            .unwrap();
+        let mut answer = [0; 32];
+        let count = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            oversized.read(&mut answer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&answer[..count], b"error size");
+
+        // A peer that never finishes its statement is cancelled at the
+        // handler deadline, matching the reference stream termination.
+        let stalled_statement = conn.open_extension_stream(18, false).await.unwrap();
+        let mut byte = [0; 1];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            stalled_statement.read(&mut byte),
+        )
+        .await;
+        let error = read
+            .expect("statement deadline did not close the stream")
+            .unwrap_err();
+        assert!(error.to_string().contains("code 0"), "{error}");
         // Two attempts at the same upload share the in-progress buffer. Each
         // attempt may finish even after the other has committed it.
         {
@@ -270,11 +310,16 @@ mod tests {
             let request = wire_state::Envelope {
                 version: 1,
                 body: Some(Body::WriteBlob(wire_state::WriteBlob {
-                    prefix: "kept/".into(), size: 1, chunk_size: chunk,
+                    prefix: "kept/".into(),
+                    size: 1,
+                    chunk_size: chunk,
                     digest: digest.to_vec().into(),
                 })),
             };
-            let counts = Counts { page_entries: 1024, max_collections: 64 };
+            let counts = Counts {
+                page_entries: 1024,
+                max_collections: 64,
+            };
             let first = conn.open_extension_stream(16, false).await.unwrap();
             let second = conn.open_extension_stream(16, false).await.unwrap();
             for stream in [&first, &second] {
@@ -282,14 +327,28 @@ mod tests {
                 let (answer, _) = async_wire::read(stream, 4096, counts).await.unwrap();
                 assert!(matches!(answer.body, Some(Body::BlobReady(ref ready)) if ready.held == 0));
             }
-            let hash = wire_state::Envelope { version: 0, body: Some(Body::BlobHashes(wire_state::BlobHashes { hashes: hashes[0].to_vec().into() })) };
-            let body = wire_state::Envelope { version: 0, body: Some(Body::Blob(wire_state::Blob { data: b"x".to_vec().into() })) };
+            let hash = wire_state::Envelope {
+                version: 0,
+                body: Some(Body::BlobHashes(wire_state::BlobHashes {
+                    hashes: hashes[0].to_vec().into(),
+                })),
+            };
+            let body = wire_state::Envelope {
+                version: 0,
+                body: Some(Body::Blob(wire_state::Blob {
+                    data: b"x".to_vec().into(),
+                })),
+            };
             for stream in [&first, &second] {
                 async_wire::write(stream, &hash, 4096).await.unwrap();
                 async_wire::write(stream, &body, 4096).await.unwrap();
                 stream.close_write().await.unwrap();
                 let (answer, _) = async_wire::read(stream, 4096, counts).await.unwrap();
-                assert!(matches!(answer.body, Some(Body::BlobWritten(_))), "{:?}", answer.body);
+                assert!(
+                    matches!(answer.body, Some(Body::BlobWritten(_))),
+                    "{:?}",
+                    answer.body
+                );
             }
         }
         let later = Keypair::generate().unwrap();
@@ -394,6 +453,28 @@ mod tests {
         let rows = counters.next().await.unwrap();
         assert_eq!(rows.rows[0].data, b"-4");
         counters.close().await.unwrap();
+        if isize::BITS == 64 {
+            state
+                .command(
+                    [98; 16],
+                    "put",
+                    b"counters\0malformed\09223372036854775808x",
+                )
+                .await
+                .unwrap();
+            state
+                .command([99; 16], "slow-incr", b"malformed")
+                .await
+                .unwrap();
+            let mut counters = state.subscribe("counters", None).await.unwrap();
+            let rows = counters.next().await.unwrap();
+            assert!(
+                rows.rows
+                    .iter()
+                    .any(|row| row.id == "malformed" && row.data == b"1")
+            );
+            counters.close().await.unwrap();
+        }
         state
             .command([5; 16], "append", b"events\0first\0second")
             .await
@@ -435,6 +516,12 @@ mod tests {
                 "unexpectedly served {name}"
             );
         }
+        let mut empty_corrupt = Vec::new();
+        state
+            .read_blob("corrupt/0", &mut empty_corrupt, Default::default())
+            .await
+            .unwrap();
+        assert!(empty_corrupt.is_empty());
         let mut corrupt = Vec::new();
         assert!(
             state
@@ -442,6 +529,21 @@ mod tests {
                 .await
                 .is_err()
         );
+        for name in ["corrupt/257", "cut/66036-test"] {
+            let mut variant = Vec::new();
+            state
+                .read_blob(
+                    name,
+                    &mut variant,
+                    keywire::state::blob_client::BlobRead {
+                        variant: b"abc".to_vec(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(variant, b"cba");
+        }
         let mut variant = Vec::new();
         state
             .read_blob(
@@ -561,6 +663,22 @@ mod tests {
             state.query("shared-get", b"forged").await.unwrap(),
             b"absent"
         );
+        state
+            .command([96; 16], "put", b"shared\0command-row\0command-value")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.query("shared-get", b"command-row").await.unwrap(),
+            b"live:command-value"
+        );
+        state
+            .command([97; 16], "delete", b"shared\0command-row")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.query("shared-get", b"command-row").await.unwrap(),
+            b"absent"
+        );
         let shared_entry = |id: &str| pb::SharedEntry {
             id: id.into(),
             value: b"v".to_vec().into(),
@@ -645,6 +763,219 @@ mod tests {
         stream.close_write().await.unwrap();
         let n = stream.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"5");
+        // The one-byte concurrent upload and the larger resumed upload above
+        // already occupy two names. Fill the remaining kept-blob slots.
+        for value in 0u16..254 {
+            let bytes = value.to_be_bytes();
+            let mut source = std::io::Cursor::new(bytes);
+            state.write_blob("kept/", &mut source, 2).await.unwrap();
+        }
+        let mut duplicate = std::io::Cursor::new([0u8, 0]);
+        state.write_blob("kept/", &mut duplicate, 2).await.unwrap();
+        let mut new_blob = std::io::Cursor::new([255u8, 255]);
+        let error = state
+            .write_blob("kept/", &mut new_blob, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, keywire::state::client::Error::Failure(ref refusal)
+            if refusal.code == "full" && refusal.message == "too many blobs kept"),
+            "{error:?}"
+        );
+
+        // The refused commit retains one partial upload, so fifteen more
+        // distinct attempts fill the sixteen available slots.
+        // Aborted attempts retain their slots for resume. Once all sixteen
+        // are occupied, a new upload is refused but an old one can resume.
+        let counts = keywire::state::wire::Counts {
+            page_entries: 1024,
+            max_collections: 64,
+        };
+        for digest_byte in 1..=16 {
+            let stream = conn.open_extension_stream(16, false).await.unwrap();
+            let request = pb::Envelope {
+                version: 1,
+                body: Some(Body::WriteBlob(pb::WriteBlob {
+                    prefix: "kept/".into(),
+                    size: 1,
+                    chunk_size: PEER_BLOB_CHUNK as u64,
+                    digest: vec![digest_byte; 32].into(),
+                })),
+            };
+            keywire::state::async_wire::write(&stream, &request, 4096)
+                .await
+                .unwrap();
+            let (answer, _) = keywire::state::async_wire::read(&stream, 4096, counts)
+                .await
+                .unwrap();
+            if digest_byte <= 15 {
+                assert!(matches!(answer.body, Some(Body::BlobReady(ref ready)) if ready.held == 0));
+            } else {
+                assert!(
+                    matches!(answer.body, Some(Body::Failure(ref refusal)) if refusal.code == "busy" && refusal.message == "too many uploads in progress"),
+                    "{:?}",
+                    answer.body
+                );
+            }
+            stream.reset(1).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let stream = conn.open_extension_stream(16, false).await.unwrap();
+        let request = pb::Envelope {
+            version: 1,
+            body: Some(Body::WriteBlob(pb::WriteBlob {
+                prefix: "kept/".into(),
+                size: 1,
+                chunk_size: PEER_BLOB_CHUNK as u64,
+                digest: vec![1; 32].into(),
+            })),
+        };
+        keywire::state::async_wire::write(&stream, &request, 4096)
+            .await
+            .unwrap();
+        let (answer, _) = keywire::state::async_wire::read(&stream, 4096, counts)
+            .await
+            .unwrap();
+        assert!(matches!(answer.body, Some(Body::BlobReady(ref ready)) if ready.held == 0));
+        stream.reset(1).await.unwrap();
+        owner.close();
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn member_stream_handles_fragmented_prefixes_and_short_echoes() {
+        use keywire::{
+            identity::{Domain, Keypair, Signer},
+            roster::store::GrantKind,
+        };
+        let now = now_ms().unwrap();
+        let signer = Signer::generate().unwrap();
+        let owner_key = Keypair::generate().unwrap();
+        let client_key = Keypair::generate().unwrap();
+        let id = Domain::default().network_id(&signer.public());
+        let owner_roster = roster(id, &[], now).unwrap();
+        grant(
+            &owner_roster,
+            &signer,
+            GrantKind::OwnerAdd,
+            owner_key.public,
+            Some(signer.public()),
+            "Owner",
+            now,
+        )
+        .unwrap();
+        grant(
+            &owner_roster,
+            &signer,
+            GrantKind::Member,
+            client_key.public,
+            None,
+            "Client",
+            now,
+        )
+        .unwrap();
+        let client_roster = roster(id, &owner_roster.snapshot().unwrap().records(), now).unwrap();
+        let owner = network(owner_key.clone(), owner_roster, id, None, false, vec![]).unwrap();
+        let client = network(client_key, client_roster, id, None, false, vec![]).unwrap();
+        let url = listen(&owner, None, true).await.unwrap();
+        client.dial_endpoint(&url, owner_key.public).await.unwrap();
+
+        for (input, expected) in [
+            (b"".as_slice(), b"".as_slice()),
+            (b"call bac", b"call bac"),
+            (b"call bax!", b"call bax!"),
+            (b"call bax! more", b"call bax! more"),
+            (b"call back trailing", b"ok"),
+        ] {
+            let stream = client.open_stream(owner_key.public, false).await.unwrap();
+            for fragment in input.chunks(2) {
+                write_all(&stream, fragment).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            stream.close_write().await.unwrap();
+            let mut answer = Vec::new();
+            let mut buffer = [0; 32];
+            loop {
+                let count = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.read(&mut buffer),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                if count == 0 {
+                    break;
+                }
+                answer.extend_from_slice(&buffer[..count]);
+                assert!(answer.len() <= 32);
+            }
+            assert_eq!(answer, expected, "input {input:?}");
+        }
+        owner.close();
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn member_echoes_partial_prefix_after_read_failure() {
+        use keywire::{
+            identity::{Domain, Keypair, Signer},
+            roster::store::GrantKind,
+        };
+        let now = now_ms().unwrap();
+        let signer = Signer::generate().unwrap();
+        let owner_key = Keypair::generate().unwrap();
+        let client_key = Keypair::generate().unwrap();
+        let client_public = client_key.public;
+        let id = Domain::default().network_id(&signer.public());
+        let owner_roster = roster(id, &[], now).unwrap();
+        grant(
+            &owner_roster,
+            &signer,
+            GrantKind::OwnerAdd,
+            owner_key.public,
+            Some(signer.public()),
+            "Owner",
+            now,
+        )
+        .unwrap();
+        grant(
+            &owner_roster,
+            &signer,
+            GrantKind::Member,
+            client_public,
+            None,
+            "Client",
+            now,
+        )
+        .unwrap();
+        let client_roster = roster(id, &owner_roster.snapshot().unwrap().records(), now).unwrap();
+        let owner = network(owner_key.clone(), owner_roster, id, None, false, vec![]).unwrap();
+        let client = network(client_key, client_roster, id, None, false, vec![]).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let serving = owner.clone();
+        tokio::spawn(async move {
+            let _ = serving.listen(listener).await;
+        });
+        client.dial_endpoint(&url, owner_key.public).await.unwrap();
+        let outbound = client.open_stream(owner_key.public, false).await.unwrap();
+        write_all(&outbound, b"call").await.unwrap();
+        let (_, inbound) = owner.accept_stream().await.unwrap();
+        inbound.set_read_deadline(Some(
+            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+        ));
+        let handler = tokio::spawn(member_stream(owner.clone(), client_public, inbound));
+        let mut response = [0; 16];
+        let count = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            outbound.read(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&response[..count], b"call");
+        assert_eq!(outbound.read(&mut response).await.unwrap(), 0);
+        handler.await.unwrap();
         owner.close();
         client.close();
     }
@@ -1092,7 +1423,29 @@ mod tests {
             for attempt in 0..3 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0; 1024];
-                let read = socket.read(&mut request).await.unwrap();
+                let mut read = 0;
+                let header_end = loop {
+                    let count = socket.read(&mut request[read..]).await.unwrap();
+                    assert!(count > 0, "incomplete request header");
+                    read += count;
+                    if let Some(end) = request[..read].windows(4).position(|b| b == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert!(header_end + length <= request.len());
+                while read < header_end + length {
+                    let count = socket.read(&mut request[read..]).await.unwrap();
+                    assert!(count > 0, "incomplete request body");
+                    read += count;
+                }
                 if attempt < 2 {
                     assert!(request[..read].starts_with(b"POST /reach "));
                 } else {
@@ -1329,70 +1682,6 @@ mod tests {
         assert!(discovery_response(b"HTTP/1.1 503 Unavailable\r\n\r\n").is_err());
     }
 
-    #[test]
-    fn shared_summary_rejects_bad_bucket_counts_and_order() {
-        let replica = SharedReplica::new(
-            keywire::state::limits::Limits::default()
-                .with_defaults()
-                .unwrap(),
-        )
-        .unwrap();
-        let valid = replica.summary(true);
-        assert!(replica.parse_summary(valid.clone()).unwrap().is_some());
-        let mut short = valid.clone();
-        short.collections[0].buckets.pop();
-        assert!(replica.parse_summary(short).is_err());
-        let mut bad_hash = valid.clone();
-        bad_hash.collections[0].buckets[0] = vec![1; 31].into();
-        assert!(replica.parse_summary(bad_hash).is_err());
-        let mut duplicate = valid.clone();
-        duplicate.collections.push(valid.collections[0].clone());
-        assert!(replica.parse_summary(duplicate).is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shared_sync_trigger_wakes_for_changes_and_periodic_reconciliation() {
-        use keywire::roster::state::Role;
-        assert!(periodic_shared_due(Some((Role::Owner, Role::Owner))));
-        assert!(!periodic_shared_due(Some((Role::Owner, Role::Member))));
-        assert!(!periodic_shared_due(None));
-        let (sender, mut changes) = tokio::sync::watch::channel(0);
-        let mut ticks = shared_sync_interval();
-        sender.send(1).unwrap();
-        assert_eq!(
-            next_shared_trigger(&mut changes, &mut ticks).await,
-            Some(SharedTrigger::Change)
-        );
-        tokio::time::advance(std::time::Duration::from_secs(599)).await;
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(1),
-                next_shared_trigger(&mut changes, &mut ticks)
-            )
-            .await
-            .is_err()
-        );
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        assert_eq!(
-            next_shared_trigger(&mut changes, &mut ticks).await,
-            Some(SharedTrigger::Periodic)
-        );
-        drop(sender);
-        assert_eq!(next_shared_trigger(&mut changes, &mut ticks).await, None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shared_sync_resets_distinguish_timeout_and_invalid_messages() {
-        assert_eq!(shared_failure_code(Ok(Ok(()))), None);
-        assert_eq!(shared_failure_code(Ok(Err(()))), Some(0));
-        let timed_out = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            std::future::pending::<Result<(), ()>>(),
-        )
-        .await;
-        assert_eq!(shared_failure_code(timed_out), Some(1));
-    }
-
     #[tokio::test(start_paused = true)]
     async fn slow_command_delay_finishes_or_stops_on_cancellation() {
         let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
@@ -1412,6 +1701,21 @@ mod tests {
     }
 
     #[test]
+    fn uppercase_matches_go_for_every_unicode_scalar() {
+        let mut input = String::with_capacity(4 * 0x110000);
+        for code in 0..=0x10ffff {
+            if let Some(character) = char::from_u32(code) {
+                input.push(character);
+            }
+        }
+        // Digest of bytes.ToUpper over the same scalar sequence in Go.
+        assert_eq!(
+            hex(&Sha256::digest(upper(input.as_bytes()))),
+            "e4644f8eb1f22685ca0b00c9025534794ed129525d9fd0c84a590c342983f9c2"
+        );
+    }
+
+    #[test]
     fn burst_matches_reference_records() {
         let mut records = BurstRecords::new();
         let mut data = Vec::new();
@@ -1422,6 +1726,23 @@ mod tests {
         assert_eq!(
             hex(&Sha256::digest(&data)),
             "5a7e4dd194305d7ed10073e44b4a5f5aea7103619f38591314da19dcb4b01156"
+        );
+    }
+
+    #[test]
+    fn large_burst_matches_go_record_sequence() {
+        let mut records = BurstRecords::new();
+        let mut hash = Sha256::new();
+        let mut total = 0;
+        while total < 1 << 20 {
+            let record = records.next_record();
+            total += record.len();
+            hash.update(record);
+        }
+        // Digest of burstRecords(1 << 20) in the Go peer.
+        assert_eq!(
+            hex(&hash.finalize()),
+            "d62568153680a45fb4c644bb28259f5bc1038bf49173be83ec82534ef298e199"
         );
     }
 
@@ -1458,10 +1779,46 @@ mod tests {
     }
 
     #[test]
+    fn pairing_approvals_stop_at_the_reference_capacity() {
+        let codes: GreetingCodes = Default::default();
+        for value in 0u16..255 {
+            let mut key = [0; 32];
+            key[..2].copy_from_slice(&value.to_be_bytes());
+            assert!(approve_pairing(&codes, key, format!("code-{value}")).allow);
+        }
+        let existing = [0; 32];
+        assert!(approve_pairing(&codes, existing, "updated".into()).allow);
+        let mut last = [0; 32];
+        last[..2].copy_from_slice(&255u16.to_be_bytes());
+        assert!(approve_pairing(&codes, last, "last".into()).allow);
+        let mut extra = [0; 32];
+        extra[..2].copy_from_slice(&256u16.to_be_bytes());
+        assert!(!approve_pairing(&codes, extra, "extra".into()).allow);
+        assert!(!approve_pairing(&codes, existing, "refused".into()).allow);
+        let codes = codes.lock().unwrap();
+        assert_eq!(codes.len(), 256);
+        assert_eq!(codes.get(&existing).map(String::as_str), Some("updated"));
+    }
+
+    #[test]
     fn counter_matches_go_integer_parsing_and_overflow() {
         assert_eq!(increment_counter(b"-5"), "-4");
         assert_eq!(increment_counter(b"+5"), "6");
         assert_eq!(increment_counter(b"invalid"), "1");
+        if isize::BITS == 64 {
+            assert_eq!(increment_counter(b"9223372036854775808x"), "1");
+            assert_eq!(increment_counter(b"-9223372036854775809x"), "1");
+            assert_eq!(increment_counter(b"18446744073709551615x"), "1");
+            assert_eq!(
+                increment_counter(b"18446744073709551616x"),
+                isize::MIN.to_string()
+            );
+            assert_eq!(
+                increment_counter(b"18446744073709551616\xff"),
+                isize::MIN.to_string()
+            );
+        }
+        assert_eq!(increment_counter(b"++1"), "1");
         assert_eq!(increment_counter(b"\xff"), "1");
         assert_eq!(
             increment_counter(isize::MAX.to_string().as_bytes()),
@@ -1530,7 +1887,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, Box<dyn st
         let flag = &arg[1..];
         let flag = flag.strip_prefix('-').unwrap_or(flag);
         if flag.starts_with('-') || flag.starts_with('=') {
-            return Err("invalid flag syntax".into());
+            return Err(format!("bad flag syntax: {arg}").into());
         }
         let (name, inline) = flag
             .split_once('=')
@@ -1543,7 +1900,12 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, Box<dyn st
             let value = match inline.unwrap_or("true") {
                 "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
                 "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
-                _ => return Err(format!("invalid boolean flag: {name}").into()),
+                value => {
+                    return Err(format!(
+                        "invalid boolean value {value:?} for -{name}: parse error"
+                    )
+                    .into());
+                }
             };
             if name == "inflate-oracle" {
                 options.inflate_oracle = value;
@@ -1552,9 +1914,17 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, Box<dyn st
             }
             continue;
         }
+        if !matches!(
+            name,
+            "allow" | "invite" | "guest" | "relay" | "discovery-relay" | "loopback-secret"
+        ) {
+            return Err(format!("flag provided but not defined: -{name}").into());
+        }
         let value = match inline {
             Some(value) => value.to_owned(),
-            None => args.next().ok_or("missing flag value")?,
+            None => args
+                .next()
+                .ok_or_else(|| format!("flag needs an argument: -{name}"))?,
         };
         match name {
             "allow" => options.allow = value,
@@ -1563,7 +1933,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, Box<dyn st
             "relay" => options.relay = (!value.is_empty()).then_some(value),
             "discovery-relay" => options.discovery_relay = (!value.is_empty()).then_some(value),
             "loopback-secret" => options.loopback_secret = (!value.is_empty()).then_some(value),
-            _ => return Err(format!("unknown flag: {name}").into()),
+            _ => return Err(format!("flag provided but not defined: -{name}").into()),
         }
     }
     Ok(options)
@@ -1997,13 +2367,14 @@ struct PartialUpload {
 #[derive(Default)]
 struct KeptData {
     blobs: std::collections::BTreeMap<String, std::sync::Arc<MemoryBlob>>,
-    partial: std::collections::BTreeMap<UploadKey, PartialUpload>,
+    partial: std::collections::BTreeMap<UploadKey, std::sync::Arc<std::sync::Mutex<PartialUpload>>>,
 }
 #[derive(Default, Clone)]
 struct KeptBlobs(std::sync::Arc<std::sync::Mutex<KeptData>>);
 struct KeptUpload {
     kept: KeptBlobs,
     key: UploadKey,
+    partial: std::sync::Arc<std::sync::Mutex<PartialUpload>>,
     cut: bool,
 }
 struct KeptReader(std::sync::Arc<MemoryBlob>);
@@ -2084,31 +2455,31 @@ impl keywire::state::query_server::BlobSink for KeptBlobs {
             }
             state.partial.insert(
                 key.clone(),
-                PartialUpload {
+                std::sync::Arc::new(std::sync::Mutex::new(PartialUpload {
                     data: vec![0; size as usize],
                     held: 0,
                     cut_once: false,
-                },
+                })),
             );
         }
-        let partial = state.partial.get_mut(&key).ok_or(BlobError::Internal)?;
-        let cut = prefix == "cut/" && !partial.cut_once;
-        partial.cut_once = true;
+        let partial = state.partial.get(&key).ok_or(BlobError::Internal)?.clone();
+        let cut = {
+            let mut upload = partial.lock().map_err(|_| BlobError::Internal)?;
+            let cut = prefix == "cut/" && !upload.cut_once;
+            upload.cut_once = true;
+            cut
+        };
         Ok(Box::new(KeptUpload {
             kept: self.clone(),
             key,
+            partial,
             cut,
         }))
     }
 }
 impl keywire::state::query_server::BlobUpload for KeptUpload {
     fn held(&self) -> u64 {
-        self.kept
-            .0
-            .lock()
-            .ok()
-            .and_then(|state| state.partial.get(&self.key).map(|p| p.held as u64))
-            .unwrap_or(0)
+        self.partial.lock().map_or(0, |partial| partial.held as u64)
     }
     fn write_chunk(
         &mut self,
@@ -2125,11 +2496,7 @@ impl keywire::state::query_server::BlobUpload for KeptUpload {
             .and_then(|i| i.checked_mul(PEER_BLOB_CHUNK))
             .ok_or(BlobError::Internal)?;
         let end = offset.checked_add(data.len()).ok_or(BlobError::Internal)?;
-        let mut state = self.kept.0.lock().map_err(|_| BlobError::Internal)?;
-        let partial = state
-            .partial
-            .get_mut(&self.key)
-            .ok_or(BlobError::Internal)?;
+        let mut partial = self.partial.lock().map_err(|_| BlobError::Internal)?;
         let dst = partial
             .data
             .get_mut(offset..end)
@@ -2152,11 +2519,12 @@ impl keywire::state::query_server::BlobUpload for KeptUpload {
                 message: "too many blobs kept".into(),
             });
         }
-        let partial = state.partial.remove(&self.key).ok_or(BlobError::Internal)?;
+        let partial = self.partial.lock().map_err(|_| BlobError::Internal)?;
+        state.partial.remove(&self.key);
         state.blobs.insert(
             name.clone(),
             std::sync::Arc::new(MemoryBlob {
-                data: partial.data,
+                data: partial.data.clone(),
                 digest: self.key.digest,
                 hashes: hashes.to_vec(),
                 fail_past: None,
@@ -2175,19 +2543,48 @@ fn bad_payload(count: usize) -> keywire::state::owned::commands::HandlerError {
 }
 
 fn increment_counter(value: &[u8]) -> String {
-    use std::num::IntErrorKind;
-    let n = std::str::from_utf8(value)
-        .ok()
-        .map(|s| match s.parse::<isize>() {
-            Ok(n) => n,
-            Err(e) => match e.kind() {
-                IntErrorKind::PosOverflow => isize::MAX,
-                IntErrorKind::NegOverflow => isize::MIN,
-                _ => 0,
-            },
-        })
-        .unwrap_or(0);
-    n.wrapping_add(1).to_string()
+    // strconv.Atoi parses the unsigned magnitude before applying its sign.
+    // In particular, syntax after a signed overflow is still checked until
+    // the unsigned magnitude itself overflows.
+    let (negative, digits) = match value.first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let mut magnitude = 0usize;
+    let mut overflow = false;
+    let mut invalid = digits.is_empty();
+    for &byte in digits {
+        if !byte.is_ascii_digit() {
+            invalid = true;
+            break;
+        }
+        match magnitude
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(usize::from(byte - b'0')))
+        {
+            Some(n) => magnitude = n,
+            None => {
+                overflow = true;
+                break;
+            }
+        }
+    }
+    let number = if invalid {
+        0
+    } else if negative {
+        let minimum_magnitude = (isize::MAX as usize) + 1;
+        if overflow || magnitude >= minimum_magnitude {
+            isize::MIN
+        } else {
+            -(magnitude as isize)
+        }
+    } else if overflow || magnitude > isize::MAX as usize {
+        isize::MAX
+    } else {
+        magnitude as isize
+    };
+    number.wrapping_add(1).to_string()
 }
 
 async fn wait_slow_command(cancelled: impl std::future::Future<Output = ()>) -> bool {
@@ -2312,118 +2709,37 @@ fn admit(
     })))
 }
 
+#[cfg(test)]
 struct SharedReplica {
-    index: std::sync::Mutex<keywire::state::shared::Index>,
-    changed: tokio::sync::watch::Sender<u64>,
-    slots: std::sync::Mutex<
-        std::collections::BTreeMap<[u8; 32], std::sync::Arc<tokio::sync::Semaphore>>,
-    >,
+    index: keywire::state::shared::Index,
     limits: keywire::state::limits::Limits,
     frame: usize,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SharedTrigger {
-    Change,
-    Periodic,
-}
-
-fn shared_failure_code(result: Result<Result<(), ()>, tokio::time::error::Elapsed>) -> Option<u64> {
-    match result {
-        Ok(Ok(())) => None,
-        Ok(Err(())) => Some(0),
-        Err(_) => Some(1),
-    }
-}
-
-fn shared_sync_interval() -> tokio::time::Interval {
-    let period = std::time::Duration::from_secs(10 * 60);
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    interval
-}
-
-async fn next_shared_trigger(
-    changes: &mut tokio::sync::watch::Receiver<u64>,
-    ticks: &mut tokio::time::Interval,
-) -> Option<SharedTrigger> {
-    tokio::select! {
-        change = changes.changed() => change.ok().map(|()| SharedTrigger::Change),
-        _ = ticks.tick() => Some(SharedTrigger::Periodic),
-    }
-}
-
-fn periodic_shared_due(
-    roles: Option<(keywire::roster::state::Role, keywire::roster::state::Role)>,
-) -> bool {
-    matches!(
-        roles,
-        Some((
-            keywire::roster::state::Role::Owner,
-            keywire::roster::state::Role::Owner
-        ))
-    )
-}
-
+#[cfg(test)]
 impl SharedReplica {
-    fn new(
-        limits: keywire::state::limits::Limits,
-    ) -> Result<std::sync::Arc<Self>, Box<dyn std::error::Error>> {
+    fn new(limits: keywire::state::limits::Limits) -> Result<Self, Box<dyn std::error::Error>> {
         let shared = keywire::state::limits::SharedLimits {
             max_value: 256 << 10,
             max_bytes: 4 << 20,
             ..Default::default()
         }
         .with_defaults(limits)?;
-        let index =
-            keywire::state::shared::Index::with_state_limits("shared".into(), shared, limits)?;
-        let (changed, _) = tokio::sync::watch::channel(0);
-        Ok(std::sync::Arc::new(Self {
-            index: std::sync::Mutex::new(index),
-            changed,
-            slots: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        Ok(Self {
+            index: keywire::state::shared::Index::with_state_limits(
+                "shared".into(),
+                shared,
+                limits,
+            )?,
             limits,
             frame: keywire::state::limits::frame_bound(limits, &[shared])?,
-        }))
-    }
-    fn connection_slots(
-        &self,
-        conn: &keywire::Conn,
-    ) -> Option<std::sync::Arc<tokio::sync::Semaphore>> {
-        let mut slots = self.slots.lock().ok()?;
-        let key = conn.handshake_hash();
-        if !slots.contains_key(&key)
-            && slots.len()
-                >= (keywire::roster::state::MAX_OWNERS + keywire::roster::state::MAX_MEMBERS) * 8
-        {
-            return None;
-        }
-        Some(
-            slots
-                .entry(key)
-                .or_insert_with(|| {
-                    std::sync::Arc::new(tokio::sync::Semaphore::new(
-                        self.limits.syncs_per_conn as usize,
-                    ))
-                })
-                .clone(),
-        )
-    }
-    fn purge_lapsed(&self) -> Result<(), ()> {
-        let now = now_ms().map_err(|_| ())?;
-        let mut index = self.index.lock().map_err(|_| ())?;
-        let expired: Vec<String> = index.lapsed(now).map(str::to_owned).collect();
-        for id in expired {
-            index.remove(&id);
-        }
-        Ok(())
+        })
     }
     fn summary(&self, include: bool) -> keywire::proto::state::SyncSummary {
         let collections = if include {
-            let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
             vec![keywire::proto::state::CollectionDigests {
                 collection: "shared".into(),
-                buckets: index
+                buckets: self
+                    .index
                     .digests()
                     .iter()
                     .map(|digest| digest.to_vec().into())
@@ -2434,295 +2750,11 @@ impl SharedReplica {
         };
         keywire::proto::state::SyncSummary { collections }
     }
-    fn parse_summary(
-        &self,
-        summary: keywire::proto::state::SyncSummary,
-    ) -> Result<Option<[[u8; 32]; 16]>, ()> {
-        let mut previous = String::new();
-        let mut shared = None;
-        for item in summary.collections {
-            if !keywire::state::shared::valid_name(&item.collection, self.limits.max_name as usize)
-                || (!previous.is_empty() && previous >= item.collection)
-                || item.buckets.len() != 16
-            {
-                return Err(());
-            }
-            previous = item.collection.clone();
-            let mut digests = [[0; 32]; 16];
-            for (dst, src) in digests.iter_mut().zip(item.buckets) {
-                *dst = src.as_ref().try_into().map_err(|_| ())?;
-            }
-            if item.collection == "shared" {
-                shared = Some(digests);
-            }
-        }
-        Ok(shared)
-    }
-    fn entries(&self, remote: &[[u8; 32]; 16]) -> Vec<keywire::state::shared::Entry> {
-        self.index
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .differing(remote)
-            .cloned()
-            .collect()
-    }
-    fn query(&self, id: &str) -> Vec<u8> {
-        let index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        match index.get(id) {
-            Some(entry) if !entry.deleted => {
-                let mut out = Vec::with_capacity(5 + entry.value.len());
-                out.extend_from_slice(b"live:");
-                out.extend_from_slice(&entry.value);
-                out
-            }
-            _ => b"absent".to_vec(),
-        }
-    }
     fn counts(&self) -> keywire::state::wire::Counts {
         keywire::state::wire::Counts {
             page_entries: self.limits.page_entries as usize,
             max_collections: self.limits.max_collections as usize,
         }
-    }
-    async fn send_entries(
-        &self,
-        conn: &keywire::Conn,
-        stream: &keywire::Stream,
-        remote: Option<[[u8; 32]; 16]>,
-    ) -> Result<(), ()> {
-        use keywire::proto::state::{self, envelope::Body};
-        use prost::Message;
-        if let Some(remote) = remote {
-            if conn.admitted().is_none() {
-                return Err(());
-            }
-            let entries = self.entries(&remote);
-            let mut next = 0;
-            while next < entries.len() {
-                let mut batch = state::SyncBatch {
-                    collection: "shared".into(),
-                    entries: Vec::new(),
-                };
-                while next < entries.len()
-                    && batch.entries.len() < keywire::state::shared::BATCH_ENTRIES
-                {
-                    let entry = &entries[next];
-                    let wire = state::SharedEntry {
-                        id: entry.id.clone(),
-                        value: entry.value.clone().into(),
-                        deleted: entry.deleted,
-                        time_ms: entry.time_ms,
-                        counter: entry.counter,
-                        writer: entry.writer.to_vec().into(),
-                    };
-                    let mut candidate = batch.clone();
-                    candidate.entries.push(wire.clone());
-                    if !batch.entries.is_empty()
-                        && candidate.encoded_len() > keywire::state::shared::BATCH_FILL
-                    {
-                        break;
-                    }
-                    batch.entries.push(wire);
-                    next += 1;
-                }
-                if conn.admitted().is_none() {
-                    return Err(());
-                }
-                let env = state::Envelope {
-                    version: 0,
-                    body: Some(Body::SyncBatch(batch)),
-                };
-                keywire::state::async_wire::write(stream, &env, self.frame)
-                    .await
-                    .map_err(|_| ())?;
-            }
-        }
-        stream.close_write().await.map_err(|_| ())
-    }
-    async fn receive_entries(
-        &self,
-        conn: &keywire::Conn,
-        stream: &keywire::Stream,
-        include: bool,
-    ) -> Result<(), ()> {
-        use keywire::{
-            proto::state::envelope::Body,
-            state::{shared, wire},
-        };
-        use prost::Message;
-        let mut last = String::new();
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        loop {
-            let (env, _) =
-                match keywire::state::async_wire::read(stream, self.frame, self.counts()).await {
-                    Ok(value) => value,
-                    Err(wire::Error::Eof) => return Ok(()),
-                    Err(_) => return Err(()),
-                };
-            if env.version != 0 {
-                return Err(());
-            }
-            let Some(Body::SyncBatch(batch)) = env.body else {
-                return Err(());
-            };
-            if !include
-                || batch.collection != "shared"
-                || batch.entries.is_empty()
-                || batch.entries.len() > shared::BATCH_ENTRIES
-                || (batch.entries.len() > 1 && batch.encoded_len() > shared::BATCH_FILL)
-            {
-                return Err(());
-            }
-            let mut entries = Vec::with_capacity(batch.entries.len());
-            for item in batch.entries {
-                let writer: [u8; 32] = item.writer.as_ref().try_into().map_err(|_| ())?;
-                let entry = shared::Entry {
-                    id: item.id,
-                    value: item.value.to_vec(),
-                    deleted: item.deleted,
-                    time_ms: item.time_ms,
-                    counter: item.counter,
-                    writer,
-                };
-                if !entry.valid(
-                    self.limits.max_name as usize,
-                    self.limits.max_value as usize,
-                ) || (!last.is_empty() && last >= entry.id)
-                {
-                    return Err(());
-                }
-                last = entry.id.clone();
-                count += 1;
-                bytes = bytes.checked_add(entry.size()).ok_or(())?;
-                if count > 1024 || bytes > 4 << 20 {
-                    return Err(());
-                }
-                entries.push(entry);
-            }
-            let Some((keywire::roster::state::Role::Owner, remote_role)) = conn.admitted() else {
-                return Err(());
-            };
-            let peer = conn.peer_key();
-            let now = now_ms().map_err(|_| ())?;
-            let changed = {
-                let mut index = self.index.lock().map_err(|_| ())?;
-                let mut stage = index.stage();
-                let mut changed = false;
-                for entry in entries {
-                    if remote_role == keywire::roster::state::Role::Owner || entry.writer == peer {
-                        changed |= stage.merge(entry, now, true) == shared::Outcome::Applied;
-                    }
-                }
-                stage.commit();
-                changed
-            };
-            if changed {
-                self.changed.send_modify(|v| *v = v.wrapping_add(1));
-            }
-        }
-    }
-    async fn exchange(
-        &self,
-        conn: &keywire::Conn,
-        stream: &keywire::Stream,
-        open: Option<keywire::proto::state::SyncSummary>,
-    ) -> Result<(), ()> {
-        use keywire::proto::state::{self, envelope::Body};
-        let remote = if let Some(open) = open {
-            let remote = self.parse_summary(open)?;
-            if remote.is_some() {
-                self.purge_lapsed()?;
-            }
-            let env = state::Envelope {
-                version: 1,
-                body: Some(Body::SyncSummary(self.summary(remote.is_some()))),
-            };
-            keywire::state::async_wire::write(stream, &env, self.frame)
-                .await
-                .map_err(|_| ())?;
-            remote
-        } else {
-            self.purge_lapsed()?;
-            let env = state::Envelope {
-                version: 1,
-                body: Some(Body::SyncOpen(self.summary(true))),
-            };
-            keywire::state::async_wire::write(stream, &env, self.frame)
-                .await
-                .map_err(|_| ())?;
-            let (env, _) = keywire::state::async_wire::read(stream, self.frame, self.counts())
-                .await
-                .map_err(|_| ())?;
-            if env.version != 1 {
-                return Err(());
-            }
-            let Some(Body::SyncSummary(summary)) = env.body else {
-                return Err(());
-            };
-            if summary
-                .collections
-                .iter()
-                .any(|item| item.collection != "shared")
-            {
-                return Err(());
-            }
-            self.parse_summary(summary)?
-        };
-        tokio::try_join!(
-            self.send_entries(conn, stream, remote),
-            self.receive_entries(conn, stream, remote.is_some())
-        )?;
-        Ok(())
-    }
-    fn connected(self: std::sync::Arc<Self>, conn: keywire::Conn) {
-        tokio::spawn(async move {
-            let mut changes = self.changed.subscribe();
-            let mut ticks = shared_sync_interval();
-            let Some(slots) = self.connection_slots(&conn) else {
-                return;
-            };
-            loop {
-                let permit = slots.clone().try_acquire_owned();
-                if let Ok(_permit) = permit
-                    && let Ok(Ok(stream)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        conn.open_extension_stream(16, false),
-                    )
-                    .await
-                {
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        self.exchange(&conn, &stream, None),
-                    )
-                    .await;
-                    if let Some(code) = shared_failure_code(result) {
-                        let _ = stream.reset(code).await;
-                    }
-                }
-                let should_sync = loop {
-                    let trigger = tokio::select! {
-                        _ = conn.closed() => None,
-                        trigger = next_shared_trigger(&mut changes, &mut ticks) => trigger,
-                    };
-                    match trigger {
-                        None => break false,
-                        Some(SharedTrigger::Change) => break true,
-                        Some(SharedTrigger::Periodic) if periodic_shared_due(conn.admitted()) => {
-                            break true;
-                        }
-                        Some(SharedTrigger::Periodic) => continue,
-                    }
-                };
-                if !should_sync {
-                    break;
-                }
-            }
-            self.slots
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&conn.handshake_hash());
-        });
     }
 }
 
@@ -2739,10 +2771,12 @@ fn state_extension() -> Result<keywire::network::extension::Extension, Box<dyn s
         ..Default::default()
     }
     .with_defaults()?;
-    let timeouts = Timeouts::default();
-    let shared = SharedReplica::new(limits)?;
+    let timeouts = Timeouts {
+        debounce: std::time::Duration::from_millis(10),
+        ..Default::default()
+    };
     use keywire::state::{
-        collections::{Collection, Declarations},
+        collections::{Collection, Declarations, Participants},
         owned::{
             OwnedState,
             commands::{Commands, HandlerError},
@@ -2755,10 +2789,17 @@ fn state_extension() -> Result<keywire::network::extension::Extension, Box<dyn s
     coll.prefix = true;
     let mut multi = Collection::owned("multi-", access);
     multi.prefix = true;
+    let mut shared = Collection::shared("shared");
+    shared.participants = Participants::Admitted;
+    shared.shared = keywire::state::limits::SharedLimits {
+        max_value: 256 << 10,
+        max_bytes: 4 << 20,
+        ..Default::default()
+    };
     let declarations = Declarations::new(
-        vec![coll, multi, Collection::owned("counters", access)],
+        vec![coll, multi, Collection::owned("counters", access), shared],
         limits,
-        3,
+        4,
     )?;
     let owned = Arc::new(OwnedState::open(
         Arc::new(MemStore::new(MemLimits::default())?),
@@ -2894,39 +2935,29 @@ fn state_extension() -> Result<keywire::network::extension::Extension, Box<dyn s
     let server = QueryServer::new_with_commands_and_logs(
         16, limits, timeouts, 8, commands, log_routes, None,
     )?;
-    server.serve_collections(owned)?;
-    let responder = shared.clone();
-    server.serve_shared(move |conn, stream, summary| {
-        let responder = responder.clone();
-        async move {
-            let Some(slots) = responder.connection_slots(&conn) else {
-                let _ = stream.reset(1).await;
-                return;
-            };
-            let Ok(_permit) = slots.try_acquire_owned() else {
-                let _ = stream.reset(1).await;
-                return;
-            };
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                responder.exchange(&conn, &stream, Some(summary)),
-            )
-            .await;
-            if let Some(code) = shared_failure_code(result) {
-                let _ = stream.reset(code).await;
-            }
-        }
-    })?;
-    let query = shared.clone();
+    server.serve_collections(owned.clone())?;
     server.handle(
         "shared-get",
         access,
         RequestOptions::default(),
         move |_, args| {
-            let query = query.clone();
+            let owned = owned.clone();
             async move {
-                Ok(std::str::from_utf8(&args)
-                    .map_or_else(|_| b"absent".to_vec(), |id| query.query(id)))
+                let Ok(id) = std::str::from_utf8(&args) else {
+                    return Ok(b"absent".to_vec());
+                };
+                match owned.get("shared", id) {
+                    Ok(Some(row)) => {
+                        let mut result = b"live:".to_vec();
+                        result.extend_from_slice(&row.data);
+                        Ok(result)
+                    }
+                    Ok(None) => Ok(b"absent".to_vec()),
+                    Err(_) => Err(Rejection {
+                        code: "internal".into(),
+                        message: "the request failed".into(),
+                    }),
+                }
             }
         },
     )?;
@@ -3025,9 +3056,7 @@ fn state_extension() -> Result<keywire::network::extension::Extension, Box<dyn s
     blob_routes.sink("kept/", access, kept.clone())?;
     blob_routes.sink("cut/", access, kept)?;
     server.serve_blobs(blob_routes)?;
-    Ok(server
-        .extension()?
-        .on_connected(move |conn, _| shared.clone().connected(conn)))
+    Ok(server.extension()?)
 }
 
 fn check_statement(roster: &keywire::roster::store::Roster, data: &[u8]) -> String {
@@ -3070,7 +3099,7 @@ fn statement_extension(
                         let remaining = keywire::statement::MAX_SIZE + 1 - data.len();
                         let n = match stream.read(&mut buffer[..remaining.min(512)]).await {
                             Ok(n) => n,
-                            Err(_) => return,
+                            Err(_) => return false,
                         };
                         if n == 0 {
                             break;
@@ -3080,8 +3109,14 @@ fn statement_extension(
                     let answer = check_statement(&roster, &data);
                     let _ = write_all(&stream, answer.as_bytes()).await;
                     let _ = stream.close().await;
+                    true
                 };
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), operation).await;
+                if !matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), operation).await,
+                    Ok(true)
+                ) {
+                    let _ = stream.reset(keywire::mux::CODE_CANCEL).await;
+                }
             }
         },
     )?)
@@ -4041,17 +4076,23 @@ async fn lookup_listing(
 async fn member_stream(network: keywire::Network, peer: [u8; 32], stream: keywire::Stream) {
     let mut head = [0; 9];
     let mut used = 0;
+    let mut read_failed = false;
     while used < head.len() {
         match stream.read(&mut head[used..]).await {
-            Ok(0) => break,
+            Ok(0) => {
+                read_failed = true;
+                break;
+            }
             Ok(n) => used += n,
-            Err(_) => return,
+            Err(_) => {
+                read_failed = true;
+                break;
+            }
         }
     }
     if &head[..used] == b"call back" {
-        if write_all(&stream, b"ok").await.is_err() || stream.close_write().await.is_err() {
-            return;
-        }
+        let _ = write_all(&stream, b"ok").await;
+        let _ = stream.close_write().await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while network.connected(peer) {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -4064,25 +4105,41 @@ async fn member_stream(network: keywire::Network, peer: [u8; 32], stream: keywir
         .await;
         return;
     }
-    if write_all(&stream, &head[..used]).await.is_err() {
-        return;
-    }
+    let _ = write_all(&stream, &head[..used]).await;
     let mut buffer = [0; 32768];
-    loop {
-        match stream.read(&mut buffer).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if write_all(&stream, &buffer[..n]).await.is_err() {
-                    return;
+    if !read_failed {
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if write_all(&stream, &buffer[..n]).await.is_err() {
+                        break;
+                    }
                 }
+                Err(_) => break,
             }
-            Err(_) => return,
         }
     }
     let _ = stream.close_write().await;
 }
 
 type GreetingCodes = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<[u8; 32], String>>>;
+
+fn approve_pairing(
+    codes: &GreetingCodes,
+    key: [u8; 32],
+    code: String,
+) -> keywire::pair_connection::Approval {
+    let mut codes = codes.lock().unwrap_or_else(|error| error.into_inner());
+    if codes.len() >= 256 {
+        return keywire::pair_connection::Approval::default();
+    }
+    codes.insert(key, code);
+    keywire::pair_connection::Approval {
+        allow: true,
+        ..Default::default()
+    }
+}
 
 async fn listen(
     network: &keywire::Network,
@@ -4147,13 +4204,13 @@ async fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     use keywire::{
         identity::{Domain, Keypair, Signer},
         network::pair::Service,
-        pair_connection::Approval,
         pairing::Invite,
         roster::store::GrantKind,
     };
     use std::sync::{Arc, Mutex};
-    let allow = parse_flag_key(&options.allow)?;
-    let secret = parse_flag_key(&options.invite)?;
+    let allow = parse_flag_key(&options.allow).map_err(|_| "-allow must be a 32-byte hex key")?;
+    let secret =
+        parse_flag_key(&options.invite).map_err(|_| "-invite must be a 32-byte hex secret")?;
     let now = now_ms()?;
     let signer = Arc::new(Signer::generate()?);
     let kp = Keypair::generate()?;
@@ -4307,17 +4364,7 @@ async fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }),
         approve: Arc::new(move |pairing| {
             let codes = approval_codes.clone();
-            Box::pin(async move {
-                let mut codes = codes.lock().unwrap_or_else(|e| e.into_inner());
-                if codes.len() >= 256 {
-                    return Approval::default();
-                }
-                codes.insert(pairing.key, pairing.code);
-                Approval {
-                    allow: true,
-                    ..Default::default()
-                }
-            })
+            Box::pin(async move { approve_pairing(&codes, pairing.key, pairing.code) })
         }),
         knocks: false,
     }));
@@ -4433,7 +4480,8 @@ async fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         .join(",");
     let mut output = serde_json::json!({"url":url,"freshURL":fresh_url,"key":hex(&kp.public),"network":hex(&id),"clientCredentials":credentials,"forwardKey":hex(&forward_key.public),"forwardNode":hex(&forward_node),"courierRecord":hex(&courier_record),"memberKey":hex(&member_key.public),"memberURL":member_url,"relayURL":relay_url,"ownerStatement":hex(&statement),"ownerProof":proof,"discoveryURL":discovery_url,"reachCode":reach_code,"plainURL":plain_url});
     if !options.guest.is_empty() {
-        let guest = parse_flag_key(&options.guest)?;
+        let guest =
+            parse_flag_key(&options.guest).map_err(|_| "-guest must be a 32-byte hex key")?;
         output["guestShare"] = hex(&anonymous_share(
             id,
             forward_node,
