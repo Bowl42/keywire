@@ -24,10 +24,13 @@ hmac = "0.12"
 hostname = "0.4"
 httparse = "1"
 ipnet = "2"
+if-addrs = "0.14"
+socket2 = { version = "0.6", features = ["all"] }
 percent-encoding = "2"
 prost = "0.14"
 prost-reflect = "0.16"
 quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -41,6 +44,9 @@ unicode-general-category = "1"
 url = "2"
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net", "event", "fs"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly", target_os = "windows"))'.dependencies]
 getifs = "0.8"
