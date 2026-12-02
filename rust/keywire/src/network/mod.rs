@@ -37,6 +37,15 @@ use tokio::{
     sync::{Notify, Semaphore, watch},
 };
 
+const MAX_RELAY_CARRIERS: usize = 66;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ProbeKey {
+    Device(u64),
+    Carrier(u64),
+    Registration(String),
+}
+
 /// Configuration for a network using authenticated paths.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -81,9 +90,18 @@ pub enum Error {
     /// No connection currently reaches the requested device.
     #[error("peer unreachable")]
     Unreachable,
-    /// Every direct attempt failed; the final attempt remains available as a source.
+    /// Every path attempt failed; the final attempt remains available as a source.
     #[error("peer unreachable: {0}")]
     UnreachableCause(#[source] Box<Error>),
+    /// A relay attempt failed while connecting to the indicated URL.
+    #[error("relay {url}: {source}")]
+    RelayDial {
+        /// Relay base URL.
+        url: String,
+        /// Failure opening or using the relay session.
+        #[source]
+        source: Box<crate::relay::network::Error>,
+    },
     /// An extension declined attachment.
     #[error(transparent)]
     Attach(#[from] extension::AttachError),
@@ -181,11 +199,75 @@ fn roster_peer(roster: &state::State, key: Key, role: Role, name: &str) -> Peer 
         relayed: false,
     }
 }
+/// The connection-time role of a peer that opened a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPeerRole {
+    /// The peer was not admitted in the local roster when it connected.
+    Unknown,
+    /// The peer was admitted as a member.
+    Member,
+    /// The peer was admitted as an owner.
+    Owner,
+}
+impl PartialEq<Role> for StreamPeerRole {
+    fn eq(&self, other: &Role) -> bool {
+        matches!(
+            (self, other),
+            (Self::Member, Role::Member) | (Self::Owner, Role::Owner)
+        )
+    }
+}
+/// Connection-time identity of a peer, including one not yet admitted locally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamPeer {
+    /// Authenticated Noise key.
+    pub key: Key,
+    /// Role when the connection was established.
+    pub role: StreamPeerRole,
+    /// Roster name at connection time, empty for an unknown peer.
+    pub name: String,
+    /// Owner node identifier, or zero for other peers.
+    pub node: crate::identity::NodeId,
+    /// Whether the connection is forwarded.
+    pub forwarded: bool,
+    /// Whether the connection is relayed.
+    pub relayed: bool,
+}
+impl From<Peer> for StreamPeer {
+    fn from(peer: Peer) -> Self {
+        Self {
+            key: peer.key,
+            role: match peer.role {
+                Role::Member => StreamPeerRole::Member,
+                Role::Owner => StreamPeerRole::Owner,
+            },
+            name: peer.name,
+            node: peer.node,
+            forwarded: peer.forwarded,
+            relayed: peer.relayed,
+        }
+    }
+}
+impl StreamPeer {
+    fn from_connection(conn: &Conn) -> Self {
+        conn.peer()
+            .cloned()
+            .map(Self::from)
+            .unwrap_or_else(|| Self {
+                key: conn.peer_key(),
+                role: StreamPeerRole::Unknown,
+                name: String::new(),
+                node: [0; 16],
+                forwarded: conn.forwarded(),
+                relayed: conn.relayed(),
+            })
+    }
+}
 /// A peer that opened an application stream to this network.
 #[derive(Debug, Clone)]
 pub enum AcceptedPeer {
-    /// An admitted member or owner.
-    Member(Peer),
+    /// A network device, including a peer unknown when it connected.
+    Member(StreamPeer),
     /// A guest admitted by the attached guest server.
     Guest(crate::guest_server::GuestPeer),
 }
@@ -249,8 +331,8 @@ pub struct PeerConnectionState {
 /// A connected peer's current path state.
 #[derive(Debug, Clone)]
 pub struct PeerState {
-    /// The admitted device.
-    pub peer: Peer,
+    /// The device's connection-time identity and role.
+    pub peer: StreamPeer,
     /// Path selected for new streams.
     pub path: PathInfo,
     /// Connection's last measured round-trip time.
@@ -1032,7 +1114,7 @@ impl CredentialRoster for Admission {
 #[derive(Debug, Clone)]
 pub struct Network(Arc<Inner>);
 
-// Keep a handle to the path while an incoming handshake is being cancelled,
+// Keep a handle to the path while a handshake is being cancelled,
 // so cancellation can explicitly close paths without relying on their Drop.
 struct SharedPath<P>(Arc<P>);
 impl<P: Path> Path for SharedPath<P> {
@@ -1157,7 +1239,13 @@ impl AcceptPermit {
         kind: PathKind,
         via: &str,
     ) -> Result<Conn, Error> {
-        let origin = PathOrigin::carried(kind, via)?;
+        let origin = match PathOrigin::carried(kind, via) {
+            Ok(origin) => origin,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         let Self { network, permit } = self;
         let result = network.accept_path_route(path, origin.route()).await;
         drop(permit);
@@ -1171,18 +1259,34 @@ impl AcceptPermit {
         features: u64,
         via: &str,
     ) -> Result<Conn, Error> {
-        let origin = PathOrigin::carried(PathKind::Relayed, via)?;
+        let origin = match PathOrigin::carried(PathKind::Relayed, via) {
+            Ok(origin) => origin,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         let Self { network, permit } = self;
         if handshake.remote_static() != Some(peer) {
             let _ = path.close().await;
             return Err(Error::Configuration);
         }
-        network.peer(peer)?;
-        let (mut config, ready, sync) = network.mux_config()?;
+        if let Err(error) = network.peer(peer) {
+            let _ = path.close().await;
+            return Err(error);
+        }
+        let (mut config, ready, sync) = match network.mux_config() {
+            Ok(config) => config,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         network.configure_peer_mux(peer, &mut config);
+        let path = Arc::new(path);
         let conn = tokio::select! {
-            result = connection::setup(path, handshake, peer, features, (false, false), config, |session| network.prepare_services(session, ready.clone(), sync.as_ref())) => result?,
-            _ = network.wait_closed() => return Err(Error::Closed),
+            result = connection::setup(SharedPath(path.clone()), handshake, peer, features, (false, false), config, |session| network.prepare_services(session, ready.clone(), sync.as_ref())) => result?,
+            _ = network.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); },
         };
         let result = network.track_route(conn, ready, origin.route(), sync);
         drop(permit);
@@ -1196,7 +1300,13 @@ impl AcceptPermit {
         kind: PathKind,
         via: &str,
     ) -> Result<Conn, Error> {
-        let origin = PathOrigin::carried(kind, via)?;
+        let origin = match PathOrigin::carried(kind, via) {
+            Ok(origin) => origin,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         let Self { network, permit } = self;
         let result = network
             .accept_first_route(path, first, origin.route())
@@ -1255,11 +1365,14 @@ impl Network {
             || cfg.limits.forwards_per_conn > Semaphore::MAX_PERMITS
             || cfg.limits.forwards_per_network > Semaphore::MAX_PERMITS
             || cfg.limits.max_streams > Semaphore::MAX_PERMITS
+            || cfg.limits.extension_streams > Semaphore::MAX_PERMITS
             || cfg
                 .limits
                 .peer_conns
                 .checked_mul(state::MAX_OWNERS + state::MAX_MEMBERS)
                 .and_then(|count| count.checked_add(cfg.limits.unadmitted_conns))
+                .and_then(|count| count.checked_add(MAX_RELAY_CARRIERS))
+                .and_then(|count| count.checked_add(crate::relay::watch::MAX_RELAYS))
                 .is_none()
             || !cfg.handshake.keypair.valid()
         {
@@ -1529,6 +1642,7 @@ impl Network {
         tokio::spawn(async move {
             let mut scheduler = crate::peer_scheduler::Scheduler::new(local);
             let mut live = BTreeMap::new();
+            let mut relay_turns: BTreeMap<Key, usize> = BTreeMap::new();
             let (tx, mut rx) = tokio::sync::mpsc::channel(crate::peer_scheduler::MAX_OWNERS);
             loop {
                 let Some(inner) = weak.upgrade() else { break };
@@ -1555,7 +1669,7 @@ impl Network {
                             endpoints: owner.endpoints.clone(),
                             live: selected.is_some() && !indirect,
                             indirect,
-                            relays: Vec::new(),
+                            relays: owner.relays.clone(),
                         }
                     })
                     .collect();
@@ -1582,6 +1696,7 @@ impl Network {
                     network.0.changed();
                 }
                 live = owners.iter().map(|owner| (owner.key, owner.live)).collect();
+                relay_turns.retain(|key, _| owners.iter().any(|owner| owner.key == *key));
                 if scheduler.update(&owners, now, random).is_err() {
                     break;
                 }
@@ -1591,14 +1706,36 @@ impl Network {
                     .map(|watch| next.map_or(watch, |retry| retry.min(watch)))
                     .or(next);
                 for round in rounds {
+                    let has_manager = network
+                        .0
+                        .relay_manager
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(|manager| manager.upgrade())
+                        .is_some();
+                    let relay = if has_manager
+                        && network.primary(round.key).ok().flatten().is_none()
+                        && !round.relays.is_empty()
+                    {
+                        let turn = relay_turns.get(&round.key).copied().unwrap_or(0);
+                        Some(round.relays[turn % round.relays.len()].clone())
+                    } else {
+                        None
+                    };
                     let network = network.clone();
                     let tx = tx.clone();
                     tokio::spawn(async move {
+                        let tried_relay = relay.is_some();
                         let success = network
-                            .dial_owner_with_forwarding(round.key, false)
+                            .dial_owner_with_forwarding(
+                                round.key,
+                                false,
+                                Some(relay.into_iter().collect()),
+                            )
                             .await
                             .is_ok();
-                        let _ = tx.send((round.key, success)).await;
+                        let _ = tx.send((round.key, success, tried_relay)).await;
                     });
                 }
                 drop(network);
@@ -1610,7 +1747,13 @@ impl Network {
                 };
                 tokio::select! {
                     result = changes.changed() => if result.is_err() { break; },
-                    result = rx.recv() => if let Some((key, success)) = result { scheduler.complete(&key, success, Instant::now(), jitter_random()); },
+                    result = rx.recv() => if let Some((key, success, tried_relay)) = result {
+                        if !success && tried_relay && owners.iter().any(|owner| owner.key == key) {
+                            let turn = relay_turns.entry(key).or_default();
+                            *turn = turn.wrapping_add(1);
+                        }
+                        scheduler.complete(&key, success, Instant::now(), jitter_random());
+                    },
                     _ = timer => {},
                 }
             }
@@ -1756,16 +1899,26 @@ impl Network {
         let mut config = self.0.cfg.limits.mux_config()?;
         let (ready, _) = watch::channel(None);
         if !self.0.cfg.extensions.is_empty() {
+            // Handler permits below, rather than the lifetime of a stream,
+            // determine the extension limit. The mux still bounds all streams.
+            config.max_extension_streams = config.max_streams;
             let table = Arc::new(mux::ExtensionTable::new());
+            let slots = Arc::new(Semaphore::new(self.0.cfg.limits.extension_streams));
             for extension in &self.0.cfg.extensions {
                 let weak = Arc::downgrade(&self.0);
                 let ready = ready.clone();
                 let handler = extension.serve.clone();
+                let slots = slots.clone();
                 table.register(extension.service, move |mut raw| {
+                    let Ok(permit) = slots.clone().try_acquire_owned() else {
+                        let _ = raw.reset(mux::CODE_REFUSED);
+                        return;
+                    };
                     let weak = weak.clone();
                     let mut ready = ready.subscribe();
                     let handler = handler.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let id = loop {
                             let current = *ready.borrow_and_update();
                             if let Some(id) = current { break id; }
@@ -2029,11 +2182,15 @@ impl Network {
                 return Err(connection::Error::UnsupportedPattern.into());
             }
             let relayed = route.is_some();
+            let path = Arc::new(path);
             return tokio::select! {
                 result = tokio::time::timeout(remaining, async {
-                    if relayed { server.accept_relayed_first(path, first.bytes()).await } else { server.accept_first(path, first.bytes()).await }
-                }) => result.map_err(|_| connection::Error::Timeout)?.map(|(_, conn)| conn).map_err(Error::from),
-                _ = self.wait_closed() => Err(Error::Closed),
+                    if relayed { server.accept_relayed_first(SharedPath(path.clone()), first.bytes()).await } else { server.accept_first(SharedPath(path.clone()), first.bytes()).await }
+                }) => match result {
+                    Ok(result) => result.map(|(_, conn)| conn).map_err(Error::from),
+                    Err(_) => { let _ = path.close().await; Err(connection::Error::Timeout.into()) },
+                },
+                _ = self.wait_closed() => { let _ = path.close().await; Err(Error::Closed) },
             };
         }
         let (mux_config, ready, sync) = match self.mux_config() {
@@ -2043,9 +2200,13 @@ impl Network {
                 return Err(error);
             }
         };
+        let path = Arc::new(path);
         let conn = tokio::select! {
-            result = tokio::time::timeout(remaining, connection::accept_first_with(path, &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config), |session| self.prepare_services(session, ready.clone(), sync.as_ref()))) => result.map_err(|_| connection::Error::Timeout)??,
-            _ = self.wait_closed() => return Err(Error::Closed),
+            result = tokio::time::timeout(remaining, connection::accept_first_with(SharedPath(path.clone()), &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config), |session| self.prepare_services(session, ready.clone(), sync.as_ref()))) => match result {
+                Ok(result) => result?,
+                Err(_) => { let _ = path.close().await; return Err(connection::Error::Timeout.into()); },
+            },
+            _ = self.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); },
         };
         self.track_route(conn, ready, route, sync)
     }
@@ -2297,7 +2458,7 @@ impl Network {
             carrier.close();
             return Err(Error::NotAdmitted);
         }
-        if state.relay_carriers.len() >= 66 {
+        if state.relay_carriers.len() >= MAX_RELAY_CARRIERS {
             carrier.close();
             return Err(Error::Busy);
         }
@@ -2437,9 +2598,10 @@ impl Network {
             let _ = path.close().await;
             return Err(Error::SelfPeer);
         }
+        let path = Arc::new(path);
         tokio::select! {
-            result = self.dial_path_inner(path, key) => result,
-            _ = self.wait_closed() => Err(Error::Closed),
+            result = self.dial_path_inner(SharedPath(path.clone()), key) => result,
+            _ = self.wait_closed() => { let _ = path.close().await; Err(Error::Closed) },
         }
     }
     /// Dial a peer on a path carried by a Node or relay.
@@ -2466,9 +2628,10 @@ impl Network {
                 Error::SelfPeer
             });
         }
+        let path = Arc::new(path);
         tokio::select! {
-            result = self.dial_path_route(path, key, origin.route()) => result,
-            _ = self.wait_closed() => Err(Error::Closed),
+            result = self.dial_path_route(SharedPath(path.clone()), key, origin.route()) => result,
+            _ = self.wait_closed() => { let _ = path.close().await; Err(Error::Closed) },
         }
     }
     pub(crate) async fn dial_paired<P: Path + 'static>(
@@ -2479,7 +2642,13 @@ impl Network {
         features: u64,
         via: &str,
     ) -> Result<Conn, Error> {
-        let origin = PathOrigin::carried(PathKind::Relayed, via)?;
+        let origin = match PathOrigin::carried(PathKind::Relayed, via) {
+            Ok(origin) => origin,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         self.start();
         if self.is_closed() || handshake.remote_static() != Some(peer) {
             let _ = path.close().await;
@@ -2489,7 +2658,13 @@ impl Network {
                 Error::Configuration
             });
         }
-        let (mut config, ready, sync) = self.mux_config()?;
+        let (mut config, ready, sync) = match self.mux_config() {
+            Ok(config) => config,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(error);
+            }
+        };
         self.configure_peer_mux(peer, &mut config);
         let conn = connection::setup(
             path,
@@ -3088,8 +3263,10 @@ impl Network {
                 .iter()
                 .filter(|c| c.conn.session().stream_count() > 0)
                 .count();
-        if best.id == newest && busy > 2 && (shared || best.conn.is_dialer()) {
-            best.conn.close();
+        if best.id == newest && busy > 2 {
+            if shared || best.conn.is_dialer() {
+                best.conn.close();
+            }
         } else {
             for conn in retiring {
                 conn.conn.session().go_away();
@@ -3097,17 +3274,21 @@ impl Network {
         }
         self.0.changed();
     }
-    /// Receive an application stream from a peer admitted at connection time.
-    /// Streams from peers that were unknown at connection time are refused;
-    /// use [`Self::accept_any_stream`] to accept those streams as well.
-    pub async fn accept_stream(&self) -> Result<(Peer, Stream), Error> {
-        loop {
-            let (peer, stream) = self.accept_any_stream().await?;
-            if let Some(peer) = peer {
-                return Ok((peer, stream));
+    /// Receive an application stream, including from a peer unknown at connection time.
+    pub async fn accept_stream(&self) -> Result<(StreamPeer, Stream), Error> {
+        let (peer, stream) = self.accept_any_stream().await?;
+        let peer = peer.map(StreamPeer::from).unwrap_or_else(|| {
+            let (forwarded, relayed) = stream.route();
+            StreamPeer {
+                key: stream.peer_key(),
+                role: StreamPeerRole::Unknown,
+                name: String::new(),
+                node: [0; 16],
+                forwarded,
+                relayed,
             }
-            let _ = stream.reset(mux::CODE_REFUSED).await;
-        }
+        });
+        Ok((peer, stream))
     }
     /// Receive an application stream in round-robin order, including streams
     /// on connections dialed before their peer was locally admitted.
@@ -3272,7 +3453,7 @@ impl Network {
     async fn dial_peer(&self, key: Key) -> Result<Conn, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
         match snapshot.admit(&key, now_ms()).map(|(role, _)| role) {
-            Some(Role::Owner) => self.dial_owner_with_forwarding(key, true).await,
+            Some(Role::Owner) => self.dial_owner_with_forwarding(key, true, None).await,
             Some(Role::Member) => self.dial_member(key).await,
             None => Err(Error::Unreachable),
         }
@@ -3312,6 +3493,7 @@ impl Network {
         &self,
         key: Key,
         include_forwarders: bool,
+        selected_relays: Option<Vec<String>>,
     ) -> Result<Conn, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
         let owner = snapshot
@@ -3321,11 +3503,7 @@ impl Network {
             .cloned()
             .ok_or(Error::Unreachable)?;
         let endpoints = owner.endpoints;
-        let relay = if self.primary(key)?.is_none() {
-            owner.relays.first().cloned()
-        } else {
-            None
-        };
+        let relays = selected_relays.unwrap_or(owner.relays);
         let manager = self
             .0
             .relay_manager
@@ -3339,7 +3517,7 @@ impl Network {
             Vec::new()
         };
         let mut candidates = Vec::with_capacity(
-            endpoints.len() + carriers.len() + usize::from(relay.is_some() && manager.is_some()),
+            endpoints.len() + carriers.len() + if manager.is_some() { relays.len() } else { 0 },
         );
         for endpoint in endpoints {
             let network = self.clone();
@@ -3371,19 +3549,22 @@ impl Network {
                 }),
             });
         }
-        if let (Some(url), Some(manager)) = (relay, manager) {
-            let network = self.clone();
-            let node = owner.node_id;
-            candidates.push(race::Candidate {
+        if let Some(manager) = manager {
+            for url in relays {
+                let network = self.clone();
+                let manager = manager.clone();
+                let node = owner.node_id;
+                candidates.push(race::Candidate {
                 indirect: true,
                 dial: Box::new(move |mut cancelled| Box::pin(async move {
                     tokio::select! {
                         biased;
-                        result = crate::relay::network::dial_with_manager(&network, &manager, &url, node, key, network.0.cfg.limits.handshake_timeout) => result.map_err(|_| Error::Unreachable),
+                            result = crate::relay::network::dial_with_manager(&network, &manager, &url, node, key, network.0.cfg.limits.handshake_timeout) => result.map_err(|source| Error::RelayDial { url, source: Box::new(source) }),
                         _ = cancelled.changed() => Err(Error::Closed),
                     }
                 })),
             });
+            }
         }
         if candidates.is_empty() {
             return Err(Error::Unreachable);
@@ -3485,7 +3666,7 @@ impl Network {
         let conn = self.primary(key).ok().flatten()?;
         Some(path_info(&conn))
     }
-    /// Return connected admitted peers ordered by Noise key.
+    /// Return connected peers ordered by Noise key.
     pub fn peers(&self) -> Vec<PeerState> {
         let state = self.0.lock();
         state
@@ -3494,7 +3675,7 @@ impl Network {
             .filter_map(|cs| {
                 let conn = primary_tracked(cs, self.0.cfg.limits.suspect_after)?;
                 Some(PeerState {
-                    peer: conn.conn.peer()?.clone(),
+                    peer: StreamPeer::from_connection(&conn.conn),
                     path: path_info(&conn.conn),
                     rtt: conn.conn.rtt(),
                     since: conn.since,
@@ -3563,7 +3744,9 @@ impl Network {
             let mut active = BTreeSet::new();
             let max_probes = network.0.cfg.limits.peer_conns
                 * (state::MAX_OWNERS + state::MAX_MEMBERS)
-                + network.0.cfg.limits.unadmitted_conns;
+                + network.0.cfg.limits.unadmitted_conns
+                + MAX_RELAY_CARRIERS
+                + crate::relay::watch::MAX_RELAYS;
             loop {
                 let refresh = {
                     let mut work = network
@@ -3574,10 +3757,46 @@ impl Network {
                     std::mem::take(&mut work.pending)
                 };
                 if refresh {
-                    let conns: Vec<_> =
-                        network.0.lock().conns.values().flatten().cloned().collect();
-                    for tracked in conns {
-                        if active.contains(&tracked.id) {
+                    let mut conns: Vec<_> =
+                        {
+                            let state = network.0.lock();
+                            state
+                                .conns
+                                .values()
+                                .flatten()
+                                .map(|tracked| {
+                                    (ProbeKey::Device(tracked.id), tracked.conn.session().clone())
+                                })
+                                .chain(state.relay_carriers.iter().map(|(&id, conn)| {
+                                    (ProbeKey::Carrier(id), conn.session().clone())
+                                }))
+                                .collect()
+                        };
+                    let manager = network
+                        .0
+                        .relay_manager
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(|manager| manager.upgrade());
+                    if let Some(manager) = manager
+                        && let Ok(watch) = manager.registrations().watch()
+                    {
+                        conns.extend(watch.registrations().into_iter().map(|registration| {
+                            let session = registration.session().clone();
+                            (ProbeKey::Registration(registration.url), session)
+                        }));
+                    }
+                    for (id, session) in conns {
+                        if active.contains(&id) {
+                            if matches!(id, ProbeKey::Registration(_)) {
+                                network
+                                    .0
+                                    .probe_work
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .pending = true;
+                            }
                             continue;
                         }
                         if active.len() == max_probes {
@@ -3589,11 +3808,11 @@ impl Network {
                                 .pending = true;
                             break;
                         }
-                        active.insert(tracked.id);
+                        active.insert(id.clone());
                         let timeout = network.0.cfg.limits.probe_timeout;
                         probes.push(async move {
-                            let _ = tracked.conn.probe(timeout).await;
-                            tracked.id
+                            let _ = session.probe(timeout).await;
+                            id
                         });
                     }
                 }
@@ -3832,6 +4051,99 @@ mod feed_order_tests {
         proto::v1::RecordPayload,
         roster::{network_id, record, store::MemoryStore},
     };
+
+    struct SilentRelay;
+    impl mux::RecordTransport for SilentRelay {
+        async fn send_record(&self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        async fn receive_record(&self, _: &mut [u8]) -> std::io::Result<usize> {
+            std::future::pending().await
+        }
+        async fn close(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn network_change_probes_configured_manager_registrations() {
+        use crate::relay::manager::{self, Dialer};
+
+        let signer = Signer::from_seed(&[9; 32]);
+        let network_id = network_id(&signer.public(), "keywire").unwrap();
+        let local = Keypair::from_private([1; 32]);
+        let genesis = record::sign(
+            &signer,
+            &network_id,
+            &RecordPayload {
+                kind: 3,
+                seq: 1,
+                subject_noise_key: local.public.to_vec().into(),
+                subject_signing_key: signer.public().to_vec().into(),
+                name: "owner".into(),
+                node_id: vec![1; 16].into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        let (roster, _) = Roster::open(
+            network_id,
+            "keywire",
+            Arc::new(MemoryStore::default()),
+            now_ms(),
+        )
+        .unwrap();
+        roster.apply(&[genesis], now_ms()).unwrap();
+        let network = Network::new(Config {
+            handshake: HandshakeConfig {
+                app: "example.test".into(),
+                network: network_id,
+                keypair: local,
+                features: 0,
+                timeout: Duration::from_secs(10),
+                loopback: None,
+            },
+            roster: Arc::new(roster),
+            domain: Default::default(),
+            host_secret: None,
+            limits: Limits {
+                probe_timeout: Duration::from_millis(100),
+                ..Limits::default()
+            },
+            compression: Mode::Auto,
+            passive: true,
+            extensions: vec![],
+        })
+        .unwrap();
+        let session = mux::Session::new(Arc::new(SilentRelay), mux::Config::default()).unwrap();
+        let dial_session = session.clone();
+        let dial: Dialer = Arc::new(move |_| {
+            let session = dial_session.clone();
+            Box::pin(async move { Ok(session) })
+        });
+        let manager = manager::Manager::new(
+            vec!["ws://relay.example/".into()],
+            manager::Config::default(),
+            dial,
+        )
+        .unwrap();
+        network.attach_relay_manager(manager.downgrade());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !manager.status()[0].connected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        network.network_changed();
+        let error = tokio::time::timeout(Duration::from_secs(2), session.closed())
+            .await
+            .unwrap();
+        assert!(matches!(error, mux::SessionError::Timeout));
+        network.close();
+        manager.close();
+    }
 
     #[test]
     fn waiting_feed_update_reads_the_latest_roster() {

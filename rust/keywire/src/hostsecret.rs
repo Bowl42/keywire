@@ -22,15 +22,16 @@ pub struct HostSecret {
 /// Invalid host secret configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The path must be absolute and the host name must be nonempty and bounded.
+    /// The path must be absolute and the host name must be bounded.
     #[error("invalid host secret configuration")]
     Configuration,
 }
 impl HostSecret {
     /// Set an absolute file path and the local host name used in proofs.
+    /// An empty name uses the operating-system host name when loaded.
     pub fn new(path: impl Into<PathBuf>, host: &str) -> Result<Self, Error> {
         let path = path.into();
-        if !path.is_absolute() || host.is_empty() || host.len() > 255 {
+        if !path.is_absolute() || host.len() > 255 {
             return Err(Error::Configuration);
         }
         Ok(Self {
@@ -39,8 +40,8 @@ impl HostSecret {
             value: OnceLock::new(),
         })
     }
-    /// Construct the default per-user cache path and operating-system host name.
-    /// Returns `None` when either value is unavailable.
+    /// Construct the default per-user cache path.
+    /// Returns `None` when the cache directory is unavailable.
     pub fn user_default() -> Option<Self> {
         let home = std::env::var_os("HOME");
         #[cfg(target_os = "macos")]
@@ -55,17 +56,25 @@ impl HostSecret {
             let _ = home;
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
         };
-        let host = hostname::get().ok()?.into_string().ok()?;
-        Self::new(cache.join("keywire").join("loopback-secret"), &host).ok()
+        Self::new(cache.join("keywire").join("loopback-secret"), "").ok()
     }
     /// Return a cached key, creating the file atomically when it does not exist.
     /// An unreadable, insecure, malformed, or uncreatable file yields `None`.
     pub fn get(&self) -> Option<LoopbackSecret> {
         self.value
             .get_or_init(|| {
-                load_or_create(&self.path)
-                    .ok()
-                    .and_then(|key| LoopbackSecret::new(*key, &self.host).ok())
+                let key = load_or_create(&self.path).ok()?;
+                let hostname;
+                let host = if self.host.is_empty() {
+                    hostname = hostname::get()
+                        .ok()
+                        .and_then(|name| name.into_string().ok())
+                        .unwrap_or_default();
+                    &hostname
+                } else {
+                    &self.host
+                };
+                LoopbackSecret::new(*key, host).ok()
             })
             .clone()
     }
@@ -471,6 +480,8 @@ mod tests {
             0o600
         );
         assert_eq!(*read_secret(&path).unwrap(), keys[0]);
+        let without_hostname = HostSecret::new(&*path, "").unwrap();
+        assert!(without_hostname.get().is_some());
         let short = directory.join("short");
         let mut file = OpenOptions::new()
             .write(true)
@@ -481,6 +492,11 @@ mod tests {
         file.write_all(&[0; 31]).unwrap();
         drop(file);
         assert!(load_or_create(&short).is_err());
+        let cached_failure = HostSecret::new(&short, "host").unwrap();
+        assert!(cached_failure.get().is_none());
+        fs::write(&short, [3; 32]).unwrap();
+        assert!(cached_failure.get().is_none());
+        assert!(HostSecret::new(&short, "host").unwrap().get().is_some());
         let open = directory.join("open");
         let mut file = OpenOptions::new()
             .write(true)

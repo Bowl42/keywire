@@ -102,7 +102,7 @@ impl std::fmt::Debug for LoopbackSecret {
 impl LoopbackSecret {
     /// Construct a proof key and local host name.
     pub fn new(secret: [u8; 32], host: &str) -> Result<Self, Error> {
-        if host.is_empty() || host.len() > 255 {
+        if host.len() > 255 {
             return Err(Error::Loopback(loopback::LoopbackError::Key));
         }
         Ok(Self {
@@ -369,6 +369,7 @@ impl Conn {
             stream,
             self.peer,
             self.peer_details.clone(),
+            (self.forwarded, self.relayed),
             self.guest.clone(),
             self.budget.clone(),
             self.mode.compresses(self.loopback),

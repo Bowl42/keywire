@@ -32,6 +32,143 @@ fn config(key: u8, features: u64) -> HandshakeConfig {
 }
 
 #[tokio::test]
+async fn empty_reads_follow_plain_and_compressed_stream_semantics() {
+    let (left, right) = tokio::io::duplex(131_080);
+    let dial_config = config(1, FEATURE_ENCODINGS);
+    let accept_config = config(2, FEATURE_ENCODINGS);
+    let mut roster = Roster {
+        key: dial_config.keypair.public,
+        admitted: true,
+    };
+    let (dialed, accepted) = tokio::join!(
+        connection::dial(
+            FramedStream::new(left),
+            &dial_config,
+            accept_config.keypair.public,
+            &[],
+            mux::Config::default()
+        ),
+        connection::accept(
+            FramedStream::new(right),
+            &accept_config,
+            &mut roster,
+            mux::Config::default()
+        ),
+    );
+    let dialed = dialed.unwrap();
+    let accepted = accepted.unwrap();
+    let (outgoing, incoming) = tokio::join!(dialed.open_stream(), accepted.accept_stream());
+    let outgoing = outgoing.unwrap();
+    let incoming = incoming.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), incoming.read(&mut []))
+            .await
+            .is_err()
+    );
+    outgoing.write(b"x").await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), incoming.read(&mut []))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let mut byte = [0];
+    assert_eq!(incoming.read(&mut byte).await.unwrap(), 1);
+    assert_eq!(byte, *b"x");
+    incoming.set_read_deadline(Some(tokio::time::Instant::now()));
+    let error = incoming.read(&mut []).await.unwrap_err();
+    assert!(
+        matches!(error, keywire::connection_stream::StreamError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut)
+    );
+    incoming.set_read_deadline(None);
+    outgoing.close_write().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), incoming.read(&mut []))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let (reset_outgoing, reset_incoming) =
+        tokio::join!(dialed.open_stream(), accepted.accept_stream());
+    let reset_outgoing = reset_outgoing.unwrap();
+    let reset_incoming = reset_incoming.unwrap();
+    let (result, ()) = tokio::join!(reset_incoming.read(&mut []), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reset_outgoing.reset(mux::CODE_CANCEL).await.unwrap();
+    });
+    assert!(
+        matches!(result, Err(keywire::connection_stream::StreamError::Io(ref e)) if e.get_ref().and_then(|e| e.downcast_ref::<mux::ResetError>()) == Some(&mux::ResetError { code: mux::CODE_CANCEL, remote: true }))
+    );
+    let (outgoing, incoming) = tokio::join!(
+        dialed.open_stream_with_compression(true),
+        accepted.accept_stream()
+    );
+    let _outgoing = outgoing.unwrap();
+    let incoming = incoming.unwrap();
+    assert!(incoming.compressed());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(100), incoming.read(&mut []))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    dialed.close();
+    accepted.close();
+}
+
+#[tokio::test]
+async fn legacy_dial_refuses_payload_in_second_ik_message() {
+    use keywire::{
+        noise::{self, Handshake, NoisePattern, Pattern},
+        path::Path,
+    };
+
+    for payload in [&[][..], &b"x"[..], &[0x08, 0x01][..]] {
+        let (left, right) = tokio::io::duplex(131_080);
+        let client = config(1, 0);
+        let server = config(2, 0);
+        let path = FramedStream::new(right);
+        let reply = async {
+            let mut handshake = Handshake::new(noise::Config {
+                pattern: NoisePattern::Ik,
+                initiator: false,
+                static_key: server.keypair.clone(),
+                prologue: noise::prologue(Pattern::Ik, &server.network, &server.app).unwrap(),
+                remote_static: None,
+                psk: None,
+                ephemeral: None,
+            })
+            .unwrap();
+            let mut buffer = vec![0; noise::MAX_MESSAGE + 2];
+            let n = path.receive(&mut buffer).await.unwrap();
+            let (pattern, message) = noise::parse_header(&buffer[..n]).unwrap();
+            assert_eq!(pattern, Pattern::Ik);
+            assert!(handshake.read_message(message).unwrap().is_empty());
+            path.send(&handshake.write_message(payload).unwrap())
+                .await
+                .unwrap();
+        };
+        let (dialed, ()) = tokio::join!(
+            connection::dial(
+                FramedStream::new(left),
+                &client,
+                server.keypair.public,
+                &[],
+                mux::Config::default()
+            ),
+            reply
+        );
+        assert_eq!(dialed.is_ok(), payload.is_empty());
+        if let Ok(conn) = dialed {
+            conn.close();
+        }
+    }
+}
+
+#[tokio::test]
 async fn credentials_features_and_application_stream() {
     let (a, b) = tokio::io::duplex(131_080);
     let a_cfg = config(1, FEATURE_ENCODINGS);
@@ -75,6 +212,10 @@ async fn credentials_features_and_application_stream() {
     let mut data = [0; 5];
     assert_eq!(incoming.read(&mut data).await.unwrap(), 5);
     assert_eq!(&data, b"hello");
+    out.set_write_deadline(Some(tokio::time::Instant::now()));
+    out.drain().await.unwrap();
+    out.reset(mux::CODE_CANCEL).await.unwrap();
+    out.drain().await.unwrap();
     a.close();
     b.close();
 }
@@ -236,6 +377,113 @@ async fn dial_reports_incompatible_close_during_handshake() {
 }
 
 #[tokio::test]
+async fn compression_requires_both_peers_to_advertise_it() {
+    for (dial_features, accept_features) in [(0, FEATURE_ENCODINGS), (FEATURE_ENCODINGS, 0), (0, 0)]
+    {
+        let (left, right) = tokio::io::duplex(131_080);
+        let dial_config = config(1, dial_features);
+        let accept_config = config(2, accept_features);
+        let mut roster = Roster {
+            key: dial_config.keypair.public,
+            admitted: true,
+        };
+        let (dialed, accepted) = tokio::join!(
+            connection::dial(
+                FramedStream::new(left),
+                &dial_config,
+                accept_config.keypair.public,
+                &[],
+                mux::Config::default()
+            ),
+            connection::accept(
+                FramedStream::new(right),
+                &accept_config,
+                &mut roster,
+                mux::Config::default()
+            ),
+        );
+        let dialed = dialed.unwrap();
+        let accepted = accepted.unwrap();
+        assert!(!dialed.compression() && !accepted.compression());
+        for (sender, receiver) in [(&dialed, &accepted), (&accepted, &dialed)] {
+            let (outgoing, incoming) = tokio::join!(
+                sender.open_stream_with_compression(true),
+                receiver.accept_stream()
+            );
+            let outgoing = outgoing.unwrap();
+            let incoming = incoming.unwrap();
+            assert!(!outgoing.compressed() && !incoming.compressed());
+            outgoing.write(b"plain").await.unwrap();
+            let mut bytes = [0; 5];
+            assert_eq!(incoming.read(&mut bytes).await.unwrap(), bytes.len());
+            assert_eq!(&bytes, b"plain");
+        }
+        dialed.close();
+        accepted.close();
+    }
+}
+
+#[tokio::test]
+async fn compression_off_cannot_be_overridden_on_a_peers_stream() {
+    use keywire::compress::negotiation::Mode;
+    use tokio::io::AsyncReadExt;
+
+    let (left, right) = tokio::io::duplex(131_080);
+    let dial_config = config(1, FEATURE_ENCODINGS);
+    let accept_config = config(2, FEATURE_ENCODINGS);
+    let mut roster = Roster {
+        key: dial_config.keypair.public,
+        admitted: true,
+    };
+    let (dialed, accepted) = tokio::join!(
+        connection::dial(
+            FramedStream::new(left),
+            &dial_config,
+            accept_config.keypair.public,
+            &[],
+            mux::Config::default()
+        ),
+        connection::accept(
+            FramedStream::new(right),
+            &accept_config,
+            &mut roster,
+            mux::Config::default()
+        ),
+    );
+    let mut dialed = dialed.unwrap();
+    let mut accepted = accepted.unwrap();
+    dialed.configure_compression(Mode::Off, 4 * 1024 * 1024, Duration::from_secs(1));
+    accepted.configure_compression(Mode::Force, 4 * 1024 * 1024, Duration::from_secs(1));
+    let (outgoing, incoming) = tokio::join!(
+        dialed.open_stream_with_compression(true),
+        accepted.accept_stream()
+    );
+    assert!(!outgoing.unwrap().compressed());
+    assert!(!incoming.unwrap().compressed());
+    let (raw, incoming) = tokio::join!(
+        accepted
+            .session()
+            .open_encoded_stream(0, mux::ENCODING_DEFLATE),
+        dialed.accept_stream()
+    );
+    let mut raw = raw.unwrap();
+    let incoming = incoming.unwrap();
+    assert!(incoming.compressed());
+    incoming.set_write_compression(true);
+    let message = [b'x'; 60];
+    incoming.write(&message).await.unwrap();
+    let mut block = vec![0; 1 + message.len()];
+    tokio::time::timeout(Duration::from_secs(2), raw.read_exact(&mut block))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usize::from(block[0]), message.len() * 2 + 1);
+    assert_eq!(&block[1..], &message);
+    dialed.close();
+    accepted.close();
+}
+
+#[tokio::test]
 async fn compressed_stream_roundtrip_and_plain_blocks() {
     let (a, b) = tokio::io::duplex(131_080);
     let a_cfg = config(1, FEATURE_ENCODINGS);
@@ -386,6 +634,77 @@ async fn direct_loopback_requires_matching_proofs_and_auto_disables_compression(
         a.close();
         b.close();
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_secret_without_name_uses_the_system_hostname_for_loopback() {
+    use keywire::{
+        hostsecret::HostSecret,
+        path::{MAX_WIRE_MESSAGE, WebSocketPath},
+    };
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    let Ok(host) = hostname::get().and_then(|host| {
+        host.into_string()
+            .map_err(|_| std::io::Error::other("non-Unicode hostname"))
+    }) else {
+        return;
+    };
+    if host.is_empty() || host.len() > 255 {
+        return;
+    }
+    let mut suffix = [0u8; 16];
+    getrandom::fill(&mut suffix).unwrap();
+    let directory = std::env::temp_dir().join(format!("keywire-host-{}", hex::encode(suffix)));
+    std::fs::create_dir(&directory).unwrap();
+    let secret_path = directory.join("secret");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&secret_path)
+        .unwrap();
+    file.write_all(&[7; 32]).unwrap();
+    drop(file);
+    let mut client_cfg = config(1, FEATURE_ENCODINGS);
+    client_cfg.loopback = HostSecret::new(&secret_path, "").unwrap().get();
+    let mut server_cfg = config(2, FEATURE_ENCODINGS);
+    server_cfg.loopback = HostSecret::new(&secret_path, &host).unwrap().get();
+    assert!(client_cfg.loopback.is_some() && server_cfg.loopback.is_some());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client_key = client_cfg.keypair.public;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let path = WebSocketPath::accept_tcp(socket, MAX_WIRE_MESSAGE)
+            .await
+            .unwrap();
+        let mut roster = Roster {
+            key: client_key,
+            admitted: true,
+        };
+        connection::accept(path, &server_cfg, &mut roster, mux::Config::default())
+            .await
+            .unwrap()
+    });
+    let path = WebSocketPath::dial(&format!("ws://{address}/"), MAX_WIRE_MESSAGE)
+        .await
+        .unwrap();
+    let client = connection::dial(
+        path,
+        &client_cfg,
+        config(2, 0).keypair.public,
+        &[],
+        mux::Config::default(),
+    )
+    .await
+    .unwrap();
+    let server = server.await.unwrap();
+    assert!(client.loopback() && server.loopback());
+    client.close();
+    server.close();
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[tokio::test]
