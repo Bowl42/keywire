@@ -2013,7 +2013,12 @@ Then, in order:
    Sending), the answer counts as sent only once the encoder has handed it
    all to the connection (`Stream.Drain`), and a channel's messages once
    its handler returned and they are handed over, by the deadline too,
-   else the stream is reset with code 1. Only a handler ignoring its
+   else the stream is reset with code 1. That wait is a write in
+   progress: a refusal (section 6), or the peer going away, resets the
+   stream at once, code 1, and the release follows. Without a deadline
+   nothing waits for the encoder: the release comes as the handler
+   returns, what is queued sent or dropped with the stream, within the
+   encoder's bound. Only a handler ignoring its
    context, and a command's commit, can hold the release past the
    deadline. A
    `Failure` the request ends with, `timeout` included, is sent after the
@@ -2820,7 +2825,10 @@ Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
   encoder still holds once the handler returned, and a query's answer as
   large: released once at about 1 s, never before, the stream reset with
   code 1; a query's 64 KiB answer and a channel's 64 KiB burst read as
-  usual); `go/internal/compress` `QueueDrain`, a drain ending at the write
+  usual; `RefusalEndsAChannelDrain`, a refusal just before or during the
+  wait for a compressed channel's tail, a peer never reading, resetting
+  the stream with code 1 and releasing once within 3 s, under a deadline
+  of 20 s); `go/internal/compress` `QueueDrain`, a drain ending at the write
   deadline with what is queued left, and one returning once credit comes;
   options: `state_test.go`
   `OpenRefusesBadOptions`; attach: `AttachGetsRoleFeed`, `SecondAttachFails`.

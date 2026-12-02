@@ -883,13 +883,17 @@ func rawCompressed(t *testing.T, a, b *device) *conv {
 	return newConv(st, 1<<24, statewire.NewDecoder(statewire.Counts{PageEntries: 65536, MaxCollections: 1024}))
 }
 
-// compressedDeadlineNode is a Node serving a compressed query and channel
-// "r", each bounded by WithDeadline(d) and admitted by s, on connections
-// that compress, and a member connected to it.
-func compressedDeadlineNode(t *testing.T, s *stamps, rs routes) (*State, *pair) {
+// compressedDeadlineNode is a Node with Authorize a, if set, serving a
+// compressed query and channel "r", each bounded by WithDeadline(d) and
+// admitted by s, on connections that compress, and a member connected to
+// it.
+func compressedDeadlineNode(t *testing.T, s *stamps, rs routes, a *authz, d time.Duration) (*State, *pair) {
 	t.Helper()
-	opts := []HandleOption{WithAdmit(s.admit), WithDeadline(time.Second), Compressed()}
+	opts := []HandleOption{WithAdmit(s.admit), WithDeadline(d), Compressed()}
 	o := Options{RequestTimeout: 30 * time.Second, Limits: Limits{MaxQueryResult: 2 << 20}}
+	if a != nil {
+		o.Authorize = a.authorize
+	}
 	node := nodeWith(t, o, func(st *State) {
 		must(st.HandleQuery("r", queryFunc(func(ctx context.Context, _ keywire.Peer, args []byte) ([]byte, error) {
 			return rs.query(ctx, args)
@@ -940,7 +944,7 @@ func TestDeadlineDrainsACompressedReply(t *testing.T) {
 					}
 					return nil
 				},
-			})
+			}, nil, time.Second)
 			x := rawCompressed(t, p.member, p.node)
 			if _, err := x.st.Write(append(headOf(kind, 1), 'a')); err != nil {
 				t.Fatal(err)
@@ -968,7 +972,7 @@ func TestDeadlineDrainsACompressedReply(t *testing.T) {
 				}
 				return nil
 			},
-		})
+		}, nil, time.Second)
 		ctx := testCtx(t)
 		if got, err := p.cl.Query(ctx, "r", nil); err != nil || !bytes.Equal(got, small) {
 			t.Fatalf("query: %d bytes, %v", len(got), err)
@@ -987,4 +991,70 @@ func TestDeadlineDrainsACompressedReply(t *testing.T) {
 		}
 		s.q.settled(t, 2)
 	})
+}
+
+// A compressed channel whose tail the encoder still holds once its
+// handler returned, a peer never reading, waits for that tail by its
+// deadline: a refusal, just before that wait or during it, resets the
+// stream at once, and the channel is released once, well before its
+// deadline of 20 s.
+func TestRefusalEndsAChannelDrain(t *testing.T) {
+	burst := make([][]byte, 0, 1080/4)
+	for range cap(burst) {
+		burst = append(burst, noise(4<<10))
+	}
+	for _, when := range []string{"before", "during"} {
+		t.Run(when, func(t *testing.T) {
+			a := newAuthz()
+			s := newStamps()
+			var node *State
+			var returned atomic.Bool
+			var refusedAt atomic.Int64
+			refuse := func() {
+				a.setDeny("r", true)
+				refusedAt.Store(time.Now().UnixNano())
+				if err := node.Reauthorize(testCtx(t)); err != nil {
+					t.Error(err)
+				}
+			}
+			node, p := compressedDeadlineNode(t, s, routes{
+				query: func(context.Context, []byte) ([]byte, error) { return nil, nil },
+				channel: func(ctx context.Context, ch Channel) error {
+					for _, m := range burst {
+						if err := ch.Send(ctx, m); err != nil {
+							return err
+						}
+					}
+					if when == "before" {
+						refuse()
+					}
+					returned.Store(true)
+					return nil
+				},
+			}, a, 20*time.Second)
+			x := rawCompressed(t, p.member, p.node)
+			if _, err := x.st.Write(append(headOf("channel", 1), 'a')); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, returned.Load)
+			if when == "during" {
+				time.Sleep(300 * time.Millisecond)
+				if _, _, r, _, _ := s.q.counts(); r != 0 {
+					t.Fatal("released before the tail was sent")
+				}
+				refuse()
+			}
+			waitFor(t, func() bool { _, _, r, _, _ := s.q.counts(); return r == 1 })
+			s.mu.Lock()
+			took := s.released[0].Sub(time.Unix(0, refusedAt.Load()))
+			s.mu.Unlock()
+			if took > 3*time.Second {
+				t.Fatalf("released %v after the refusal", took)
+			}
+			s.q.settled(t, 1)
+			if code := resetCode(t, x); code != codeRefused {
+				t.Fatalf("reset %d; want refused", code)
+			}
+		})
+	}
 }
