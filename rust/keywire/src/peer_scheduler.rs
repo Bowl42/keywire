@@ -71,6 +71,15 @@ impl Scheduler {
         now: Instant,
         random: f64,
     ) -> Result<(), OwnerLimit> {
+        self.update_with_random(owners, now, || random)
+    }
+    /// Replace the roster snapshot with independent jitter for each upgrade.
+    pub(crate) fn update_with_random(
+        &mut self,
+        owners: &[Owner],
+        now: Instant,
+        mut random: impl FnMut() -> f64,
+    ) -> Result<(), OwnerLimit> {
         let owners = &owners[..owners.len().min(MAX_OWNERS)];
         if owners.iter().any(|o| {
             o.endpoints.len() > MAX_ENDPOINTS
@@ -119,7 +128,7 @@ impl Scheduler {
                 state.since = Some(now);
             }
             if owner.indirect && !state.owner.indirect && !self.reset_all {
-                state.due = now.checked_add(jitter(FIRST_UPGRADE, random));
+                state.due = now.checked_add(jitter(FIRST_UPGRADE, random()));
             }
             state.owner = owner.clone();
             next.insert(owner.key, state);
@@ -353,5 +362,32 @@ impl Round {
         let result = self.endpoints.get(self.index)?;
         self.index += 1;
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indirect_upgrades_draw_independent_jitter_in_roster_order() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::new([0; 32]);
+        let owner = |key| Owner {
+            key: [key; 32],
+            endpoints: vec![],
+            live: false,
+            indirect: true,
+            relays: vec![],
+        };
+        let mut values = [0.0, 1.0].into_iter();
+        scheduler
+            .update_with_random(&[owner(1), owner(2)], now, || values.next().unwrap())
+            .unwrap();
+        assert!(values.next().is_none());
+        let (rounds, next) = scheduler.due(now + Duration::from_secs(2));
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].key, [1; 32]);
+        assert_eq!(next, Some(now + Duration::from_millis(2400)));
     }
 }

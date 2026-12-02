@@ -51,6 +51,10 @@ Inventory extracted from the Go source. This is not a completed behavioral audit
   implementation for the persistent roster store. Implementing that backend
   requires a store operation that applies all chunks to one private snapshot,
   saves once and publishes once while holding the roster mutation lock.
+- Overlapping network-change notifications coalesce probes for the same relay
+  registration, without repeatedly pinging a responsive registration while a
+  different relay is silent. Replacement sessions retain their own probe; a
+  regression holds one relay silent and checks the responsive relay's ping count.
 - Network-change probes cover tracked device connections, guest relay carriers,
   and configured relay-manager registrations, with silent relay regressions.
   Registration snapshots currently use a temporary watch, so probing these
@@ -70,9 +74,16 @@ Exported declarations:
 
 `identity::valid_app` enforces 1–64 bytes of lowercase ASCII letters, digits,
 period, hyphen and underscore. Existing identity and Noise tests cover valid
-and refused names and application-bound prologues.
+and refused names and application-bound prologues. The Go app boundary cases
+and a device handshake between different applications are covered by
+`connection_app.rs`.
 
 ## go/network.go
+
+The roster watch limit is exercised at network level: exhausting all 64
+slots refuses another network, and both closing a network and dropping its
+last handle release a slot for a replacement. Failed extension attachment
+also releases its roster watch in the existing attachment regression.
 
 Exported declarations:
 - `type Limits struct {`
@@ -109,7 +120,9 @@ Exported declarations:
 - None found by declaration scan.
 
 Rust races direct WebSocket, forwarding and relay paths. Detailed options,
-limits, behaviors and tests remain to be audited.
+limits, behaviors and tests remain to be audited. The Go unreachable-error
+regression is covered with a refused direct endpoint and a forwarding owner:
+the returned unreachable error retains the target and forwarding refusal.
 
 ## go/network_accept.go
 
@@ -134,7 +147,9 @@ connection time, as Go does; tests cover their direct and forwarded paths.
 The silent-owner test checks that an unresponsive path stops being selected
 without closing the connection, that recovery notifies the watcher, and that
 a newly available relay path replaces it after an unanswered probe. Relay RTT
-reporting is covered separately. Further watch and latency behavior still
+reporting is covered separately. `TestWatchFollowsPeers` is covered with a
+watch across connection and disconnection, checking the peer key, direct path,
+establishment time and offline state. Further watch and latency behavior still
 needs comparison.
 
 ## go/network_probe.go
@@ -210,8 +225,10 @@ Exported declarations:
 
 The legacy IK dialer test sends an empty, malformed, and otherwise valid
 feature-bearing second-message payload, checking that only the empty reply is
-accepted when features were not offered. Encrypted credential seed cases cover
-admission of the authenticated key. Further behavior and test parity remain to
+accepted when features were not offered. Pairing and knock handshakes now
+cover the Go second-message payload refusal end to end, checking that a
+refused response never produces a third message or displays a code. Encrypted
+credential seed cases cover admission of the authenticated key. Further behavior and test parity remain to
 be audited.
 
 ## go/peer.go
@@ -252,8 +269,12 @@ service 2 on forwarding nodes checks owner and requester admission, enforces
 per-connection and per-network limits, opens the target's service 3, and pipes
 both directions until closure or revocation. Tests exercise two-member traffic,
 refusals, one-hop enforcement, saturation, timeout, slot recovery and target
-revocation. Forwarded-handshake tests additionally cover credential admission,
-unknown identities and handshake timeout. Lifecycle tests cover both carriers,
+revocation. `TestForwardTargetTimeoutAndTruncation` is covered for both a short
+target followed by EOF and an incomplete target that exceeds the setup deadline;
+both cases require a remotely originated cancel reset. Forwarded-handshake
+tests cover credential admission, unknown identities, handshake timeout and
+cancellation both before forwarding status and after the handshake starts. Each
+cancellation case checks that the carrier stream is reset. Lifecycle tests cover both carriers,
 network closure, requester revocation, nested closure and slot reuse; a target
 reachable only through another node is refused. A mixed saturation test holds
 31 established connections and one handshake against the shared carrier limit. Relay integration remains open.
@@ -349,7 +370,10 @@ corruption, deadline and closure. The Go mixed-feature cases are covered in
 both stream directions; a raw-wire test verifies that compression-off cannot
 be overridden by a caller on a compressed stream opened by the peer. Both
 tests fail when their respective feature intersection or off-policy check is
-removed. Pairing and guest integration remain open.
+removed. `TestCompressionGuest` and `TestCompressionPaired` are covered
+against the Go peer with compression enabled and disabled. The guest test
+exchanges 70,000 bytes and the paired test exchanges 5,000 bytes; both fail
+if stream compression selection is disabled.
 
 ## go/msg_path.go
 
@@ -358,7 +382,10 @@ Exported declarations:
 
 The Path trait sends and receives bounded messages and exposes direct socket
 loopback views. WebSocket and framed streams implement it; cancellation and
-close behavior is covered in their integration tests.
+close behavior is covered in their integration tests. The encrypted record
+transport also refuses and closes a custom path that reports a message length
+greater than its supplied buffer, before attempting decryption; a regression
+uses a valid full-sized ciphertext with an invalid reported length.
 
 ## go/framed_stream.go
 
@@ -407,6 +434,10 @@ concurrent creators, permissions and short files, matching the core of Go's
 operating system, and lookup failure permits an empty name as in Go. A real
 loopback handshake verifies the name resolution, and a unit test checks that
 a failed file load stays cached. Rust bounds host names to 255 bytes, unlike Go.
+On Unix platforms using XDG cache paths, an empty cache setting falls back to
+the home cache, while a nonempty relative setting disables the default secret,
+matching `os.UserCacheDir`; a unit test covers these cases without changing the
+process environment.
 
 ## go/hostsecret_unix.go
 
@@ -454,7 +485,12 @@ still uses its selected 65537-byte bound. The replaced-registration close
 operation now sends status 4001, waits for the peer's response and bounds
 both close-handshake phases. Tests cover the response, timeout and a pending
 reader. Text messages are refused without closing the path, matching the Go
-reader; a test verifies a later binary message remains readable. Detailed
+reader; a test verifies a later binary message remains readable. Direct pairing
+and relayed pairing now report an incompatible-version close as the same
+distinct network error as a direct device dial; end-to-end WebSocket regressions
+cover both handshakes and their caller-visible errors. Relay manager acquisition
+still converts dial failures to strings, losing the error type needed to match
+the relay-registration part of `TestDialToldIncompatibleVersion`. Detailed
 behavior still needs comparison.
 
 ## go/internal/peers/peers.go
@@ -481,5 +517,7 @@ including closures before a live state has been observed. Unit tests check
 backoff and queue bounds, and an integration test checks a rapidly closing
 owner does not trigger immediate repeated dials.
 Integration with relay scheduling now includes alternating relays and
-on-demand racing, as covered by the network relay regression tests. Further
-comparison with the peer-dialer Go tests remains open.
+on-demand racing, as covered by the network relay regression tests. Each new
+indirect upgrade and each newly closed owner draws its own retry jitter, as in
+Go; a scheduler test uses opposite jitter values and verifies their different
+due times. Further comparison with the peer-dialer Go tests remains open.

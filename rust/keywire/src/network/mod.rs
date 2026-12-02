@@ -23,7 +23,7 @@ use crate::{
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use guest_relays::{GuestRelayRetry, GuestRelayStatus};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     future::Future,
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
@@ -1674,7 +1674,6 @@ impl Network {
                     })
                     .collect();
                 let now = Instant::now();
-                let random = jitter_random();
                 let closed = network
                     .0
                     .closed_owners
@@ -1689,7 +1688,7 @@ impl Network {
                         && !owner.live
                         && !closed.contains_key(&owner.key)
                     {
-                        scheduler.closed(&owner.key, now, random);
+                        scheduler.closed(&owner.key, now, jitter_random());
                     }
                 }
                 if moved {
@@ -1697,7 +1696,10 @@ impl Network {
                 }
                 live = owners.iter().map(|owner| (owner.key, owner.live)).collect();
                 relay_turns.retain(|key, _| owners.iter().any(|owner| owner.key == *key));
-                if scheduler.update(&owners, now, random).is_err() {
+                if scheduler
+                    .update_with_random(&owners, now, jitter_random)
+                    .is_err()
+                {
                     break;
                 }
                 let (rounds, next) = scheduler.due(now);
@@ -3741,7 +3743,7 @@ impl Network {
         let network = self.clone();
         tokio::spawn(async move {
             let mut probes = FuturesUnordered::new();
-            let mut active = BTreeSet::new();
+            let mut active = BTreeMap::new();
             let max_probes = network.0.cfg.limits.peer_conns
                 * (state::MAX_OWNERS + state::MAX_MEMBERS)
                 + network.0.cfg.limits.unadmitted_conns
@@ -3788,8 +3790,10 @@ impl Network {
                         }));
                     }
                     for (id, session) in conns {
-                        if active.contains(&id) {
-                            if matches!(id, ProbeKey::Registration(_)) {
+                        if let Some(previous) = active.get(&id) {
+                            if matches!(id, ProbeKey::Registration(_))
+                                && !session.same_session(previous)
+                            {
                                 network
                                     .0
                                     .probe_work
@@ -3808,7 +3812,7 @@ impl Network {
                                 .pending = true;
                             break;
                         }
-                        active.insert(id.clone());
+                        active.insert(id.clone(), session.clone());
                         let timeout = network.0.cfg.limits.probe_timeout;
                         probes.push(async move {
                             let _ = session.probe(timeout).await;
@@ -4141,6 +4145,166 @@ mod feed_order_tests {
             .await
             .unwrap();
         assert!(matches!(error, mux::SessionError::Timeout));
+        network.close();
+        manager.close();
+    }
+
+    struct ResponsiveRelay {
+        pending: tokio::sync::mpsc::Sender<[u8; 8]>,
+        replies: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<[u8; 8]>>,
+        first_received: tokio::sync::Notify,
+        release_first: tokio::sync::Notify,
+        count: std::sync::atomic::AtomicUsize,
+    }
+    impl mux::RecordTransport for ResponsiveRelay {
+        async fn send_record(&self, mut record: &[u8]) -> std::io::Result<()> {
+            while !record.is_empty() {
+                let (frame, rest) = mux::decode_frame(record).map_err(std::io::Error::other)?;
+                if let mux::Frame::Ping(payload) = frame {
+                    self.count.fetch_add(1, Ordering::SeqCst);
+                    self.pending
+                        .send(payload)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                }
+                record = rest;
+            }
+            Ok(())
+        }
+        async fn receive_record(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let mut replies = self.replies.lock().await;
+            let payload = replies
+                .recv()
+                .await
+                .ok_or_else(|| std::io::Error::other("closed"))?;
+            if self.count.load(Ordering::SeqCst) == 2 {
+                self.first_received.notify_one();
+                self.release_first.notified().await;
+            }
+            let record =
+                mux::encode_frame(&mux::Frame::Pong(payload)).map_err(std::io::Error::other)?;
+            buffer[..record.len()].copy_from_slice(&record);
+            Ok(record.len())
+        }
+        async fn close(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_network_changes_do_not_repeat_probes_for_active_registrations() {
+        use crate::relay::manager::{self, Dialer};
+        let signer = Signer::from_seed(&[9; 32]);
+        let network_id = network_id(&signer.public(), "keywire").unwrap();
+        let local = Keypair::from_private([1; 32]);
+        let genesis = record::sign(
+            &signer,
+            &network_id,
+            &RecordPayload {
+                kind: 3,
+                seq: 1,
+                subject_noise_key: local.public.to_vec().into(),
+                subject_signing_key: signer.public().to_vec().into(),
+                name: "owner".into(),
+                node_id: vec![1; 16].into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        let (roster, _) = Roster::open(
+            network_id,
+            "keywire",
+            Arc::new(MemoryStore::default()),
+            now_ms(),
+        )
+        .unwrap();
+        roster.apply(&[genesis], now_ms()).unwrap();
+        let network = Network::new(Config {
+            handshake: HandshakeConfig {
+                app: "example.test".into(),
+                network: network_id,
+                keypair: local,
+                features: 0,
+                timeout: Duration::from_secs(10),
+                loopback: None,
+            },
+            roster: Arc::new(roster),
+            domain: Default::default(),
+            host_secret: None,
+            limits: Limits {
+                probe_timeout: Duration::from_secs(2),
+                ..Limits::default()
+            },
+            compression: Mode::Auto,
+            passive: true,
+            extensions: vec![],
+        })
+        .unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        let transport = Arc::new(ResponsiveRelay {
+            pending: sender,
+            replies: tokio::sync::Mutex::new(receiver),
+            first_received: tokio::sync::Notify::new(),
+            release_first: tokio::sync::Notify::new(),
+            count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let responsive = mux::Session::new(transport.clone(), mux::Config::default()).unwrap();
+        let silent = mux::Session::new(Arc::new(SilentRelay), mux::Config::default()).unwrap();
+        let session_view = responsive.clone();
+        let dial: Dialer = Arc::new(move |url| {
+            let session = if url.contains("fast") {
+                responsive.clone()
+            } else {
+                silent.clone()
+            };
+            Box::pin(async move { Ok(session) })
+        });
+        let manager = manager::Manager::new(
+            vec!["ws://fast.example/".into(), "ws://silent.example/".into()],
+            manager::Config::default(),
+            dial,
+        )
+        .unwrap();
+        network.attach_relay_manager(manager.downgrade());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager
+                .status()
+                .iter()
+                .filter(|status| status.connected)
+                .count()
+                != 2
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session_view.rtt().is_zero() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        network.network_changed();
+        tokio::time::timeout(Duration::from_secs(2), transport.first_received.notified())
+            .await
+            .unwrap();
+        network.network_changed();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !network.0.probe_work.lock().unwrap().pending {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        transport.release_first.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(transport.count.load(Ordering::SeqCst), 2);
         network.close();
         manager.close();
     }

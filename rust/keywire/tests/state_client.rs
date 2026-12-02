@@ -4977,17 +4977,38 @@ async fn authorization_reason_is_not_disclosed_to_the_peer() {
     #[error("private policy explanation")]
     struct PolicyRefusal;
     let limits = Limits::default();
-    let authorizer = Arc::new(Authorizer::new_with_reason(limits, Duration::from_secs(1), |_, _| async { Err::<(), _>(PolicyRefusal) }).unwrap());
-    let server = QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer).unwrap();
-    server.handle("private", Access::MEMBERS, RequestOptions::default(), |_, _| async { Ok(Vec::new()) }).unwrap();
+    let authorizer = Arc::new(
+        Authorizer::new_with_reason(limits, Duration::from_secs(1), |_, _| async {
+            Err::<(), _>(PolicyRefusal)
+        })
+        .unwrap(),
+    );
+    let server =
+        QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer).unwrap();
+    server
+        .handle(
+            "private",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _| async { Ok(Vec::new()) },
+        )
+        .unwrap();
     let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
     let (left, right) = tokio::io::duplex(131_080);
-    let (dial, accept) = tokio::join!(client_net.dial_path(FramedStream::new(left), owner_key), server_net.accept_path(FramedStream::new(right)));
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
     let client = Client::new(dial.unwrap(), Options::default()).unwrap();
     let _accepted = accept.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(2), client.query("private", b"")).await.unwrap();
-    let Err(Error::Failure(failure)) = result else { panic!("expected refusal") };
+    let result = tokio::time::timeout(Duration::from_secs(2), client.query("private", b""))
+        .await
+        .unwrap();
+    let Err(Error::Failure(failure)) = result else {
+        panic!("expected refusal")
+    };
     assert_eq!(failure.code, "forbidden");
     assert!(!failure.message.contains("private policy explanation"));
-    client_net.close(); server_net.close();
+    client_net.close();
+    server_net.close();
 }

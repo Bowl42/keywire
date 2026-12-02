@@ -815,6 +815,9 @@ async fn owner_forward_requests_report_status_reset_and_connect_automatically() 
                         let _ = owner
                             .accept_forwarded_stream(stream, ForwardVia::Node(carrier_key))
                             .await;
+                    } else if status == 254 {
+                        stream.write_all(&[1]).await.unwrap();
+                        stream.ended().await;
                     } else if status != 255 {
                         stream.reply_and_close(status).unwrap();
                     } else {
@@ -865,6 +868,28 @@ async fn owner_forward_requests_report_status_reset_and_connect_automatically() 
         .await
         .unwrap();
     assert!(waiting_stream.failed());
+    status.store(254, Ordering::SeqCst);
+    let waiting = {
+        let member = member.clone();
+        let carrier = carrier.clone();
+        tokio::spawn(async move { member.dial_via_node(&carrier, owner_key).await })
+    };
+    let mut waiting_stream = streams.recv().await.unwrap();
+    let mut header = [0; 4];
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        waiting_stream.read_exact(&mut header),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(u32::from_be_bytes(header) > 0);
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(2), waiting_stream.ended())
+        .await
+        .unwrap();
+    assert!(waiting_stream.failed());
     let endpoint = record::sign(
         &signer,
         &network_id,
@@ -879,6 +904,20 @@ async fn owner_forward_requests_report_status_reset_and_connect_automatically() 
     )
     .unwrap();
     member.roster().apply(&[endpoint], now() + 4).unwrap();
+    status.store(3, Ordering::SeqCst);
+    let failure = member.node([1; 16]).connect().await.unwrap_err();
+    assert!(matches!(
+        failure,
+        Error::Shared(ref shared)
+            if matches!(shared.as_ref(), Error::UnreachableCause(cause)
+                if matches!(cause.as_ref(), Error::Forward { target, source }
+                    if target == &owner_key.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+                        && matches!(source.as_ref(), Error::Unreachable)))
+    ));
+    let refused = streams.recv().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), refused.ended())
+        .await
+        .unwrap();
     status.store(1, Ordering::SeqCst);
     // A direct connection failure starts the indirect attempt immediately,
     // without waiting for the normal 1.5-second head start.
@@ -1343,6 +1382,129 @@ async fn direct_dial_reports_incompatible_version() {
     server.await.unwrap();
     a.close();
     b.close();
+}
+
+#[tokio::test]
+async fn direct_pair_reports_incompatible_version() {
+    use futures_util::{SinkExt, StreamExt};
+    use keywire::{path::SUBPROTOCOL, proto::v1::PairRequest};
+    use tokio_tungstenite::tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    };
+
+    let (network, other, _, _, _, _, peer_key) = fixtures();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket =
+            tokio_tungstenite::accept_hdr_async(socket, |_: &Request, mut response: Response| {
+                response
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+                Ok(response)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            websocket.next().await,
+            Some(Ok(Message::Binary(_)))
+        ));
+        websocket
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Library(4002),
+                reason: "incompatible version".into(),
+            })))
+            .await
+            .unwrap();
+    });
+    let result = network
+        .pair(
+            &format!("ws://{address}/"),
+            peer_key,
+            Some([7; 32]),
+            PairRequest {
+                kind: 1,
+                name: "device".into(),
+                ..Default::default()
+            },
+            None,
+            |_| {},
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::Handshake(
+            keywire::connection::Error::IncompatibleVersion
+        ))
+    ));
+    server.await.unwrap();
+    network.close();
+    other.close();
+}
+
+#[tokio::test]
+async fn relay_pair_reports_incompatible_version() {
+    use futures_util::{SinkExt, StreamExt};
+    use keywire::{path::SUBPROTOCOL, proto::v1::PairRequest};
+    use tokio_tungstenite::tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    };
+
+    let (network, other, _, _, _, _, peer_key) = fixtures();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket =
+            tokio_tungstenite::accept_hdr_async(socket, |_: &Request, mut response: Response| {
+                response
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+                Ok(response)
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            websocket.next().await,
+            Some(Ok(Message::Binary(_)))
+        ));
+        websocket
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Library(4002),
+                reason: "incompatible version".into(),
+            })))
+            .await
+            .unwrap();
+    });
+    let result = network
+        .pair_relay(
+            &format!("ws://{address}/"),
+            [1; 16],
+            peer_key,
+            Some([7; 32]),
+            PairRequest {
+                kind: 1,
+                name: "device".into(),
+                ..Default::default()
+            },
+            None,
+            |_| {},
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::Handshake(
+            keywire::connection::Error::IncompatibleVersion
+        ))
+    ));
+    server.await.unwrap();
+    network.close();
+    other.close();
 }
 
 #[tokio::test]
@@ -4144,6 +4306,50 @@ async fn forwarding_service_reports_refusals_and_bounds_concurrent_requests() {
 }
 
 #[tokio::test]
+async fn forwarding_resets_truncated_and_timed_out_targets() {
+    use keywire::mux::{CODE_CANCEL, ResetError};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let limits = Limits {
+        forward_setup_timeout: Duration::from_millis(100),
+        ..Limits::default()
+    };
+    let (owner, member, _, _, _, owner_key, _) =
+        fixtures_with_limits(vec![], vec![], true, true, limits);
+    let (left, right) = tokio::io::duplex(131_080);
+    let (client, server) = tokio::join!(
+        member.dial_path(FramedStream::new(left), owner_key),
+        owner.accept_path(FramedStream::new(right))
+    );
+    let client = client.unwrap();
+    let _server = server.unwrap();
+
+    for truncated in [true, false] {
+        let mut stream = client.session().open_service_stream(2).await.unwrap();
+        stream.write_all(&[1]).await.unwrap();
+        if truncated {
+            stream.close_write().unwrap();
+        }
+        let mut status = [0];
+        let error = tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<ResetError>()),
+            Some(&ResetError {
+                code: CODE_CANCEL,
+                remote: true,
+            })
+        );
+    }
+    owner.close();
+    member.close();
+}
+
+#[tokio::test]
 async fn forwarding_network_limit_and_setup_timeout_release_slots() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let limits = Limits {
@@ -5382,4 +5588,92 @@ async fn incoming_path_shutdown_interrupts_handshake_and_releases_slot() {
     assert!(matches!(server.try_accept(), Err(Error::Busy)));
     drop(permits);
     server.close();
+}
+
+#[tokio::test]
+async fn peer_watch_reports_connection_and_disconnection() {
+    use keywire::network::PathKind;
+    let (local, remote, _, _, _, _, remote_key) = fixtures();
+    let mut changes = local.watch();
+    assert!(local.peers().is_empty());
+    let started = std::time::Instant::now();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (outgoing, incoming) = tokio::join!(
+        local.dial_path(FramedStream::new(left), remote_key),
+        remote.accept_path(FramedStream::new(right)),
+    );
+    let outgoing = outgoing.unwrap();
+    let _incoming = incoming.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            changes.changed().await.unwrap();
+            let peers = local.peers();
+            if let [peer] = peers.as_slice() {
+                assert_eq!(peer.peer.key, remote_key);
+                assert_eq!(peer.path.kind, PathKind::Direct);
+                assert!(peer.since >= started);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // Consume any already queued notification before closing the connection.
+    changes.borrow_and_update();
+    outgoing.close();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            changes.changed().await.unwrap();
+            if local.peers().is_empty() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!local.connected(remote_key));
+    assert!(local.path(remote_key).is_none());
+    local.close();
+    remote.close();
+}
+
+#[tokio::test]
+async fn network_close_releases_a_bounded_roster_watch() {
+    let (existing, other, roster, _, network, _, _) = fixtures();
+    let make_config = || Config {
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network,
+            keypair: Keypair::from_private([1; 32]),
+            features: 0,
+            timeout: Duration::from_secs(10),
+            loopback: None,
+        },
+        roster: roster.clone(),
+        domain: Default::default(),
+        host_secret: None,
+        limits: Limits::default(),
+        compression: Mode::Auto,
+        passive: true,
+        extensions: vec![],
+    };
+    // The fixture network already holds one of the 64 roster watch slots.
+    let mut networks = Vec::with_capacity(63);
+    for _ in 0..63 {
+        networks.push(Network::new(make_config()).unwrap());
+    }
+    assert!(matches!(
+        Network::new(make_config()),
+        Err(Error::Roster(keywire::roster::store::Error::WatchLimit))
+    ));
+    networks.pop().unwrap().close();
+    let replacement = Network::new(make_config()).unwrap();
+    drop(replacement);
+    let replacement = Network::new(make_config()).unwrap();
+    replacement.close();
+    for network in networks {
+        network.close();
+    }
+    existing.close();
+    other.close();
 }
