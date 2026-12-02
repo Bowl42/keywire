@@ -97,6 +97,7 @@ pub struct Stream {
     inner: mux::Stream,
     peer_key: crate::identity::Key,
     peer: Option<crate::network::Peer>,
+    guest: Option<crate::guest_server::GuestPeer>,
     read: Arc<Mutex<ReadSide>>,
     write: WriteSide,
     plain_only: bool,
@@ -106,6 +107,7 @@ impl Stream {
         stream: mux::Stream,
         peer_key: crate::identity::Key,
         peer: Option<crate::network::Peer>,
+        guest: Option<crate::guest_server::GuestPeer>,
         budget: Budget,
         compress_writes: bool,
     ) -> Self {
@@ -151,6 +153,7 @@ impl Stream {
             inner: stream,
             peer_key,
             peer,
+            guest,
             read,
             write,
             plain_only: !compress_writes,
@@ -171,6 +174,10 @@ impl Stream {
     /// Peer identity and admission at connection time, when tracked by a network.
     pub fn peer(&self) -> Option<&crate::network::Peer> {
         self.peer.as_ref()
+    }
+    /// Guest identity and grant, for a stream from an accepted guest.
+    pub fn guest_peer(&self) -> Option<&crate::guest_server::GuestPeer> {
+        self.guest.as_ref()
     }
     /// Enable or disable compression of subsequent writes on this stream.
     pub fn set_write_compression(&self, enabled: bool) {

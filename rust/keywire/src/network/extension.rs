@@ -19,6 +19,7 @@ pub struct Extension {
     pub(crate) connected: Option<Arc<dyn Fn(Conn, bool) + Send + Sync>>,
     pub(crate) ended: Option<Arc<dyn Fn(Conn) + Send + Sync>>,
     pub(crate) attach: Option<Attach>,
+    pub(crate) guests: bool,
 }
 impl std::fmt::Debug for Extension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,7 +48,13 @@ impl Extension {
             connected: None,
             ended: None,
             attach: None,
+            guests: false,
         })
+    }
+    /// Also serve guests admitted with a share.
+    pub fn serve_guests(mut self, enabled: bool) -> Self {
+        self.guests = enabled;
+        self
     }
     /// Set a callback run once when the extension attaches to a network.
     pub fn on_attach<F: Fn(Attachment) -> Result<(), AttachError> + Send + Sync + 'static>(

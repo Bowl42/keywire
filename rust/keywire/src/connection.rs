@@ -155,6 +155,8 @@ pub struct Conn {
     loopback: bool,
     network: Option<(Weak<crate::network::Inner>, u64)>,
     peer_details: Option<crate::network::Peer>,
+    guest: Option<crate::guest_server::GuestPeer>,
+    guest_server: Option<(Weak<crate::guest_server::Inner>, u64)>,
     hash: [u8; 32],
     dialer: bool,
 }
@@ -166,6 +168,19 @@ impl Conn {
     /// Peer identity and admission at connection time, when tracked by a network.
     pub fn peer(&self) -> Option<&crate::network::Peer> {
         self.peer_details.as_ref()
+    }
+    /// Guest identity and grant for an accepted guest connection.
+    pub fn guest_peer(&self) -> Option<&crate::guest_server::GuestPeer> {
+        self.guest.as_ref()
+    }
+    pub(crate) fn attach_guest(
+        &mut self,
+        server: Weak<crate::guest_server::Inner>,
+        id: u64,
+        peer: crate::guest_server::GuestPeer,
+    ) {
+        self.guest_server = Some((server, id));
+        self.guest = Some(peer);
     }
     /// The transcript hash shared by both sides of this handshake.
     pub fn handshake_hash(&self) -> [u8; 32] {
@@ -207,6 +222,13 @@ impl Conn {
         service: u8,
         compressed: bool,
     ) -> Result<Stream, crate::network::Error> {
+        if let Some((server, id)) = &self.guest_server {
+            let server = server
+                .upgrade()
+                .ok_or(crate::network::Error::NotExtension)?;
+            server.authorize_extension(*id, service)?;
+            return Ok(self.open_service(service, compressed).await?);
+        }
         let (network, id) = self
             .network
             .as_ref()
@@ -237,6 +259,7 @@ impl Conn {
             stream,
             self.peer,
             self.peer_details.clone(),
+            self.guest.clone(),
             self.budget.clone(),
             self.mode.compresses(self.loopback),
         )
@@ -296,15 +319,35 @@ impl Conn {
         self.session.close();
     }
 }
-async fn setup<P: Path + 'static>(
+pub(crate) async fn setup<P: Path + 'static>(
+    path: P,
+    hs: Handshake,
+    peer: Key,
+    features: u64,
+    loopback: bool,
+    config: mux::Config,
+    dialer: bool,
+) -> Result<Conn, Error> {
+    setup_with(path, hs, peer, features, (loopback, dialer), config, |_| {
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn setup_with<P, F>(
     path: P,
     mut hs: Handshake,
     peer: Key,
     features: u64,
-    loopback: bool,
+    flags: (bool, bool),
     mut config: mux::Config,
-    dialer: bool,
-) -> Result<Conn, Error> {
+    register: F,
+) -> Result<Conn, Error>
+where
+    P: Path + 'static,
+    F: FnOnce(&Session) -> Result<(), mux::SessionError>,
+{
+    let (loopback, dialer) = flags;
     let hash = hs.hash();
     let Some((send, recv)) = hs.ciphers() else {
         let _ = path.close().await;
@@ -313,13 +356,18 @@ async fn setup<P: Path + 'static>(
     let transport = Arc::new(NoiseTransport::new(path, send.clone(), recv.clone()));
     config.dialer = dialer;
     config.encodings = features & FEATURE_ENCODINGS != 0;
-    let session = match Session::new(Arc::clone(&transport), config) {
+    let prepared = match Session::prepare(Arc::clone(&transport), config) {
         Ok(session) => session,
         Err(error) => {
             let _ = mux::RecordTransport::close(transport.as_ref()).await;
             return Err(error.into());
         }
     };
+    if let Err(error) = register(prepared.session()) {
+        prepared.session().close();
+        return Err(error.into());
+    }
+    let session = prepared.start();
     Ok(Conn {
         session,
         peer,
@@ -329,6 +377,8 @@ async fn setup<P: Path + 'static>(
         loopback,
         network: None,
         peer_details: None,
+        guest: None,
+        guest_server: None,
         hash,
         dialer,
     })
