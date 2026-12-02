@@ -50,7 +50,7 @@ pub enum Error {
     Refused,
     /// The authorization callback supplied a reason for refusing the request.
     #[error("state authorization refused: {0}")]
-    Rejected(Arc<dyn std::error::Error + Send + Sync>),
+    Rejected(#[source] Arc<dyn std::error::Error + Send + Sync>),
     /// The check exceeded its timeout.
     #[error("state authorization timed out")]
     Timeout,
@@ -104,24 +104,40 @@ impl Authorizer {
         F: Fn(QueryContext, AuthRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
-        Self::from_callback(limits, timeout, Arc::new(move |ctx, request| {
-            let future = callback(ctx, request);
-            Box::pin(async move { if future.await { Ok(()) } else { Err(None) } })
-        }))
+        Self::from_callback(
+            limits,
+            timeout,
+            Arc::new(move |ctx, request| {
+                let future = callback(ctx, request);
+                Box::pin(async move { if future.await { Ok(()) } else { Err(None) } })
+            }),
+        )
     }
     /// Construct an authorizer whose callback can retain a refusal reason.
     ///
     /// The reason is available locally and is never sent to the peer.
-    pub fn new_with_reason<F, Fut, E>(limits: Limits, timeout: Duration, callback: F) -> Result<Self, Error>
+    pub fn new_with_reason<F, Fut, E>(
+        limits: Limits,
+        timeout: Duration,
+        callback: F,
+    ) -> Result<Self, Error>
     where
         F: Fn(QueryContext, AuthRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), E>> + Send + 'static,
         E: std::error::Error + Send + Sync + 'static,
     {
-        Self::from_callback(limits, timeout, Arc::new(move |ctx, request| {
-            let future = callback(ctx, request);
-            Box::pin(async move { future.await.map_err(|error| Some(Arc::new(error) as Reason)) })
-        }))
+        Self::from_callback(
+            limits,
+            timeout,
+            Arc::new(move |ctx, request| {
+                let future = callback(ctx, request);
+                Box::pin(async move {
+                    future
+                        .await
+                        .map_err(|error| Some(Arc::new(error) as Reason))
+                })
+            }),
+        )
     }
     fn from_callback(limits: Limits, timeout: Duration, callback: Check) -> Result<Self, Error> {
         let limits = limits
@@ -304,18 +320,29 @@ mod tests {
         #[derive(Debug, thiserror::Error)]
         #[error("application policy refused the request")]
         struct PolicyRefusal;
-        let auth = Authorizer::new_with_reason(Limits::default(), Duration::from_secs(1), |_, _| async {
-            Err::<(), _>(PolicyRefusal)
-        }).unwrap();
+        let auth =
+            Authorizer::new_with_reason(Limits::default(), Duration::from_secs(1), |_, _| async {
+                Err::<(), _>(PolicyRefusal)
+            })
+            .unwrap();
         let error = auth.ask(request()).await.unwrap_err();
-        assert!(error.reason().is_some_and(|reason| reason.is::<PolicyRefusal>()));
-        let allowed = Authorizer::new_with_reason(Limits::default(), Duration::from_secs(1), |_, _| async {
-            Ok::<(), PolicyRefusal>(())
-        }).unwrap();
+        assert!(
+            error
+                .reason()
+                .is_some_and(|reason| reason.is::<PolicyRefusal>())
+        );
+        assert!(std::error::Error::source(&error).is_some());
+        let allowed =
+            Authorizer::new_with_reason(Limits::default(), Duration::from_secs(1), |_, _| async {
+                Ok::<(), PolicyRefusal>(())
+            })
+            .unwrap();
         assert_eq!(allowed.ask(request()).await, Ok(()));
-        let refused = Authorizer::new(Limits::default(), Duration::from_secs(1), |_, _| async { false }).unwrap();
+        let refused = Authorizer::new(Limits::default(), Duration::from_secs(1), |_, _| async {
+            false
+        })
+        .unwrap();
         assert_eq!(refused.ask(request()).await, Err(Error::Refused));
         assert!(Error::Refused.reason().is_none());
     }
-
 }

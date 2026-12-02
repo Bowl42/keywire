@@ -258,16 +258,26 @@ impl<O: Opener> Client<O> {
             return Err(Error::TooLarge);
         }
         let mut hashes = Vec::with_capacity(count as usize);
-        let mut buf = vec![0; size.min(chunk) as usize];
+        let mut hash_buffer = vec![0; size.min(chunk).min(64 << 10) as usize];
         source
             .seek(std::io::SeekFrom::Start(0))
             .await
             .map_err(io_error)?;
         for i in 0..count {
-            let n = chunk.min(size - i * chunk) as usize;
-            source.read_exact(&mut buf[..n]).await.map_err(io_error)?;
-            hashes.push(Sha256::digest(&buf[..n]).into());
+            let mut remaining = chunk.min(size - i * chunk);
+            let mut hash = Sha256::new();
+            while remaining > 0 {
+                let n = remaining.min(hash_buffer.len() as u64) as usize;
+                source
+                    .read_exact(&mut hash_buffer[..n])
+                    .await
+                    .map_err(io_error)?;
+                hash.update(&hash_buffer[..n]);
+                remaining -= n as u64;
+            }
+            hashes.push(hash.finalize().into());
         }
+        drop(hash_buffer);
         let digest = blobtree::digest(&hashes);
         let request = state::WriteBlob {
             prefix: prefix.into(),
@@ -301,6 +311,7 @@ impl<O: Opener> Client<O> {
             .seek(std::io::SeekFrom::Start(held))
             .await
             .map_err(io_error)?;
+        let mut buf = vec![0; chunk.min(size - held) as usize];
         let start = blobtree::chunks(held, chunk).map_err(blob_error)?;
         for i in start..count {
             let n = chunk.min(size - i * chunk) as usize;

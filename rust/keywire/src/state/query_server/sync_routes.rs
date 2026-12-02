@@ -62,39 +62,31 @@ impl SyncRoutes {
             .ok()
     }
     async fn run(self: Arc<Self>, conn: Conn, slots: Arc<Semaphore>, dialer: bool) {
-        let mut changes = self.state.shared_changes();
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + self.timeouts.interval,
-            self.timeouts.interval,
-        );
-        let mut pending = dialer;
-        loop {
-            if pending && let Ok(_permit) = slots.clone().try_acquire_owned() {
-                self.initiate(&conn).await;
-            }
-            tokio::select! {
-                _ = conn.closed() => break,
-                changed = changes.changed() => {
-                    if changed.is_err() || self.state.is_stopped() { break; }
-                    let delay = tokio::time::sleep(self.timeouts.debounce);
-                    tokio::pin!(delay);
-                    loop {
-                        tokio::select! {
-                            _ = conn.closed() => return,
-                            result = changes.changed() => {
-                                if result.is_err() { return; }
-                                delay.as_mut().reset(tokio::time::Instant::now() + self.timeouts.debounce);
-                            },
-                            _ = &mut delay => break,
-                        }
+        let due_conn = conn.clone();
+        let run_conn = conn.clone();
+        let routes = self.clone();
+        run_schedule(
+            self.state.shared_changes(),
+            self.state.stop_signal(),
+            conn.closed(),
+            Schedule {
+                interval: self.timeouts.interval,
+                debounce: self.timeouts.debounce,
+                now: dialer,
+            },
+            move || {
+                let conn = run_conn.clone();
+                let slots = slots.clone();
+                let routes = routes.clone();
+                async move {
+                    if let Ok(_permit) = slots.try_acquire_owned() {
+                        routes.initiate(&conn).await;
                     }
-                    pending = true;
                 }
-                _ = interval.tick() => {
-                    pending = matches!(conn.admitted(), Some((Role::Owner, Role::Owner)));
-                }
-            }
-        }
+            },
+            move || matches!(due_conn.admitted(), Some((Role::Owner, Role::Owner))),
+        )
+        .await;
     }
     async fn initiate(&self, conn: &Conn) {
         let deadline = tokio::time::Instant::now() + self.timeouts.sync;
@@ -272,5 +264,224 @@ impl SyncRoutes {
             .shared_mark_synced(conn, &names)
             .map_err(|_| ())?;
         Ok(())
+    }
+}
+
+struct Schedule {
+    interval: std::time::Duration,
+    debounce: std::time::Duration,
+    now: bool,
+}
+
+// Timers remain active during an exchange; all asks in flight coalesce into
+// one subsequent exchange, as in the Go runner.
+async fn run_schedule<F, Fut, D, Closed>(
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+    closed: Closed,
+    schedule: Schedule,
+    mut run: F,
+    due: D,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+    D: Fn() -> bool,
+    Closed: std::future::Future,
+{
+    use std::future::pending;
+    use tokio::time::{Instant, MissedTickBehavior};
+
+    let mut interval =
+        tokio::time::interval_at(Instant::now() + schedule.interval, schedule.interval);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pending_run = schedule.now;
+    let mut debounce_at = None;
+    let mut running: Option<tokio::task::JoinHandle<()>> = None;
+    tokio::pin!(closed);
+    loop {
+        if *stopped.borrow() {
+            break;
+        }
+        if pending_run && running.is_none() {
+            pending_run = false;
+            running = Some(tokio::spawn(run()));
+        }
+        tokio::select! {
+            _ = &mut closed => break,
+            changed = stopped.changed() => {
+                if changed.is_err() || *stopped.borrow() { break; }
+            },
+            changed = changes.changed() => {
+                if changed.is_err() { break; }
+                debounce_at = Some(Instant::now() + schedule.debounce);
+            },
+            _ = interval.tick() => {
+                if due() { pending_run = true; }
+            },
+            _ = async {
+                match debounce_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => pending::<()>().await,
+                }
+            } => {
+                debounce_at = None;
+                pending_run = true;
+            },
+            _ = async {
+                match running.as_mut() {
+                    Some(task) => { let _ = task.await; },
+                    None => pending::<()>().await,
+                }
+            } => running = None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{future::pending, time::Duration};
+    use tokio::sync::{mpsc, watch};
+
+    #[tokio::test(start_paused = true)]
+    async fn schedule_coalesces_changes_and_ticks_during_an_exchange() {
+        let (changes, changed) = watch::channel(0);
+        let (stopped, stop) = watch::channel(false);
+        let (starts, mut started) = mpsc::channel(4);
+        let releases = Arc::new(Semaphore::new(0));
+        let task = tokio::spawn(run_schedule(
+            changed,
+            stop,
+            pending::<()>(),
+            Schedule {
+                interval: Duration::from_secs(5),
+                debounce: Duration::from_secs(2),
+                now: true,
+            },
+            {
+                let releases = releases.clone();
+                move || {
+                    let starts = starts.clone();
+                    let releases = releases.clone();
+                    async move {
+                        starts.send(()).await.unwrap();
+                        releases.acquire().await.unwrap().forget();
+                    }
+                }
+            },
+            || true,
+        ));
+        started.recv().await.unwrap();
+        changes.send_replace(1);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        changes.send_replace(2);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        releases.add_permits(1);
+        tokio::time::timeout(Duration::from_millis(1), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Several timer ticks during the second exchange ask for only one more.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::task::yield_now().await;
+        releases.add_permits(1);
+        tokio::time::timeout(Duration::from_millis(1), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        releases.add_permits(1);
+        tokio::task::yield_now().await;
+        assert!(started.try_recv().is_err());
+        stopped.send_replace(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn schedule_debounces_changes_without_periodic_member_sync_and_stops() {
+        let (changes, changed) = watch::channel(0);
+        let (stopped, stop) = watch::channel(false);
+        let (starts, mut started) = mpsc::channel(4);
+        let task = tokio::spawn(run_schedule(
+            changed,
+            stop,
+            pending::<()>(),
+            Schedule {
+                interval: Duration::from_secs(5),
+                debounce: Duration::from_secs(2),
+                now: false,
+            },
+            move || {
+                let starts = starts.clone();
+                async move {
+                    starts.send(()).await.unwrap();
+                }
+            },
+            || false,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::task::yield_now().await;
+        assert!(started.try_recv().is_err());
+        changes.send_replace(1);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        changes.send_replace(2);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(started.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_millis(1), started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        stopped.send_replace(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_the_runner_allows_an_active_exchange_to_finish() {
+        let (_changes, changed) = watch::channel(0);
+        let (stopped, stop) = watch::channel(false);
+        let (starts, mut started) = mpsc::channel(1);
+        let (ends, mut ended) = mpsc::channel(1);
+        let releases = Arc::new(Semaphore::new(0));
+        let task = tokio::spawn(run_schedule(
+            changed,
+            stop,
+            pending::<()>(),
+            Schedule {
+                interval: Duration::from_secs(60),
+                debounce: Duration::from_secs(1),
+                now: true,
+            },
+            {
+                let releases = releases.clone();
+                move || {
+                    let (starts, ends, releases) = (starts.clone(), ends.clone(), releases.clone());
+                    async move {
+                        starts.send(()).await.unwrap();
+                        releases.acquire().await.unwrap().forget();
+                        ends.send(()).await.unwrap();
+                    }
+                }
+            },
+            || true,
+        ));
+        started.recv().await.unwrap();
+        stopped.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ended.try_recv().is_err());
+        releases.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(1), ended.recv())
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

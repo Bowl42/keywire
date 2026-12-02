@@ -15,6 +15,7 @@ pub(super) struct Config {
     pub(super) frozen: bool,
     pub(super) routes: Option<Arc<CollectionRoutes>>,
     pub(super) on_subscribed: Option<SubscriptionObserver>,
+    pub(super) on_refused: Option<super::RefusalObserver>,
 }
 pub(super) struct CollectionRoutes {
     state: Arc<OwnedState>,
