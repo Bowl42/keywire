@@ -8,6 +8,9 @@ pub mod wire;
 /// Shared collection entry primitives.
 pub mod shared;
 
+/// Shared synchronization summary validation.
+pub mod sync;
+
 /// State limits and frame bounds.
 pub mod limits;
 

@@ -304,7 +304,7 @@ impl ChannelRoutes {
             return;
         }
         let (cancel, cancellation) = watch::channel(false);
-        let admission = if let Some(admit) = &route.admit {
+        let mut admission = if let Some(admit) = &route.admit {
             let Ok(permit) = server.admitting.clone().try_acquire_owned() else {
                 server
                     .guarded_fail(
@@ -380,11 +380,12 @@ impl ChannelRoutes {
         let read = tokio::select! {
             result = tokio::time::timeout(read_for, head.rest()) => result,
             _ = stream.ended() => { cancel.send_replace(true); return; },
-            _ = guard.denied() => { cancel.send_replace(true); server.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
+            _ = guard.denied() => { cancel.send_replace(true); drop(admission.take()); server.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
         };
         let env = match read {
             Ok(Ok(env)) => env,
             Err(_) if due.is_some_and(|d| Instant::now() >= d) => {
+                drop(admission.take());
                 server
                     .guarded_fail(
                         &guard,
@@ -409,6 +410,7 @@ impl ChannelRoutes {
             match tokio::time::timeout_at(due, guard.begin_write()).await {
                 Ok(opened) => opened,
                 Err(_) => {
+                    drop(admission.take());
                     server
                         .guarded_fail(
                             &guard,
@@ -502,9 +504,12 @@ impl ChannelRoutes {
         let handler = route.handler.clone();
         let handler_channel = channel.clone();
         let handler_context = context.clone();
+        let handler_admission = admission.clone();
+        let handler_slot = Arc::new(slot);
+        let serving_slot = handler_slot.clone();
         let mut task = tokio::spawn(async move {
-            let _slot = slot;
-            let _admission = admission;
+            let _slot = handler_slot;
+            let _admission = handler_admission;
             handler(
                 handler_context,
                 peer,
@@ -532,8 +537,23 @@ impl ChannelRoutes {
                 return;
             }
         }
+        drop(serving_slot);
+        // The handler and any deadline-bound drain have ended. The Go
+        // serving call releases admission before its final guarded reply.
+        drop(admission.take());
         let closed = *channel.inner.send.lock().await;
-        if !guard.check().await {
+        let checked = if let Some(deadline) = due {
+            match tokio::time::timeout_at(deadline, guard.check()).await {
+                Ok(checked) => checked,
+                Err(_) => {
+                    drop(admission.take());
+                    guard.check().await
+                }
+            }
+        } else {
+            guard.check().await
+        };
+        if !checked {
             raw_failure(
                 server,
                 stream.as_ref(),
