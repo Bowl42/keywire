@@ -8,9 +8,9 @@ use super::{
 use crate::roster::store::{Grant, GrantKind};
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 /// Default delay after the last record change.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(5);
@@ -161,7 +161,7 @@ impl Publisher {
                 }
                 tokio::select! {
                     changed = changes.changed() => { if changed.is_err() { return; } },
-                    _ = tokio::time::sleep_until(due.into()) => { break; }
+                    _ = tokio::time::sleep_until(due) => { break; }
                 }
             }
             let now = SystemTime::now()

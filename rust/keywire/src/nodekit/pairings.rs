@@ -74,10 +74,12 @@ impl Pairings {
     fn changed(&self) {
         self.0.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
-    /// Returns pending requests in insertion order.
+    /// Returns pending requests ordered by start time and then by identifier.
     pub fn list(&self) -> Result<Vec<Pending>, Error> {
         let waiting = self.0.waiting.lock().map_err(|_| Error::Poisoned)?;
-        Ok(waiting.iter().map(|entry| entry.info.clone()).collect())
+        let mut pending: Vec<_> = waiting.iter().map(|entry| entry.info.clone()).collect();
+        pending.sort_unstable_by(|a, b| a.started.cmp(&b.started).then_with(|| a.id.cmp(&b.id)));
+        Ok(pending)
     }
     /// Waits for an answer; dropping this future removes the request.
     pub async fn approve(&self, pairing: Pairing, expires: Option<SystemTime>) -> Approval {
@@ -186,5 +188,44 @@ impl Default for Pairings {
             waiting: Mutex::new(Vec::new()),
             changed,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{noise::Pattern, proto::v1::PairRequest};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn list_orders_by_start_time_then_identifier() {
+        let pairings = Pairings::default();
+        let mut receivers = Vec::new();
+        {
+            let mut waiting = pairings.0.waiting.lock().unwrap();
+            for (id, seconds) in [(3, 10), (2, 5), (1, 5), (4, 15)] {
+                let (answer, receiver) = oneshot::channel();
+                receivers.push(receiver);
+                waiting.push(Entry {
+                    info: Pending {
+                        id: [id; 16],
+                        pairing: Pairing {
+                            pattern: Pattern::Knock,
+                            key: [0; 32],
+                            request: PairRequest::default(),
+                            code: String::new(),
+                            invite: [0; 16],
+                            relayed: false,
+                        },
+                        started: UNIX_EPOCH + Duration::from_secs(seconds),
+                        expires: None,
+                    },
+                    answer,
+                });
+            }
+        }
+        let ids: Vec<_> = pairings.list().unwrap().iter().map(|p| p.id[0]).collect();
+        assert_eq!(ids, [1, 2, 3, 4]);
+        drop(receivers);
     }
 }

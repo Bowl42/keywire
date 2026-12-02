@@ -313,3 +313,71 @@ async fn publisher_debounces_and_throttles_updates() {
     assert_eq!(node.roster.snapshot().unwrap().records().len(), count);
     task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn publisher_obeys_debounce_and_throttle_boundaries() {
+    use keywire::nodekit::publisher::{DEFAULT_DEBOUNCE, DEFAULT_THROTTLE, Publisher, Record};
+    use std::time::Duration;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let publisher = Arc::new(Publisher::new(node.clone(), Duration::ZERO, Duration::ZERO));
+    let runner = publisher.clone();
+    let task = tokio::spawn(async move { runner.run(|error| panic!("{error}")).await });
+    tokio::task::yield_now().await;
+    let record = |endpoint: &str| Record {
+        info: SelfInfo {
+            name: "owner".into(),
+            meta: vec![7],
+        },
+        endpoints: vec![endpoint.into()],
+        relays: vec![],
+    };
+    let endpoints = || {
+        node.roster.snapshot().unwrap().owners()[0]
+            .endpoints
+            .clone()
+    };
+    publisher.set(record("ws://a.example")).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(DEFAULT_DEBOUNCE - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(endpoints().is_empty());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(endpoints(), ["ws://a.example"]);
+
+    publisher.set(record("ws://b.example")).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(DEFAULT_THROTTLE - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(endpoints(), ["ws://a.example"]);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(endpoints(), ["ws://b.example"]);
+
+    publisher.set(record("ws://c.example")).unwrap();
+    publisher.flush(now + 1).unwrap();
+    assert_eq!(endpoints(), ["ws://c.example"]);
+    let records = node.roster.snapshot().unwrap().records();
+    tokio::task::yield_now().await;
+    tokio::time::advance(DEFAULT_THROTTLE).await;
+    tokio::task::yield_now().await;
+    assert_eq!(node.roster.snapshot().unwrap().records(), records);
+    task.abort();
+}
