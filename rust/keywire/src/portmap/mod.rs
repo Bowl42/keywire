@@ -128,6 +128,9 @@ pub enum Error {
     /// The gateway does not support PCP version 2.
     #[error("portmap: gateway does not speak PCP version 2")]
     UnsupportedPcp,
+    /// PCP returned an IPv6 address for an IPv4 mapping request.
+    #[error("portmap: PCP granted {0} to an IPv4 request")]
+    PcpIpv6Address(std::net::Ipv6Addr),
     /// Router rejected a protocol operation.
     #[error("portmap: {0}")]
     Protocol(&'static str),

@@ -155,6 +155,9 @@ pub struct Conn {
     loopback: bool,
     network: Option<(Weak<crate::network::Inner>, u64)>,
     peer_details: Option<crate::network::Peer>,
+    forwarded: bool,
+    relayed: bool,
+    via: String,
     hash: [u8; 32],
     dialer: bool,
 }
@@ -163,9 +166,14 @@ impl Conn {
     pub fn peer_key(&self) -> Key {
         self.peer
     }
-    /// Peer identity and admission at connection time, when tracked by a network.
+    /// Peer details at connection time, or `None` if the peer was not admitted
+    /// by the local roster or this connection is not tracked by a network.
     pub fn peer(&self) -> Option<&crate::network::Peer> {
         self.peer_details.as_ref()
+    }
+    /// Forwarding node key in hexadecimal or relay URL; empty for a direct path.
+    pub fn via(&self) -> &str {
+        &self.via
     }
     /// The transcript hash shared by both sides of this handshake.
     pub fn handshake_hash(&self) -> [u8; 32] {
@@ -191,10 +199,25 @@ impl Conn {
         &mut self,
         network: Weak<crate::network::Inner>,
         id: u64,
-        peer: crate::network::Peer,
+        peer: Option<crate::network::Peer>,
+        route: Option<(String, bool)>,
     ) {
         self.network = Some((network, id));
-        self.peer_details = Some(peer);
+        self.peer_details = peer;
+        if let Some((via, relayed)) = route {
+            self.forwarded = true;
+            self.relayed = relayed;
+            self.via = via;
+        }
+    }
+    pub(crate) fn forwarded(&self) -> bool {
+        self.forwarded
+    }
+    pub(crate) fn relayed(&self) -> bool {
+        self.relayed
+    }
+    pub(crate) fn network_context(&self) -> Option<(&Weak<crate::network::Inner>, u64)> {
+        self.network.as_ref().map(|(network, id)| (network, *id))
     }
     /// Current local and remote roster roles, if both devices remain admitted.
     pub fn admitted(&self) -> Option<(crate::roster::state::Role, crate::roster::state::Role)> {
@@ -296,15 +319,16 @@ impl Conn {
         self.session.close();
     }
 }
-async fn setup<P: Path + 'static>(
+async fn setup<P: Path + 'static, F: FnOnce(&Session) -> Result<(), mux::SessionError>>(
     path: P,
     mut hs: Handshake,
     peer: Key,
     features: u64,
-    loopback: bool,
+    mode: (bool, bool),
     mut config: mux::Config,
-    dialer: bool,
+    prepare: F,
 ) -> Result<Conn, Error> {
+    let (loopback, dialer) = mode;
     let hash = hs.hash();
     let Some((send, recv)) = hs.ciphers() else {
         let _ = path.close().await;
@@ -313,13 +337,19 @@ async fn setup<P: Path + 'static>(
     let transport = Arc::new(NoiseTransport::new(path, send.clone(), recv.clone()));
     config.dialer = dialer;
     config.encodings = features & FEATURE_ENCODINGS != 0;
-    let session = match Session::new(Arc::clone(&transport), config) {
+    let prepared = match Session::prepare(Arc::clone(&transport), config) {
         Ok(session) => session,
         Err(error) => {
             let _ = mux::RecordTransport::close(transport.as_ref()).await;
             return Err(error.into());
         }
     };
+    if let Err(error) = prepare(prepared.session()) {
+        prepared.session().close();
+        let _ = mux::RecordTransport::close(transport.as_ref()).await;
+        return Err(error.into());
+    }
+    let session = prepared.start();
     Ok(Conn {
         session,
         peer,
@@ -329,6 +359,9 @@ async fn setup<P: Path + 'static>(
         loopback,
         network: None,
         peer_details: None,
+        forwarded: false,
+        relayed: false,
+        via: String::new(),
         hash,
         dialer,
     })
@@ -357,6 +390,20 @@ pub async fn dial<P: Path + 'static>(
     remote: Key,
     credentials: &[&[u8]],
     mux_config: mux::Config,
+) -> Result<Conn, Error> {
+    dial_with(path, cfg, remote, credentials, mux_config, |_| Ok(())).await
+}
+
+pub(crate) async fn dial_with<
+    P: Path + 'static,
+    F: FnOnce(&Session) -> Result<(), mux::SessionError>,
+>(
+    path: P,
+    cfg: &HandshakeConfig,
+    remote: Key,
+    credentials: &[&[u8]],
+    mux_config: mux::Config,
+    prepare: F,
 ) -> Result<Conn, Error> {
     let operation = async {
         let claim = if cfg.features != 0 {
@@ -420,7 +467,16 @@ pub async fn dial<P: Path + 'static>(
         .and_then(|r| r);
     match result {
         Ok((hs, features, loopback)) => {
-            setup(path, hs, remote, features, loopback, mux_config, true).await
+            setup(
+                path,
+                hs,
+                remote,
+                features,
+                (loopback, true),
+                mux_config,
+                prepare,
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;
@@ -493,20 +549,22 @@ pub async fn accept<P: Path + 'static, R: CredentialRoster>(
     roster: &mut R,
     mux_config: mux::Config,
 ) -> Result<Conn, Error> {
-    accept_with(path, cfg, roster, mux_config, |_, _| {}).await
+    accept_with(path, cfg, roster, mux_config, |_, _| {}, |_| Ok(())).await
 }
 
-pub(crate) async fn accept_with<P, R, F>(
+pub(crate) async fn accept_with<P, R, F, G>(
     path: P,
     cfg: &HandshakeConfig,
     roster: &mut R,
     mut mux_config: mux::Config,
     configure: F,
+    prepare: G,
 ) -> Result<Conn, Error>
 where
     P: Path + 'static,
     R: CredentialRoster,
     F: FnOnce(Key, &mut mux::Config),
+    G: FnOnce(&Session) -> Result<(), mux::SessionError>,
 {
     let operation = async {
         let first = receive_first(&path).await?;
@@ -522,7 +580,16 @@ where
     match result {
         Ok((hs, peer, features, loopback)) => {
             configure(peer, &mut mux_config);
-            setup(path, hs, peer, features, loopback, mux_config, false).await
+            setup(
+                path,
+                hs,
+                peer,
+                features,
+                (loopback, false),
+                mux_config,
+                prepare,
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;
@@ -540,21 +607,23 @@ pub async fn accept_first<P: Path + 'static, R: CredentialRoster>(
     first: &[u8],
     mux_config: mux::Config,
 ) -> Result<Conn, Error> {
-    accept_first_with(path, cfg, roster, first, mux_config, |_, _| {}).await
+    accept_first_with(path, cfg, roster, first, mux_config, |_, _| {}, |_| Ok(())).await
 }
 
-pub(crate) async fn accept_first_with<P, R, F>(
+pub(crate) async fn accept_first_with<P, R, F, G>(
     path: P,
     cfg: &HandshakeConfig,
     roster: &mut R,
     first: &[u8],
     mut mux_config: mux::Config,
     configure: F,
+    prepare: G,
 ) -> Result<Conn, Error>
 where
     P: Path + 'static,
     R: CredentialRoster,
     F: FnOnce(Key, &mut mux::Config),
+    G: FnOnce(&Session) -> Result<(), mux::SessionError>,
 {
     let result = tokio::time::timeout(cfg.timeout, accept_ik_message(&path, cfg, roster, first))
         .await
@@ -563,7 +632,16 @@ where
     match result {
         Ok((hs, peer, features, loopback)) => {
             configure(peer, &mut mux_config);
-            setup(path, hs, peer, features, loopback, mux_config, false).await
+            setup(
+                path,
+                hs,
+                peer,
+                features,
+                (loopback, false),
+                mux_config,
+                prepare,
+            )
+            .await
         }
         Err(e) => {
             let _ = path.close().await;

@@ -1,5 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
-use keywire::path::{MAX_WIRE_MESSAGE, Path, SUBPROTOCOL, WebSocketError, WebSocketPath};
+use keywire::path::{
+    MAX_RELAY_WIRE_MESSAGE, MAX_WIRE_MESSAGE, Path, SUBPROTOCOL, WebSocketError, WebSocketPath,
+};
 use tokio::{io::duplex, net::TcpListener};
 use tokio_tungstenite::tungstenite::{
     Message,
@@ -33,6 +35,32 @@ async fn client_server_binary_messages_and_limit() {
     assert_eq!(n, MAX_WIRE_MESSAGE);
     assert!(buf.iter().all(|b| *b == 3));
     assert!(client.send(&vec![0; MAX_WIRE_MESSAGE + 1]).await.is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_websocket_accepts_its_larger_message_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let path = WebSocketPath::accept(stream, MAX_RELAY_WIRE_MESSAGE)
+            .await
+            .unwrap();
+        let mut buffer = vec![0; MAX_RELAY_WIRE_MESSAGE];
+        let len = path.receive(&mut buffer).await.unwrap();
+        assert_eq!(len, MAX_RELAY_WIRE_MESSAGE);
+        assert!(buffer.iter().all(|byte| *byte == 7));
+    });
+    let path = WebSocketPath::dial(&format!("ws://{address}/"), MAX_RELAY_WIRE_MESSAGE)
+        .await
+        .unwrap();
+    path.send(&vec![7; MAX_RELAY_WIRE_MESSAGE]).await.unwrap();
+    assert!(
+        path.send(&vec![0; MAX_RELAY_WIRE_MESSAGE + 1])
+            .await
+            .is_err()
+    );
     server.await.unwrap();
 }
 
@@ -85,6 +113,32 @@ async fn rejects_other_versions_and_text() {
 }
 
 #[tokio::test]
+async fn text_message_is_refused_without_closing_the_websocket() {
+    let (a, b) = duplex(8192);
+    let server = tokio::spawn(async move {
+        let path = WebSocketPath::accept(a, MAX_WIRE_MESSAGE).await.unwrap();
+        let mut buffer = [0; 16];
+        assert_eq!(
+            path.receive(&mut buffer).await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let length = path.receive(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..length], b"binary");
+    });
+    let mut request = "ws://localhost/".into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+    let (mut client, _) = tokio_tungstenite::client_async(request, b).await.unwrap();
+    client.send(Message::Text("text".into())).await.unwrap();
+    client
+        .send(Message::Binary(b"binary".to_vec().into()))
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelling_read_drops_socket() {
     let (a, b) = duplex(8192);
     let server =
@@ -105,6 +159,125 @@ async fn cancelling_read_drops_socket() {
         .unwrap();
     assert!(message.is_none() || message.is_some_and(|m| m.is_err()));
     assert!(path.send(&[]).await.is_err());
+}
+
+#[tokio::test]
+async fn replaced_registration_sends_its_close_code_and_waits_for_reply() {
+    let (a, b) = duplex(8192);
+    let server =
+        tokio::spawn(async move { WebSocketPath::accept(a, MAX_WIRE_MESSAGE).await.unwrap() });
+    let mut request = "ws://localhost/".into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+    let (mut client, _) = tokio_tungstenite::client_async(request, b).await.unwrap();
+    let path = std::sync::Arc::new(server.await.unwrap());
+    let closing = {
+        let path = path.clone();
+        tokio::spawn(async move { path.close_replaced().await })
+    };
+    let Some(Ok(Message::Close(Some(frame)))) = client.next().await else {
+        panic!("expected a close frame");
+    };
+    assert_eq!(frame.code, CloseCode::Library(4001));
+    assert_eq!(frame.reason, "replaced");
+    assert!(!closing.is_finished());
+    assert!(path.send(b"too late").await.is_err());
+    client.flush().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), closing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(path.send(b"closed").await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replaced_registration_close_has_a_bounded_wait() {
+    let (a, b) = duplex(8192);
+    let server =
+        tokio::spawn(async move { WebSocketPath::accept(a, MAX_WIRE_MESSAGE).await.unwrap() });
+    let mut request = "ws://localhost/".into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+    let (_client, _) = tokio_tungstenite::client_async(request, b).await.unwrap();
+    let path = server.await.unwrap();
+    for timeout in [std::time::Duration::ZERO, std::time::Duration::MAX] {
+        assert_eq!(
+            path.close_replaced_with_timeout(timeout)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+    let start = tokio::time::Instant::now();
+    let error = path
+        .close_replaced_with_timeout(std::time::Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
+    assert!(path.send(b"closed").await.is_err());
+}
+
+#[tokio::test]
+async fn replaced_close_interrupts_a_pending_reader() {
+    let (a, b) = duplex(8192);
+    let server =
+        tokio::spawn(async move { WebSocketPath::accept(a, MAX_WIRE_MESSAGE).await.unwrap() });
+    let mut request = "ws://localhost/".into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+    let (mut client, _) = tokio_tungstenite::client_async(request, b).await.unwrap();
+    let path = std::sync::Arc::new(server.await.unwrap());
+    let reader = {
+        let path = path.clone();
+        tokio::spawn(async move { path.receive(&mut [0; 8]).await })
+    };
+    tokio::task::yield_now().await;
+    let closer = {
+        let path = path.clone();
+        tokio::spawn(async move { path.close_replaced().await })
+    };
+    assert!(matches!(
+        client.next().await,
+        Some(Ok(Message::Close(Some(_))))
+    ));
+    client.flush().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), closer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(reader.await.unwrap().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replaced_close_times_out_behind_a_blocked_writer() {
+    let (a, b) = duplex(1024);
+    let server =
+        tokio::spawn(async move { WebSocketPath::accept(a, MAX_WIRE_MESSAGE).await.unwrap() });
+    let mut request = "ws://localhost/".into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+    let (_client, _) = tokio_tungstenite::client_async(request, b).await.unwrap();
+    let path = std::sync::Arc::new(server.await.unwrap());
+    let writing = {
+        let path = path.clone();
+        tokio::spawn(async move { path.send(&vec![7; MAX_WIRE_MESSAGE]).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!writing.is_finished());
+    let error = path
+        .close_replaced_with_timeout(std::time::Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(writing.await.unwrap().is_err());
 }
 
 #[tokio::test]
@@ -152,6 +325,12 @@ async fn incompatible_close_during_fragmented_message_is_distinct() {
 async fn upgraded_websocket_requires_bounded_settings_and_selected_protocol() {
     use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+    let (socket, _peer) = duplex(1024);
+    let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(socket, Role::Server, None).await;
+    assert!(matches!(
+        WebSocketPath::from_upgraded(ws, SUBPROTOCOL, MAX_RELAY_WIRE_MESSAGE + 1),
+        Err(WebSocketError::InvalidLimit)
+    ));
     let (socket, _peer) = duplex(1024);
     let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(socket, Role::Server, None).await;
     assert!(matches!(
