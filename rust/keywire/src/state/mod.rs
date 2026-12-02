@@ -10,3 +10,10 @@ pub mod shared;
 
 /// State limits and frame bounds.
 pub mod limits;
+
+/// Transactional state stores.
+pub mod store;
+
+/// Reusable state store conformance checks.
+#[cfg(any(test, feature = "storetest"))]
+pub mod storetest;
