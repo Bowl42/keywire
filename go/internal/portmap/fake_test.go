@@ -89,7 +89,7 @@ func pcpServer(external netip.AddrPort) func([]byte) []byte {
 		copy(res[4:8], req[4:8])
 		copy(res[24:60], req[24:60])
 		binary.BigEndian.PutUint16(res[42:44], external.Port())
-		ext := netip.AddrFrom4(external.Addr().As4()).As16()
+		ext := external.Addr().As16() // IPv4-mapped for an IPv4 address
 		copy(res[44:60], ext[:])
 		return res
 	}
