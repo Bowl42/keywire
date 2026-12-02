@@ -12,5 +12,7 @@ pub mod proto;
 pub mod discovery;
 /// Device and network identities.
 pub mod identity;
+/// State wire primitives.
+pub mod state;
 /// URL validation.
 pub mod urls;
