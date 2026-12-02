@@ -273,15 +273,21 @@ impl Cipher {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Symmetric {
     ck: [u8; 32],
     h: [u8; 32],
     cipher: Option<Cipher>,
 }
+impl std::fmt::Debug for Symmetric {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Symmetric").finish_non_exhaustive()
+    }
+}
 impl Drop for Symmetric {
     fn drop(&mut self) {
         self.ck.zeroize();
+        self.h.zeroize();
     }
 }
 impl Symmetric {
@@ -342,7 +348,7 @@ impl Symmetric {
         self.hash(if encrypt { &out } else { input });
         Ok(out)
     }
-    fn split(&self) -> Result<(Cipher, Cipher), NoiseError> {
+    fn split(&mut self) -> Result<(Cipher, Cipher), NoiseError> {
         let out = self.derive(&[], 2)?;
         let mut a = [0; 32];
         let mut b = [0; 32];
@@ -351,6 +357,9 @@ impl Symmetric {
         let result = (Cipher::new(a), Cipher::new(b));
         a.zeroize();
         b.zeroize();
+        self.ck.zeroize();
+        self.h.zeroize();
+        self.cipher = None;
         Ok(result)
     }
 }
@@ -371,7 +380,6 @@ const XX: &[&[Token]] = &[&[E], &[E, Ee, S, Es], &[S, Se]];
 const XXPSK: &[&[Token]] = &[&[E], &[E, Ee, S, Es], &[S, Se, Psk]];
 
 /// Stateful Noise handshake.
-#[derive(Debug)]
 pub struct Handshake {
     config: Config,
     symmetric: Symmetric,
@@ -379,6 +387,15 @@ pub struct Handshake {
     remote_static: Option<[u8; 32]>,
     remote_ephemeral: Option<[u8; 32]>,
     ciphers: Option<(Cipher, Cipher)>,
+    completed_hash: Option<zeroize::Zeroizing<[u8; 32]>>,
+}
+impl std::fmt::Debug for Handshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handshake")
+            .field("index", &self.index)
+            .field("done", &self.done())
+            .finish_non_exhaustive()
+    }
 }
 impl Handshake {
     /// Start a handshake with a bounded prologue.
@@ -421,6 +438,7 @@ impl Handshake {
             remote_static,
             remote_ephemeral: None,
             ciphers: None,
+            completed_hash: None,
         })
     }
     fn messages(&self) -> &'static [&'static [Token]] {
@@ -436,7 +454,9 @@ impl Handshake {
     }
     /// Handshake hash, including after an intermediate message.
     pub fn hash(&self) -> [u8; 32] {
-        self.symmetric.h
+        self.completed_hash
+            .as_ref()
+            .map_or(self.symmetric.h, |h| **h)
     }
     /// Peer static key, once learned.
     pub fn remote_static(&self) -> Option<[u8; 32]> {
@@ -494,7 +514,9 @@ impl Handshake {
     fn advance(&mut self) -> Result<(), NoiseError> {
         self.index += 1;
         if self.index == self.messages().len() {
+            let hash = zeroize::Zeroizing::new(self.symmetric.h);
             let (a, b) = self.symmetric.split()?;
+            self.completed_hash = Some(hash);
             self.ciphers = Some(if self.config.initiator {
                 (a, b)
             } else {
@@ -1007,10 +1029,37 @@ mod tests {
         let m = a.write_message(&[]).unwrap();
         b.read_message(&m).unwrap();
         for hs in [&a, &b] {
+            assert_eq!(hs.symmetric.ck, [0; 32]);
+            assert_eq!(hs.symmetric.h, [0; 32]);
+            assert!(hs.symmetric.cipher.is_none());
+            for key in [
+                &hs.ciphers.as_ref().unwrap().0.key,
+                &hs.ciphers.as_ref().unwrap().1.key,
+            ] {
+                assert!(!format!("{hs:?}").contains(&format!("{key:?}")));
+            }
             assert_eq!(*hs.config.static_key.private(), [0; 32]);
             assert!(hs.config.ephemeral.is_none());
             assert!(hs.config.psk.is_none());
         }
+        let key = a.ciphers.as_ref().unwrap().0.key;
+        let wrapped = crate::pairing::InviteMatch {
+            id: [1; 16],
+            index: 0,
+            payload: Vec::new(),
+            handshake: a,
+        };
+        assert!(!format!("{wrapped:?}").contains(&format!("{key:?}")));
+    }
+
+    #[test]
+    fn symmetric_debug_redacts_material() {
+        let mut state = Symmetric::new(b"test");
+        state.ck = [42; 32];
+        state.h = [43; 32];
+        let debug = format!("{state:?}");
+        assert!(!debug.contains(&format!("{:?}", state.ck)));
+        assert!(!debug.contains(&format!("{:?}", state.h)));
     }
 
     #[test]

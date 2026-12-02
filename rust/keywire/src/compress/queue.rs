@@ -62,15 +62,51 @@ impl Shared {
 /// different compression modes are never gathered into the same block.
 /// Deadlines limit waits for space and draining, without cancelling data
 /// that has already been queued.
-#[derive(Debug)]
 pub struct Queue {
     shared: Arc<Shared>,
     deadline: Option<Instant>,
     compress: bool,
+    worker: tokio::task::JoinHandle<()>,
+    abort_sink: Option<Box<dyn FnOnce() + Send>>,
+}
+impl std::fmt::Debug for Queue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Queue")
+            .field("shared", &self.shared)
+            .field("deadline", &self.deadline)
+            .field("compress", &self.compress)
+            .finish_non_exhaustive()
+    }
 }
 impl Queue {
     /// Starts a queue for a writer on the current Tokio runtime.
-    pub fn new<W: AsyncWrite + Unpin + Send + 'static>(mut writer: Writer<W>) -> Self {
+    ///
+    /// `abort` must invalidate the underlying stream and all shared handles
+    /// immediately, so an interrupted block cannot be continued. For a sink
+    /// whose drop alone closes the stream, an empty callback is sufficient.
+    pub fn new<W: AsyncWrite + Unpin + Send + 'static>(
+        writer: Writer<W>,
+        abort: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self::start(writer, Some(Box::new(abort)))
+    }
+    /// Starts a queue on a multiplexed stream, resetting it on close or drop.
+    ///
+    /// The optional budget is shared with other compression streams on the connection.
+    pub fn new_mux(stream: crate::mux::Stream, budget: Option<super::Budget>) -> Self {
+        let mut reset = stream.clone();
+        let writer = match budget {
+            Some(budget) => Writer::new_bounded(stream, budget),
+            None => Writer::new(stream),
+        };
+        Self::new(writer, move || {
+            let _ = reset.reset(0);
+        })
+    }
+    fn start<W: AsyncWrite + Unpin + Send + 'static>(
+        mut writer: Writer<W>,
+        abort_sink: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: Vec::new(),
@@ -84,7 +120,7 @@ impl Queue {
             work: Notify::new(),
         });
         let worker = Arc::clone(&shared);
-        tokio::spawn(async move {
+        let worker_task = tokio::spawn(async move {
             let mut buffer = Vec::new();
             loop {
                 let notified = worker.work.notified();
@@ -148,6 +184,8 @@ impl Queue {
             shared,
             deadline: None,
             compress: true,
+            worker: worker_task,
+            abort_sink,
         }
     }
     /// Enables or disables compression for later writes.
@@ -260,25 +298,27 @@ impl Queue {
         self.shared.work.notify_one();
         Ok(())
     }
-    /// Discards queued data and closes the queue.
+    /// Discards queued data, aborts the worker, and drops its sink.
+    /// The optional abort callback runs first to reset shared stream handles.
     pub fn close(&mut self) {
         let mut state = self.shared.lock();
+        let abort = !state.closed;
         state.closed = true;
+        state.running = false;
         state.queue = Vec::new();
         drop(state);
+        if abort {
+            if let Some(reset) = self.abort_sink.take() {
+                reset();
+            }
+            self.worker.abort();
+        }
         self.shared.changed.notify_waiters();
-        self.shared.work.notify_one();
     }
 }
 impl Drop for Queue {
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        if !state.closing {
-            state.closed = true;
-            state.queue = Vec::new();
-        }
-        drop(state);
-        self.shared.work.notify_one();
+        self.close();
     }
 }
 impl From<QueueError> for io::Error {
