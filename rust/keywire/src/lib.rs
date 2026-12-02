@@ -10,6 +10,8 @@
 pub mod compress;
 /// Discovery wire formats.
 pub mod discovery;
+/// Guest tokens and admission primitives.
+pub mod guest;
 /// Keys, identifiers, names and domains.
 pub mod identity;
 /// The stream multiplexer.
