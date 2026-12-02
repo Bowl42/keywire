@@ -8,18 +8,32 @@
 
 /// Per-stream compression.
 pub mod compress;
+/// Authenticated connections.
+pub mod connection;
+/// Application streams and compression.
+pub mod connection_stream;
 /// Discovery wire formats.
 pub mod discovery;
 /// Guest tokens and admission primitives.
 pub mod guest;
+/// Host-local loopback secret storage.
+pub mod hostsecret;
 /// Keys, identifiers, names and domains.
 pub mod identity;
+/// Connection and network bounds.
+pub mod limits;
 /// The stream multiplexer.
 pub mod mux;
+/// Authenticated direct-path network management.
+pub mod network;
 /// Noise handshakes and transport ciphers.
 pub mod noise;
 /// Pairing codes, invites and signing proofs.
 pub mod pairing;
+/// Message paths and encrypted record transport.
+pub mod path;
+/// Bounded peer dial scheduling.
+pub mod peer_scheduler;
 /// Router port mapping.
 pub mod portmap;
 pub mod proto;
@@ -33,3 +47,18 @@ pub mod statement;
 pub mod stun;
 /// URL validation.
 pub mod urls;
+
+/// An authenticated multiplexed connection.
+pub use connection::Conn;
+
+/// A bounded application stream.
+pub use connection_stream::Stream;
+
+/// Network limits and timeouts.
+pub use limits::Limits;
+
+/// A set of authenticated peer connections.
+pub use network::{Network, Node, PathInfo, PathKind, Peer, PeerState};
+
+/// Stable identity of an owner node.
+pub use identity::NodeId;
