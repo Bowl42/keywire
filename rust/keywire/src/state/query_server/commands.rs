@@ -268,6 +268,7 @@ impl CommandRoutes {
             Status::Pending { name } => name.as_str(),
             Status::Recorded(outcome) => outcome.name.as_str(),
         };
+        set_refusal_name(name);
         let allowed = if name.is_empty() {
             Access::from_bits(self.all_access.load(Ordering::Acquire))
         } else {
@@ -386,6 +387,10 @@ impl CommandRoutes {
                     message: format!("no command named {}", head.name),
                 })),
             };
+            if let Some(state::command_result::Outcome::Rejected(rejection)) = &result.outcome {
+                mark_application_refusal(&rejection.code, &rejection.message);
+                observe_refusal(&rejection.code, &rejection.message);
+            }
             let env = state::Envelope {
                 version: wire::VERSION,
                 body: Some(Body::CommandResult(result)),
@@ -482,19 +487,21 @@ impl CommandRoutes {
                 let _permit = permit;
                 admit(ctx, admit_peer, name, size).await
             });
-            let decision = tokio::select! {
+            let mut decision = tokio::select! {
                 result = &mut task => match result { Ok(decision) => decision, Err(_) => { server.guarded_fail(&guard, stream.as_ref(), "internal", "the request failed", vec![]).await; return; } },
                 _ = stream.ended() => { cancel.send_replace(true); return; },
                 _ = guard.denied() => { cancel.send_replace(true); server.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
             };
             if decision.internal || decision.refusal.is_some() {
-                let refusal = decision.refusal.clone();
+                let refusal = decision.refusal.take();
+                let cause = decision.cause.take();
                 drop(decision);
                 match refusal {
                     Some(refusal)
                         if wire::valid_code(&refusal.code)
                             && wire::valid_message(&refusal.message) =>
                     {
+                        mark_application_refusal(&refusal.code, &refusal.message);
                         server
                             .guarded_fail(
                                 &guard,
@@ -505,7 +512,11 @@ impl CommandRoutes {
                             )
                             .await
                     }
-                    _ => {
+                    invalid => {
+                        let cause = cause.or_else(|| {
+                            invalid.map(|r| Arc::new(r) as Arc<dyn std::error::Error + Send + Sync>)
+                        });
+                        mark_admission_failure(cause);
                         server
                             .guarded_fail(
                                 &guard,
@@ -540,6 +551,7 @@ impl CommandRoutes {
             Ok(Ok(env)) => env,
             Err(_) if due.is_some_and(|d| Instant::now() >= d) => {
                 drop(admission.take());
+                observe_timeout("the request took too long");
                 let _ = stream.reset(1).await;
                 return;
             }
@@ -633,6 +645,7 @@ impl CommandRoutes {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(CommandError::TimeoutUnknown) => {
+                observe_timeout("the request took too long");
                 let _ = stream.reset(1).await;
                 return;
             }
@@ -723,10 +736,15 @@ impl CommandRoutes {
                 return;
             }
         };
+        if outcome.rejected {
+            mark_application_refusal(&outcome.code, &outcome.message);
+            observe_refusal(&outcome.code, &outcome.message);
+        }
         let write = if let Some(due) = due {
             match tokio::time::timeout_at(due, guard.begin_write()).await {
                 Ok(write) => write,
                 Err(_) => {
+                    observe_timeout("the request took too long");
                     let _ = stream.reset(1).await;
                     return;
                 }
@@ -746,6 +764,7 @@ impl CommandRoutes {
             return;
         };
         if due.is_some_and(|d| Instant::now() >= d) {
+            observe_timeout("the request took too long");
             let _ = stream.reset(1).await;
             return;
         }
@@ -764,15 +783,16 @@ impl CommandRoutes {
             })),
         };
         let sent = if let Some(due) = due {
-            matches!(
-                tokio::time::timeout_at(due, async {
-                    async_wire::write(stream.as_ref(), &env, server.frame).await?;
-                    stream.drain().await.map_err(std::io::Error::other)?;
-                    Ok::<(), wire::Error>(())
-                })
-                .await,
-                Ok(Ok(()))
-            )
+            let result = tokio::time::timeout_at(due, async {
+                async_wire::write(stream.as_ref(), &env, server.frame).await?;
+                stream.drain().await.map_err(std::io::Error::other)?;
+                Ok::<(), wire::Error>(())
+            })
+            .await;
+            if result.is_err() {
+                observe_timeout("the request took too long");
+            }
+            matches!(result, Ok(Ok(())))
         } else {
             async_wire::write(stream.as_ref(), &env, server.frame)
                 .await
@@ -804,6 +824,7 @@ async fn fail_by(
                 guard.begin_write().await
             }
             Err(_) => {
+                observe_timeout("the request took too long");
                 let _ = stream.reset(1).await;
                 return;
             }
@@ -824,9 +845,11 @@ async fn fail_by(
     };
     if due.is_some_and(|d| Instant::now() >= d) {
         if !uncommitted {
+            observe_timeout("the request took too long");
             let _ = stream.reset(1).await;
             return;
         }
+        clear_application_refusal();
         code = "timeout";
         message = "the request took too long";
     }
@@ -839,17 +862,18 @@ async fn fail_by(
                 supported: vec![],
             })),
         };
-        if matches!(
-            tokio::time::timeout_at(deadline, async {
-                async_wire::write(stream, &env, server.frame).await?;
-                stream.drain().await.map_err(std::io::Error::other)?;
-                Ok::<(), wire::Error>(())
-            })
-            .await,
-            Ok(Ok(()))
-        ) {
+        let result = tokio::time::timeout_at(deadline, async {
+            async_wire::write(stream, &env, server.frame).await?;
+            stream.drain().await.map_err(std::io::Error::other)?;
+            Ok::<(), wire::Error>(())
+        })
+        .await;
+        if matches!(result, Ok(Ok(()))) {
             let _ = stream.close().await;
         } else {
+            if result.is_err() {
+                observe_timeout("the request took too long");
+            }
             let _ = stream.reset(1).await;
         }
     } else {

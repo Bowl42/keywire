@@ -8,7 +8,7 @@ mod row_routes;
 mod sync_routes;
 use super::{
     async_wire,
-    authorization::{Authorizer, Kind},
+    authorization::{self, Authorizer, Kind},
     config::{self, Access, RequestLimits, RequestOptions, Timeouts},
     limits::{self, Limits},
     query_guard::{GuardSet, Lease},
@@ -39,6 +39,115 @@ use tokio::{sync::Semaphore, time::Instant};
 const BODY_INFO: u32 = 2;
 const BODY_READ_OUTCOME: u32 = 12;
 
+type RefusalObserver = Arc<dyn Fn(Peer, &str, &str, &RefusalReason) + Send + Sync>;
+
+/// The local reason a State request was refused.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum RefusalReason {
+    /// The peer requested an unsupported State protocol version.
+    #[error("unsupported state protocol version {version}")]
+    Version {
+        /// The protocol version the peer requested.
+        version: u32,
+    },
+    /// The authorization check refused the peer.
+    #[error(transparent)]
+    Authorization(#[from] authorization::Error),
+    /// An admission callback or command refused the request with a public rejection.
+    #[error(transparent)]
+    Application(#[from] Rejection),
+    /// An admission callback supplied an internal refusal reason.
+    #[error("state admission refused: {0}")]
+    Admission(#[source] Arc<dyn std::error::Error + Send + Sync>),
+    /// A request or handler failed with this State code and message.
+    #[error("state request refused: {code}: {message}")]
+    Failure {
+        /// Machine-readable State failure code.
+        code: String,
+        /// Human-readable failure message.
+        message: String,
+    },
+}
+struct RefusalScope {
+    observer: Option<RefusalObserver>,
+    peer: Option<Peer>,
+    name: String,
+    authorization: Option<authorization::Error>,
+    version: Option<u32>,
+    rejection: Option<Rejection>,
+    admission: Option<Arc<dyn std::error::Error + Send + Sync>>,
+}
+tokio::task_local! {
+    static REFUSAL_SCOPE: std::cell::RefCell<RefusalScope>;
+}
+pub(super) fn record_authorization_refusal(reason: Option<authorization::Error>) {
+    let _ = REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().authorization = reason);
+}
+fn mark_application_refusal(code: &str, message: &str) {
+    let _ = REFUSAL_SCOPE.try_with(|scope| {
+        scope.borrow_mut().rejection = Some(Rejection {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        });
+    });
+}
+fn mark_admission_failure(reason: Option<Arc<dyn std::error::Error + Send + Sync>>) {
+    let _ = REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().admission = reason);
+}
+fn clear_application_refusal() {
+    let _ = REFUSAL_SCOPE.try_with(|scope| {
+        let mut scope = scope.borrow_mut();
+        scope.rejection = None;
+        scope.admission = None;
+    });
+}
+fn observe_timeout(message: &str) {
+    clear_application_refusal();
+    observe_refusal("timeout", message);
+}
+fn set_refusal_name(name: &str) {
+    let _ = REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().name = name.to_owned());
+}
+fn set_refusal_peer(peer: Peer) {
+    let _ = REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().peer = Some(peer));
+}
+pub(super) fn observe_refusal(code: &str, message: &str) {
+    let values = REFUSAL_SCOPE
+        .try_with(|scope| {
+            let scope = scope.borrow();
+            let observer = scope.observer.clone()?;
+            let peer = scope.peer.clone()?;
+            let reason = match code {
+                "forbidden" => scope
+                    .authorization
+                    .clone()
+                    .map(RefusalReason::Authorization),
+                "version" => scope
+                    .version
+                    .map(|version| RefusalReason::Version { version }),
+                "internal" => scope.admission.clone().map(RefusalReason::Admission),
+                _ => None,
+            }
+            .or_else(|| {
+                scope
+                    .rejection
+                    .as_ref()
+                    .filter(|r| r.code == code && r.message == message)
+                    .cloned()
+                    .map(RefusalReason::Application)
+            })
+            .unwrap_or_else(|| RefusalReason::Failure {
+                code: code.to_owned(),
+                message: message.to_owned(),
+            });
+            Some((observer, peer, scope.name.clone(), reason))
+        })
+        .ok()
+        .flatten();
+    if let Some((observer, peer, name, reason)) = values {
+        observer(peer, &name, code, &reason);
+    }
+}
 type QueryFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Rejection>> + Send>>;
 type Handler = Arc<dyn Fn(QueryContext, Peer, Vec<u8>) -> QueryFuture + Send + Sync>;
 type AdmissionFuture = Pin<Box<dyn Future<Output = Admission> + Send>>;
@@ -95,6 +204,7 @@ pub struct Admission {
     release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     refusal: Option<Rejection>,
     internal: bool,
+    cause: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -119,6 +229,7 @@ impl Admission {
             release: Mutex::new(release),
             refusal: None,
             internal: false,
+            cause: None,
         }
     }
     /// Refuse a request, releasing any resource returned with the refusal.
@@ -127,6 +238,7 @@ impl Admission {
             release: Mutex::new(release),
             refusal: Some(refusal),
             internal: false,
+            cause: None,
         }
     }
     /// Refuse a request as an internal error.
@@ -135,6 +247,21 @@ impl Admission {
             release: Mutex::new(release),
             refusal: None,
             internal: true,
+            cause: None,
+        }
+    }
+    /// Refuse a request with an internal reason retained for refusal observers.
+    ///
+    /// The peer receives a generic internal failure, not the supplied reason.
+    pub fn failed<E>(error: E, release: Option<Box<dyn FnOnce() + Send>>) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        Self {
+            release: Mutex::new(release),
+            refusal: None,
+            internal: true,
+            cause: Some(Arc::new(error)),
         }
     }
 }
@@ -342,6 +469,21 @@ impl QueryServer {
             blobs: Mutex::new(blob_routes::Config::default()),
             sync_routes: Mutex::new(None),
         }))
+    }
+    /// Observe a request refusal and its local reason without disclosing it to the peer.
+    ///
+    /// The callback must not block and must be registered before the extension
+    /// is created. Invalid wire messages that are reset are not refusals.
+    pub fn on_refused<F>(&self, observer: F) -> Result<(), Error>
+    where
+        F: Fn(Peer, &str, &str, &RefusalReason) + Send + Sync + 'static,
+    {
+        let mut config = self.collections.lock().map_err(|_| Error::Poisoned)?;
+        if config.frozen {
+            return Err(registration::Error::Frozen.into());
+        }
+        config.on_refused = Some(Arc::new(observer));
+        Ok(())
     }
     /// Observe each accepted row or log subscription when its first page is read.
     ///
@@ -599,6 +741,29 @@ impl QueryServer {
         self.guards.reauthorize().await.map_err(|_| Error::Revision)
     }
     async fn serve(&self, conn: Conn, stream: Stream) {
+        let observer = self
+            .collections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_refused
+            .clone();
+        let peer = conn.peer().cloned();
+        REFUSAL_SCOPE
+            .scope(
+                std::cell::RefCell::new(RefusalScope {
+                    observer,
+                    peer,
+                    name: String::new(),
+                    authorization: None,
+                    version: None,
+                    rejection: None,
+                    admission: None,
+                }),
+                self.serve_inner(conn, stream),
+            )
+            .await;
+    }
+    async fn serve_inner(&self, conn: Conn, stream: Stream) {
         let stream = Arc::new(stream);
         stream.set_write_compression(false);
         let counts = wire::Counts {
@@ -622,10 +787,13 @@ impl QueryServer {
                 return;
             }
         };
+        set_refusal_name(&head.name);
         if head.version != wire::VERSION {
             if head.version == 0 {
                 let _ = stream.reset(0).await;
             } else {
+                let _ =
+                    REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().version = Some(head.version));
                 self.fail(
                     stream.as_ref(),
                     "version",
@@ -664,6 +832,7 @@ impl QueryServer {
             return;
         };
         peer.role = remote;
+        set_refusal_peer(peer.clone());
         let access = if remote == Role::Owner {
             Access::NODES
         } else {
@@ -847,19 +1016,21 @@ impl QueryServer {
                 let _permit = permit;
                 admit(ctx, admit_peer, name, payload).await
             });
-            let decision = tokio::select! {
+            let mut decision = tokio::select! {
                 result = &mut task => match result { Ok(decision) => decision, Err(_) => { self.guarded_fail(&guard, stream.as_ref(), "internal", "the request failed", vec![]).await; return; } },
                 _ = stream.ended() => { cancel.send_replace(true); return; },
                 _ = guard.denied() => { cancel.send_replace(true); self.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
             };
             if decision.internal || decision.refusal.is_some() {
-                let refusal = decision.refusal.clone();
+                let refusal = decision.refusal.take();
+                let cause = decision.cause.take();
                 drop(decision);
                 match refusal {
                     Some(refusal)
                         if wire::valid_code(&refusal.code)
                             && wire::valid_message(&refusal.message) =>
                     {
+                        mark_application_refusal(&refusal.code, &refusal.message);
                         self.guarded_fail(
                             &guard,
                             stream.as_ref(),
@@ -869,7 +1040,11 @@ impl QueryServer {
                         )
                         .await
                     }
-                    _ => {
+                    invalid => {
+                        let cause = cause.or_else(|| {
+                            invalid.map(|r| Arc::new(r) as Arc<dyn std::error::Error + Send + Sync>)
+                        });
+                        mark_admission_failure(cause);
                         self.guarded_fail(
                             &guard,
                             stream.as_ref(),
@@ -1088,15 +1263,16 @@ impl QueryServer {
                 Ok(Ok(()))
             )
         } else if let Some(deadline) = due {
-            matches!(
-                tokio::time::timeout_at(deadline, async {
-                    async_wire::write(stream.as_ref(), &env, self.frame).await?;
-                    stream.drain().await.map_err(std::io::Error::other)?;
-                    Ok::<(), wire::Error>(())
-                })
-                .await,
-                Ok(Ok(()))
-            )
+            let result = tokio::time::timeout_at(deadline, async {
+                async_wire::write(stream.as_ref(), &env, self.frame).await?;
+                stream.drain().await.map_err(std::io::Error::other)?;
+                Ok::<(), wire::Error>(())
+            })
+            .await;
+            if result.is_err() {
+                observe_timeout("the query took too long");
+            }
+            matches!(result, Ok(Ok(())))
         } else if failure {
             matches!(
                 tokio::time::timeout(
@@ -1154,6 +1330,7 @@ impl QueryServer {
         };
         if expired || due.is_some_and(|deadline| Instant::now() >= deadline) {
             drop(admission.take());
+            clear_application_refusal();
             self.fail(stream, "timeout", "the query took too long", vec![])
                 .await;
         } else if let Some(deadline) = due {
@@ -1165,17 +1342,18 @@ impl QueryServer {
                     supported: vec![],
                 })),
             };
-            if matches!(
-                tokio::time::timeout_at(deadline, async {
-                    async_wire::write(stream, &env, self.frame).await?;
-                    stream.drain().await.map_err(std::io::Error::other)?;
-                    Ok::<(), wire::Error>(())
-                })
-                .await,
-                Ok(Ok(()))
-            ) {
+            let result = tokio::time::timeout_at(deadline, async {
+                async_wire::write(stream, &env, self.frame).await?;
+                stream.drain().await.map_err(std::io::Error::other)?;
+                Ok::<(), wire::Error>(())
+            })
+            .await;
+            if matches!(result, Ok(Ok(()))) {
                 let _ = stream.close().await;
             } else {
+                if result.is_err() {
+                    observe_timeout("the request took too long");
+                }
                 let _ = stream.reset(1).await;
             }
         } else {
