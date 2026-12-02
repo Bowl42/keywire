@@ -41,6 +41,10 @@ zeroize = { version = "1", features = ["derive"] }
 [target.'cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly", target_os = "windows"))'.dependencies]
 getifs = "0.8"
 
+[target.'cfg(windows)'.dependencies]
+windows-permissions = "0.2.4"
+winsafe = { version = "0.0.29", features = ["advapi"] }
+
 [build-dependencies]
 prost = "0.14"
 prost-build = "0.14"

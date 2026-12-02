@@ -232,6 +232,20 @@ async fn network_dispatch_pairing_tracks_the_connection() {
     assert!(!dial.unwrap().is_empty());
     let accepted = accept.unwrap();
     assert_eq!(accepted.peer_key(), client.public);
+    // The newly paired connection must accept forwarded IK streams too.
+    let forward = accepted.session().open_service_stream(3).await.unwrap();
+    let forwarded = tokio::time::timeout(
+        Duration::from_secs(2),
+        server.dial_forwarded_stream(
+            forward,
+            client.public,
+            keywire::network::ForwardVia::Node(owner.public),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(forwarded.peer_key(), client.public);
     assert!(
         client_network
             .open_stream(owner.public, false)

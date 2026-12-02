@@ -1,11 +1,15 @@
-use super::{MAX_WIRE_MESSAGE, Path, closed, oversized};
+use super::{MAX_RELAY_WIRE_MESSAGE, Path, closed, oversized};
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
 use std::{
     io,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -49,7 +53,7 @@ pub enum WebSocketError {
 }
 
 fn config(limit: usize) -> Result<WebSocketConfig, WebSocketError> {
-    if limit == 0 || limit > MAX_WIRE_MESSAGE {
+    if limit == 0 || limit > MAX_RELAY_WIRE_MESSAGE {
         return Err(WebSocketError::InvalidLimit);
     }
     Ok(WebSocketConfig::default()
@@ -70,6 +74,7 @@ pub struct WebSocketPath<T> {
     send: Mutex<Option<SplitSink<WebSocketStream<T>, Message>>>,
     receive: Mutex<Option<SplitStream<WebSocketStream<T>>>>,
     closed: watch::Sender<bool>,
+    closing: AtomicBool,
     limit: usize,
     loopback: Option<crate::compress::loopback::View>,
 }
@@ -98,6 +103,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocketPath<T> {
             send: Mutex::new(Some(send)),
             receive: Mutex::new(Some(receive)),
             closed,
+            closing: AtomicBool::new(false),
             limit,
             loopback: None,
         }
@@ -189,6 +195,88 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocketPath<T> {
             }
         }
     }
+
+    /// Close a replaced relay registration with status 4001.
+    ///
+    /// The close frame and the peer's reply each have a five-second deadline.
+    /// Any data messages arriving during the close handshake are discarded.
+    pub async fn close_replaced(&self) -> io::Result<()>
+    where
+        T: Send,
+    {
+        self.close_replaced_with_timeout(Duration::from_secs(5))
+            .await
+    }
+
+    /// Close a replaced registration with a deadline for each handshake phase.
+    pub async fn close_replaced_with_timeout(&self, timeout: Duration) -> io::Result<()>
+    where
+        T: Send,
+    {
+        if timeout.is_zero()
+            || timeout.as_nanos() > i64::MAX as u128
+            || std::time::Instant::now().checked_add(timeout).is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid websocket close timeout",
+            ));
+        }
+        if self.closing.swap(true, Ordering::AcqRel) || *self.closed.borrow() {
+            return Err(closed());
+        }
+        let mut guard = WebSocketGuard {
+            path: self,
+            armed: true,
+        };
+        let mut signal = self.closed.subscribe();
+        let send = async {
+            let mut slot = self.send.lock().await;
+            let sink = slot.as_mut().ok_or_else(closed)?;
+            sink.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Library(4001),
+                reason: "replaced".into(),
+            })))
+            .await
+            .map_err(io_error)
+        };
+        let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "websocket close timed out");
+        let sent = tokio::select! {
+            _ = signal.changed() => Ok(()),
+            result = tokio::time::timeout(timeout, send) => result.map_err(|_| timed_out()).and_then(|r| r),
+        };
+        let result = if let Err(error) = sent {
+            Err(error)
+        } else if *signal.borrow() {
+            Ok(())
+        } else {
+            let receive = async {
+                let mut slot = self.receive.lock().await;
+                let stream = slot.as_mut().ok_or_else(closed)?;
+                loop {
+                    match stream.next().await {
+                        Some(Ok(Message::Close(Some(frame))))
+                            if frame.code == CloseCode::Library(4001) =>
+                        {
+                            return Ok(());
+                        }
+                        Some(Ok(Message::Close(_))) | None => return Err(closed()),
+                        Some(Ok(_)) => {}
+                        Some(Err(error)) => return Err(io_error(error)),
+                    }
+                }
+            };
+            let received = tokio::select! {
+                biased;
+                _ = signal.changed() => Ok(()),
+                result = tokio::time::timeout(timeout, receive) => result.map_err(|_| timed_out()).and_then(|r| r),
+            };
+            if *signal.borrow() { Ok(()) } else { received }
+        };
+        self.close().await?;
+        guard.armed = false;
+        result
+    }
 }
 fn socket_view(socket: &TcpStream) -> Option<crate::compress::loopback::View> {
     crate::compress::loopback::View::new(socket.local_addr().ok()?, socket.peer_addr().ok()?).ok()
@@ -240,6 +328,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Path for WebSocketPath<T> {
         self.loopback
     }
     async fn send(&self, message: &[u8]) -> io::Result<()> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(closed());
+        }
         if message.len() > self.limit {
             let _ = self.close().await;
             return Err(oversized());
@@ -254,6 +345,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Path for WebSocketPath<T> {
         }
         let operation = async {
             let mut slot = self.send.lock().await;
+            if self.closing.load(Ordering::Acquire) {
+                return Err(closed());
+            }
             slot.as_mut()
                 .ok_or_else(closed)?
                 .send(Message::Binary(message.to_vec().into()))
@@ -262,7 +356,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Path for WebSocketPath<T> {
         };
         let result =
             tokio::select! { biased; _ = signal.changed() => Err(closed()), r = operation => r };
-        if result.is_ok() {
+        if result.is_ok() || self.closing.load(Ordering::Acquire) {
             guard.armed = false;
         }
         result
@@ -276,6 +370,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Path for WebSocketPath<T> {
         if *signal.borrow() {
             return Err(closed());
         }
+        let mut refused_text = false;
         let operation = async {
             let mut slot = self.receive.lock().await;
             let stream = slot.as_mut().ok_or_else(closed)?;
@@ -289,6 +384,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Path for WebSocketPath<T> {
                         return Ok(bytes.len());
                     }
                     Some(Ok(Message::Text(_))) => {
+                        refused_text = true;
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "websocket text message",
@@ -311,7 +407,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Path for WebSocketPath<T> {
         };
         let result =
             tokio::select! { biased; _ = signal.changed() => Err(closed()), r = operation => r };
-        if result.is_ok() {
+        if result.is_ok() || refused_text {
             guard.armed = false;
         }
         result

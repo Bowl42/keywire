@@ -168,7 +168,8 @@ impl Stream {
     pub fn peer_key(&self) -> crate::identity::Key {
         self.peer_key
     }
-    /// Peer identity and admission at connection time, when tracked by a network.
+    /// Peer details at connection time, or `None` if the peer was unknown to
+    /// the local roster or the connection is not tracked by a network.
     pub fn peer(&self) -> Option<&crate::network::Peer> {
         self.peer.as_ref()
     }

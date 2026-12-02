@@ -13,6 +13,8 @@ pub use websocket::{SUBPROTOCOL, WebSocketError, WebSocketPath};
 
 /// Maximum size of a device path message, including its handshake header.
 pub const MAX_WIRE_MESSAGE: usize = noise::MAX_MESSAGE + 2;
+/// Maximum size of a relay path message, including its network header.
+pub const MAX_RELAY_WIRE_MESSAGE: usize = noise::MAX_MESSAGE + 34;
 
 /// An ordered, reliable path of complete messages.
 ///
@@ -44,6 +46,13 @@ pub struct FramedStream<T> {
     write: Mutex<Option<WriteHalf<T>>>,
     closed: watch::Sender<bool>,
     reset: Option<mux::Stream>,
+}
+impl<T> Drop for FramedStream<T> {
+    fn drop(&mut self) {
+        if let Some(stream) = &self.reset {
+            let _ = stream.clone().reset(mux::CODE_CANCEL);
+        }
+    }
 }
 
 // Dropping a partially completed frame must close the underlying stream.
@@ -79,6 +88,49 @@ impl<T: AsyncRead + AsyncWrite> FramedStream<T> {
             closed,
             reset: None,
         }
+    }
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> FramedStream<T> {
+    /// Receive a message using a buffer obtained after its length is validated.
+    ///
+    /// The buffer is reused when its capacity is sufficient; otherwise a new
+    /// buffer is allocated only after checking the wire limit. Cancellation or
+    /// an invalid or incomplete frame closes the path.
+    pub async fn receive_pooled<F>(&self, get: F) -> io::Result<Vec<u8>>
+    where
+        F: FnOnce() -> Vec<u8> + Send,
+    {
+        let mut guard = FramedGuard {
+            path: self,
+            armed: true,
+        };
+        let mut signal = self.closed.subscribe();
+        if *signal.borrow() {
+            return Err(closed());
+        }
+        let operation = async {
+            let mut slot = self.read.lock().await;
+            let read = slot.as_mut().ok_or_else(closed)?;
+            let mut header = [0; 4];
+            read.read_exact(&mut header).await?;
+            let len = u32::from_be_bytes(header) as usize;
+            if len > MAX_WIRE_MESSAGE {
+                return Err(oversized());
+            }
+            let mut buffer = get();
+            if buffer.capacity() < len {
+                buffer = Vec::with_capacity(len);
+            }
+            buffer.resize(len, 0);
+            read.read_exact(&mut buffer).await?;
+            Ok(buffer)
+        };
+        let result = tokio::select! { biased; _ = signal.changed() => Err(closed()), result = operation => result };
+        if result.is_ok() {
+            guard.armed = false;
+        }
+        result
     }
 }
 

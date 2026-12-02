@@ -91,13 +91,13 @@ impl Network {
             completed.handshake,
             completed.peer,
             completed.features,
-            false,
+            (false, false),
             mux,
-            false,
+            |session| self.install_forward_accept(session, ready.clone()),
         )
         .await?;
         conn.set_via(via);
-        self.track_with_path(conn, ready, relayed)
+        self.track_route(conn, ready, relayed.then(|| (via.to_owned(), true)))
     }
     /// Pair on an established path, apply the credentials and retain the connection.
     pub async fn pair_path<P: Path + 'static, F: FnOnce(&str)>(
@@ -163,13 +163,13 @@ impl Network {
             completed.handshake,
             remote,
             completed.features,
-            false,
+            (false, true),
             mux,
-            true,
+            |session| self.install_forward_accept(session, ready.clone()),
         )
         .await?;
         conn.set_via(via);
-        let conn = self.track_with_path(conn, ready, relayed)?;
+        let conn = self.track_route(conn, ready, relayed.then(|| (via.to_owned(), true)))?;
         Ok((completed.credentials, conn))
     }
     /// Pair with a direct WebSocket endpoint.
