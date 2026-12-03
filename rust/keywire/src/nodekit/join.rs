@@ -142,7 +142,7 @@ fn prepare(
     clock: &Clock,
 ) -> Result<(Identity, store::StoredRecords), Error> {
     options.info.validate().map_err(|_| Error::Invalid)?;
-    if options.data.len() > 1024 || (member && !options.info.meta.is_empty()) {
+    if member && !options.info.meta.is_empty() {
         return Err(Error::Invalid);
     }
     let old = store.load_optional_records()?.unwrap_or_default();
@@ -219,7 +219,9 @@ async fn pair_and_pull<F: FnOnce(&str)>(
         } else {
             Default::default()
         },
-        data: options.data.clone().into(),
+        // Retain one excess byte so the pairing layer refuses oversized data
+        // after dialing, without copying an unbounded caller-supplied buffer.
+        data: options.data[..options.data.len().min(1025)].to_vec().into(),
         ..Default::default()
     };
     let seed = signing.then(|| identity.seed());
@@ -288,6 +290,22 @@ fn persist(
     }
     Ok(())
 }
+fn save_and_reopen(
+    ids: &dyn IdentityStore,
+    identity: &Identity,
+    store: Arc<dyn RosterStore>,
+    records: &[Vec<u8>],
+    old: &[Option<Vec<u8>>],
+    domain: &Domain,
+    clock: &Clock,
+) -> Result<Arc<Roster>, Error> {
+    persist(ids, store.as_ref(), identity, records, old)?;
+    let (roster, _) = Roster::open(identity.network, domain.as_str(), store, clock())?;
+    Ok(Arc::new(roster))
+}
+fn member_admitted(state: &State, key: &Key, clock: impl FnOnce() -> i64) -> bool {
+    !state.revoked(key) && state.admit(key, clock()).is_some()
+}
 /// Joins a network as an owner, pulls the roster, then saves roster and identity.
 pub async fn owner<F: FnOnce(&str)>(
     ids: &dyn IdentityStore,
@@ -324,20 +342,16 @@ pub async fn owner_with_clock<F: FnOnce(&str)>(
     grant.name.clone_from(&options.info.name);
     grant.meta.clone_from(&options.info.meta);
     roster.grant(&identity.signer(), &grant, clock())?;
-    persist(
+    let roster = save_and_reopen(
         ids,
-        store.as_ref(),
         &identity,
+        store,
         &roster.snapshot()?.records(),
         &old,
-    )?;
-    Ok(Node::open(
-        ids,
-        store,
-        &options.info,
         &options.domain,
-        clock(),
-    )?)
+        &clock,
+    )?;
+    Ok(Node { identity, roster })
 }
 /// Joins a network as a member, pulls the roster, then saves roster and identity.
 pub async fn member<F: FnOnce(&str)>(
@@ -360,21 +374,21 @@ pub async fn member_with_clock<F: FnOnce(&str)>(
 ) -> Result<Member, Error> {
     let (identity, old) = prepare(ids, store.as_ref(), options, true, &clock)?;
     let roster = pair_and_pull(&identity, options, true, clock.clone(), show_code).await?;
-    if !roster
-        .snapshot()?
-        .admit(&identity.keypair.public(), clock())
-        .is_some_and(|(role, _)| role == crate::roster::state::Role::Member)
-    {
+    let state = roster.snapshot()?;
+    let key = identity.keypair.public();
+    if !member_admitted(&state, &key, || clock()) {
         return Err(Error::NotAdmitted);
     }
-    persist(
+    let roster = save_and_reopen(
         ids,
-        store.as_ref(),
         &identity,
+        store,
         &roster.snapshot()?.records(),
         &old,
+        &options.domain,
+        &clock,
     )?;
-    Ok(Member::open(ids, store, &options.domain, clock())?)
+    Ok(Member::from_join(identity, roster, options.domain.clone()))
 }
 
 #[cfg(test)]
@@ -394,6 +408,114 @@ mod tests {
         fn save(&self, _: &Identity) -> Result<(), identity::Error> {
             unreachable!("preparing a join does not save an identity")
         }
+    }
+
+    #[test]
+    fn retained_roster_failures_take_precedence_over_oversized_pair_data() {
+        #[derive(Debug)]
+        struct FailedLoad;
+        impl RosterStore for FailedLoad {
+            fn load(&self) -> Result<Vec<Vec<u8>>, store::StoreError> {
+                Err(store::StoreError::Failure("load failed".into()))
+            }
+            fn save(&self, _: &[Vec<u8>]) -> Result<(), store::StoreError> {
+                unreachable!("preparing a join does not save the roster")
+            }
+        }
+        let ids = MissingIdentity::default();
+        let clock: Clock = Arc::new(|| 1_800_000_000_000);
+        let mut options = Options {
+            app: "example.test".into(),
+            domain: Domain::default(),
+            url: "ws://node.example".into(),
+            remote: [1; 32],
+            network: [2; 32],
+            node: [0; 16],
+            secret: None,
+            data: vec![0; 1025],
+            info: SelfInfo {
+                name: "device".into(),
+                meta: Vec::new(),
+            },
+            signing: false,
+            limits: Limits::default(),
+            force: false,
+            now_ms: 0,
+        };
+        assert!(matches!(
+            prepare(&ids, &FailedLoad, &options, false, &clock),
+            Err(Error::Store(store::StoreError::Failure(message))) if message == "load failed"
+        ));
+        let store = MemoryStore::default();
+        store.save(&[vec![1]]).unwrap();
+        assert!(matches!(
+            prepare(&ids, &store, &options, false, &clock),
+            Err(Error::Held)
+        ));
+        assert_eq!(ids.loads.load(Ordering::SeqCst), 1);
+        options.force = true;
+        assert!(prepare(&ids, &store, &options, false, &clock).is_ok());
+        assert_eq!(ids.loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn joined_identity_is_not_reloaded_and_member_standing_accepts_an_owner() {
+        #[derive(Debug, Default)]
+        struct SaveOnlyIdentity {
+            saves: AtomicUsize,
+            loads: AtomicUsize,
+        }
+        impl IdentityStore for SaveOnlyIdentity {
+            fn load(&self) -> Result<Option<Identity>, identity::Error> {
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                Err(identity::Error::Poisoned)
+            }
+            fn save(&self, _: &Identity) -> Result<(), identity::Error> {
+                self.saves.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let now = 1_800_000_000_000;
+        let domain = Domain::default();
+        let node = Node::open(
+            &identity::MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: Vec::new(),
+            },
+            &domain,
+            now,
+        )
+        .unwrap();
+        let snapshot = node.roster.snapshot().unwrap();
+        let key = node.identity.keypair.public();
+        assert!(member_admitted(&snapshot, &key, || now));
+        assert!(!member_admitted(&snapshot, &[9; 32], || now));
+
+        let ids = SaveOnlyIdentity::default();
+        let clock: Clock = Arc::new(move || now);
+        let roster = save_and_reopen(
+            &ids,
+            &node.identity,
+            Arc::new(MemoryStore::default()),
+            &snapshot.records(),
+            &[],
+            &domain,
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(ids.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(ids.loads.load(Ordering::SeqCst), 0);
+        assert_eq!(roster.snapshot().unwrap().records(), snapshot.records());
+        let member = Member::from_join(node.identity, roster, domain);
+        assert_eq!(
+            member
+                .status(now, std::time::Duration::ZERO)
+                .unwrap()
+                .standing,
+            member::Standing::Ok
+        );
     }
 
     #[test]

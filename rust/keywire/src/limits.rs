@@ -71,6 +71,8 @@ pub struct Limits {
     pub stream_window: u64,
     /// Receive window per connection.
     pub conn_window: u64,
+    /// Maximum buffered outgoing bytes per stream.
+    pub max_stream_buffer: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -108,6 +110,7 @@ impl Default for Limits {
             compression_idle: Duration::from_secs(1),
             stream_window: mux::STREAM_WINDOW,
             conn_window: mux::CONN_WINDOW,
+            max_stream_buffer: mux::MAX_STREAM_WINDOW,
         }
     }
 }
@@ -117,6 +120,9 @@ pub enum LimitsError {
     /// A receive window is outside its protocol range.
     #[error("receive window outside protocol limits")]
     Window,
+    /// The outgoing stream buffer is outside the supported range.
+    #[error("stream buffer outside supported limits")]
+    StreamBuffer,
     /// The guest network bound exceeds the protocol maximum.
     #[error("too many guest networks")]
     GuestNetworks,
@@ -168,7 +174,8 @@ impl Limits {
             compression_memory,
             compression_idle,
             stream_window,
-            conn_window
+            conn_window,
+            max_stream_buffer
         );
         let now = std::time::Instant::now();
         if [
@@ -199,6 +206,9 @@ impl Limits {
         {
             return Err(LimitsError::Window);
         }
+        if !(2..=mux::MAX_STREAM_WINDOW).contains(&self.max_stream_buffer) {
+            return Err(LimitsError::StreamBuffer);
+        }
         if self.max_guest_networks > 1 << 20 {
             return Err(LimitsError::GuestNetworks);
         }
@@ -219,6 +229,7 @@ impl Limits {
             stall_timeout: limits.stall_timeout,
             stream_window: limits.stream_window,
             conn_window: limits.conn_window,
+            max_stream_buffer: limits.max_stream_buffer,
             ..mux::Config::default()
         })
     }

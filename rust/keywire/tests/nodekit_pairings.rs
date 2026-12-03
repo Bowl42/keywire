@@ -16,22 +16,42 @@ fn pairing(key: u8, code: &str) -> Pairing {
 }
 #[tokio::test]
 async fn bounded_unique_decisions_and_cancellation() {
+    use std::time::{Duration, UNIX_EPOCH};
+
     let list = Pairings::new(2).unwrap();
     let mut changes = list.watch();
+    let started = UNIX_EPOCH + Duration::from_secs(1234);
+    let expires = started + Duration::from_secs(60);
     let first = {
         let list = list.clone();
-        tokio::spawn(async move { list.approve(pairing(1, "111111"), None).await.allow })
+        tokio::spawn(async move {
+            list.approve_with_clock(pairing(1, "111111"), Some(expires), || started)
+                .await
+                .allow
+        })
     };
     changes.changed().await.unwrap();
     let second = {
         let list = list.clone();
-        tokio::spawn(async move { list.approve(pairing(2, "111111"), None).await.allow })
+        tokio::spawn(async move {
+            list.approve_with_clock(pairing(2, "111111"), Some(expires), || {
+                started + Duration::from_secs(1)
+            })
+            .await
+            .allow
+        })
     };
     changes.changed().await.unwrap();
     assert!(!list.approve(pairing(3, "333333"), None).await.allow);
     let pending = list.list().unwrap();
     assert_eq!(pending.len(), 2);
     assert_eq!(pending[0].pairing.key, [1; 32]);
+    assert_eq!(pending[1].pairing.key, [2; 32]);
+    assert_eq!(
+        pending[0].expires,
+        Some(pending[0].started + Duration::from_secs(60))
+    );
+    assert_eq!(*changes.borrow(), 2);
     assert_eq!(list.answer_code("111111", true), Err(Error::AmbiguousCode));
     assert_eq!(list.answer_code("999999", true), Err(Error::NoPairing));
     assert!(list.answer(pending[0].id, true).unwrap());
@@ -40,6 +60,7 @@ async fn bounded_unique_decisions_and_cancellation() {
     list.answer_code("111111", false).unwrap();
     assert!(!second.await.unwrap());
     assert!(list.list().unwrap().is_empty());
+    assert_eq!(*changes.borrow(), 4);
     let task = {
         let list = list.clone();
         tokio::spawn(async move { list.approve(pairing(4, "444444"), None).await })
