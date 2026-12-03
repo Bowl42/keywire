@@ -78,6 +78,9 @@ impl<C: DataChannel> RtcPath<C> {
     }
 }
 impl<C: DataChannel> Path for RtcPath<C> {
+    fn is_webrtc(&self) -> bool {
+        true
+    }
     async fn send(&self, message: &[u8]) -> io::Result<()> {
         let mut guard = Guard {
             closing: &self.closing,

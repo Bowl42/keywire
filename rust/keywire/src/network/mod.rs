@@ -328,6 +328,8 @@ pub struct PathInfo {
     pub kind: PathKind,
     /// Forwarder or relay identifier, empty for a direct connection.
     pub via: String,
+    /// Whether this connection uses a WebRTC data channel.
+    pub webrtc: bool,
     /// Smoothed round-trip time, zero until measured.
     pub rtt: Duration,
 }
@@ -474,6 +476,7 @@ fn path_info(conn: &Conn) -> PathInfo {
     PathInfo {
         kind,
         via: conn.via().to_owned(),
+        webrtc: conn.is_webrtc(),
         rtt: conn.rtt(),
     }
 }
@@ -1150,6 +1153,9 @@ impl<P: Path> Path for SharedPath<P> {
     }
     fn loopback_view(&self) -> Option<crate::compress::loopback::View> {
         self.0.loopback_view()
+    }
+    fn is_webrtc(&self) -> bool {
+        self.0.is_webrtc()
     }
     async fn close(&self) -> std::io::Result<()> {
         self.0.close().await

@@ -30,6 +30,10 @@ pub trait Path: Send + Sync {
     fn loopback_view(&self) -> Option<crate::compress::loopback::View> {
         None
     }
+    /// Whether this path uses a WebRTC data channel.
+    fn is_webrtc(&self) -> bool {
+        false
+    }
     /// Close the path and wake pending operations.
     fn close(&self) -> impl Future<Output = io::Result<()>> + Send;
 }

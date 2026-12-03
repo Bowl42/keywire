@@ -24,6 +24,7 @@ type Conn struct {
 	// has told its extensions; a connection it refuses is closed instead.
 	tracked chan struct{}
 	peer    Peer
+	rtc     bool
 	relay   bool
 	via     string
 	probing atomic.Bool
@@ -94,7 +95,8 @@ func newConn(path msgPath, hs *noise.Handshake, peer Peer, dialer bool, l Limits
 	rec := &records{path: path, send: send, recv: recv}
 	// A method value made on every read would be allocated on every read.
 	rec.get = rec.borrow
-	c := &Conn{tracked: make(chan struct{}), peer: peer, hash: append([]byte(nil), hs.Hash()...), dialer: dialer,
+	_, isRTC := path.(*rtcPath)
+	c := &Conn{rtc: isRTC, tracked: make(chan struct{}), peer: peer, hash: append([]byte(nil), hs.Hash()...), dialer: dialer,
 		features: hs.Features, loopback: hs.Loopback, compression: compress.NewBudget(l.CompressionMemory, l.CompressionIdle)}
 	cfg := mux.Config{
 		Owner:          c,

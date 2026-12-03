@@ -153,6 +153,7 @@ pub struct Conn {
     budget: Budget,
     mode: Mode,
     loopback: bool,
+    webrtc: bool,
     forward_links: Arc<crate::roster_revoke::ForwardLinks>,
     network: Option<(Weak<crate::network::Inner>, u64)>,
     peer_details: Option<crate::network::Peer>,
@@ -165,6 +166,10 @@ pub struct Conn {
     dialer: bool,
 }
 impl Conn {
+    /// Whether the connection uses a WebRTC data channel.
+    pub fn is_webrtc(&self) -> bool {
+        self.webrtc
+    }
     /// The authenticated peer's Noise key.
     pub fn peer_key(&self) -> Key {
         self.peer
@@ -482,6 +487,7 @@ pub(crate) async fn setup<
         let _ = path.close().await;
         return Err(noise::NoiseError::State.into());
     };
+    let webrtc = path.is_webrtc();
     let transport = Arc::new(NoiseTransport::new(path, send.clone(), recv.clone()));
     config.dialer = dialer;
     config.encodings = features & FEATURE_ENCODINGS != 0;
@@ -505,6 +511,7 @@ pub(crate) async fn setup<
         budget: Budget::default(),
         mode: Mode::default(),
         loopback,
+        webrtc,
         forward_links: Arc::new(crate::roster_revoke::ForwardLinks::default()),
         network: None,
         peer_details: None,
