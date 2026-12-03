@@ -26,6 +26,9 @@ impl CollectionRoutes {
     pub(super) fn stop_signal(&self) -> tokio::sync::watch::Receiver<bool> {
         self.state.stop_signal()
     }
+    pub(super) fn closed_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.state.closed_signal()
+    }
     pub(super) fn begin_work(&self) -> Option<crate::state::owned::WorkGuard> {
         self.state.begin_work()
     }
