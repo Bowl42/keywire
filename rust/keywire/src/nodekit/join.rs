@@ -2,7 +2,7 @@
 
 use super::{
     identity::{self, Identity, IdentityStore},
-    member::{self, Member, Standing},
+    member::{self, Member},
     node::{self, Node, SelfInfo},
 };
 use crate::{
@@ -19,6 +19,9 @@ use crate::{
     roster_sync::{self, Backend, Session, SessionConfig},
 };
 use std::sync::{Arc, Mutex};
+
+/// A clock returning Unix milliseconds for roster validation during a join.
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// How to reach a node and identify the joining device.
 #[derive(Debug, Clone)]
@@ -47,7 +50,8 @@ pub struct Options {
     pub limits: Limits,
     /// Permit replacing a network with other retained devices.
     pub force: bool,
-    /// Current Unix time in milliseconds, for roster checks.
+    /// Fixed Unix time in milliseconds for [`owner`] and [`member`].
+    /// Clock-driven joins use their supplied clock instead.
     pub now_ms: i64,
 }
 /// Joining failed.
@@ -122,14 +126,15 @@ fn prepare(
     store: &dyn RosterStore,
     options: &Options,
     member: bool,
+    clock: &Clock,
 ) -> Result<(Identity, Vec<Vec<u8>>), Error> {
     options.info.validate().map_err(|_| Error::Invalid)?;
     if options.data.len() > 1024 || (member && !options.info.meta.is_empty()) {
         return Err(Error::Invalid);
     }
     let old = store.load()?;
-    if !options.force {
-        retained(ids, &old, &options.domain, options.now_ms)?;
+    if !options.force && !old.is_empty() {
+        retained(ids, &old, &options.domain, clock())?;
     }
     let mut identity = Identity::generate(&options.domain)?;
     identity.network = options.network;
@@ -137,7 +142,7 @@ fn prepare(
 }
 struct SyncMemory {
     state: Mutex<State>,
-    now_ms: i64,
+    clock: Clock,
 }
 impl Backend for SyncMemory {
     fn snapshot(&self) -> Result<State, store::Error> {
@@ -150,7 +155,7 @@ impl Backend for SyncMemory {
     fn apply_sync(&self, records: &[Vec<u8>]) -> Result<(), store::Error> {
         let mut state = self.state.lock().map_err(|_| store::Error::Poisoned)?;
         let mut next = state.clone();
-        roster_sync::apply_records(&mut next, records, self.now_ms)
+        roster_sync::apply_records(&mut next, records, (self.clock)())
             .map_err(|_| store::Error::Rejected("invalid roster sync"))?;
         *state = next;
         Ok(())
@@ -166,15 +171,11 @@ async fn pair_and_pull<F: FnOnce(&str)>(
     identity: &Identity,
     options: &Options,
     member: bool,
+    clock: Clock,
     show_code: F,
 ) -> Result<Arc<Roster>, Error> {
     let memory: Arc<dyn RosterStore> = Arc::new(MemoryStore::default());
-    let (roster, _) = Roster::open(
-        options.network,
-        options.domain.as_str(),
-        memory,
-        options.now_ms,
-    )?;
+    let (roster, _) = Roster::open(options.network, options.domain.as_str(), memory, clock())?;
     let roster = Arc::new(roster);
     let config = crate::network::Config {
         handshake: HandshakeConfig {
@@ -193,7 +194,7 @@ async fn pair_and_pull<F: FnOnce(&str)>(
         passive: true,
         extensions: vec![],
     };
-    let network = CloseNetwork(Network::new(config)?);
+    let network = CloseNetwork(Network::new_with_clock(config, clock.clone())?);
     let signing = !member || options.signing;
     let request = PairRequest {
         kind: if member { 1 } else { 2 },
@@ -242,7 +243,7 @@ async fn pair_and_pull<F: FnOnce(&str)>(
     let connection = network.0.node(owner.node_id).connect().await?;
     let backend = Arc::new(SyncMemory {
         state: Mutex::new(initial),
-        now_ms: options.now_ms,
+        clock: clock.clone(),
     });
     Session::new(backend.clone(), SessionConfig::default())?
         .sync_connection(&connection)
@@ -250,12 +251,7 @@ async fn pair_and_pull<F: FnOnce(&str)>(
     let records = backend.snapshot()?.records();
     let memory: Arc<dyn RosterStore> = Arc::new(MemoryStore::default());
     memory.save(&records)?;
-    let (roster, _) = Roster::open(
-        options.network,
-        options.domain.as_str(),
-        memory,
-        options.now_ms,
-    )?;
+    let (roster, _) = Roster::open(options.network, options.domain.as_str(), memory, clock())?;
     Ok(Arc::new(roster))
 }
 fn persist(
@@ -284,11 +280,23 @@ pub async fn owner<F: FnOnce(&str)>(
     options: &Options,
     show_code: F,
 ) -> Result<Node, Error> {
-    let (identity, old) = prepare(ids, store.as_ref(), options, false)?;
-    let roster = pair_and_pull(&identity, options, false, show_code).await?;
+    let fixed = options.now_ms;
+    owner_with_clock(ids, store, options, Arc::new(move || fixed), show_code).await
+}
+/// Joins as an owner using `clock` for nodekit roster checks and updates.
+///
+pub async fn owner_with_clock<F: FnOnce(&str)>(
+    ids: &dyn IdentityStore,
+    store: Arc<dyn RosterStore>,
+    options: &Options,
+    clock: Clock,
+    show_code: F,
+) -> Result<Node, Error> {
+    let (identity, old) = prepare(ids, store.as_ref(), options, false, &clock)?;
+    let roster = pair_and_pull(&identity, options, false, clock.clone(), show_code).await?;
     let state = roster.snapshot()?;
     if !state
-        .admit(&identity.keypair.public(), options.now_ms)
+        .admit(&identity.keypair.public(), clock())
         .is_some_and(|(role, _)| role == crate::roster::state::Role::Owner)
         || !state.owners().iter().any(|owner| {
             owner.noise_key == identity.keypair.public()
@@ -300,7 +308,7 @@ pub async fn owner<F: FnOnce(&str)>(
     let mut grant = Grant::new(GrantKind::Node);
     grant.name.clone_from(&options.info.name);
     grant.meta.clone_from(&options.info.meta);
-    roster.grant(&identity.signer(), &grant, options.now_ms)?;
+    roster.grant(&identity.signer(), &grant, clock())?;
     persist(
         ids,
         store.as_ref(),
@@ -313,7 +321,7 @@ pub async fn owner<F: FnOnce(&str)>(
         store,
         &options.info,
         &options.domain,
-        options.now_ms,
+        clock(),
     )?)
 }
 /// Joins a network as a member, pulls the roster, then saves roster and identity.
@@ -323,11 +331,23 @@ pub async fn member<F: FnOnce(&str)>(
     options: &Options,
     show_code: F,
 ) -> Result<Member, Error> {
-    let (identity, old) = prepare(ids, store.as_ref(), options, true)?;
-    let roster = pair_and_pull(&identity, options, true, show_code).await?;
+    let fixed = options.now_ms;
+    member_with_clock(ids, store, options, Arc::new(move || fixed), show_code).await
+}
+/// Joins as a member using `clock` for nodekit roster checks and updates.
+///
+pub async fn member_with_clock<F: FnOnce(&str)>(
+    ids: &dyn IdentityStore,
+    store: Arc<dyn RosterStore>,
+    options: &Options,
+    clock: Clock,
+    show_code: F,
+) -> Result<Member, Error> {
+    let (identity, old) = prepare(ids, store.as_ref(), options, true, &clock)?;
+    let roster = pair_and_pull(&identity, options, true, clock.clone(), show_code).await?;
     if !roster
         .snapshot()?
-        .admit(&identity.keypair.public(), options.now_ms)
+        .admit(&identity.keypair.public(), clock())
         .is_some_and(|(role, _)| role == crate::roster::state::Role::Member)
     {
         return Err(Error::NotAdmitted);
@@ -339,13 +359,5 @@ pub async fn member<F: FnOnce(&str)>(
         &roster.snapshot()?.records(),
         &old,
     )?;
-    let member = Member::open(ids, store, &options.domain, options.now_ms)?;
-    if member
-        .status(options.now_ms, std::time::Duration::ZERO)?
-        .standing
-        != Standing::Ok
-    {
-        return Err(Error::NotAdmitted);
-    }
-    Ok(member)
+    Ok(Member::open(ids, store, &options.domain, clock())?)
 }

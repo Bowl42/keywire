@@ -135,6 +135,9 @@ pub enum Error {
     /// A Tokio runtime is required.
     #[error("publisher requires a Tokio runtime")]
     Runtime,
+    /// The network is closed.
+    #[error(transparent)]
+    Network(#[from] crate::network::Error),
 }
 /// A pairing page learned from a current relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +165,15 @@ pub struct Publisher {
     task: AbortHandle,
 }
 impl Publisher {
+    /// Starts a publisher following the network's relay registrations.
+    ///
+    /// The publisher may start before a relay client is attached, and stops
+    /// when the network closes.
+    pub fn for_network(network: &crate::network::Network, options: Options) -> Result<Self, Error> {
+        let options = options.checked()?;
+        let registrations = network.relay_registrations()?;
+        Self::new(registrations, options)
+    }
     /// Starts publishing to registrations, with no listing until `publish` or `refresh`.
     pub fn new(registrations: Registrations, options: Options) -> Result<Self, Error> {
         let options = options.checked()?;

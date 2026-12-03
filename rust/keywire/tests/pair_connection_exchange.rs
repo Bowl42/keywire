@@ -1286,3 +1286,68 @@ async fn approval_returned_after_the_deadline_does_not_grant() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn approval_checks_expiration_against_current_roster_clock() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let signer = Signer::from_seed(&[9; 32]);
+    let owner = Keypair::from_private([1; 32]);
+    let client = Keypair::from_private([2; 32]);
+    let network = Domain::new("keywire").unwrap().network_id(&signer.public());
+    let roster = roster(&owner, &signer, network);
+    let node_options = options(owner.clone(), network, 1);
+    let dial_options = options(client.clone(), network, 1);
+    let time = AtomicI64::new(NOW);
+    let (a, b) = tokio::io::duplex(65536);
+    let dial_path = FramedStream::new(a);
+    let accept_path = FramedStream::new(b);
+    let accept = async {
+        let first = connection::read_first(&accept_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        pair_connection::accept_with_clock(
+            &accept_path,
+            &node_options,
+            &first,
+            &[],
+            true,
+            false,
+            &roster,
+            &signer,
+            || time.load(Ordering::SeqCst),
+            |_| {
+                time.store(NOW + 6_000, Ordering::SeqCst);
+                std::future::ready(Approval {
+                    allow: true,
+                    expires_ms: NOW + 5_000,
+                    ..Default::default()
+                })
+            },
+        )
+        .await
+    };
+    let dial = pair_connection::dial(
+        &dial_path,
+        &dial_options,
+        owner.public,
+        None,
+        PairRequest {
+            kind: 1,
+            name: "member".into(),
+            ..Default::default()
+        },
+        None,
+        NOW,
+        |_| {},
+    );
+    let (_, accepted) = tokio::join!(dial, accept);
+    assert!(accepted.is_err());
+    assert!(
+        roster
+            .snapshot()
+            .unwrap()
+            .admit(&client.public, NOW)
+            .is_none()
+    );
+}

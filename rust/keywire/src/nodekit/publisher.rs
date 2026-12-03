@@ -130,7 +130,22 @@ impl Publisher {
     }
     /// Publishes after changes settle, until the future is dropped.
     /// The callback receives errors from attempted publications.
-    pub async fn run(&self, mut failed: impl FnMut(Error)) {
+    pub async fn run(&self, failed: impl FnMut(Error)) {
+        self.run_with_clock(
+            || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            },
+            failed,
+        )
+        .await;
+    }
+    /// Publishes settled changes using a caller-supplied roster clock.
+    ///
+    /// The clock returns milliseconds since the Unix epoch. Debounce and
+    /// throttle deadlines use monotonic time independently of that clock.
+    pub async fn run_with_clock(&self, clock: impl Fn() -> i64, mut failed: impl FnMut(Error)) {
         let mut changes = self.changed.subscribe();
         let mut pending = self
             .state
@@ -164,9 +179,7 @@ impl Publisher {
                     _ = tokio::time::sleep_until(due) => { break; }
                 }
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            let now = clock();
             if let Err(error) = self.flush(now) {
                 failed(error);
             }

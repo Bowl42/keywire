@@ -381,3 +381,63 @@ async fn publisher_obeys_debounce_and_throttle_boundaries() {
     assert_eq!(node.roster.snapshot().unwrap().records(), records);
     task.abort();
 }
+
+#[tokio::test]
+async fn publisher_run_uses_the_supplied_roster_clock() {
+    use keywire::nodekit::publisher::{Publisher, Record};
+    use std::time::Duration;
+    let now = 1_800_000_000_000i64;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let publisher = Arc::new(Publisher::new(
+        node.clone(),
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+    ));
+    let runner = publisher.clone();
+    let task = tokio::spawn(async move {
+        runner
+            .run_with_clock(|| now + 5_000, |error| panic!("{error}"))
+            .await;
+    });
+    publisher
+        .set(Record {
+            info: SelfInfo {
+                name: "updated".into(),
+                meta: vec![],
+            },
+            endpoints: vec![],
+            relays: vec![],
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = node.roster.snapshot().unwrap();
+            if snapshot.owners()[0].name == "updated" {
+                let seq = snapshot
+                    .digests()
+                    .iter()
+                    .find(|digest| digest.signer == node.identity.signer().public())
+                    .unwrap()
+                    .max_seq;
+                assert_eq!(seq, (now + 5_000) as u64);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+}

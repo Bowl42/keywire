@@ -6,12 +6,41 @@ use std::sync::{
     mpsc::{self, Receiver, SyncSender},
 };
 
+/// A roster snapshot whose null records are distinct from empty byte records.
+pub type StoredRecords = Vec<Option<Vec<u8>>>;
+
 /// Storage for complete roster snapshots.
 pub trait RosterStore: Send + Sync + std::fmt::Debug {
-    /// Loads stored envelopes.
+    /// Loads stored envelopes. Null records are represented as empty bytes.
     fn load(&self) -> Result<Vec<Vec<u8>>, StoreError>;
     /// Atomically replaces stored envelopes.
     fn save(&self, records: &[Vec<u8>]) -> Result<(), StoreError>;
+    /// Loads records with null entries preserved, if supported by the store.
+    ///
+    /// The default wraps each record and reports a present snapshot. Stores
+    /// that distinguish an absent snapshot override this method.
+    fn load_optional_records(&self) -> Result<Option<StoredRecords>, StoreError> {
+        Ok(Some(self.load()?.into_iter().map(Some).collect()))
+    }
+    /// Atomically replaces a snapshot while preserving null records.
+    ///
+    /// The default refuses null entries because the basic interface cannot
+    /// represent them. Stores with a lossless representation can override it.
+    fn save_optional_records(&self, records: &[Option<Vec<u8>>]) -> Result<(), StoreError> {
+        if records.len() > super::state::MAX_RECORDS
+            || records.iter().any(|record| {
+                record
+                    .as_ref()
+                    .is_none_or(|record| record.len() > super::record::MAX_ENVELOPE_SIZE)
+            })
+        {
+            return Err(StoreError::Failure(
+                "unsupported or excessive records".into(),
+            ));
+        }
+        let records: Vec<_> = records.iter().flatten().cloned().collect();
+        self.save(&records)
+    }
 }
 /// Storage failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,27 +52,51 @@ pub enum StoreError {
 /// In-memory snapshot storage.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    records: Mutex<Vec<Vec<u8>>>,
+    records: Mutex<Option<StoredRecords>>,
 }
 impl RosterStore for MemoryStore {
     fn load(&self) -> Result<Vec<Vec<u8>>, StoreError> {
-        self.records
-            .lock()
-            .map(|r| r.clone())
-            .map_err(|_| StoreError::Failure("lock poisoned".into()))
+        Ok(self
+            .load_optional_records()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect())
     }
     fn save(&self, records: &[Vec<u8>]) -> Result<(), StoreError> {
         if records.len() > super::state::MAX_RECORDS
             || records
                 .iter()
-                .any(|r| r.len() > super::record::MAX_ENVELOPE_SIZE)
+                .any(|record| record.len() > super::record::MAX_ENVELOPE_SIZE)
         {
             return Err(StoreError::Failure("limit".into()));
         }
         *self
             .records
             .lock()
-            .map_err(|_| StoreError::Failure("lock poisoned".into()))? = records.to_vec();
+            .map_err(|_| StoreError::Failure("lock poisoned".into()))? =
+            Some(records.iter().cloned().map(Some).collect());
+        Ok(())
+    }
+    fn load_optional_records(&self) -> Result<Option<StoredRecords>, StoreError> {
+        self.records
+            .lock()
+            .map(|records| records.clone())
+            .map_err(|_| StoreError::Failure("lock poisoned".into()))
+    }
+    fn save_optional_records(&self, records: &[Option<Vec<u8>>]) -> Result<(), StoreError> {
+        if records.len() > super::state::MAX_RECORDS
+            || records
+                .iter()
+                .flatten()
+                .any(|record| record.len() > super::record::MAX_ENVELOPE_SIZE)
+        {
+            return Err(StoreError::Failure("limit".into()));
+        }
+        *self
+            .records
+            .lock()
+            .map_err(|_| StoreError::Failure("lock poisoned".into()))? = Some(records.to_vec());
         Ok(())
     }
 }

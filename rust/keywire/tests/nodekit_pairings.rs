@@ -50,3 +50,22 @@ async fn bounded_unique_decisions_and_cancellation() {
     let _ = task.await;
     assert!(list.list().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn pending_uses_the_supplied_clock() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let list = Pairings::new(1).unwrap();
+    let mut changes = list.watch();
+    let runner = list.clone();
+    let started = UNIX_EPOCH + Duration::from_secs(1234);
+    let task = tokio::spawn(async move {
+        runner
+            .approve_with_clock(pairing(1, "111111"), None, || started)
+            .await
+    });
+    changes.changed().await.unwrap();
+    let pending = list.list().unwrap();
+    assert_eq!(pending[0].started, started);
+    assert!(list.answer(pending[0].id, true).unwrap());
+    assert!(task.await.unwrap().allow);
+}

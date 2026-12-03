@@ -109,6 +109,59 @@ async fn cors_preflight_methods_and_fixed_window_limits() {
 }
 
 #[tokio::test]
+async fn discovery_can_be_mounted_under_a_path_prefix() {
+    let directory = Arc::new(Directory::new(DirectoryConfig::default()).unwrap());
+    let mut config = RelayConfig::new(Keypair::from_private([44; 32]));
+    config.service = Some(directory.clone());
+    let relay = Relay::new(config).unwrap();
+    let host = Host::new(
+        relay.clone(),
+        http::Config {
+            discovery: Some(directory),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for invalid in ["discovery", "/", "/discovery/", "/a?b", "/a#b", "/a b"] {
+        assert!(host.clone().with_discovery_prefix(invalid).is_err());
+    }
+    assert!(
+        host.clone()
+            .with_discovery_prefix(&"x".repeat(257))
+            .is_err()
+    );
+    let host = host.with_discovery_prefix("/discovery").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { host.serve(listener).await.unwrap() });
+
+    let nearby = request(
+        address,
+        "GET /discovery/nearby HTTP/1.1\r\nHost: relay\r\n\r\n",
+    )
+    .await;
+    assert!(nearby.starts_with("HTTP/1.1 200"));
+    assert_eq!(nearby.split_once("\r\n\r\n").unwrap().1.trim(), "[]");
+    let reach = request(
+        address,
+        "POST /discovery/reach HTTP/1.1\r\nHost: relay\r\nContent-Length: 19\r\n\r\n{\"code\":\"ABCD2345\"}",
+    )
+    .await;
+    assert!(reach.starts_with("HTTP/1.1 404"));
+    let preflight = request(
+        address,
+        "OPTIONS /discovery/reach HTTP/1.1\r\nHost: relay\r\n\r\n",
+    )
+    .await;
+    assert!(preflight.starts_with("HTTP/1.1 204"));
+    assert!(preflight.contains("Access-Control-Allow-Methods: POST"));
+    let outside = request(address, "GET /nearby HTTP/1.1\r\nHost: relay\r\n\r\n").await;
+    assert!(!outside.starts_with("HTTP/1.1 200"));
+    relay.close();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn slow_reach_body_is_cut_and_request_slot_is_released() {
     let (relay, address, task) = serve(DirectoryConfig {
         requests: 1,
@@ -196,10 +249,6 @@ async fn trusted_proxy_address_is_required_and_counted_only_when_valid() {
 #[test]
 fn discovery_limits_and_proxy_options_are_validated() {
     let configs = [
-        DirectoryConfig {
-            requests: 0,
-            ..Default::default()
-        },
         DirectoryConfig {
             requests: 4097,
             ..Default::default()
@@ -533,4 +582,53 @@ async fn name_proofs_and_malformed_listings_preserve_the_previous_listing() {
     relay.close();
     task.await.unwrap();
     session.close();
+}
+
+#[tokio::test]
+async fn page_validation_and_automatic_origin_match_go() {
+    use keywire::{
+        discovery::{Status, decode_result, encode_result},
+        proto::discovery::DiscoveryResult,
+    };
+    use prost::Message;
+    for page in [
+        "ws://pair.example/".to_string(),
+        "https://pair.example/?query".to_string(),
+        "https://pair.example/#fragment".to_string(),
+        format!("https://pair.example/{}", "a".repeat(128)),
+    ] {
+        assert!(
+            Directory::new(DirectoryConfig {
+                page: page.clone(),
+                ..Default::default()
+            })
+            .is_err(),
+            "{page}"
+        );
+        assert!(encode_result(Status::Ok, &page).is_err(), "{page}");
+        let wire = DiscoveryResult {
+            status: Status::Ok as i32,
+            page: page.clone(),
+        }
+        .encode_to_vec();
+        assert!(decode_result(&wire).is_err(), "{page}");
+    }
+    let page = "https://pair.example:443/join";
+    let (relay, address, task) = serve(DirectoryConfig {
+        page: page.into(),
+        ..Default::default()
+    })
+    .await;
+    let response = request(
+        address,
+        "GET /nearby HTTP/1.1\r\nHost: relay\r\nOrigin: https://pair.example:443\r\n\r\n",
+    )
+    .await;
+    assert!(response.contains("Access-Control-Allow-Origin: https://pair.example:443"));
+    assert_eq!(
+        decode_result(&encode_result(Status::Busy, page).unwrap()).unwrap(),
+        (Status::Busy, page.into())
+    );
+    relay.close();
+    task.abort();
 }

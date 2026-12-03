@@ -493,6 +493,40 @@ where
     Fut: Future<Output = Approval>,
 {
     let started = std::time::Instant::now();
+    accept_with_clock(
+        path,
+        options,
+        first,
+        invites,
+        knocks,
+        relayed,
+        roster,
+        signer,
+        || now_ms.saturating_add(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)),
+        approve,
+    )
+    .await
+}
+
+/// Accept a pairing using a caller-supplied roster clock at grant time.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_with_clock<P, F, Fut>(
+    path: &P,
+    options: &Options,
+    first: &FirstMessage,
+    invites: &[Invite],
+    knocks: bool,
+    relayed: bool,
+    roster: &Roster,
+    signer: &Signer,
+    clock: impl Fn() -> i64,
+    approve: F,
+) -> Result<Completed, Error>
+where
+    P: Path,
+    F: FnOnce(&Pairing) -> Fut,
+    Fut: Future<Output = Approval>,
+{
     let result = async {
         if options.pair_idle.is_zero() || options.pair_timeout.is_zero() { return Err(Error::Timeout); }
         let cfg = &options.handshake;
@@ -534,7 +568,7 @@ where
             result = &mut decision => result.map_err(|_| Error::Timeout)?,
         };
         if decision_started.elapsed() >= options.pair_timeout { return Err(Error::Timeout); }
-        let grant_time = now_ms.saturating_add(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
+        let grant_time = clock();
         let credentials = grant(roster, signer, &pairing, approval, grant_time)?;
         let accepted = PairAccepted { credentials: credentials.clone(), features: if features == 0 { 0 } else { cfg.features } };
         let payload = noise::encode_payload(&accepted).map_err(|_| Error::Refused)?;
