@@ -15222,13 +15222,17 @@ impl tokio::io::AsyncWrite for Counted {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => {
-                self.written.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                self.written
+                    .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
                 std::task::Poll::Ready(Ok(n))
             }
             other => other,
         }
     }
-    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(
@@ -15242,8 +15246,11 @@ impl tokio::io::AsyncWrite for Counted {
 #[tokio::test]
 async fn shared_sync_compresses_only_declared_collections() {
     use keywire::state::{
-        collections::{Collection, Declarations, Participants}, config::Timeouts,
-        limits::Limits, owned::OwnedState, query_server::QueryServer,
+        collections::{Collection, Declarations, Participants},
+        config::Timeouts,
+        limits::Limits,
+        owned::OwnedState,
+        query_server::QueryServer,
         store::{MemLimits, MemStore},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15255,7 +15262,14 @@ async fn shared_sync_compresses_only_declared_collections() {
             let mut selected = Collection::shared("selected");
             selected.participants = Participants::Admitted;
             selected.compress = compressed;
-            Arc::new(OwnedState::open(Arc::new(MemStore::new(MemLimits::default()).unwrap()), Declarations::new(vec![plain, selected], limits, 2).unwrap(), limits).unwrap())
+            Arc::new(
+                OwnedState::open(
+                    Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+                    Declarations::new(vec![plain, selected], limits, 2).unwrap(),
+                    limits,
+                )
+                .unwrap(),
+            )
         };
         let receiver = state();
         let sender = state();
@@ -15264,87 +15278,198 @@ async fn shared_sync_compresses_only_declared_collections() {
             server.serve_collections(state.clone()).unwrap();
             server.extension().unwrap()
         };
-        let (member, owner, owner_key) = networks_with_compression(extension(&receiver), extension(&sender), Mode::Force, 1);
+        let (member, owner, owner_key) =
+            networks_with_compression(extension(&receiver), extension(&sender), Mode::Force, 1);
         for i in 0..400 {
             let name = format!("{i:04}");
             let data = format!("record {i:04}: {}", "repeated ordinary content ".repeat(8));
-            sender.update(|tx| { tx.put("plain", &name, data.as_bytes())?; tx.put("selected", &name, data.as_bytes()) }).unwrap();
+            sender
+                .update(|tx| {
+                    tx.put("plain", &name, data.as_bytes())?;
+                    tx.put("selected", &name, data.as_bytes())
+                })
+                .unwrap();
         }
         let (left, right) = tokio::io::duplex(131_080);
         let written = Arc::new(AtomicUsize::new(0));
-        let (dial, accept) = tokio::join!(member.dial_path(FramedStream::new(left), owner_key), owner.accept_path(FramedStream::new(Counted { inner: right, written: written.clone() })));
+        let (dial, accept) = tokio::join!(
+            member.dial_path(FramedStream::new(left), owner_key),
+            owner.accept_path(FramedStream::new(Counted {
+                inner: right,
+                written: written.clone()
+            }))
+        );
         let _dial = dial.unwrap();
         let _accept = accept.unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                if receiver.get("plain", "0399").unwrap().is_some() && receiver.get("selected", "0399").unwrap().is_some() { break; }
+                if receiver.get("plain", "0399").unwrap().is_some()
+                    && receiver.get("selected", "0399").unwrap().is_some()
+                {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let count = written.load(Ordering::SeqCst);
-        member.close(); owner.close();
-        receiver.close_async().await.unwrap(); sender.close_async().await.unwrap();
+        member.close();
+        owner.close();
+        receiver.close_async().await.unwrap();
+        sender.close_async().await.unwrap();
         count
     }
     let plain = exchange(false).await;
     let compressed = exchange(true).await;
-    assert!(compressed * 10 >= plain * 4, "plain={plain}, compressed={compressed}");
-    assert!(compressed * 10 <= plain * 7, "plain={plain}, compressed={compressed}");
+    assert!(
+        compressed * 10 >= plain * 4,
+        "plain={plain}, compressed={compressed}"
+    );
+    assert!(
+        compressed * 10 <= plain * 7,
+        "plain={plain}, compressed={compressed}"
+    );
 }
 
 #[tokio::test]
 async fn revocation_ends_compressed_channel_drain_before_or_after_handler_returns() {
-    use keywire::state::{authorization::Authorizer, config::{Access, RequestOptions, Timeouts}, limits::Limits, query_server::{Admission, ChannelHandlerError, ChannelRoutes, QueryServer}};
+    use keywire::state::{
+        authorization::Authorizer,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        query_server::{Admission, ChannelHandlerError, ChannelRoutes, QueryServer},
+    };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     for revoke_before_return in [true, false] {
         let limits = Limits::default();
         let allowed = Arc::new(AtomicBool::new(true));
-        let authorizer = Arc::new(Authorizer::new(limits, Duration::from_secs(5), {
-            let allowed = allowed.clone(); move |_, _| { let allowed = allowed.clone(); async move { allowed.load(Ordering::SeqCst) } }
-        }).unwrap());
-        let server = QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer).unwrap();
+        let authorizer = Arc::new(
+            Authorizer::new(limits, Duration::from_secs(5), {
+                let allowed = allowed.clone();
+                move |_, _| {
+                    let allowed = allowed.clone();
+                    async move { allowed.load(Ordering::SeqCst) }
+                }
+            })
+            .unwrap(),
+        );
+        let server =
+            QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer)
+                .unwrap();
         let routes = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
         let sent = Arc::new(tokio::sync::Notify::new());
         let finish = Arc::new(tokio::sync::Notify::new());
         let released = Arc::new(tokio::sync::Notify::new());
         let releases = Arc::new(AtomicUsize::new(0));
-        routes.handle_with_admission("burst", Access::MEMBERS, RequestOptions { compressed: true, deadline: Some(Duration::from_secs(20)), ..Default::default() }, {
-            let sent = sent.clone(); let finish = finish.clone();
-            move |_, _, _, channel| { let sent = sent.clone(); let finish = finish.clone(); async move {
-                let mut seed = 1u64;
-                for _ in 0..240 {
-                    let mut bytes = vec![0; 4096];
-                    for byte in &mut bytes { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; *byte = seed as u8; }
-                    channel.send(&bytes).await.map_err(|_| ChannelHandlerError::Internal)?;
-                }
-                sent.notify_one();
-                finish.notified().await;
-                Ok(())
-            }}
-        }, {
-            let released = released.clone(); let releases = releases.clone();
-            move |_, _, _, _| { let released = released.clone(); let releases = releases.clone(); async move { Admission::accepted(Some(Box::new(move || { releases.fetch_add(1, Ordering::SeqCst); released.notify_one(); }))) } }
-        }).unwrap();
+        routes
+            .handle_with_admission(
+                "burst",
+                Access::MEMBERS,
+                RequestOptions {
+                    compressed: true,
+                    deadline: Some(Duration::from_secs(20)),
+                    ..Default::default()
+                },
+                {
+                    let sent = sent.clone();
+                    let finish = finish.clone();
+                    move |_, _, _, channel| {
+                        let sent = sent.clone();
+                        let finish = finish.clone();
+                        async move {
+                            let mut seed = 1u64;
+                            for _ in 0..240 {
+                                let mut bytes = vec![0; 4096];
+                                for byte in &mut bytes {
+                                    seed ^= seed << 13;
+                                    seed ^= seed >> 7;
+                                    seed ^= seed << 17;
+                                    *byte = seed as u8;
+                                }
+                                channel
+                                    .send(&bytes)
+                                    .await
+                                    .map_err(|_| ChannelHandlerError::Internal)?;
+                            }
+                            sent.notify_one();
+                            finish.notified().await;
+                            Ok(())
+                        }
+                    }
+                },
+                {
+                    let released = released.clone();
+                    let releases = releases.clone();
+                    move |_, _, _, _| {
+                        let released = released.clone();
+                        let releases = releases.clone();
+                        async move {
+                            Admission::accepted(Some(Box::new(move || {
+                                releases.fetch_add(1, Ordering::SeqCst);
+                                released.notify_one();
+                            })))
+                        }
+                    }
+                },
+            )
+            .unwrap();
         server.serve_channels(routes).unwrap();
         let ext = Extension::new(16, |_, _| async {}).unwrap();
-        let (client, owner, owner_key) = networks_with_compression(ext, server.extension().unwrap(), Mode::Force, 1);
+        let (client, owner, owner_key) =
+            networks_with_compression(ext, server.extension().unwrap(), Mode::Force, 1);
         let (left, right) = tokio::io::duplex(131_080);
-        let (dial, accept) = tokio::join!(client.dial_path(FramedStream::new(left), owner_key), owner.accept_path(FramedStream::new(right)));
-        let conn = dial.unwrap(); let _accepted = accept.unwrap();
+        let (dial, accept) = tokio::join!(
+            client.dial_path(FramedStream::new(left), owner_key),
+            owner.accept_path(FramedStream::new(right))
+        );
+        let conn = dial.unwrap();
+        let _accepted = accept.unwrap();
         let stream = conn.open_extension_stream(16, true).await.unwrap();
-        let request = state::Envelope { version: 1, body: Some(Body::OpenChannel(state::OpenChannel { name: "burst".into(), payload: Vec::new().into() })) };
+        let request = state::Envelope {
+            version: 1,
+            body: Some(Body::OpenChannel(state::OpenChannel {
+                name: "burst".into(),
+                payload: Vec::new().into(),
+            })),
+        };
         async_wire::write(&stream, &request, 4096).await.unwrap();
-        let (opened, _) = async_wire::read(&stream, 4096, wire::Counts { page_entries: 1024, max_collections: 64 }).await.unwrap();
+        let (opened, _) = async_wire::read(
+            &stream,
+            4096,
+            wire::Counts {
+                page_entries: 1024,
+                max_collections: 64,
+            },
+        )
+        .await
+        .unwrap();
         assert!(matches!(opened.body, Some(Body::ChannelOpened(_))));
-        tokio::time::timeout(Duration::from_secs(5), sent.notified()).await.unwrap();
-        if !revoke_before_return { finish.notify_one(); tokio::time::sleep(Duration::from_millis(300)).await; assert_eq!(releases.load(Ordering::SeqCst), 0); }
+        tokio::time::timeout(Duration::from_secs(5), sent.notified())
+            .await
+            .unwrap();
+        if !revoke_before_return {
+            finish.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(releases.load(Ordering::SeqCst), 0);
+        }
         allowed.store(false, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(3), server.reauthorize()).await.unwrap().unwrap();
-        if revoke_before_return { finish.notify_one(); }
-        tokio::time::timeout(Duration::from_secs(3), released.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server.reauthorize())
+            .await
+            .unwrap()
+            .unwrap();
+        if revoke_before_return {
+            finish.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(3), released.notified())
+            .await
+            .unwrap();
         assert_eq!(releases.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(Duration::from_secs(3), stream.ended()).await.unwrap();
-        client.close(); owner.close();
+        tokio::time::timeout(Duration::from_secs(3), stream.ended())
+            .await
+            .unwrap();
+        client.close();
+        owner.close();
     }
 }

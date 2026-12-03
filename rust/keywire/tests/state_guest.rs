@@ -692,6 +692,7 @@ async fn guest_queries_subscriptions_and_reauthorization() {
         limits: Limits::default(),
         compression: Mode::Auto,
         passive: true,
+        stun: Vec::new(),
         extensions: vec![network::extension::Extension::new(16, |_, _| async {}).unwrap()],
     })
     .unwrap();
