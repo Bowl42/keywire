@@ -73,8 +73,13 @@ fn lan_endpoints_order_skips_and_limits() {
         lan::endpoints("wss", "", &addrs[1..2], 443, "/k").unwrap(),
         ["wss://192.168.1.5:443/k"]
     );
+    assert_eq!(
+        lan::endpoints("ws", "", &["10.1.2.3".parse().unwrap()], 80, "/k").unwrap(),
+        ["ws://10.1.2.3:80/k"]
+    );
     for (scheme, host, port, path) in [
         ("http", "a", 1, "/"),
+        ("", "a", 1, "/"),
         ("ws", "Desk", 1, "/"),
         ("ws", "a.local", 1, "/"),
         ("ws", "-a", 1, "/"),

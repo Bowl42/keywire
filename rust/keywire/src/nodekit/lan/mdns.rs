@@ -87,6 +87,53 @@ fn socket() -> io::Result<(UdpSocket, Vec<Ipv4Addr>)> {
     socket.set_nonblocking(true)?;
     Ok((UdpSocket::from_std(socket.into())?, interfaces))
 }
+
+fn advert_ipv6_socket() -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(true)?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), MDNS_PORT).into())?;
+    let multicast: Ipv6Addr = "ff02::fb".parse().map_err(io::Error::other)?;
+    let mut indices = Vec::with_capacity(64);
+    for interface in if_addrs::get_if_addrs().unwrap_or_default() {
+        if !interface.is_oper_up() || !interface.ip().is_ipv6() {
+            continue;
+        }
+        if let Some(index) = interface.index
+            && index != 0
+            && !indices.contains(&index)
+            && indices.len() < 64
+        {
+            indices.push(index);
+        }
+    }
+    let mut joined = false;
+    for index in indices {
+        joined |= socket.join_multicast_v6(&multicast, index).is_ok();
+    }
+    if !joined {
+        socket.join_multicast_v6(&multicast, 0)?;
+    }
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+fn advert_sockets() -> io::Result<Vec<UdpSocket>> {
+    let ipv4 = socket().map(|(socket, _)| socket);
+    let ipv6 = advert_ipv6_socket();
+    let mut sockets = Vec::with_capacity(2);
+    if let Ok(socket) = ipv6 {
+        sockets.push(socket);
+    }
+    match ipv4 {
+        Ok(socket) => sockets.push(socket),
+        Err(error) if sockets.is_empty() => return Err(error),
+        Err(_) => (),
+    }
+    Ok(sockets)
+}
 fn join_interfaces(
     addresses: impl IntoIterator<Item = Ipv4Addr>,
     mut join: impl FnMut(Ipv4Addr) -> io::Result<()>,
@@ -399,6 +446,7 @@ impl Answer {
         Some(self.bytes)
     }
 }
+#[cfg(test)]
 fn advertisement(advert: &Advert, ttl: u32) -> Result<Vec<u8>, AdvertError> {
     let records = AdvertRecords::new(advert, ttl)?;
     let mut answer = Answer::new(0);
@@ -879,7 +927,7 @@ async fn collect_answers(
     found.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
     Ok(found)
 }
-type ActiveAdvert = (Advert, Arc<UdpSocket>, Vec<Ipv4Addr>, JoinHandle<()>);
+type ActiveAdvert = (Advert, Vec<JoinHandle<()>>);
 
 /// One active multicast DNS advertisement. Dropping it stops the responder.
 #[derive(Debug, Default)]
@@ -890,43 +938,56 @@ pub struct Advertiser {
 impl Advertiser {
     /// Advertises the supplied node, replacing the previous advertisement.
     pub async fn set(&mut self, advert: Advert) -> Result<(), Error> {
+        self.set_with_sockets(advert, advert_sockets).await
+    }
+
+    async fn set_with_sockets(
+        &mut self,
+        advert: Advert,
+        open: impl FnOnce() -> io::Result<Vec<UdpSocket>>,
+    ) -> Result<(), Error> {
         advert.validate()?;
         if self.closed {
             return Err(Error::Closed);
         }
-        if self.current.as_ref().is_some_and(|(old, _, _, _)| {
+        if self.current.as_ref().is_some_and(|(old, _)| {
             old.service == advert.service && old.txt().ok() == advert.txt().ok()
         }) {
             return Ok(());
         }
         self.stop().await;
-        let packet = advertisement(&advert, 120)?;
-        let (socket, interfaces) = socket()?;
-        let socket = Arc::new(socket);
-        send_multicast(&socket, &packet, &interfaces).await?;
-        let responder = socket.clone();
-        let records = AdvertRecords::new(&advert, 120)?;
-        let task = tokio::spawn(async move {
-            let mut buf = vec![0; MAX_PACKET];
-            while let Ok((len, peer)) = responder.recv_from(&mut buf).await {
-                if let Some((multicast, unicast)) = query_answers(&buf[..len], &records) {
-                    // The Go responder currently sends both response categories to
-                    // the source address, even for multicast questions.
-                    for packet in [multicast, unicast].into_iter().flatten() {
-                        let _ = responder.send_to(&packet, peer).await;
+        let records = Arc::new(AdvertRecords::new(&advert, 120)?);
+        let sockets = open()?;
+        if sockets.is_empty() || sockets.len() > 2 {
+            return Err(io::Error::other("invalid multicast listeners").into());
+        }
+        let mut tasks = Vec::with_capacity(sockets.len());
+        for responder in sockets {
+            let records = records.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0; MAX_PACKET];
+                while let Ok((len, peer)) = responder.recv_from(&mut buf).await {
+                    if let Some((multicast, unicast)) = query_answers(&buf[..len], &records) {
+                        // The Go responder currently sends both response categories to
+                        // the source address, even for multicast questions.
+                        for packet in [multicast, unicast].into_iter().flatten() {
+                            let _ = responder.send_to(&packet, peer).await;
+                        }
                     }
                 }
-            }
-        });
-        self.current = Some((advert, socket, interfaces, task));
+            }));
+        }
+        self.current = Some((advert, tasks));
         Ok(())
     }
     /// Withdraws the current advertisement.
     pub async fn stop(&mut self) {
-        if let Some((advert, socket, interfaces, task)) = self.current.take() {
-            task.abort();
-            if let Ok(packet) = advertisement(&advert, 0) {
-                let _ = send_multicast(&socket, &packet, &interfaces).await;
+        if let Some((_, tasks)) = self.current.take() {
+            for task in &tasks {
+                task.abort();
+            }
+            for task in tasks {
+                let _ = task.await;
             }
         }
     }
@@ -938,8 +999,10 @@ impl Advertiser {
 }
 impl Drop for Advertiser {
     fn drop(&mut self) {
-        if let Some((_, _, _, task)) = self.current.take() {
-            task.abort();
+        if let Some((_, tasks)) = self.current.take() {
+            for task in tasks {
+                task.abort();
+            }
         }
     }
 }
@@ -993,6 +1056,145 @@ mod tests {
             path: "/knock".into(),
             addrs: vec!["192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap()],
         }
+    }
+    #[tokio::test]
+    async fn advertiser_starts_without_sending_and_answers_queries_until_stopped() {
+        let ad = advert();
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = responder.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut advertiser = Advertiser::default();
+        advertiser
+            .set_with_sockets(ad.clone(), || Ok(vec![responder]))
+            .await
+            .unwrap();
+        advertiser
+            .set_with_sockets(ad.clone(), || Err(io::Error::other("must not reopen")))
+            .await
+            .unwrap();
+        let mut buffer = vec![0; MAX_PACKET];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
+        client
+            .send_to(&question(&ad.service), address)
+            .await
+            .unwrap();
+        let (size, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut cache = Cache::default();
+        cache.packet(&buffer[..size]);
+        let found = cache.found(&ad.service, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, ad.key);
+        advertiser.stop().await;
+        client
+            .send_to(&question(&ad.service), address)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn advertiser_replacement_matches_go_validation_and_listener_failure_order() {
+        let ad = advert();
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = responder.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut advertiser = Advertiser::default();
+        advertiser
+            .set_with_sockets(ad.clone(), || Ok(vec![responder]))
+            .await
+            .unwrap();
+
+        let mut invalid = ad.clone();
+        invalid.name.clear();
+        assert!(matches!(
+            advertiser
+                .set_with_sockets(invalid, || Err(io::Error::other("must not open")))
+                .await,
+            Err(Error::Advert(_))
+        ));
+        let mut port_only = ad.clone();
+        port_only.port += 1;
+        advertiser
+            .set_with_sockets(port_only, || Err(io::Error::other("must not reopen")))
+            .await
+            .unwrap();
+        client
+            .send_to(&question(&ad.service), address)
+            .await
+            .unwrap();
+        let mut buffer = vec![0; MAX_PACKET];
+        let (size, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut cache = Cache::default();
+        cache.packet(&buffer[..size]);
+        let found = cache.found(&ad.service, &[]);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].url.contains(&format!(":{}", ad.port)));
+
+        let mut changed = ad.clone();
+        changed.name = "Replacement".into();
+        assert!(matches!(
+            advertiser
+                .set_with_sockets(changed, || Err(io::Error::other("listener failed")))
+                .await,
+            Err(Error::Io(_))
+        ));
+        client
+            .send_to(&question(&ad.service), address)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn advertiser_answers_ipv4_and_ipv6_queries_on_separate_sockets() {
+        let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let ipv4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address4 = ipv4.local_addr().unwrap();
+        let address6 = ipv6.local_addr().unwrap();
+        let client4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let ad = advert();
+        let mut advertiser = Advertiser::default();
+        advertiser
+            .set_with_sockets(ad.clone(), || Ok(vec![ipv4, ipv6]))
+            .await
+            .unwrap();
+        for (client, address) in [(&client4, address4), (&client6, address6)] {
+            client
+                .send_to(&question(&ad.service), address)
+                .await
+                .unwrap();
+            let mut buffer = vec![0; MAX_PACKET];
+            let (size, _) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut cache = Cache::default();
+            cache.packet(&buffer[..size]);
+            let found = cache.found(&ad.service, &[]);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].key, ad.key);
+        }
+        advertiser.close().await;
     }
     #[test]
     fn failed_membership_does_not_hide_a_non_loopback_send_failure() {
@@ -1568,6 +1770,52 @@ mod tests {
         assert_eq!(found.url, "ws://10.0.0.5:7878/knock");
         let malformed = ["v=1".into(), r"net=\999".into(), "addrs=,".into()];
         assert!(parse_txt(&raw_txt(&malformed), 1, None, &prefixes).is_none());
+    }
+    #[test]
+    fn mutated_found_fuzz_seeds_preserve_go_discovery_invariants() {
+        let prefixes = [("10.0.0.0".parse().unwrap(), 24)];
+        let seed = raw_txt(&advert().txt().unwrap());
+        let check = |txt: &[u8], port, resolved| {
+            if let Some(found) = parse_txt(txt, port, resolved, &prefixes) {
+                assert!(crate::identity::valid_name(found.name.as_bytes()));
+                assert!(crate::urls::endpoint(&found.url));
+                let authority = found
+                    .url
+                    .strip_prefix("ws://")
+                    .unwrap()
+                    .split('/')
+                    .next()
+                    .unwrap();
+                let address: std::net::SocketAddr = authority.parse().unwrap();
+                assert!(local(address.ip()) || address.ip().is_loopback());
+                assert_eq!(address.port(), port);
+            }
+        };
+        for port in [0, 1, 7878, u16::MAX] {
+            for resolved in [None, Some("192.168.1.20".parse().unwrap())] {
+                for end in 0..=seed.len() {
+                    check(&seed[..end], port, resolved);
+                }
+                for index in 0..seed.len() {
+                    for byte in [0, 1, b'=', b',', b'/', b'9', b'a', 127, 255] {
+                        let mut mutated = seed.clone();
+                        mutated[index] = byte;
+                        check(&mutated, port, resolved);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn txt_values_preserve_bytes_that_go_mdns_presents_with_escapes() {
+        let prefixes = [("10.0.0.0".parse().unwrap(), 24)];
+        for name in ["a.b", "’", "+12x", "end\\", "999"] {
+            let mut ad = advert();
+            ad.name = name.into();
+            let found = parse_txt(&raw_txt(&ad.txt().unwrap()), ad.port, None, &prefixes)
+                .expect("valid raw TXT value");
+            assert_eq!(found.name, name);
+        }
     }
     #[test]
     fn names_queries_and_invalid_compression_are_bounded() {

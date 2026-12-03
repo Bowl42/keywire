@@ -428,7 +428,7 @@ async fn invalid_application_grants_are_refused_without_changing_the_roster() {
                     } else {
                         b"grant".to_vec()
                     },
-                    expires_ms: if self.0 { 0 } else { now() - 1 },
+                    expires_ms: if self.0 { 0 } else { now() - 60_000 },
                 },
             }
         }

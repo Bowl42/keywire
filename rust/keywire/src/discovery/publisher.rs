@@ -158,6 +158,18 @@ struct Shared {
     page_changes: Option<watch::Sender<u64>>,
     input: Option<watch::Sender<u64>>,
 }
+impl Shared {
+    fn collision_code(
+        &mut self,
+        generation: u64,
+        draw: impl FnOnce() -> Result<String, Error>,
+    ) -> Result<Option<String>, Error> {
+        if self.generation == generation && !self.code.is_empty() {
+            self.code = draw()?;
+        }
+        Ok((!self.code.is_empty()).then(|| self.code.clone()))
+    }
+}
 /// A background publisher attached to a bounded relay registration set.
 #[derive(Debug)]
 pub struct Publisher {
@@ -601,9 +613,10 @@ async fn run(
                         if redraws == MAX_REDRAWS { stopped = true; if let Some(callback) = &options.on_error { callback(&session.reg.url, Refusal::Collision); } continue; }
                         redraws += 1; version = version.wrapping_add(1);
                         let code = if let Ok(mut state) = shared.lock() {
-                            if state.generation == generation && !state.code.is_empty() {
-                                match discovery::generate_reach() { Ok(code) => { state.code.clone_from(&code); Some(code) }, Err(_) => { stopped = true; None } }
-                            } else { None }
+                            match state.collision_code(generation, || discovery::generate_reach().map_err(|_| Error::Random)) {
+                                Ok(code) => code,
+                                Err(_) => { stopped = true; None }
+                            }
                         } else { None };
                         if let (Some(code), Some(callback)) = (code, &options.on_code) { callback(&code); }
                     }
@@ -622,6 +635,27 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn collision_reports_current_code_if_publication_changed() {
+        let registrations = Registrations::new(Vec::new()).unwrap();
+        let publisher = Publisher::new(registrations, Options::default()).unwrap();
+        let mut state = publisher.shared.lock().unwrap();
+        state.generation = 2;
+        state.code = "CURRENT".into();
+        let code = state.collision_code(1, || panic!("stale collision must not redraw"));
+        assert_eq!(code.unwrap().as_deref(), Some("CURRENT"));
+        assert_eq!(state.code, "CURRENT");
+        let code = state.collision_code(2, || Ok("REDRAWN".into()));
+        assert_eq!(code.unwrap().as_deref(), Some("REDRAWN"));
+        state.code.clear();
+        assert!(
+            state
+                .collision_code(2, || panic!("empty code must not redraw"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn wire_listing_truncates_reach_lifetime_and_withdraws_expired_codes() {
