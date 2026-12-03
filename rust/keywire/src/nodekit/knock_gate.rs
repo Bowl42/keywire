@@ -72,8 +72,11 @@ impl KnockGate {
             let Ok(mut state) = self.state.lock() else {
                 return Approval::default();
             };
-            if state.busy || state.indefinitely || state.until.is_some_and(|until| clock() < until)
-            {
+            if state.busy || state.indefinitely {
+                return Approval::default();
+            }
+            let now = clock();
+            if state.until.is_some_and(|until| now < until) {
                 return Approval::default();
             }
             state.busy = true;

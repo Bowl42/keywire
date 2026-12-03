@@ -98,6 +98,20 @@ struct Entry {
     window: Instant,
     count: usize,
 }
+impl Entry {
+    fn begin_listing(&mut self, now: Instant, limit: usize) -> bool {
+        if now.saturating_duration_since(self.window) >= Duration::from_secs(60) {
+            self.window = now;
+            self.count = 0;
+        }
+        if self.streaming || self.count >= limit {
+            return false;
+        }
+        self.streaming = true;
+        self.count += 1;
+        true
+    }
+}
 #[derive(Debug)]
 struct Counts {
     reach: usize,
@@ -380,23 +394,14 @@ impl Directory {
     }
     async fn listing(&self, registration: Arc<Registration>, mut stream: Stream) {
         let now = Instant::now();
+        let wall_now = SystemTime::now();
         let busy = {
             let mut entries = self.0.lock();
             let Some(entry) = entries.get_mut(&registration.id) else {
                 let _ = stream.reset(mux::CODE_CANCEL);
                 return;
             };
-            if now.saturating_duration_since(entry.window) >= Duration::from_secs(60) {
-                entry.window = now;
-                entry.count = 0;
-            }
-            if entry.streaming || entry.count >= self.0.config.listings_per_minute {
-                true
-            } else {
-                entry.streaming = true;
-                entry.count += 1;
-                false
-            }
+            !entry.begin_listing(now, self.0.config.listings_per_minute)
         };
         if busy {
             self.answer(&mut stream, Status::Busy).await;
@@ -415,7 +420,12 @@ impl Directory {
                     let name = if listing.name_records.is_empty() {
                         Some(String::new())
                     } else {
-                        verify_name(&registration, &listing.name_records, &self.0.config.domain)
+                        verify_name(
+                            &registration,
+                            &listing.name_records,
+                            &self.0.config.domain,
+                            wall_now,
+                        )
                     };
                     match name {
                         Some(name) => self.apply(registration.id, listing, name, now),
@@ -510,14 +520,13 @@ async fn read_listing(stream: &mut Stream) -> Result<Listing, ()> {
     }
     Listing::decode(&data).map_err(|_| ())
 }
-fn verify_name(registration: &Registration, extra: &[Vec<u8>], domain: &Domain) -> Option<String> {
-    let now = i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_millis(),
-    )
-    .ok()?;
+fn verify_name(
+    registration: &Registration,
+    extra: &[Vec<u8>],
+    domain: &Domain,
+    now: SystemTime,
+) -> Option<String> {
+    let now = i64::try_from(now.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()?;
     let mut roster = State::new(registration.network, domain.as_str()).ok()?;
     let mut credentials = registration.credentials();
     credentials.extend_from_slice(extra);
@@ -541,6 +550,320 @@ fn node(entry: &Entry, held: &Held) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        relay::{admission::Admission, sessions::Sessions},
+        roster::state::Role,
+    };
+
+    #[test]
+    fn request_counts_reset_and_a_full_table_keeps_known_addresses() {
+        let directory = Directory::new(Config {
+            reach_per_minute: 2,
+            nearby_per_minute: 3,
+            addresses: 2,
+            ..Config::default()
+        })
+        .unwrap();
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        let second: IpAddr = "192.0.2.2".parse().unwrap();
+        let third: IpAddr = "192.0.2.3".parse().unwrap();
+        assert!(directory.count(first, true));
+        assert!(directory.count(first, true));
+        assert!(!directory.count(first, true));
+        for _ in 0..3 {
+            assert!(directory.count(first, false));
+        }
+        assert!(!directory.count(first, false));
+        assert!(directory.count(second, false));
+        assert!(!directory.count(third, false));
+        assert!(directory.count(second, true));
+
+        directory.0.counts.lock().unwrap().since = Instant::now() - Duration::from_secs(60);
+        assert!(directory.count(first, false));
+        assert!(directory.count(first, true));
+        assert!(directory.count(third, true));
+        assert!(!directory.count(second, true));
+    }
+
+    #[test]
+    fn listing_lookups_follow_replacement_expiry_withdrawal_and_session_end() {
+        let directory = Directory::new(Config::default()).unwrap();
+        let now = Instant::now();
+        let mut sessions = Sessions::new(Default::default()).unwrap();
+        let id = sessions
+            .attach(
+                [1; 32],
+                [1; 32],
+                Admission::Device {
+                    role: Role::Owner,
+                    name: "Synthetic A".to_owned(),
+                    claim: None,
+                },
+                now,
+            )
+            .unwrap()
+            .id;
+        let address: IpAddr = "192.168.1.10".parse().unwrap();
+        let mut registration = Registration::for_test(id, 1, "Synthetic A");
+        registration.from = Some(address);
+        let registration = Arc::new(registration);
+        directory.registered(registration.clone());
+        assert!(directory.nearby(Some(address)).is_empty());
+        let listing = |code: &str, nearby| Listing {
+            nearby,
+            reach: code.to_owned(),
+            reach_ttl_ms: 60_000,
+            info: vec![1, 2, 3],
+            ..Default::default()
+        };
+        assert_eq!(
+            directory.apply(id, listing("ABCD2345", true), String::new(), now),
+            Status::Ok
+        );
+        let nearby = directory.nearby(Some(address));
+        assert_eq!(nearby.len(), 1);
+        assert_eq!(nearby[0].network, [1; 32]);
+        assert_eq!(nearby[0].node, [1; 16]);
+        assert_eq!(nearby[0].key, [1; 32]);
+        assert_eq!(nearby[0].name, "Synthetic A");
+        assert_eq!(nearby[0].info, [1, 2, 3]);
+        assert_eq!(directory.reach("ABCD2345"), Some(nearby[0].clone()));
+        assert!(
+            directory
+                .nearby(Some("192.168.1.11".parse().unwrap()))
+                .is_empty()
+        );
+
+        assert_eq!(
+            directory.apply(id, listing("WXYZ2345", false), String::new(), now),
+            Status::Ok
+        );
+        assert!(directory.reach("ABCD2345").is_none());
+        assert!(directory.nearby(Some(address)).is_empty());
+        assert!(directory.reach("WXYZ2345").is_some());
+        directory
+            .0
+            .lock()
+            .get_mut(&id)
+            .unwrap()
+            .held
+            .as_mut()
+            .unwrap()
+            .expires = Some(now);
+        assert!(directory.reach("WXYZ2345").is_none());
+
+        assert_eq!(
+            directory.apply(id, listing("MNPQ2345", true), String::new(), now),
+            Status::Ok
+        );
+        assert_eq!(
+            directory.apply(id, Listing::default(), String::new(), now),
+            Status::Ok
+        );
+        assert!(directory.reach("MNPQ2345").is_none());
+        assert!(directory.nearby(Some(address)).is_empty());
+        assert_eq!(
+            directory.apply(id, listing("MNPQ2345", true), String::new(), now),
+            Status::Ok
+        );
+        directory.ended(registration);
+        assert!(directory.reach("MNPQ2345").is_none());
+        assert!(directory.nearby(Some(address)).is_empty());
+        assert_eq!(
+            directory.apply(id, listing("MNPQ2345", true), String::new(), now),
+            Status::Invalid
+        );
+    }
+
+    #[test]
+    fn listing_limit_resets_at_the_minute_without_releasing_an_active_stream() {
+        let now = Instant::now();
+        let mut sessions = Sessions::new(Default::default()).unwrap();
+        let id = sessions
+            .attach(
+                [1; 32],
+                [1; 32],
+                Admission::Device {
+                    role: Role::Owner,
+                    name: "node".to_owned(),
+                    claim: None,
+                },
+                now,
+            )
+            .unwrap()
+            .id;
+        let registration = Arc::new(Registration::for_test(id, 1, "node"));
+        let mut entry = Entry {
+            registration,
+            held: None,
+            streaming: false,
+            window: now,
+            count: 0,
+        };
+        for _ in 0..6 {
+            assert!(entry.begin_listing(now, 6));
+            assert!(!entry.begin_listing(now, 6));
+            entry.streaming = false;
+        }
+        assert!(!entry.begin_listing(now + Duration::from_secs(60) - Duration::from_nanos(1), 6));
+        assert!(entry.begin_listing(now + Duration::from_secs(60), 6));
+        assert!(!entry.begin_listing(now + Duration::from_secs(120), 6));
+        assert_eq!(entry.count, 0);
+        entry.streaming = false;
+        assert!(entry.begin_listing(now + Duration::from_secs(120), 6));
+        assert_eq!(entry.count, 1);
+    }
+
+    #[test]
+    fn collision_preserves_the_previous_listing_until_the_code_expires() {
+        let directory = Directory::new(Config::default()).unwrap();
+        let now = Instant::now();
+        let mut sessions = Sessions::new(Default::default()).unwrap();
+        let mut register = |byte, name: &str| {
+            let id = sessions
+                .attach(
+                    [byte; 32],
+                    [byte; 32],
+                    Admission::Device {
+                        role: Role::Owner,
+                        name: name.to_owned(),
+                        claim: None,
+                    },
+                    now,
+                )
+                .unwrap()
+                .id;
+            let registration = Arc::new(Registration::for_test(id, byte, name));
+            directory.registered(registration.clone());
+            registration
+        };
+        let first = register(1, "first");
+        let second = register(2, "second");
+        let reach = || Listing {
+            reach: "ABCD2345".into(),
+            reach_ttl_ms: 60_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            directory.apply(first.id, reach(), String::new(), now),
+            Status::Ok
+        );
+        assert_eq!(
+            directory.apply(
+                second.id,
+                Listing {
+                    nearby: true,
+                    ..Default::default()
+                },
+                String::new(),
+                now
+            ),
+            Status::Ok
+        );
+        assert_eq!(
+            directory.apply(second.id, reach(), String::new(), now),
+            Status::Collision
+        );
+        let entries = directory.0.lock();
+        let held = entries[&second.id].held.as_ref().unwrap();
+        assert!(held.listing.nearby);
+        assert!(held.listing.reach.is_empty());
+        drop(entries);
+        assert_eq!(
+            directory.apply(first.id, reach(), String::new(), now),
+            Status::Ok
+        );
+        assert_eq!(
+            directory.apply(
+                second.id,
+                reach(),
+                String::new(),
+                now + Duration::from_secs(60)
+            ),
+            Status::Ok
+        );
+        let entries = directory.0.lock();
+        assert_eq!(
+            entries[&second.id].held.as_ref().unwrap().listing.reach,
+            "ABCD2345"
+        );
+    }
+
+    #[test]
+    fn concurrent_replacements_are_atomic_and_bound_to_the_session() {
+        let directory = Directory::new(Config::default()).unwrap();
+        let mut sessions = Sessions::new(Default::default()).unwrap();
+        let now = Instant::now();
+        let mut register = |byte, name: &str| {
+            let id = sessions
+                .attach(
+                    [byte; 32],
+                    [byte; 32],
+                    Admission::Device {
+                        role: Role::Owner,
+                        name: name.to_owned(),
+                        claim: None,
+                    },
+                    now,
+                )
+                .unwrap()
+                .id;
+            Arc::new(Registration::for_test(id, byte, name))
+        };
+        let old = register(1, "old");
+        let replacing = register(2, "new");
+        directory.registered(old.clone());
+        directory.registered(replacing.clone());
+        let listing = |code: &str| Listing {
+            nearby: true,
+            reach: code.to_owned(),
+            reach_ttl_ms: 60_000,
+            info: code.as_bytes().to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            directory.apply(old.id, listing("ABCD2345"), String::new(), now),
+            Status::Ok
+        );
+        assert_eq!(
+            directory.apply(replacing.id, listing("WXYZ2345"), String::new(), now),
+            Status::Ok
+        );
+        directory.ended(old.clone());
+        assert!(directory.reach("ABCD2345").is_none());
+        assert_eq!(directory.reach("WXYZ2345").unwrap().name, "new");
+
+        std::thread::scope(|scope| {
+            for i in 0..32 {
+                let directory = directory.clone();
+                let id = replacing.id;
+                scope.spawn(move || {
+                    let code = if i % 2 == 0 { "MNPQ2345" } else { "RSTV2345" };
+                    assert_eq!(
+                        directory.apply(id, listing(code), String::new(), now),
+                        Status::Ok
+                    );
+                });
+            }
+        });
+        let first = directory.reach("MNPQ2345");
+        let second = directory.reach("RSTV2345");
+        assert_ne!(first.is_some(), second.is_some());
+        let (code, result) = if let Some(node) = first {
+            ("MNPQ2345", node)
+        } else {
+            ("RSTV2345", second.unwrap())
+        };
+        assert_eq!(result.info, code.as_bytes());
+        assert_eq!(result.name, "new");
+        assert!(directory.reach("WXYZ2345").is_none());
+        directory.ended(replacing.clone());
+        assert!(directory.reach(code).is_none());
+        assert_eq!(
+            directory.apply(replacing.id, Listing::default(), String::new(), now),
+            Status::Invalid
+        );
+    }
 
     #[test]
     fn zero_limits_and_timeouts_take_go_defaults() {
