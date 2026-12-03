@@ -356,3 +356,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         self.sink
     }
 }
+
+#[cfg(test)]
+#[path = "writer_budget_tests.rs"]
+mod budget_tests;

@@ -4,6 +4,22 @@ Inventory extracted from the Go source. This is not a completed behavioral audit
 
 ## Follow-up findings
 
+- The Go roster scanner's eight checked-in fuzz seeds are read directly by
+  `roster_scan_go_fuzz_seeds_are_canonical_or_refused`, including all six
+  record kinds and the non-minimal and truncated forms. The compression
+  deflater seed exercises both orders of the normal and fast block encoders.
+  Mutations that refuse a valid record kind or break fast encoding fail the
+  respective tests.
+- Pairing rejects non-pairing handshake patterns before invoking approval;
+  the regression covers unknown wire patterns and the known device and guest
+  patterns. Accepting the relay pattern as a device header makes it fail.
+- Roster credential tests now cover members at the maximum owner-chain depth
+  and just beyond it. Revocation retention tests also cover an old revocation
+  referenced by a later owner grant; mutations to those boundaries fail the
+  corresponding tests.
+- Pairing keepalive intervals outside Go's duration range are refused before
+  creating a timer. The interval regression covers zero, the first excessive
+  value and the maximum Rust duration; removing that check makes it fail.
 - `leaving_during_approval_cancels_the_wait_without_granting` exercises Go's
   `TestPairingWaitEndsWhenDialerLeaves` through a pairing exchange. Aborting
   the dialer drops the approval future promptly and leaves the roster without
@@ -677,3 +693,505 @@ on-demand racing, as covered by the network relay regression tests. Each new
 indirect upgrade and each newly closed owner draws its own retry jitter, as in
 Go; a scheduler test uses opposite jitter values and verifies their different
 due times. Further comparison with the peer-dialer Go tests remains open.
+
+## Go test function inventory
+
+One row per root-package and specified internal-package Go test or fuzz function. Fuzz mappings cover their checked-in seeds. `unmapped` means coverage still needs investigation; it is not a claim that functionality is absent. WebRTC is owned by the RTC agent.
+
+Current inventory: 493 functions; 316 mapped, 15 outside scope or not applicable, 162 unmapped.
+
+| Go file | Function | Rust coverage or status |
+| --- | --- | --- |
+| `go/admission_check_test.go` | `TestMembersLeaveOnceTheirGrantLapses` | `keywire/tests/network_direct.rs::member_expiry_is_applied_at_the_admission_check` |
+| `go/anonymous_relay_test.go` | `TestAnonymousRelayAdmissionAndTarget` | unmapped |
+| `go/anonymous_relay_test.go` | `TestAnonymousConnectionsBoundAndRevoke` | unmapped |
+| `go/anonymous_test.go` | `TestAnonymousAdmission` | unmapped |
+| `go/anonymous_test.go` | `TestAnonymousInviteIdentityAndData` | unmapped |
+| `go/anonymous_test.go` | `TestAnonymousInviteHelper` | `keywire/tests/guest_server_runtime.rs::anonymous_invite_redeems_once_for_verified_share` |
+| `go/app_test.go` | `TestValidApp` | `keywire/tests/connection_app.rs::application_identifier_boundaries_and_prologue_binding` |
+| `go/app_test.go` | `TestPrologueBindsApp` | `keywire/tests/connection_app.rs::different_applications_cannot_complete_a_device_handshake` |
+| `go/compress_test.go` | `TestCompressedStream` | `keywire/tests/connection_ik.rs::compressed_stream_roundtrip_and_plain_blocks`, `keywire/src/compress/writer_budget_tests.rs::every_live_writer_is_counted_during_encoder_eviction` |
+| `go/compress_test.go` | `TestCompressionMixed` | `keywire/tests/connection_ik.rs::compression_requires_both_peers_to_advertise_it` |
+| `go/compress_test.go` | `TestCompressionHandshake` | `keywire/tests/compress_stream.rs::ik_reply_feature_negotiation_refuses_unstated_and_malformed_payloads` |
+| `go/compress_test.go` | `TestLoopbackViews` | `keywire/tests/compress_loopback.rs::{views_round_trip_and_compare_both_socket_ends,claim_and_proof_validation,loopback_handshake_view_and_proof_follow_feature_negotiation}` |
+| `go/compress_test.go` | `TestCompressionGuest` | `keywire/tests/connection_guest_compression.rs::guest_streams_negotiate_compression_and_exchange_multiple_blocks` |
+| `go/compress_test.go` | `TestCompressionPaired` | `keywire/tests/connection_guest_compression.rs::paired_streams_negotiate_compression_with_go` |
+| `go/compress_test.go` | `TestCompressionToggle` | `keywire/tests/connection_ik.rs::toggling_stream_compression_switches_between_plain_and_deflate_blocks` |
+| `go/compress_test.go` | `TestCompressionBudget` | `keywire/src/compress/writer_budget_tests.rs::one_encoder_is_handed_between_streams_and_a_small_budget_uses_plain_blocks` |
+| `go/compress_test.go` | `TestCompressionMalformed` | `keywire/tests/connection_ik.rs::malformed_compressed_stream_is_reset` |
+| `go/compress_test.go` | `TestCompressionReadDeadline` | `keywire/tests/connection_ik.rs::compressed_read_deadline_preserves_partial_block` |
+| `go/compress_test.go` | `TestCompressionCloseMidBlock` | `keywire/tests/connection_ik.rs::close_and_reset_interrupt_compressed_reads_mid_block` |
+| `go/compress_test.go` | `TestCompressionLoopback` | `keywire/tests/connection_ik.rs::direct_loopback_requires_matching_proofs_and_auto_disables_compression` |
+| `go/compress_test.go` | `TestCompressionOff` | `keywire/tests/connection_ik.rs::compression_off_cannot_be_overridden_on_a_peers_stream` |
+| `go/compress_test.go` | `TestCompressionReceiveMemory` | `keywire/tests/connection_ik.rs::compression_memory_exhaustion_refuses_stream` |
+| `go/compress_test.go` | `TestCompressionDecodeReleased` | `keywire/tests/connection_ik.rs::decoding_budget_is_released_for_every_stream_end`, `keywire/tests/compress_stream.rs::closing_reader_mid_body_releases_every_reservation` |
+| `go/config_strict_test.go` | `TestConfigURLsStrict` | unmapped |
+| `go/config_strict_test.go` | `TestConfigKeysStrict` | `keywire/tests/network_direct.rs::strict_configuration_rejects_mismatched_roster_key_and_services` |
+| `go/config_strict_test.go` | `TestConfigCompressionStrict` | `keywire/tests/network_direct.rs::strict_configuration_rejects_mismatched_roster_key_and_services` (invalid modes cannot be represented by the Rust enum) |
+| `go/conn_roster_test.go` | `TestSyncRosterWaitsForFullExchange` | unmapped |
+| `go/conn_roster_test.go` | `TestSyncRosterCancellation` | unmapped |
+| `go/conn_roster_test.go` | `TestSyncRosterSlotWaitIsBounded` | unmapped |
+| `go/domain_test.go` | `TestDomainIsolation` | unmapped |
+| `go/domain_test.go` | `TestDomainValidation` | `keywire/tests/network_direct.rs::domain_validation_covers_ascii_boundaries_and_default` |
+| `go/extension_guest_test.go` | `TestExtensionServesGuestWithShare` | `keywire/tests/guest_server_runtime.rs::guest_extensions_work_both_directions_and_require_share` |
+| `go/extension_guest_test.go` | `TestExtensionRefusesInviteOnlyGuest` | `keywire/tests/guest_server_runtime.rs::guest_extensions_work_both_directions_and_require_share` |
+| `go/extension_guest_test.go` | `TestGuestBoundsExtensionStreams` | `keywire/tests/guest_server_runtime.rs::guest_extension_streams_are_bounded` |
+| `go/extension_test.go` | `TestNewTakesOnlyExtensionsOfTheirOwnServices` | `keywire/tests/network_direct.rs::{extensions_require_both_roles_and_support_compressed_streams,strict_configuration_rejects_mismatched_roster_key_and_services,failed_attachment_ends_previously_created_feeds,extension_attachment_reports_unadmitted_initial_role}`; absent handlers are unrepresentable |
+| `go/extension_test.go` | `TestExtensionServesItsService` | unmapped |
+| `go/extension_test.go` | `TestExtensionServesApartFromTheReadLoop` | `keywire/tests/network_direct.rs::{stalled_extension_handler_does_not_block_other_services,extension_limit_counts_handlers_after_stream_reset}` |
+| `go/extension_test.go` | `TestNetworkOpensExtensionStreamsToAPeer` | unmapped |
+| `go/forward_accept_test.go` | `TestForwardedHandshakeTimeout` | `keywire/tests/network_direct.rs::forwarded_handshake_times_out_and_rejects_unknown_identity` |
+| `go/forward_accept_test.go` | `TestForwardedUnknownIdentityRejected` | `keywire/tests/network_direct.rs::forwarded_handshake_times_out_and_rejects_unknown_identity` |
+| `go/forward_dial_test.go` | `TestForwardOverOutgoingCarrier` | unmapped |
+| `go/forward_dial_test.go` | `TestForwardCredentialsAdmitUnknownMember` | unmapped |
+| `go/forward_dial_test.go` | `TestForwardDialCancellation` | unmapped |
+| `go/forward_dial_test.go` | `TestForwardSlotsReleasedAfterReset` | unmapped |
+| `go/forward_limits_test.go` | `TestForwardBusyPerConnection` | unmapped |
+| `go/forward_limits_test.go` | `TestForwardBusyPerNetwork` | unmapped |
+| `go/forward_limits_test.go` | `TestForwardedAdmission` | unmapped |
+| `go/forward_limits_test.go` | `TestForwardedLimitIncludesHandshakes` | `keywire/tests/network_direct.rs::forwarded_limit_counts_established_connections_and_handshakes_together` |
+| `go/forward_limits_test.go` | `TestForwardedPendingLimit` | unmapped |
+| `go/forward_limits_test.go` | `TestForwardTargetTimeoutAndTruncation` | `keywire/tests/network_direct.rs::forwarding_resets_truncated_and_timed_out_targets` |
+| `go/forward_member_test.go` | `TestMemberDialsMemberThroughANode` | unmapped |
+| `go/forward_member_test.go` | `TestNodeDialsMemberThroughAnotherNode` | unmapped |
+| `go/forward_member_test.go` | `TestMemberDialAsksEveryNode` | `keywire/tests/forward_node.rs::member_dial_asks_every_connected_owner` |
+| `go/forward_member_test.go` | `TestMemberDialUnreachable` | unmapped |
+| `go/forward_member_test.go` | `TestMemberForwardRefusals` | unmapped |
+| `go/forward_member_test.go` | `TestMemberForwardedLimit` | unmapped |
+| `go/forward_member_test.go` | `TestMembersUpgradeToPeerToPeer` | unmapped |
+| `go/forward_member_test.go` | `TestMemberOfferOutlivesItsForwardedConnection` | unmapped |
+| `go/forward_member_test.go` | `TestOfferRule` | unmapped |
+| `go/forward_test.go` | `TestForwardEchoEncrypted` | unmapped |
+| `go/forward_test.go` | `TestForwardTargetStatuses` | unmapped |
+| `go/forward_test.go` | `TestForwardRefusesAKeyItDoesNotAdmit` | unmapped |
+| `go/forward_test.go` | `TestForwardHopLimit` | unmapped |
+| `go/forward_test.go` | `TestForwardLifetimes` | unmapped |
+| `go/framed_stream_test.go` | `TestFramedStreamRejectsOversizeBeforeBody` | `keywire/tests/connection_framed.rs::framed_rejects_oversized_header_before_reading_the_body` |
+| `go/framed_stream_test.go` | `TestFramedStreamTruncated` | `keywire/tests/connection_framed.rs::framed_truncated_header_and_body_close_both_directions` |
+| `go/framed_stream_test.go` | `TestFramedStreamRoundTrip` | `keywire/tests/connection_framed.rs::framed_round_trip_including_empty_and_maximum_messages` |
+| `go/framed_stream_test.go` | `TestConnInsideFramedStream` | unmapped |
+| `go/framed_stream_test.go` | `TestFramedStreamCancellation` | `keywire/tests/connection_framed.rs::cancelling_blocked_framed_reads_and_writes_closes_the_path` |
+| `go/framed_stream_test.go` | `TestFramedStreamRejectsOversizeWrite` | `keywire/tests/connection_framed.rs::framed_oversize_write_closes_the_path_without_sending` |
+| `go/fuzz_test.go` | `FuzzReadPairRequest` | `keywire/tests/connection_fuzz.rs::pair_request_seed_round_trips_and_refuses_invalid_encodings` (seeds) |
+| `go/fuzz_test.go` | `FuzzReadRosterFrames` | `keywire/tests/connection_fuzz.rs::roster_frame_fuzz_seeds_enforce_bounds` (seeds) |
+| `go/fuzz_test.go` | `FuzzRelayURLNetwork` | `keywire/tests/connection_fuzz.rs::relay_path_fuzz_seeds_bind_the_network` (seeds) |
+| `go/guest_accept_test.go` | `TestGuestInviteAccept` | unmapped |
+| `go/guest_accept_test.go` | `TestGuestAcceptInviteHelper` | unmapped |
+| `go/guest_accept_test.go` | `TestGuestInviteFrameLimit` | unmapped |
+| `go/guest_accept_test.go` | `TestGuestInviteBusyAndCancellation` | unmapped |
+| `go/guest_handshake_test.go` | `TestGuestHelloAdmission` | unmapped |
+| `go/guest_handshake_test.go` | `TestGuestHandshakeLimit` | `keywire/tests/guest_server_runtime.rs::guest_handshake_capacity_refuses_excess_work` |
+| `go/guest_handshake_test.go` | `TestGuestAuthenticationNeverCombinesWithLocalRoster` | `keywire/tests/guest_server_runtime.rs::guest_authentication_does_not_inherit_local_membership` |
+| `go/guest_handshake_test.go` | `TestGuestHandshakeReleasesMemberSlot` | `keywire/tests/guest_server_runtime.rs::guest_handshake_moves_from_member_to_guest_capacity` |
+| `go/guest_limits_test.go` | `TestGuestConnectionLimits` | unmapped |
+| `go/guest_limits_test.go` | `TestGuestCloseAndExpiry` | unmapped |
+| `go/guest_limits_test.go` | `TestGuestRevokedDuringAdmission` | unmapped |
+| `go/guest_limits_test.go` | `TestGuestExpirySources` | unmapped |
+| `go/guest_limits_test.go` | `TestAnonymousRedeemersCountAsOneGuest` | `keywire/tests/guest_server_runtime.rs::anonymous_invite_only_guests_share_a_connection_limit` |
+| `go/guest_name_test.go` | `TestGuestInviteNameProof` | unmapped |
+| `go/guest_name_test.go` | `TestGuestInviteNameProofHelper` | unmapped |
+| `go/guest_name_test.go` | `TestInviteNameRecordsCountedBeforeAllocation` | `keywire/tests/guest_invite_allocations.rs::excessive_invite_name_records_are_refused_before_allocation` |
+| `go/guest_relay_test.go` | `TestGuestRelayAdmission` | unmapped |
+| `go/guest_relay_test.go` | `TestGuestRelayBoundsAndTarget` | unmapped |
+| `go/guest_relay_test.go` | `TestGuestRelayEndToEnd` | unmapped |
+| `go/guest_relay_test.go` | `TestGuestRelayLeavesMemberForwardingAvailable` | unmapped |
+| `go/guest_revocations_race_test.go` | `TestGuestRevocationMissingRecordsFailClosed` | `keywire/tests/guest_server_runtime.rs::lost_guest_roster_file_refuses_revoked_and_unrevoked_guests` |
+| `go/guest_revocations_race_test.go` | `TestGuestRevocationUntrackedHandshakeRejudged` | unmapped |
+| `go/guest_revocations_race_test.go` | `TestGuestRevocationPushHoldsItsOwn` | unmapped |
+| `go/guest_revocations_race_test.go` | `TestGuestRevocationPushAfterForgetAndRetrack` | `keywire/src/guest_server.rs::forget_race_tests::revocation_push_after_forget_and_retrack_is_refused` |
+| `go/guest_revocations_test.go` | `TestGuestRevocationPushAccepted` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationLiveClose` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationOwnerRemove` | `keywire/tests/guest_server_runtime.rs::removing_guest_owner_closes_only_guests_admitted_by_that_owner` |
+| `go/guest_revocations_test.go` | `TestGuestRevocationBatchRefusedWhole` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationServiceRefused` | `keywire/tests/guest_server_runtime.rs::revocation_service_refuses_anonymous_and_invite_only_guests` |
+| `go/guest_revocations_test.go` | `TestGuestRevocationSaveBeforeEffect` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationRestart` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationLimit` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationOverFullStore` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationForget` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationStatements` | `keywire/tests/guest_rosters.rs::statement_proofs_against_tracked_networks` |
+| `go/guest_revocations_test.go` | `TestGuestRevocationLoadFailsClosed` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationInviteOnly` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationAnonymousOnly` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationConfig` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationHookHoldsNoLock` | unmapped |
+| `go/guest_revocations_test.go` | `TestGuestRevocationGuestPushingNothing` | unmapped |
+| `go/guest_revocations_test.go` | `TestRevocationBatches` | `keywire/tests/guest_behavior.rs::revocation_batches_preserve_records_and_respect_count_and_frame_limits` |
+| `go/guest_revocations_vectors_test.go` | `TestRevocationVectors` | `keywire/tests/guest_revocations.rs::revocation_vectors` |
+| `go/guest_test.go` | `TestGuestConnection` | unmapped |
+| `go/guest_vectors_test.go` | `TestGuestVectors` | `keywire/tests/guest_tokens.rs::token_vectors`, `keywire/tests/guest_hello.rs::hello_vectors` |
+| `go/handshake_fuzz_test.go` | `FuzzAcceptCredentials` | `keywire/tests/connection_fuzz.rs::encrypted_credential_fuzz_seeds_only_admit_the_authenticated_peer` (seeds) |
+| `go/handshake_fuzz_test.go` | `FuzzRelayHello` | `keywire/tests/connection_fuzz.rs::encrypted_relay_hello_fuzz_seeds_respect_authenticated_identity` (seeds) |
+| `go/handshake_legacy_test.go` | `TestLegacyIKPayloads` | `keywire/tests/noise_behavior.rs::legacy_ik_payloads` |
+| `go/handshake_payload_test.go` | `TestDialRefusesPayloadInMessage2` | `keywire/tests/connection_ik.rs::legacy_dial_refuses_payload_in_second_ik_message` |
+| `go/handshake_payload_test.go` | `TestPairRefusesPayloadInMessage2` | `keywire/tests/pair_connection_exchange.rs::pairing_refuses_second_message_payload_before_sending_request` |
+| `go/handshake_payload_test.go` | `TestCheckPairCredentials` | `keywire/tests/pair_connection_credentials.rs::signed_credential_fixtures_admit_the_expected_pairing_identity` |
+| `go/handshake_payload_test.go` | `TestWatchPairingTakesDoneOnlyAfterAck` | `keywire/tests/pair_connection_wait.rs::keepalives_allow_a_long_wait_then_done`, `silence_and_premature_done_are_refused` |
+| `go/handshake_roster_test.go` | `TestIKRosterCredentials` | unmapped |
+| `go/handshake_roster_test.go` | `TestRosterRevokesAcceptedConnections` | unmapped |
+| `go/handshake_roster_test.go` | `TestRosterChangeClosesDialedConnections` | unmapped |
+| `go/handshake_roster_test.go` | `TestRosterWatchLifecycle` | unmapped |
+| `go/handshake_roster_test.go` | `TestIKPersistenceFailureRefuses` | unmapped |
+| `go/handshake_roster_test.go` | `TestNetworkRequiresRosterAndPairingSigner` | unmapped |
+| `go/handshake_roster_test.go` | `TestNetworkRosterWatchLimit` | unmapped |
+| `go/hostsecret_test.go` | `TestHostSecret` | `keywire/src/hostsecret.rs::concurrent_creation_and_refusals` |
+| `go/hostsecret_windows_test.go` | `TestHostSecretACL` | `keywire/src/hostsecret.rs::creation_is_concurrent_and_acl_is_checked` (Windows) |
+| `go/internal/compress/block_test.go` | `TestRoundTrip` | `keywire/tests/compress_stream.rs::mixed_plain_and_compressed_streams_round_trip_with_small_reads` |
+| `go/internal/compress/block_test.go` | `TestWriteWhole` | `keywire/tests/compress_reserved.rs::reserves_before_writing_and_reports_completed_prefix` |
+| `go/internal/compress/block_test.go` | `TestBudget` | `keywire/src/compress/writer_budget_tests.rs::every_live_writer_is_counted_during_encoder_eviction` |
+| `go/internal/compress/block_test.go` | `TestBudgetRatio` | `keywire/tests/compress_stream.rs::handing_off_encoders_preserves_compression_ratio` |
+| `go/internal/compress/block_test.go` | `TestBomb` | `keywire/tests/compress_stream.rs::inflation_stops_when_output_exceeds_claimed_size` |
+| `go/internal/compress/block_test.go` | `FuzzReader` | `keywire/tests/compress_vectors.rs::blocks` (seeds) |
+| `go/internal/compress/block_test.go` | `TestCloseMidBody` | `keywire/tests/compress_stream.rs::closing_reader_mid_body_releases_every_reservation` |
+| `go/internal/compress/block_test.go` | `TestBudgetIdle` | `keywire/tests/compress_stream.rs::idle_encoder_returns_to_context_and_is_reused` |
+| `go/internal/compress/block_test.go` | `TestSkipIncompressible` | `keywire/tests/compress_reserved.rs::incompressible_workloads_skip_deflate_and_compressible_workloads_recover` (deterministic comparable workloads) |
+| `go/internal/compress/block_test.go` | `TestBudgetHoldsAll` | `keywire/tests/compress_stream.rs::idle_encoder_returns_to_context_and_is_reused` (Rust drops encoders rather than pooling their buffers) |
+| `go/internal/compress/block_test.go` | `TestBudgetEmptyContext` | `keywire/tests/compress_reserved.rs::idle_encoder_with_no_history_leaves_no_context_charge` |
+| `go/internal/compress/block_test.go` | `TestSkipCountsSentOnly` | `keywire/tests/compress_reserved.rs::skipped_plain_bytes_count_only_after_they_are_sent` |
+| `go/internal/compress/deflate_test.go` | `TestDeflaterRoundTrip` | `keywire/tests/compress_stream.rs::mixed_deflater_blocks_round_trip_with_independent_inflater` |
+| `go/internal/compress/deflate_test.go` | `TestDeflaterDictionary` | `keywire/tests/compress_stream.rs::encoder_round_trips_and_dictionary_reset` |
+| `go/internal/compress/deflate_test.go` | `FuzzDeflater` | `keywire/tests/compress_stream.rs::deflater_fuzz_seed_round_trips_both_block_modes` (seed) |
+| `go/internal/compress/deflate_test.go` | `TestDeflaterNumbers` | n/a: optional Go performance diagnostics without behavioral assertions |
+| `go/internal/compress/encode_vectors_test.go` | `TestEncodeVectors` | `keywire/tests/compress_vectors.rs::encoder_vectors_match`, `keywire/tests/compress_vectors.rs::encoder_vectors_decode` |
+| `go/internal/compress/queue_test.go` | `TestQueueQuiet` | `keywire/tests/compress_reserved.rs::burst_writes_coalesce_bounded_blocks_behind_a_stalled_write` |
+| `go/internal/compress/queue_test.go` | `TestQueueCoalesces` | `keywire/tests/compress_reserved.rs::burst_writes_coalesce_bounded_blocks_behind_a_stalled_write` |
+| `go/internal/compress/queue_test.go` | `TestQueueModes` | `keywire/tests/compress_reserved.rs::queued_compression_mode_changes_keep_plain_data_in_its_own_block` |
+| `go/internal/compress/queue_test.go` | `TestQueueDeadline` | `keywire/tests/compress_reserved.rs::queued_write_deadline_keeps_its_accepted_prefix` |
+| `go/internal/compress/queue_test.go` | `TestQueueCloseWrite` | `keywire/tests/compress_reserved.rs::concurrent_writes_queue_behind_a_quiet_blocked_write`, `keywire/tests/compress_reserved.rs::closing_discards_waiting_data_and_releases_memory_after_inflight_block`, `keywire/tests/compress_stream.rs::graceful_queue_shutdown_does_not_abort_stream` |
+| `go/internal/compress/queue_test.go` | `TestQueueError` | `keywire/tests/compress_reserved.rs::queue_preserves_first_error_for_later_writes` |
+| `go/internal/compress/queue_test.go` | `TestQueueBudget` | `keywire/tests/compress_reserved.rs::queue_counts_burst_memory_and_drain_keeps_data`, `keywire/tests/compress_reserved.rs::tight_budget_writes_in_caller_without_queue_reservation` |
+| `go/internal/compress/queue_test.go` | `TestWriterBlocksAsEncoder` | `keywire/tests/compress_reserved.rs::writer_blocks_match_encoder_across_a_shared_context` |
+| `go/internal/compress/queue_test.go` | `TestQueuePairs` | `keywire/tests/compress_reserved.rs::queue_encodes_pairs_with_a_single_bounded_helper`, `keywire/tests/compress_reserved.rs::only_one_queue_holds_a_connection_helper`, `keywire/tests/compress_stream.rs::mixed_deflater_blocks_round_trip_with_independent_inflater` |
+| `go/internal/compress/queue_test.go` | `TestReaderBudget` | `keywire/tests/compress_stream.rs::reader_accounts_only_context_and_unread_output_after_decode`, `keywire/tests/compress_reserved.rs::reader_reclaims_idle_writer_encoder_for_a_block`, `keywire/tests/compress_stream.rs::budget_refuses_decoder_and_writer_falls_back_to_plain` |
+| `go/internal/compress/queue_test.go` | `TestQueueNoIdleReservation` | `keywire/tests/compress_reserved.rs::empty_and_expired_writes_do_not_reserve_queue_memory` |
+| `go/internal/compress/queue_test.go` | `TestQueueDrain` | `keywire/tests/compress_stream.rs::queue_drain_deadline_preserves_queued_data` |
+| `go/internal/compress/skip_test.go` | `TestSkipRatios` | n/a: optional Go ratio diagnostics without behavioral assertions |
+| `go/internal/compress/vectors_test.go` | `TestVectors` | `keywire/tests/compress_vectors.rs::blocks_stream_like_go_reader` |
+| `go/internal/mux/buffer_test.go` | `TestBufferMatchesBytesBuffer` | n/a: Go-only chunk buffer; Rust uses standard VecDeque for stream bytes |
+| `go/internal/mux/close_test.go` | `TestCloseDeliversWhatWasWritten` | `keywire/tests/mux_runtime.rs::graceful_close_delivers_queued_data` |
+| `go/internal/mux/close_test.go` | `TestCloseDropsWhatComesUntilThePeerCloses` | `keywire/tests/mux_runtime.rs::close_discards_incoming_data_returns_credit_and_retires_streams` |
+| `go/internal/mux/close_test.go` | `TestCloseEndsAWaitingWrite` | `keywire/tests/mux_runtime.rs::close_ends_a_write_waiting_for_stream_credit` |
+| `go/internal/mux/close_test.go` | `TestDeadlines` | `keywire/tests/mux_runtime.rs::stream_deadlines_expire_and_can_be_cleared` |
+| `go/internal/mux/encoding_test.go` | `TestEncodingByte` | `keywire/tests/mux_runtime.rs::service_routing_and_encodings` |
+| `go/internal/mux/encoding_test.go` | `TestEncodingCoreServices` | `keywire/tests/mux_runtime.rs::core_service_never_carries_encoding_byte` |
+| `go/internal/mux/encoding_test.go` | `TestEncodingWithout` | `keywire/tests/mux_runtime.rs::encoding_is_omitted_without_negotiation` |
+| `go/internal/mux/encoding_test.go` | `TestEncodingSplit` | `keywire/tests/mux_runtime.rs::split_encoding_is_awaited_and_unknown_encoding_fails` |
+| `go/internal/mux/encoding_test.go` | `TestEncodingAwaited` | `keywire/tests/mux_runtime.rs::closing_or_timing_out_between_service_and_encoding_refuses_stream` |
+| `go/internal/mux/encoding_test.go` | `TestEncodingUnknown` | `keywire/tests/mux_runtime.rs::unknown_encodings_on_application_and_extension_close_the_session` |
+| `go/internal/mux/encoding_test.go` | `TestReservePatient` | `keywire/tests/mux_runtime.rs::patient_reservation_waits_past_deadline_until_reset` |
+| `go/internal/mux/encoding_test.go` | `TestReserve` | `keywire/tests/mux_runtime.rs::reserved_credit_times_out_returns_unused_bytes_and_resumes_after_read` |
+| `go/internal/mux/frame_vectors_test.go` | `TestFrameVectors` | `keywire/tests/mux_frames.rs::frame_vectors` |
+| `go/internal/mux/frame_vectors_test.go` | `TestWindowBeyondMaximum` | `keywire/tests/mux_window.rs::send_window_rejects_excess_and_overflow`, `keywire/tests/mux_runtime.rs::protocol_violations_close_session` |
+| `go/internal/mux/fuzz_test.go` | `FuzzParseFrame` | `keywire/tests/mux_fuzz.rs::frame_seed_mutations_are_canonical_or_refused` (seeds) |
+| `go/internal/mux/fuzz_test.go` | `FuzzSession` | `keywire/tests/mux_fuzz.rs::session_seed_records_answer_or_close` (seeds) |
+| `go/internal/mux/goaway_test.go` | `TestGoAwayDrains` | `keywire/tests/mux_runtime.rs::goaway_follows_open_and_drains_after_streams_end` |
+| `go/internal/mux/goaway_test.go` | `TestGoAwayFollowsOpens` | `keywire/tests/mux_runtime.rs::goaway_follows_open_and_drains_after_streams_end` |
+| `go/internal/mux/goaway_test.go` | `TestIdleGoAwayEndsAtOnce` | `keywire/tests/mux_runtime.rs::idle_goaway_drains_both_sessions` |
+| `go/internal/mux/mux_test.go` | `TestEchoLargerThanWindow` | `keywire/tests/mux_runtime.rs::echo_exceeding_stream_window` |
+| `go/internal/mux/mux_test.go` | `TestWriterBlocksAtWindow` | `keywire/tests/mux_runtime.rs::writer_blocks_at_stream_window`, `keywire/tests/mux_runtime.rs::echo_exceeding_stream_window` |
+| `go/internal/mux/mux_test.go` | `TestWiderWindows` | `keywire/tests/mux_runtime.rs::wider_stream_and_connection_windows_follow_credit_batches` |
+| `go/internal/mux/mux_test.go` | `TestDataBeyondWiderWindow` | `keywire/tests/mux_runtime.rs::configured_wider_window_is_not_granted_before_consumption` |
+| `go/internal/mux/mux_test.go` | `TestStreamLimit` | `keywire/tests/mux_runtime.rs::stream_limit_is_released_by_reset` |
+| `go/internal/mux/mux_test.go` | `TestBacklogRefuses` | `keywire/tests/mux_runtime.rs::raw_accept_backlog_refuses_excess_stream` |
+| `go/internal/mux/mux_test.go` | `TestResetReachesPeer` | `keywire/tests/mux_runtime.rs::remote_reset_preserves_code_and_origin` |
+| `go/internal/mux/mux_test.go` | `TestResetBeforeOpenIsWrittenKeepsPeer` | `keywire/tests/mux_runtime.rs::reset_before_open_is_written_does_not_break_peer` |
+| `go/internal/mux/mux_test.go` | `TestCloseUnblocksStreams` | `keywire/tests/mux_runtime.rs::closing_session_unblocks_pending_read_and_write` |
+| `go/internal/mux/mux_test.go` | `TestKeepAliveTimeout` | `keywire/tests/mux_runtime.rs::silent_peer_times_out` |
+| `go/internal/mux/mux_test.go` | `TestKeepAliveAnswered` | `keywire/tests/mux_runtime.rs::answering_keepalives_keeps_both_sessions_alive` |
+| `go/internal/mux/mux_test.go` | `TestStalledPeerCloses` | `keywire/tests/mux_runtime.rs::stalled_connection_credit_closes_session` |
+| `go/internal/mux/mux_test.go` | `TestSlowReaderNotStalled` | `keywire/tests/mux_runtime.rs::slow_readers_returning_credit_do_not_stall_session` |
+| `go/internal/mux/mux_test.go` | `TestProtocolViolations` | `keywire/tests/mux_runtime.rs::protocol_violations_close_session`, `keywire/tests/mux_runtime.rs::data_beyond_stream_and_connection_windows_is_refused` |
+| `go/internal/mux/mux_test.go` | `TestRefusalFloodCloses` | `keywire/tests/mux_runtime.rs::refused_open_flood_closes_session` |
+| `go/internal/mux/mux_test.go` | `TestParseFrameRejectsMalformed` | `keywire/tests/mux_frames.rs::malformed_go_frame_cases_are_refused` |
+| `go/internal/mux/mux_test.go` | `TestSmallWritesShareRecords` | `keywire/tests/mux_runtime.rs::small_writes_share_records` |
+| `go/internal/mux/mux_test.go` | `TestResetReturnsConnectionCredit` | `keywire/tests/mux_runtime.rs::reset_returns_connection_credit` |
+| `go/internal/mux/mux_test.go` | `TestRecordAfterCloseOpensNothing` | `keywire/tests/mux_runtime.rs::record_received_after_close_does_not_open_a_stream` |
+| `go/internal/mux/mux_test.go` | `TestAfterClose` | `keywire/tests/mux_runtime.rs::session_closed_waits_and_also_resolves_after_close` (Rust uses an awaitable close notification instead of callbacks) |
+| `go/internal/mux/mux_test.go` | `TestPreparedSessionReadsNothingBeforeStart` | `keywire/tests/mux_runtime.rs::prepared_session_does_not_accept_before_start` |
+| `go/internal/mux/queue_test.go` | `TestQueue` | n/a: Go-only generic queue implementation; Rust uses the standard VecDeque |
+| `go/internal/mux/rtt_test.go` | `TestRTTSamplesMatchingPongs` | `keywire/tests/mux_runtime.rs::rtt_ignores_mismatched_stale_and_duplicate_pongs` |
+| `go/internal/mux/rtt_test.go` | `TestConcurrentProbesSharePing` | `keywire/tests/mux_runtime.rs::concurrent_probes_share_ping_and_measure_rtt` |
+| `go/internal/mux/rtt_test.go` | `TestProbeTimeoutFailsSession` | `keywire/tests/mux_runtime.rs::probe_timeout_fails_session` |
+| `go/internal/mux/rtt_test.go` | `TestCancelledProbeLeavesSessionAlive` | `keywire/tests/mux_runtime.rs::cancelled_probe_keeps_session_alive` |
+| `go/internal/mux/rtt_test.go` | `TestProbeSurvivesHeartbeatReplacement` | `keywire/tests/mux_runtime.rs::probe_survives_heartbeat_replacement` |
+| `go/internal/mux/service_reply_test.go` | `TestServiceReplyAndClose` | `keywire/tests/mux_runtime.rs::service_reply_closes_write_direction` |
+| `go/internal/mux/service_reply_test.go` | `TestServiceReplyWithoutCreditDoesNotBlockReadLoop` | `keywire/tests/mux_runtime.rs::service_reply_without_credit_refuses_without_blocking_reader` |
+| `go/internal/mux/service_restrict_test.go` | `TestRestrictToRoster` | `keywire/tests/mux_runtime.rs::roster_restriction_resets_existing_and_refuses_other_services` |
+| `go/internal/mux/service_test.go` | `TestServicesRejectAndKeepConnection` | `keywire/tests/mux_runtime.rs::unknown_services_are_reset_without_closing_application_connection` |
+| `go/internal/mux/service_test.go` | `TestSilentServiceDoesNotBlockAccept` | `keywire/tests/mux_runtime.rs::silent_service_does_not_block_other_accepts` |
+| `go/internal/mux/service_test.go` | `TestRegisteredServices` | `keywire/tests/mux_runtime.rs::registered_core_services_dispatch_on_service_byte_alone` |
+| `go/internal/mux/service_test.go` | `TestExtensionTableSharedBySessions` | `keywire/tests/mux_runtime.rs::extension_table_is_shared_by_sessions` |
+| `go/internal/mux/service_test.go` | `TestExtensionTableTakesNoCoreService` | `keywire/tests/mux_runtime.rs::extension_table_is_shared_by_sessions` (Rust returns an error rather than panicking) |
+| `go/internal/mux/service_test.go` | `TestServicesInstalledBeforeReading` | `keywire/tests/mux_runtime.rs::prepared_session_installs_handler_before_reading` |
+| `go/internal/mux/service_test.go` | `TestPendingServicesShareBacklog` | `keywire/tests/mux_runtime.rs::pending_services_share_accept_backlog` |
+| `go/internal/mux/service_test.go` | `TestServiceOpenCancellationWhileCreditExhausted` | `keywire/tests/mux_runtime.rs::cancelled_service_open_does_not_allocate_a_stream` |
+| `go/internal/mux/service_test.go` | `TestPendingServicesRespectStreamLimit` | `keywire/tests/mux_runtime.rs::pending_service_counts_toward_stream_limit` |
+| `go/internal/mux/service_test.go` | `TestServiceRefusalFloodIsBounded` | `keywire/tests/mux_runtime.rs::service_refusal_flood_closes_session` |
+| `go/internal/noise/handshake_test.go` | `TestIK` | `keywire/tests/noise_behavior.rs::patterns_refusals_and_limits` |
+| `go/internal/noise/handshake_test.go` | `TestXXpsk3` | `keywire/tests/noise_behavior.rs::patterns_refusals_and_limits` |
+| `go/internal/noise/handshake_test.go` | `TestLimits` | `keywire/tests/noise_behavior.rs::patterns_refusals_and_limits` |
+| `go/internal/noise/handshake_test.go` | `TestXX` | `keywire/tests/noise_behavior.rs::patterns_refusals_and_limits` |
+| `go/internal/noise/handshake_test.go` | `TestTransportAllocatesNothing` | `keywire/tests/noise_allocations.rs::transport_in_place_does_not_allocate` |
+| `go/internal/noise/vectors_test.go` | `TestVectors` | `keywire/tests/noise_vectors.rs::cacophony` |
+| `go/internal/peers/peers_test.go` | `TestBackoffAndJitter` | `keywire/tests/peer_scheduler_go.rs::backoff_and_jitter` |
+| `go/internal/peers/peers_test.go` | `TestSelectionResetAndRoundOrder` | `keywire/tests/peer_scheduler_go.rs::selection_reset_and_round_order` |
+| `go/internal/peers/peers_test.go` | `TestOwnerLimitAcrossRosterChanges` | `keywire/tests/peer_scheduler_go.rs::roster_churn_preserves_inflight_limit` |
+| `go/internal/peers/peers_test.go` | `TestConnectionCloseBackoff` | `keywire/tests/peer_scheduler_go.rs::close_backoff_resets_after_stability` |
+| `go/internal/peers/peers_test.go` | `TestIndirectPeerIsSoonOfferedABetterPath` | `keywire/tests/peer_scheduler_go.rs::indirect_upgrade_and_owner_limits` |
+| `go/internal/roster/credentials_test.go` | `TestCredentialParentSelection` | `keywire/tests/roster_limits.rs::credential_parent_prefers_shortest_then_highest_grant` |
+| `go/internal/roster/credentials_test.go` | `TestCredentialDepthLimit` | `keywire/tests/roster_limits.rs::credential_depth_limit_and_member_grace` |
+| `go/internal/roster/digest_test.go` | `TestSignerDigests` | `keywire/tests/roster_limits.rs::signer_digests_hash_sorted_retained_ids_and_latest_sequence` |
+| `go/internal/roster/limits_test.go` | `TestBatchLimit` | `keywire/tests/roster_limits.rs::batch_and_member_limits_are_atomic` |
+| `go/internal/roster/limits_test.go` | `TestEverOwnerLimit` | `keywire/tests/roster_limits.rs::removed_owner_does_not_free_ever_owner_capacity` |
+| `go/internal/roster/limits_test.go` | `TestRetainedLimit` | `keywire/tests/roster_limits.rs::retained_record_limit_and_reverse_restore` |
+| `go/internal/roster/limits_test.go` | `TestCurrentMemberLimit` | `keywire/tests/roster_limits.rs::batch_and_member_limits_are_atomic` |
+| `go/internal/roster/limits_test.go` | `TestRevocationLimit` | `keywire/tests/roster_limits.rs::referenced_revocations_reach_the_limit_atomically` |
+| `go/internal/roster/limits_test.go` | `TestUnreferencedRevocationLimit` | `keywire/tests/roster_limits.rs::revocation_limit_is_atomic` |
+| `go/internal/roster/limits_test.go` | `TestMemberLifetimeLimit` | `keywire/tests/roster_limits.rs::member_lifetime_is_checked_during_scan_sign_and_apply` |
+| `go/internal/roster/limits_test.go` | `TestRosterSizeIsRecordsTimesEnvelope` | `keywire/tests/roster_limits.rs::maximum_roster_size_matches_record_and_envelope_limits` |
+| `go/internal/roster/merge_test.go` | `TestApplyAuthorization` | `keywire/tests/roster_limits.rs::membership_authorization_tracks_batch_owner_add_and_removal` |
+| `go/internal/roster/merge_test.go` | `TestStickyRevoke` | `keywire/tests/roster_limits.rs::removed_owner_revocation_remains_sticky_until_unreferenced_retention_ends` |
+| `go/internal/roster/merge_test.go` | `TestLatestExpiryAndEquivocation` | `keywire/tests/roster_limits.rs::member_selection_prefers_expiry_then_record_identifier` |
+| `go/internal/roster/merge_test.go` | `TestAdmissionBoundary` | `keywire/tests/roster_limits.rs::member_grace_and_retention_boundaries` |
+| `go/internal/roster/merge_test.go` | `TestCopies` | `keywire/tests/roster_limits.rs::input_records_owner_views_and_credentials_are_independent_copies` (owner views are immutable borrows in Rust) |
+| `go/internal/roster/merge_test.go` | `TestDuplicatesAndRetention` | `keywire/tests/roster_limits.rs::duplicate_grants_do_not_change_state_and_expire_after_retention` |
+| `go/internal/roster/merge_test.go` | `TestMergePermutation` | `keywire/tests/roster_limits.rs::permuted_multi_owner_batches_produce_identical_records_and_owners` |
+| `go/internal/roster/merge_test.go` | `TestOwnerNoiseCannotBecomeMember` | `keywire/tests/roster_limits.rs::removed_owner_noise_cannot_fall_back_to_a_member_grant` |
+| `go/internal/roster/merge_test.go` | `TestOwnerDisplayAndNoise` | `keywire/tests/roster_limits.rs::owner_display_record_survives_grant_update_that_changes_noise` |
+| `go/internal/roster/merge_test.go` | `TestRevokeBeforeMember` | `keywire/tests/roster_limits.rs::earlier_revocation_remains_when_member_arrives_later` |
+| `go/internal/roster/merge_test.go` | `TestOwnerNoiseRevoke` | `keywire/tests/roster_limits.rs::revoked_owner_noise_stays_revoked_without_removing_signing_authority` |
+| `go/internal/roster/merge_test.go` | `TestRemovedOwnerPreservesDescendantStanding` | `keywire/tests/roster_limits.rs::removed_owner_retains_descendant_adds_but_drops_member_and_node_records` |
+| `go/internal/roster/names_test.go` | `TestNameVectors` | `keywire/tests/roster_frames.rs::name_vectors` |
+| `go/internal/roster/network_test.go` | `TestNetworkNameCompetingOwners` | `keywire/tests/roster_limits.rs::competing_network_names_order_by_sequence_then_signer_and_drop_removed_owner` |
+| `go/internal/roster/remove_test.go` | `TestRemovalGrants` | `keywire/tests/roster_limits.rs::removal_planning_preserves_descendants_and_members_without_restoring_revoked_devices` |
+| `go/internal/roster/remove_test.go` | `TestRemovalRefusals` | `keywire/tests/roster_limits.rs::owner_removal_refusals_cover_self_genesis_unknown_and_dependency` |
+| `go/internal/roster/remove_test.go` | `TestRemovalAlternateChain` | `keywire/tests/roster_limits.rs::alternate_owner_chain_allows_removal_without_regrant` |
+| `go/internal/roster/restore_test.go` | `TestRestoreWholeRoster` | `keywire/tests/roster_limits.rs::retained_record_limit_and_reverse_restore`, `keywire/tests/roster_limits.rs::restore_validates_limits_and_drops_old_members` |
+| `go/internal/roster/restore_test.go` | `TestRestoreDropsExpiredAndRefusesInvalid` | `keywire/tests/roster_limits.rs::restore_validates_limits_and_drops_old_members` |
+| `go/internal/roster/restore_test.go` | `TestApplyCopyIsIndependent` | `keywire/tests/roster_limits.rs::cloned_roster_merges_do_not_modify_the_original` |
+| `go/internal/roster/retain_test.go` | `TestRetentionPerSubjectAndSigner` | `keywire/tests/roster_limits.rs::retention_selects_latest_per_signer_and_lowest_removal_and_revocation_id` |
+| `go/internal/roster/retain_test.go` | `TestMemberRetentionBoundary` | `keywire/tests/roster_limits.rs::member_grace_and_retention_boundaries` |
+| `go/internal/roster/retain_test.go` | `TestUnreferencedRevokeRetentionBoundary` | `keywire/tests/roster_limits.rs::revocation_retention_boundary_and_subject` |
+| `go/internal/roster/retain_test.go` | `TestOldRevokeRetainedBySubject` | `keywire/tests/roster_limits.rs::old_revoke_is_retained_when_new_membership_mentions_subject` |
+| `go/internal/roster/retain_test.go` | `TestSupersededOwnerNoiseDoesNotRetainOldRevoke` | `keywire/tests/roster_limits.rs::superseded_owner_key_does_not_keep_old_revocation` |
+| `go/internal/roster/retain_test.go` | `TestRemovedOwnerRetainsOwnerAdds` | `keywire/tests/roster_limits.rs::removed_owner_retains_descendant_adds_but_drops_member_and_node_records` |
+| `go/internal/roster/revocations_test.go` | `TestRevocationsOrder` | `keywire/tests/roster_limits.rs::revocation_export_orders_owner_ancestry_removals_and_revokes` |
+| `go/internal/roster/revocations_test.go` | `TestApplyRevocationsKinds` | `keywire/tests/roster_limits.rs::revocation_only_roster_rejects_other_kinds` |
+| `go/internal/roster/scan_test.go` | `FuzzScan` | `keywire/tests/roster_scan_fuzz.rs::roster_scan_go_fuzz_seeds_are_canonical_or_refused` (seeds) |
+| `go/internal/roster/scan_test.go` | `TestSign` | `keywire/tests/roster_scan_fuzz.rs::roster_scan_go_fuzz_seeds_are_canonical_or_refused`, `keywire/tests/roster_envelopes.rs::signing_checks_payloads_and_binds_domain_and_network` (invalid UTF-8, unknown fields and absent private keys are not representable by the typed Rust signing API) |
+| `go/internal/roster/statement_test.go` | `TestStatementVectors` | `keywire/tests/statement_vectors.rs::signed_vectors`, `keywire/tests/statement_vectors.rs::read_vectors`, `keywire/tests/statement_vectors.rs::roster_and_proof_vectors` |
+| `go/internal/roster/statement_test.go` | `TestStatementCases` | `keywire/tests/statement_vectors.rs::statement_vectors_cover_each_refusal_code`, `keywire/tests/statement_vectors.rs::read_vectors`, `keywire/tests/statement_vectors.rs::roster_and_proof_vectors` |
+| `go/internal/roster/statement_test.go` | `TestSignStatementBounds` | `keywire/tests/statement_vectors.rs::statement_signing_and_encoding_bounds` |
+| `go/internal/roster/statement_test.go` | `TestStatementBytesBounds` | `keywire/tests/statement_vectors.rs::statement_signing_and_encoding_bounds`, `keywire/tests/statement_allocations.rs::oversized_statement_bytes_and_id_are_refused_without_allocation` |
+| `go/internal/roster/vectors_test.go` | `TestVectors` | `keywire/tests/roster_frames.rs::network_id_vectors`, `keywire/tests/roster_envelopes.rs::envelopes`, `keywire/tests/roster_envelopes.rs::envelope_state_vectors`, `keywire/tests/roster_merge.rs::merge_vectors`, `keywire/tests/roster_merge.rs::credentials_vectors` |
+| `go/internal/roster/verify_test.go` | `TestSmallOrderPoints` | `keywire/tests/roster_envelopes.rs::small_order_signing_keys_are_refused_for_both_sign_bits` |
+| `go/internal/roster/verify_test.go` | `TestSigningKeyCanonical` | `keywire/tests/identity_vectors.rs::signing_key_refusals`, `keywire/tests/identity_vectors.rs::domain_app_and_keys` |
+| `go/internal/urls/fuzz_test.go` | `FuzzURL` | `keywire/tests/urls_vectors.rs::shared_urls` (seeds) |
+| `go/internal/urls/urls_test.go` | `TestVectors` | `keywire/tests/urls_vectors.rs::shared_urls` |
+| `go/internal/urls/urls_test.go` | `TestHostPort` | `keywire/tests/urls_vectors.rs::host_ports` |
+| `go/invites_test.go` | `TestEveryOpenInviteIsTakenAndReportedByID` | `keywire/tests/pair_connection_exchange.rs::each_open_invite_matches_its_identifier` |
+| `go/invites_test.go` | `TestWrongSecretClosesWithoutReply` | `keywire/tests/pair_connection_exchange.rs::each_open_invite_matches_its_identifier` |
+| `go/invites_test.go` | `TestNoOpenInviteSendsNothing` | `keywire/tests/pair_connection_exchange.rs::invalid_invite_lists_send_no_second_message` |
+| `go/invites_test.go` | `TestOpenInvitesRefusesBadLists` | `keywire/tests/pair_connection_exchange.rs::invalid_invite_lists_send_no_second_message` |
+| `go/invites_test.go` | `TestInviteListReadOncePerHandshake` | `keywire/tests/pair_connection_exchange.rs::network_dispatch_pairing_tracks_the_connection` |
+| `go/invites_test.go` | `TestInviteTrialsMatchTheOneSecretHandshake` | `keywire/tests/pairing_vectors.rs::{invite_vectors_and_replay,snapshot_padding_and_concurrent_trials}` |
+| `go/invites_test.go` | `TestInviteVectors` | `keywire/tests/pairing_vectors.rs::invite_vectors_and_replay` |
+| `go/invites_test.go` | `TestOpenInvitesThroughARelay` | unmapped |
+| `go/main_test.go` | `TestMain` | n/a: Go test-suite setup isolates a host-secret path; it is not a behavioral test |
+| `go/network_accept_test.go` | `TestStreamsArriveOverEveryConnection` | unmapped |
+| `go/network_accept_test.go` | `TestAcceptStreamTakesPeersInTurn` | unmapped |
+| `go/network_latency_test.go` | `TestOwnersKeepTheBestConnection` | unmapped |
+| `go/network_latency_test.go` | `TestRelayStatusReportsSessionRTT` | unmapped |
+| `go/network_latency_test.go` | `TestDeviceConnectionsAreNotRedundantPaths` | `keywire/tests/network_direct.rs::connections_from_independent_devices_with_one_key_are_retained` |
+| `go/network_latency_test.go` | `TestBetterConnectionWaitsWhileTooMuchIsGoingAway` | unmapped |
+| `go/network_node_test.go` | `TestNetworkConnExistingDirect` | unmapped |
+| `go/network_node_test.go` | `TestNetworkConnDialsEndpoints` | unmapped |
+| `go/network_node_test.go` | `TestNetworkConnForwardsAndPrefersDirect` | unmapped |
+| `go/network_node_test.go` | `TestNetworkConnErrors` | unmapped |
+| `go/network_node_test.go` | `TestNetworkConnUnreachableWrapsLastError` | unmapped |
+| `go/network_node_test.go` | `TestNetworkConnCancelledContext` | unmapped |
+| `go/network_node_test.go` | `TestNetworkConnCancelsDial` | unmapped |
+| `go/network_probe_test.go` | `TestNetworkChangedProbesConnectionsAndRelays` | unmapped |
+| `go/network_probe_test.go` | `TestNewConnectionProbesDeadOlderConnection` | `keywire/tests/network_direct.rs::probes_older_connections_before_retiring_lower_hash` |
+| `go/network_race_test.go` | `TestRacePrefersDirectPaths` | `keywire/src/network/race.rs::head_start_fallback_and_timeouts` |
+| `go/network_race_test.go` | `TestRaceTurnsToRelaysAfterTheHeadStart` | `keywire/src/network/race.rs::head_start_fallback_and_timeouts` |
+| `go/network_race_test.go` | `TestRaceTurnsToRelaysAsSoonAsDirectPathsFail` | `keywire/src/network/race.rs::head_start_fallback_and_timeouts` |
+| `go/network_race_test.go` | `TestRaceBoundsEveryAttemptAndReportsFailure` | `keywire/src/network/race.rs::head_start_fallback_and_timeouts` |
+| `go/network_race_test.go` | `TestRaceLeavesWinnersAfterTheFirst` | `keywire/src/network/race.rs::late_attempt_is_allowed_to_finish_after_winner` |
+| `go/network_roster_test.go` | `TestDialSendsRosterCredentials` | `keywire/tests/network_direct.rs::direct_dial_sends_and_persists_the_full_credential_chain` |
+| `go/network_test.go` | `TestDialAcceptEcho` | unmapped |
+| `go/network_test.go` | `TestHandshakeRejections` | unmapped |
+| `go/network_test.go` | `TestPendingHandshakeLimit` | unmapped |
+| `go/network_test.go` | `TestHandshakeTimeout` | unmapped |
+| `go/network_test.go` | `TestCloseEndsConnections` | unmapped |
+| `go/network_test.go` | `TestBaseContextCancellationEndsConnections` | unmapped |
+| `go/network_test.go` | `TestLimitsNormalize` | unmapped |
+| `go/network_watch_test.go` | `TestSilentPathToANodeIsLeftWithinSeconds` | `keywire/tests/network_direct.rs::passive_network_watches_silent_owner_paths_and_recovery` |
+| `go/pair_approval_test.go` | `TestApprovalTermsMakeTheMemberRecord` | unmapped |
+| `go/pair_approval_test.go` | `TestApprovalRefusals` | unmapped |
+| `go/pair_approval_test.go` | `TestPairingPatternsBeyondInviteAndKnockAreRefused` | `keywire/tests/pair_connection_exchange.rs::pairing_refuses_other_handshake_patterns_before_approval` |
+| `go/pair_code_test.go` | `TestPairingCodeVectors` | `keywire/tests/pairing_vectors.rs::pairing_codes` |
+| `go/pair_code_test.go` | `TestBothSidesOfAPairingShowOneCode` | `keywire/tests/pair_connection_exchange.rs::invite_and_knock_pairing` |
+| `go/pair_code_test.go` | `TestAPairingNotAnsweredInTimeFails` | `keywire/tests/pair_connection_exchange.rs::approval_returned_after_the_deadline_does_not_grant` |
+| `go/pair_code_test.go` | `TestADeniedPairingFails` | `keywire/tests/pair_connection_exchange.rs::refuses_wrong_invite_remote_and_approval` |
+| `go/pair_knock_test.go` | `TestKnockPairsWhereKnocksAreTaken` | unmapped |
+| `go/pair_knock_test.go` | `TestKnockRefusals` | unmapped |
+| `go/pair_knock_test.go` | `TestDataReachesApprove` | unmapped |
+| `go/pair_knock_test.go` | `TestPairDataIsBounded` | `keywire/tests/pair_connection_exchange.rs::request_data_limit_is_the_same_for_members_and_owners` |
+| `go/pair_request_test.go` | `TestPairRequestValidationBeforeApproval` | `keywire/tests/pair_connection_exchange.rs::malformed_requests_and_unproven_signing_keys_never_reach_approval` |
+| `go/pair_request_test.go` | `TestEmptyPairRequestRefusedBeforeApproval` | `keywire/tests/pair_connection_exchange.rs::malformed_requests_and_unproven_signing_keys_never_reach_approval` |
+| `go/pair_request_test.go` | `TestPairReturnsCredentials` | unmapped |
+| `go/pair_request_test.go` | `TestPairedMetaIsBoundToItsPairing` | `keywire/tests/pair_connection_exchange.rs::each_approval_metadata_stays_with_its_own_device` |
+| `go/pair_request_test.go` | `TestRevokedKeyCannotPairAgain` | unmapped |
+| `go/pair_request_test.go` | `TestPairGrantFailureHasNoAck` | `keywire/tests/pair_connection_exchange.rs::failed_roster_save_does_not_acknowledge_pairing` |
+| `go/pair_request_test.go` | `TestGoPairRequiresExplicitRequest` | unmapped |
+| `go/pair_request_test.go` | `TestPairApprovalAfterCancellationHasNoGrant` | `keywire/tests/pair_connection_exchange.rs::approval_returned_after_the_deadline_does_not_grant` |
+| `go/pair_signing_test.go` | `TestPairGrantsStatedSigningKey` | `keywire/tests/pair_connection_exchange.rs::each_open_invite_matches_its_identifier` |
+| `go/pair_signing_test.go` | `TestPairWithoutSigningKeyGrantsPlainRecord` | `keywire/tests/pair_connection_exchange.rs::each_open_invite_matches_its_identifier` |
+| `go/pair_signing_test.go` | `TestPairRefusesUnprovenSigningKey` | `keywire/tests/pair_connection_exchange.rs::malformed_requests_and_unproven_signing_keys_never_reach_approval` |
+| `go/pair_signing_test.go` | `TestPairCredentialsCarryStatedKey` | `keywire/tests/pair_connection_credentials.rs::member_credentials_must_carry_exactly_the_stated_signing_key` |
+| `go/pair_signing_test.go` | `TestPairRelayGrantsStatedSigningKey` | unmapped |
+| `go/pair_signing_test.go` | `TestPairRefusesKeyItDoesNotHold` | `keywire/tests/network_direct.rs::pair_rejects_unheld_signing_key_before_dialing` |
+| `go/pair_test.go` | `TestPairThenDial` | unmapped |
+| `go/pair_test.go` | `TestPairRejections` | unmapped |
+| `go/pair_wait_test.go` | `TestPairingWaitEndsWhenDialerLeaves` | `keywire/tests/pair_connection_exchange.rs::leaving_during_approval_cancels_the_wait_without_granting` |
+| `go/pair_wait_test.go` | `TestPairingWaitEndsWhenKeepalivesStop` | `keywire/tests/pair_connection_wait.rs::stopping_keepalives_ends_a_pending_wait` |
+| `go/pair_wait_test.go` | `TestPairingAllowedAfterLongWait` | `keywire/tests/pair_connection_exchange.rs::network_dispatch_pairing_tracks_the_connection` |
+| `go/peer_test.go` | `TestOpenStreamDialsOnceForEveryCaller` | `keywire/tests/network_direct.rs::simultaneous_stream_opens_share_one_direct_dial` |
+| `go/peer_test.go` | `TestOpenStreamToAMemberNeedsANodeHoldingIt` | unmapped |
+| `go/peer_test.go` | `TestWatchFollowsPeers` | `keywire/tests/network_direct.rs::peer_watch_reports_connection_and_disconnection` |
+| `go/peer_test.go` | `TestInboxDropsTheStreamsOfAClosedConnection` | `keywire/src/network/mod.rs::inbox_tests::removing_one_connection_keeps_other_queued_streams` |
+| `go/peer_test.go` | `TestConnectionsToOneKeyAreBounded` | `keywire/tests/network_direct.rs::peer_connection_limit_closes_the_oldest_before_ranking` |
+| `go/peers_memory_test.go` | `TestPeerDialerConnectsForwardsAndRedialsInMemory` | unmapped |
+| `go/peers_relays_test.go` | `TestIndirectRoundsTakeRelaysInTurn` | `keywire/tests/network_relay_rounds.rs::automatic_owner_dial_tries_the_next_advertised_relay` |
+| `go/peers_schedule_test.go` | `TestPeerDialerSchedulesRoundsAndCancels` | unmapped |
+| `go/peers_test.go` | `TestPeerDialerForwardingSyncAndRedial` | unmapped |
+| `go/peers_test.go` | `TestDirectNodeKeepsOneConnection` | unmapped |
+| `go/peers_test.go` | `TestPeerDialerCloseCancelsAttempt` | unmapped |
+| `go/peers_test.go` | `TestPeerDialerUnlessPassive` | unmapped |
+| `go/relay_admission_test.go` | `TestRelayRejectsUnadmittedAndExpired` | unmapped |
+| `go/relay_admission_test.go` | `TestRelayAllowListAndPattern` | unmapped |
+| `go/relay_admission_test.go` | `TestRelaySessionLimits` | unmapped |
+| `go/relay_application_test.go` | `TestRelayRefusesApplicationStreams` | `keywire/tests/relay_client.rs::relay_client_refuses_incoming_forward_requests` |
+| `go/relay_client_test.go` | `TestRelayClientSettingsCacheAndIdle` | unmapped |
+| `go/relay_client_test.go` | `TestRelayClientBackoffAndCancellation` | unmapped |
+| `go/relay_client_test.go` | `TestRelayClientCancelsUnsharedAttempt` | unmapped |
+| `go/relay_conn_test.go` | `TestConnUsesRelayAfterDirectAndForwardersFail` | unmapped |
+| `go/relay_conn_test.go` | `TestConnDirectSuccessSkipsRelay` | `keywire/tests/network_relay_rounds.rs::direct_owner_dial_succeeds_without_opening_a_relay` |
+| `go/relay_knock_test.go` | `TestRelayKnock` | unmapped |
+| `go/relay_knock_test.go` | `TestRelayKnockRefusals` | unmapped |
+| `go/relay_limits_test.go` | `TestRelayPendingLimitAndClosed` | unmapped |
+| `go/relay_limits_test.go` | `TestRelayInvalidConfig` | unmapped |
+| `go/relay_pair_dial_test.go` | `TestPairRelay` | unmapped |
+| `go/relay_pair_dial_test.go` | `TestPairRelayRefusals` | unmapped |
+| `go/relay_pair_test.go` | `TestRelayPairsDeviceWithNamedNode` | unmapped |
+| `go/relay_pair_test.go` | `TestRelayPairerAdmission` | unmapped |
+| `go/relay_pair_test.go` | `TestRelayPairerReachesOnlyPairing` | unmapped |
+| `go/relay_pair_test.go` | `TestRelayPairingRefusedByNode` | unmapped |
+| `go/relay_pair_test.go` | `TestRelayPairerLimits` | unmapped |
+| `go/relay_pair_test.go` | `TestNodeLimitsPairingsFromARelay` | unmapped |
+| `go/relay_replace_test.go` | `TestRelayReplacedNodeBacksOff` | unmapped |
+| `go/relay_replace_test.go` | `TestRelayNodeReconnectsAfterItsSessionDies` | unmapped |
+| `go/relay_replace_test.go` | `TestRelayRegistrationIsTheNodesCurrentKey` | unmapped |
+| `go/relay_service_test.go` | `TestRelayWithoutDiscoveryRefusesService6` | unmapped |
+| `go/relay_service_test.go` | `TestRelayServiceServesOwnerSessionsOnly` | unmapped |
+| `go/relay_service_test.go` | `TestRelayServiceRefusesGuests` | unmapped |
+| `go/relay_service_test.go` | `TestRelayServicesChecked` | unmapped |
+| `go/relay_service_test.go` | `TestRelayServesAfterRegistered` | unmapped |
+| `go/relay_test.go` | `TestRelayEncryptedEndToEnd` | unmapped |
+| `go/relay_test.go` | `TestRelayNetworkIsolationAndMemberRegistration` | unmapped |
+| `go/relay_test.go` | `TestRelayRegistrationReplaced` | `keywire/tests/relay_server.rs::replacing_same_key_closes_old_session_without_removing_new_registration` |
+| `go/relay_test.go` | `TestRelayForwardLimits` | unmapped |
+| `go/relay_test.go` | `TestRelayLifetime` | `keywire/tests/relay_server.rs::pairing_and_session_lifetimes_are_enforced` |
+| `go/relay_test.go` | `TestRelayedDeviceForwardedByItsNode` | unmapped |
+| `go/relay_test.go` | `TestRelayAnswersNothingToAnotherNetwork` | unmapped |
+| `go/relay_upgrade_test.go` | `TestRelayFallbackAndDirectUpgrade` | `keywire/tests/relay_server.rs::network_tracks_relayed_forward_and_prefers_direct_upgrade` |
+| `go/relay_url_test.go` | `TestRelayAdmitsOnlyTheNetworkItsURLNames` | unmapped |
+| `go/relay_url_test.go` | `TestRelayURLNetworkStrict` | `keywire/tests/connection_fuzz.rs::relay_path_fuzz_seeds_bind_the_network` |
+| `go/relay_url_test.go` | `TestCheckURLErrorIsBounded` | `keywire/tests/relay_client.rs::dial_url_rejects_invalid_url_and_bounds_the_websocket_upgrade` |
+| `go/relay_watch_test.go` | `TestWatchRelaysFollowsRegistrations` | unmapped |
+| `go/relay_watch_test.go` | `TestWatchRelaysBounded` | `keywire/tests/relay_watch.rs::watch_limits_and_invalid_urls` |
+| `go/relay_watch_test.go` | `TestOpenRelayServiceRefusesOtherServices` | `keywire/tests/relay_watch.rs::watch_reports_changes_and_service_is_bound_to_current_manager` |
+| `go/role_feed_test.go` | `TestAttachGetsRoleFeed` | `keywire/tests/network_direct.rs::extension_attachment_reports_unadmitted_initial_role`, `keywire/tests/roster_revoke_live.rs::role_feeds_track_admissions_broadcast_and_coalesce` |
+| `go/role_feed_test.go` | `TestOwnerAtAttach` | `keywire/tests/network_direct.rs::extension_role_feed_tracks_admission_and_closes` |
+| `go/role_feed_test.go` | `TestRoleFeedFollowsRole` | `keywire/tests/roster_revoke_live.rs::role_feeds_track_admissions_broadcast_and_coalesce`, `keywire/src/network/extension.rs::tests::role_generations_and_overflow` |
+| `go/role_feed_test.go` | `TestRoleChangeBetweenSnapshotAndWait` | `keywire/src/network/role_feed_tests.rs::update_between_snapshot_and_wait_is_delivered` |
+| `go/role_feed_test.go` | `TestFeedClosesWithNetwork` | `keywire/tests/network_direct.rs::extension_role_feed_tracks_admission_and_closes`, `keywire/src/network/role_feed_tests.rs::ended_feed_keeps_its_last_role_and_generation` |
+| `go/role_feed_test.go` | `TestRoleFeedCoalesces` | `keywire/src/network/role_feed_tests.rs::role_changes_coalesce_and_preserve_the_since_generations` |
+| `go/role_feed_test.go` | `TestGenerationAtBoundEndsFeed` | `keywire/src/network/role_feed_tests.rs::generation_and_roster_counters_end_the_feed_only_past_the_bound` |
+| `go/role_feed_test.go` | `TestGoStateReadersConcurrent` | `keywire/src/network/role_feed_tests.rs::concurrent_readers_observe_initialized_generations` |
+| `go/role_feed_test.go` | `TestInvalidConfigAttachesNothing` | `keywire/tests/network_direct.rs::invalid_configuration_neither_attaches_extensions_nor_consumes_roster_watchers` (invalid service handlers and negative limits are unrepresentable by the Rust API) |
+| `go/role_feed_test.go` | `TestSecondExtensionFailsAfterFirstAttached` | `keywire/tests/network_direct.rs::failed_attachment_ends_previously_created_feeds` |
+| `go/role_feed_test.go` | `TestAttachIsLast` | `keywire/tests/network_direct.rs::extension_attaches_after_watcher_and_before_any_automatic_dial` |
+| `go/role_feed_test.go` | `TestRosterCountRisesOnEveryChange` | `keywire/tests/roster_revoke_live.rs::role_feed_counts_each_admission_change_and_guest_share_close` |
+| `go/role_feed_test.go` | `TestRosterCountUnchangedWithoutAdmissionChange` | `keywire/tests/roster_revoke_live.rs::role_feeds_track_admissions_broadcast_and_coalesce` |
+| `go/role_feed_test.go` | `TestRosterCountRisesOnPeerExpiry` | `keywire/tests/roster_revoke_live.rs::role_feed_observes_member_expiry_without_a_connection` |
+| `go/role_feed_test.go` | `TestRosterCountAtBoundEndsFeed` | `keywire/src/network/role_feed_tests.rs::generation_and_roster_counters_end_the_feed_only_past_the_bound` |
+| `go/role_feed_test.go` | `TestRosterNoGapAtAttach` | `keywire/tests/roster_revoke_live.rs::role_feed_observes_roster_change_during_attachment` |
+| `go/roster_network_test.go` | `TestNetworkRenameSupersedesOtherOwner` | `keywire/tests/roster_limits.rs::network_rename_supersedes_other_owner_and_survives_restore` |
+| `go/roster_node_test.go` | `TestOwnersGetTheirOwnNodeAndShareOneOnlyInConflict` | `keywire/tests/roster_limits.rs::generated_owner_nodes_are_distinct_and_conflicts_resolve_on_removal` |
+| `go/roster_remove_test.go` | `TestRemoveOwnerAtomic` | `keywire/tests/roster_limits.rs::removing_an_owner_publishes_and_saves_the_complete_regrant_once` |
+| `go/roster_remove_test.go` | `TestRemoveOwnerFailuresDoNotPublish` | `keywire/tests/roster_operations_live.rs::owner_removal_save_failure_keeps_state_and_watchers_unchanged`, `keywire/tests/roster_operations_live.rs::owner_removal_refuses_unreissuable_member_without_publishing` |
+| `go/roster_restore_test.go` | `TestOpenRosterWholeStore` | `keywire/tests/roster_limits.rs::opening_a_large_reversed_store_restores_the_whole_roster` |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeFailsEveryPathAtOnce` | `keywire/tests/roster_revoke_live.rs::revocation_fails_streams_on_all_live_connections` |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeFailsAWriteBlockedOnFlowControl` | `keywire/tests/roster_revoke_live.rs::revocation_interrupts_write_blocked_by_flow_control` |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeEndsExtensionStreams` | `keywire/tests/roster_revoke_live.rs::revocation_fails_extension_handlers_reading_and_writing` |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeFailsForwardsThroughTheNode` | `keywire/tests/roster_revoke_live.rs::revocation_fails_both_linked_forward_legs` |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeFailsAForwardBeingSetUp` | `keywire/tests/roster_revoke_live.rs::revocation_interrupts_forward_during_setup` |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeDuringRegistration` | `keywire/tests/roster_revoke_live.rs::forward_registration_racing_revocation_fails_both_legs` |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeByApply` | unmapped |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeShowsTheMemberOfflineAtOnce` | unmapped |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeTwiceChangesNothing` | unmapped |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeEndsADialedPeerNeverAdmitted` | unmapped |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeWaitsForARevocationAlreadyBegun` | unmapped |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeInConnectedTellsNoFurtherExtension` | `keywire/tests/roster_revoke_live.rs::revocation_in_connected_callback_skips_later_extensions` |
+| `go/roster_revoke_guarantee_test.go` | `TestRevokeWhileAnExtensionDispatchWaits` | `keywire/tests/roster_revoke_live.rs::revocation_refuses_extension_dispatch_waiting_for_connected_callback` |
+| `go/roster_revoke_test.go` | `TestRosterRevokeReachesConnectedMember` | `keywire/tests/roster_revoke_live.rs::revocation_performs_final_sync_before_closing` |
+| `go/roster_revoke_test.go` | `TestRosterRevokeGraceRefusesStreamsAndTimesOut` | `keywire/tests/roster_revoke_live.rs::revoked_connection_closes_at_deadline_when_peer_stalls` |
+| `go/roster_sync_apply_test.go` | `TestRosterSyncRetriesEarlierChunks` | `keywire/tests/roster_sync_atomic.rs::sync_commits_all_batches_once_and_rolls_back_failed_save`, `persistent_roster_backend_exchanges_several_wire_batches_atomically` |
+| `go/roster_sync_apply_test.go` | `TestRosterSyncApplyRetriesOnlyOnce` | `keywire/tests/roster_sync_retry.rs::retries_dependent_chunks_only_once_per_exchange` |
+| `go/roster_sync_apply_test.go` | `TestRosterSyncApplySaveFailure` | `keywire/tests/roster_sync_atomic.rs::sync_commits_all_batches_once_and_rolls_back_failed_save` |
+| `go/roster_sync_frame_test.go` | `TestRosterSyncOversize` | `keywire/src/roster_sync.rs::exchange_tests::refuses_oversized_header_before_reading_body`, `keywire/tests/roster_sync_exchange.rs::oversized_summary_header_resets_the_service_stream` |
+| `go/roster_sync_frame_test.go` | `TestRosterSyncRecordBatches` | `keywire/src/roster_sync.rs::exchange_tests::sends_bounded_batches_matching_the_reference_codec` |
+| `go/roster_sync_frame_test.go` | `TestRosterSyncReceiveLimits` | `keywire/src/roster_sync.rs::exchange_tests::{incoming_exchange_refuses_malformed_summaries,accepts_many_batches_and_rejects_cumulative_overflow}` |
+| `go/roster_sync_frame_test.go` | `TestRosterSyncRefusesMalformedBatches` | `keywire/src/roster_sync.rs::exchange_tests::refuses_malformed_batches_and_transfer_overflow` |
+| `go/roster_sync_frame_test.go` | `TestRosterSyncRefusesMalformedSummaries` | `keywire/src/roster_sync.rs::exchange_tests::incoming_exchange_refuses_malformed_summaries` |
+| `go/roster_sync_test.go` | `TestRosterSyncRing` | `keywire/tests/roster_revoke_live.rs::roster_sync_converges_across_a_three_node_ring` |
+| `go/roster_sync_test.go` | `TestRosterSyncMemberCouriersRevocation` | `keywire/tests/roster_revoke_live.rs::sync_changes_travel_through_a_member_to_another_peer` |
+| `go/roster_sync_test.go` | `TestRosterSyncTimeout` | `keywire/tests/roster_sync_exchange.rs::stalled_incoming_exchange_is_reset` |
+| `go/roster_sync_test.go` | `TestRosterSyncConcurrency` | unmapped |
+| `go/roster_sync_test.go` | `TestRosterSyncInitiatorSkipsThirdExchange` | `keywire/src/roster_sync.rs::exchange_tests::slot_wait_times_out_and_automatic_exchange_skips_busy_session` |
+| `go/roster_sync_test.go` | `TestRosterSyncRevokedStream` | `keywire/tests/roster_revoke_live.rs::revocation_interrupts_an_existing_roster_sync_stream` |
+| `go/roster_sync_trigger_test.go` | `TestRosterSyncPeriodicOwners` | `keywire/tests/roster_revoke_live.rs::accepted_connection_syncs_periodically_between_owners` |
+| `go/roster_test.go` | `TestRosterGrants` | unmapped |
+| `go/roster_test.go` | `TestRosterCredentials` | unmapped |
+| `go/roster_test.go` | `TestRosterPersistenceFailure` | unmapped |
+| `go/roster_test.go` | `TestRosterConcurrentGrantsAndNotifications` | unmapped |
+| `go/roster_test.go` | `TestRosterExpiryUsesCurrentClock` | unmapped |
+| `go/roster_test.go` | `TestRosterGrantSequenceAfterRetention` | unmapped |
+| `go/rtc_loopback_test.go` | `TestRTCLoopbackCandidate` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/rtc_portmap_test.go` | `TestPortMapAddsTheRoutersCandidateAndRemovesItWithThePath` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/rtc_portmap_test.go` | `TestPortMapLeavesARefusingRouterAloneUntilTheNetworkChanges` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/rtc_test.go` | `TestRTCPathReachesTheNode` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/rtc_test.go` | `TestRTCPathAdmitsOnlyTheOfferingDevice` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/rtc_test.go` | `TestRTCOffersOneAtATimePerConnection` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/rtc_test.go` | `TestRTCDialReplacesAForwardedPath` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/statement_test.go` | `TestVerifyStatement` | `keywire/tests/statement_vectors.rs::roster_and_proof_vectors`, `keywire/tests/statement_vectors.rs::signed_vectors`, `keywire/tests/statement_vectors.rs::statement_signing_and_encoding_bounds`, `keywire/tests/pair_connection_credentials.rs::member_credentials_must_carry_exactly_the_stated_signing_key` |
+| `go/statement_test.go` | `TestVerifyStatementPurposeFirst` | `keywire/tests/statement_vectors.rs::roster_and_proof_vectors` |
+| `go/statement_test.go` | `TestStatementInvalidatedByRevokeAndExpiry` | `keywire/tests/statement_vectors.rs::roster_and_proof_vectors`, `keywire/tests/roster_limits.rs::member_grace_and_retention_boundaries` |
+| `go/statement_test.go` | `TestStatementConflict` | `keywire/tests/roster_limits.rs::statement_signing_key_conflicts_change_without_affecting_connection_admission` |
+| `go/statement_test.go` | `TestMemberGrantCarriesSigningKey` | `keywire/tests/roster_limits.rs::removal_reissues_member_signing_key_and_later_plain_grant_drops_it` |
+| `go/statement_test.go` | `TestStatementProof` | `keywire/tests/statement_vectors.rs::roster_and_proof_vectors` |
+| `go/statement_test.go` | `TestSignStatementRefusesZeroSigner` | `keywire/tests/statement_vectors.rs::statement_signing_and_encoding_bounds`, `keywire/tests/statement_vectors.rs::read_vectors` (an absent signer is not representable by Rust Signer) |
+| `go/stun_client_test.go` | `TestSTUNClientSharesASocketBetweenRelays` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/stun_test.go` | `TestSTUNAnswersABindingRequestWithItsSender` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/stun_test.go` | `TestGatherDoesNotWaitOutASilentSTUNServer` | n/a: WebRTC and its STUN transport are assigned to the RTC agent |
+| `go/subprotocol_test.go` | `TestDialToldIncompatibleVersion` | `keywire/tests/network_direct.rs::direct_dial_reports_incompatible_version` |
+| `go/subprotocol_test.go` | `TestIncompatibleCloseMidMessage` | `keywire/tests/path_websocket.rs::incompatible_close_during_fragmented_message_is_distinct` |
+| `go/subprotocol_test.go` | `TestOtherKeywireVersionIsRefused` | unmapped |
+| `go/sync_runner_test.go` | `TestSyncRunnerFoldsAsks` | `keywire/src/sync_runner.rs::tests::folds_requests_before_start_and_during_run` |
+| `go/sync_runner_test.go` | `TestSyncRunnerTicksWhileDue` | `keywire/src/sync_runner.rs::tests::ticks_only_when_due_and_stops` |
+| `go/token_test.go` | `TestGuestTokensValid` | unmapped |
+| `go/token_test.go` | `TestGuestTokensRefused` | unmapped |
+| `go/token_test.go` | `TestGuestSignFacade` | unmapped |
+| `go/token_test.go` | `TestGuestTokenSignedEncodingRefusals` | unmapped |

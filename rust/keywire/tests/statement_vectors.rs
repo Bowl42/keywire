@@ -159,7 +159,7 @@ fn roster_and_proof_vectors() {
 
 #[test]
 fn statement_signing_and_encoding_bounds() {
-    use keywire::statement::{Error, MAX_DATA, MAX_PURPOSE};
+    use keywire::statement::{Error, MAX_DATA, MAX_PURPOSE, MAX_SIZE};
     let key = SigningKey::from_seed(&[4; 32]);
     let network = [5; 32];
     for purpose in ["", "A", "with space", "a/b"] {
@@ -186,10 +186,54 @@ fn statement_signing_and_encoding_bounds() {
         Statement::sign(&key, &network, "a", &vec![0; MAX_DATA + 1], "keywire").unwrap_err(),
         Error::Data
     );
-    let mut st = Statement::sign(&key, &network, "a", &[], "keywire").unwrap();
-    st.purpose = String::new();
-    assert_eq!(st.to_bytes().unwrap_err(), Error::Purpose);
+    let mut input = vec![1, 2];
+    let mut st = Statement::sign(&key, &network, "a", &input, "keywire").unwrap();
+    input[0] = 9;
+    assert_eq!(st.data, [1, 2]);
+    assert!(st.to_bytes().unwrap().len() <= MAX_SIZE);
+    for purpose in [
+        "".to_owned(),
+        "A".to_owned(),
+        "a".repeat(MAX_PURPOSE + 1),
+        "a".repeat(256),
+    ] {
+        st.purpose = purpose;
+        assert_eq!(st.to_bytes().unwrap_err(), Error::Purpose);
+        assert_eq!(st.id().unwrap_err(), Error::Purpose);
+    }
     st.purpose = "a".into();
-    st.data = vec![0; MAX_DATA + 1];
-    assert_eq!(st.to_bytes().unwrap_err(), Error::Data);
+    for size in [MAX_DATA + 1, 1 << 20] {
+        st.data = vec![0; size];
+        assert_eq!(st.to_bytes().unwrap_err(), Error::Data);
+        assert_eq!(st.id().unwrap_err(), Error::Data);
+    }
+}
+
+#[test]
+fn statement_vectors_cover_each_refusal_code() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/vectors/statement/statements.json"
+    ))
+    .unwrap();
+    let mut codes = std::collections::HashSet::new();
+    for group in ["read", "verify", "proofs"] {
+        for case in vectors[group].as_array().unwrap() {
+            if let Some(code) = case["expect"]["code"].as_str() {
+                codes.insert(code);
+            }
+        }
+    }
+    for code in [
+        "size",
+        "version",
+        "purpose",
+        "data",
+        "signer_key",
+        "signature",
+        "proof",
+        "conflict",
+        "not_signer",
+    ] {
+        assert!(codes.contains(code), "missing {code}");
+    }
 }

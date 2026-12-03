@@ -225,3 +225,26 @@ fn all_noncanonical_signing_key_encodings_are_refused() {
         }
     }
 }
+
+#[test]
+fn small_order_signing_keys_are_refused_for_both_sign_bits() {
+    use ed25519_dalek::VerifyingKey;
+    use keywire::identity::valid_signing_key;
+    for encoded in [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    ] {
+        for sign in [0, 0x80] {
+            let mut key: [u8; 32] = hex::decode(encoded).unwrap().try_into().unwrap();
+            key[31] |= sign;
+            assert!(!valid_signing_key(&key));
+            assert!(
+                VerifyingKey::from_bytes(&key).unwrap().is_weak(),
+                "{encoded}, sign {sign}"
+            );
+        }
+    }
+}

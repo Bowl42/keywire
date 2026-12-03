@@ -111,3 +111,22 @@ fn outgoing_limits() {
         .is_err()
     );
 }
+
+#[test]
+fn malformed_go_frame_cases_are_refused() {
+    let cases: &[&[u8]] = &[
+        &[],
+        &[0],
+        &[5, 0, 1, 2],
+        &[5, 1, 0, 0, 0, 0, 0, 0, 0],
+        &[0, 0, 1, b'x'],
+        &[0, 1, 5, b'x'],
+        &[1, 0],
+        &[4, 0, 1],
+        &[2, 1],
+        &[99, 1],
+    ];
+    for wire in cases {
+        assert!(decode_frame(wire).is_err(), "accepted {wire:?}");
+    }
+}

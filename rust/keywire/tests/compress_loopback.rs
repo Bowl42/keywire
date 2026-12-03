@@ -122,3 +122,45 @@ fn claim_and_proof_validation() {
     );
     assert_eq!(loopback::validate_claim(0, &[], &[]), Ok(None));
 }
+
+#[test]
+fn loopback_handshake_view_and_proof_follow_feature_negotiation() {
+    use keywire::{noise, proto::v1::HandshakeReply};
+    use prost::Message;
+    let dialer = view("127.0.0.1:50000", "127.0.0.1:8080").encode();
+    let proof = [7; 32];
+    let mut too_long = dialer.to_vec();
+    too_long.push(0);
+    assert!(View::try_from(too_long.as_slice()).is_err());
+    let reply = noise::encode_ik_reply(1, &dialer, &proof).unwrap();
+    let decoded = noise::decode_ik_reply(&reply, 1, true).unwrap();
+    assert_eq!(decoded.loopback.as_ref(), dialer);
+    assert_eq!(decoded.loopback_proof.as_ref(), proof);
+    assert!(noise::decode_ik_reply(&reply, 1, false).is_err());
+    for invalid in [&proof[..31], &[7; 33][..]] {
+        let wire = HandshakeReply {
+            features: 1,
+            loopback: dialer.to_vec().into(),
+            loopback_proof: invalid.to_vec().into(),
+        }
+        .encode_to_vec();
+        assert!(noise::decode_ik_reply(&wire, 1, true).is_err());
+    }
+    let wire = HandshakeReply {
+        features: 1,
+        loopback_proof: proof.to_vec().into(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert!(noise::decode_ik_reply(&wire, 1, true).is_err());
+    assert!(
+        noise::encode_credentials(&[], 0, &dialer, &proof)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        noise::encode_ik_reply(0, &dialer, &proof)
+            .unwrap()
+            .is_empty()
+    );
+}
