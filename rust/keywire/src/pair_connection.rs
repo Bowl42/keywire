@@ -20,7 +20,7 @@ pub enum WaitError {
     /// A nonempty message arrived before confirmation, or an invalid one after it.
     #[error("unexpected pairing message")]
     UnexpectedMessage,
-    /// A zero keepalive interval was supplied.
+    /// A zero or unrepresentable keepalive interval was supplied.
     #[error("invalid pairing interval")]
     InvalidInterval,
 }
@@ -76,11 +76,14 @@ where
     P: Path,
     F: Future<Output = Result<T, WaitError>>,
 {
-    if interval.is_zero() {
+    if interval.is_zero() || interval.as_nanos() > i64::MAX as u128 {
         return Err(WaitError::InvalidInterval);
     }
+    let start = tokio::time::Instant::now()
+        .checked_add(interval)
+        .ok_or(WaitError::InvalidInterval)?;
     tokio::pin!(response);
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    let mut tick = tokio::time::interval_at(start, interval);
     loop {
         tokio::select! {
             result = &mut response => return result,

@@ -162,6 +162,104 @@ async fn invite_and_knock_pairing() {
 }
 
 #[tokio::test]
+async fn leaving_during_approval_cancels_the_wait_without_granting() {
+    use tokio::sync::oneshot;
+
+    struct SignalOnDrop(Option<oneshot::Sender<()>>);
+    impl Drop for SignalOnDrop {
+        fn drop(&mut self) {
+            if let Some(signal) = self.0.take() {
+                let _ = signal.send(());
+            }
+        }
+    }
+
+    let signer = Signer::from_seed(&[9; 32]);
+    let owner = Keypair::from_private([1; 32]);
+    let client = Keypair::from_private([2; 32]);
+    let network = Domain::new("keywire").unwrap().network_id(&signer.public());
+    let roster = Arc::new(roster(&owner, &signer, network));
+    let server_roster = Arc::clone(&roster);
+    let mut node_options = options(owner.clone(), network, 0);
+    node_options.pair_idle = Duration::from_secs(10);
+    node_options.pair_timeout = Duration::from_secs(10);
+    let dial_options = options(client.clone(), network, 0);
+    let (a, b) = tokio::io::duplex(65536);
+    let (started_tx, started_rx) = oneshot::channel();
+    let (dropped_tx, dropped_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let path = FramedStream::new(b);
+        let first = connection::read_first(&path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        pair_connection::accept(
+            &path,
+            &node_options,
+            &first,
+            &[Invite {
+                id: [4; 16],
+                secret: [7; 32],
+            }],
+            false,
+            false,
+            &server_roster,
+            &signer,
+            NOW,
+            |_| async move {
+                let _guard = SignalOnDrop(Some(dropped_tx));
+                let _ = started_tx.send(());
+                std::future::pending::<Approval>().await
+            },
+        )
+        .await
+    });
+    let dialer = tokio::spawn(async move {
+        let path = FramedStream::new(a);
+        pair_connection::dial(
+            &path,
+            &dial_options,
+            owner.public,
+            Some([7; 32]),
+            PairRequest {
+                kind: 1,
+                name: "device".into(),
+                ..Default::default()
+            },
+            None,
+            NOW,
+            |_| {},
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    dialer.abort();
+    assert!(dialer.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        roster
+            .snapshot()
+            .unwrap()
+            .admit(&client.public, NOW)
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn network_dispatch_pairing_tracks_the_connection() {
     use keywire::{
         compress::negotiation::Mode,
@@ -177,6 +275,7 @@ async fn network_dispatch_pairing_tracks_the_connection() {
         Roster::open(network, "keywire", Arc::new(MemoryStore::default()), NOW).unwrap();
     let client_roster = Arc::new(client_roster);
     let cfg = |key, roster| Config {
+        stun: Vec::new(),
         handshake: options(key, network, 0).handshake,
         roster,
         domain: Domain::new("keywire").unwrap(),
@@ -568,6 +667,7 @@ async fn dispatched_relay_pairing_reports_the_invite_and_relay() {
     let (client_roster, _) =
         Roster::open(network, "keywire", Arc::new(MemoryStore::default()), NOW).unwrap();
     let cfg = |key, roster| Config {
+        stun: Vec::new(),
         handshake: options(key, network, 0).handshake,
         roster,
         domain: Domain::new("keywire").unwrap(),
@@ -1022,6 +1122,7 @@ async fn knocks_can_be_enabled_only_on_a_designated_endpoint() {
     let (client_roster, _) =
         Roster::open(network, "keywire", Arc::new(MemoryStore::default()), NOW).unwrap();
     let cfg = |key, roster| Config {
+        stun: Vec::new(),
         handshake: options(key, network, 0).handshake,
         roster,
         domain: Domain::default(),
@@ -1167,6 +1268,7 @@ async fn websocket_upgrade_consumes_the_handshake_budget() {
         ..Limits::default()
     };
     let server = Network::new(Config {
+        stun: Vec::new(),
         handshake: options(owner, network, 0).handshake,
         roster: owner_roster,
         domain: Domain::default(),

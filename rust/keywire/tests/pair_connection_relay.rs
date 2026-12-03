@@ -94,6 +94,7 @@ fn now() -> i64 {
 }
 fn config(keypair: Keypair, network: [u8; 32], roster: Arc<Roster>) -> Config {
     Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,

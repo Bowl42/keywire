@@ -178,6 +178,7 @@ async fn pair_and_pull<F: FnOnce(&str)>(
     let (roster, _) = Roster::open(options.network, options.domain.as_str(), memory, clock())?;
     let roster = Arc::new(roster);
     let config = crate::network::Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: options.app.clone(),
             network: options.network,

@@ -54,6 +54,7 @@ async fn host() -> (Node, Network, Coordinator<HostBackend>, String) {
     )
     .unwrap();
     let config = Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: node.identity.network,

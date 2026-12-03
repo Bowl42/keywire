@@ -88,6 +88,7 @@ async fn member_forwards_through_owner_and_revocation_ends_the_forward() {
         roster.apply(&records, now).unwrap();
         let roster = Arc::new(roster);
         let network = Network::new(NetworkConfig {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: id,

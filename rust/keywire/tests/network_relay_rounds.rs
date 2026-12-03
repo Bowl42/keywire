@@ -84,6 +84,7 @@ async fn relay_test(passive: bool) {
             .apply(&[genesis.clone(), membership.clone(), node.clone()], now)
             .unwrap();
         Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: id,
@@ -212,4 +213,129 @@ async fn automatic_owner_dial_tries_the_next_advertised_relay() {
 #[tokio::test]
 async fn on_demand_owner_dial_races_all_advertised_relays() {
     relay_test(true).await;
+}
+
+#[tokio::test]
+async fn direct_owner_dial_succeeds_without_opening_a_relay() {
+    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_url = format!("ws://{}", direct_listener.local_addr().unwrap());
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}", relay_listener.local_addr().unwrap());
+    let signer = Signer::from_seed(&[90; 32]);
+    let network = network_id(&signer.public(), "keywire").unwrap();
+    let owner_key = Keypair::from_private([84; 32]);
+    let member_key = Keypair::from_private([85; 32]);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let genesis = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: 1,
+            subject_noise_key: owner_key.public.to_vec().into(),
+            subject_signing_key: signer.public().to_vec().into(),
+            name: "owner".into(),
+            node_id: vec![8; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let membership = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 1,
+            seq: now as u64,
+            subject_noise_key: member_key.public.to_vec().into(),
+            name: "member".into(),
+            expires_ms: (now + 3_600_000) as u64,
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let node = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 5,
+            seq: now as u64 + 1,
+            name: "owner".into(),
+            endpoints: vec![direct_url],
+            relays: vec![relay_url],
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let make_network = |keypair| {
+        let (roster, _) =
+            Roster::open(network, "keywire", Arc::new(MemoryStore::default()), now).unwrap();
+        roster
+            .apply(&[genesis.clone(), membership.clone(), node.clone()], now)
+            .unwrap();
+        Network::new(Config {
+            stun: Vec::new(),
+            handshake: HandshakeConfig {
+                app: "example.test".into(),
+                network,
+                keypair,
+                features: 0,
+                timeout: Duration::from_secs(2),
+                loopback: None,
+            },
+            host_secret: None,
+            domain: Default::default(),
+            roster: Arc::new(roster),
+            limits: Limits {
+                race_head_start: Duration::from_secs(1),
+                ..Limits::default()
+            },
+            compression: Mode::Off,
+            passive: true,
+            extensions: vec![],
+        })
+        .unwrap()
+    };
+    let owner = make_network(owner_key.clone());
+    let member = make_network(member_key.clone());
+    let relay_client =
+        Client::new(member.clone(), member_key, vec![], ClientConfig::default()).unwrap();
+    let server = owner.clone();
+    let server_task = tokio::spawn(async move { server.listen(direct_listener).await });
+    let (first, incoming) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            member.open_stream(owner_key.public, false),
+            owner.accept_stream()
+        )
+    })
+    .await
+    .unwrap();
+    let first = first.unwrap();
+    let (_, incoming) = incoming.unwrap();
+    first.write(b"direct").await.unwrap();
+    let mut data = [0; 6];
+    assert_eq!(incoming.read(&mut data).await.unwrap(), data.len());
+    assert_eq!(&data, b"direct");
+    assert_eq!(
+        member.path(owner_key.public).unwrap().kind,
+        PathKind::Direct
+    );
+    let since = member.peers()[0].since;
+    let second = member.open_stream(owner_key.public, false).await.unwrap();
+    assert_eq!(second.peer_key(), owner_key.public);
+    assert_eq!(member.peers()[0].since, since);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), relay_listener.accept())
+            .await
+            .is_err()
+    );
+    relay_client.close();
+    member.close();
+    owner.close();
+    server_task.await.unwrap().unwrap();
 }

@@ -29,6 +29,40 @@ async fn keepalives_allow_a_long_wait_then_done() {
 }
 
 #[tokio::test]
+async fn stopping_keepalives_ends_a_pending_wait() {
+    let (a, b) = tokio::io::duplex(1024);
+    let dialer = FramedStream::new(a);
+    let responder = FramedStream::new(b);
+    let (stop, stopped) = oneshot::channel();
+    let sender = tokio::spawn(async move {
+        let result = keep_alive(&dialer, Duration::from_millis(10), async {
+            stopped.await.map_err(|_| WaitError::UnexpectedMessage)
+        })
+        .await;
+        // Keep the path open so that the responder must use its idle deadline.
+        (result, dialer)
+    });
+    let watcher =
+        tokio::spawn(async move { watch(&responder, Duration::from_millis(100), pending()).await });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !watcher.is_finished(),
+        "keepalives failed to sustain the wait"
+    );
+    stop.send(()).unwrap();
+    let (result, _dialer) = sender.await.unwrap();
+    result.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(WaitError::Idle)
+    ));
+}
+
+#[tokio::test]
 async fn silence_and_premature_done_are_refused() {
     let (a, b) = tokio::io::duplex(1024);
     let dialer = FramedStream::new(a);

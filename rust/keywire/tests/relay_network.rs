@@ -85,26 +85,24 @@ async fn automatic_registrations_deliver_and_track_device_connections() {
                 now,
             )
             .unwrap();
-        Network::new_with_stun(
-            NetworkConfig {
-                handshake: HandshakeConfig {
-                    app: "example.test".into(),
-                    network: id,
-                    keypair,
-                    features: 0,
-                    timeout: Duration::from_secs(2),
-                    loopback: None,
-                },
-                host_secret: None,
-                domain: Default::default(),
-                roster: Arc::new(roster),
-                limits: Limits::default(),
-                compression: Mode::Auto,
-                passive: true,
-                extensions: vec![],
+        Network::new(NetworkConfig {
+            handshake: HandshakeConfig {
+                app: "example.test".into(),
+                network: id,
+                keypair,
+                features: 0,
+                timeout: Duration::from_secs(2),
+                loopback: None,
             },
-            &["stun.example.test:3478".into(), "127.0.0.1:3478".into()],
-        )
+            host_secret: None,
+            domain: Default::default(),
+            roster: Arc::new(roster),
+            limits: Limits::default(),
+            compression: Mode::Auto,
+            passive: true,
+            extensions: vec![],
+            stun: vec!["stun.example.test:3478".into(), "127.0.0.1:3478".into()],
+        })
         .unwrap()
     };
     let owner = make_network(owner_key.clone());
@@ -426,6 +424,7 @@ async fn automatic_invite_and_knock_pairing_attach_new_peers() {
         roster.apply(&[genesis], now).unwrap();
         let roster = Arc::new(roster);
         let owner = Network::new(NetworkConfig {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: id,
@@ -446,6 +445,7 @@ async fn automatic_invite_and_knock_pairing_attach_new_peers() {
         let (device_roster, _) =
             Roster::open(id, "keywire", Arc::new(MemoryStore::default()), now).unwrap();
         let device = Network::new(NetworkConfig {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: id,

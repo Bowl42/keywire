@@ -74,6 +74,8 @@ pub struct Config {
     pub passive: bool,
     /// Distinct extension services this device serves.
     pub extensions: Vec<extension::Extension>,
+    /// Up to eight distinct canonical STUN host and port addresses.
+    pub stun: Vec<String>,
 }
 /// A network configuration, path, handshake, or stream error.
 #[derive(Debug, thiserror::Error)]
@@ -91,8 +93,8 @@ pub enum Error {
     #[error("cannot connect to self")]
     SelfPeer,
     /// A shared connection attempt failed.
-    #[error(transparent)]
-    Shared(Arc<Error>),
+    #[error("{0}")]
+    Shared(#[source] Arc<Error>),
     /// More than one owner claims the requested node identifier.
     #[error("node identifier is in conflict")]
     ConflictedNode,
@@ -662,7 +664,6 @@ fn admissions_digest(snapshot: &state::State, now: i64) -> [u8; 32] {
 #[derive(Debug)]
 pub(crate) struct Inner {
     cfg: Config,
-    stun_servers: Vec<String>,
     clock: clock::Source,
     relay_manager: Mutex<Option<crate::relay::manager::WeakManager>>,
     relay_registrations: crate::relay::watch::Registrations,
@@ -1109,6 +1110,7 @@ fn jitter_random() -> f64 {
 struct Admission {
     roster: Arc<Roster>,
     clock: clock::Source,
+    failure: Option<store::Error>,
 }
 impl CredentialRoster for Admission {
     fn admits(&self, key: &Key) -> bool {
@@ -1130,9 +1132,10 @@ impl CredentialRoster for Admission {
             return Err(noise::PayloadError);
         }
         let records: Vec<_> = records.iter().map(|r| r.to_vec()).collect();
-        self.roster
-            .apply(&records, self.clock.now_ms())
-            .map_err(|_| noise::PayloadError)?;
+        if let Err(error) = self.roster.apply(&records, self.clock.now_ms()) {
+            self.failure = Some(error);
+            return Err(noise::PayloadError);
+        }
         Ok(())
     }
 }
@@ -1390,23 +1393,22 @@ impl Network {
     }
     /// Validate configuration and watch the supplied roster for changes.
     pub fn new(cfg: Config) -> Result<Self, Error> {
-        Self::build(cfg, &[], Arc::new(now_ms))
+        Self::build(cfg, Arc::new(now_ms), crate::rtc::Config::default())
     }
-    /// Validate configuration with up to eight distinct STUN host and port
-    /// addresses, in addition to those derived from configured relays.
-    pub fn new_with_stun(cfg: Config, stun_servers: &[String]) -> Result<Self, Error> {
-        Self::build(cfg, stun_servers, Arc::new(now_ms))
+    /// Validate configuration with explicit WebRTC setup limits.
+    pub fn new_with_rtc(cfg: Config, rtc_config: crate::rtc::Config) -> Result<Self, Error> {
+        Self::build(cfg, Arc::new(now_ms), rtc_config)
     }
     /// Validate configuration using a caller-supplied wall clock in milliseconds.
     ///
     /// The callback must be fast and must not call back into this network.
     pub fn new_with_clock(cfg: Config, clock: Clock) -> Result<Self, Error> {
-        Self::build(cfg, &[], clock)
+        Self::build(cfg, clock, crate::rtc::Config::default())
     }
-    fn build(mut cfg: Config, stun_servers: &[String], clock: Clock) -> Result<Self, Error> {
-        if stun_servers.len() > stun_config::MAX_CONFIGURED
-            || stun_servers.iter().enumerate().any(|(index, address)| {
-                !crate::urls::host_port(address) || stun_servers[..index].contains(address)
+    fn build(mut cfg: Config, clock: Clock, rtc_config: crate::rtc::Config) -> Result<Self, Error> {
+        if cfg.stun.len() > stun_config::MAX_CONFIGURED
+            || cfg.stun.iter().enumerate().any(|(index, address)| {
+                !crate::urls::host_port(address) || cfg.stun[..index].contains(address)
             })
         {
             return Err(Error::Configuration);
@@ -1429,6 +1431,7 @@ impl Network {
             || cfg.limits.forwards_per_network > Semaphore::MAX_PERMITS
             || cfg.limits.max_streams > Semaphore::MAX_PERMITS
             || cfg.limits.extension_streams > Semaphore::MAX_PERMITS
+            || cfg.limits.relay_pairings > Semaphore::MAX_PERMITS
             || cfg
                 .limits
                 .peer_conns
@@ -1475,11 +1478,10 @@ impl Network {
         let inner = Arc::new(Inner {
             clock: clock::Source(clock),
             pending: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
-            rtc: RwLock::new(Arc::new(rtc::Runtime::default())),
+            rtc: RwLock::new(Arc::new(rtc::Runtime::new(rtc_config)?)),
             forwards: Arc::new(Semaphore::new(cfg.limits.forwards_per_network)),
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             cfg,
-            stun_servers: stun_servers.to_vec(),
             relay_manager: Mutex::new(None),
             relay_registrations: crate::relay::watch::Registrations::new(Vec::new())
                 .map_err(|_| Error::Configuration)?,
@@ -2232,6 +2234,7 @@ impl Network {
         let mut admission = Admission {
             clock: self.0.clock.clone(),
             roster: self.0.cfg.roster.clone(),
+            failure: None,
         };
         let handshake = self.handshake_config(&path);
         let remaining = handshake
@@ -2280,12 +2283,21 @@ impl Network {
             }
         };
         let path = Arc::new(path);
-        let conn = tokio::select! {
+        let result = tokio::select! {
             result = tokio::time::timeout(remaining, connection::accept_first_with(SharedPath(path.clone()), &handshake, &mut admission, first.bytes(), mux_config, |peer, config| self.configure_peer_mux(peer, config), |session| self.prepare_services(session, ready.clone(), sync.as_ref()))) => match result {
-                Ok(result) => result?,
+                Ok(result) => result,
                 Err(_) => { let _ = path.close().await; return Err(connection::Error::Timeout.into()); },
             },
             _ = self.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); },
+        };
+        let conn = match result {
+            Ok(conn) => conn,
+            Err(error) => {
+                return Err(admission
+                    .failure
+                    .map(Error::Roster)
+                    .unwrap_or_else(|| error.into()));
+            }
         };
         if expected_peer.is_some_and(|expected| conn.peer_key() != expected) {
             conn.close();
@@ -4195,6 +4207,7 @@ mod feed_order_tests {
         .unwrap();
         roster.apply(&[genesis], now_ms()).unwrap();
         let network = Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: network_id,
@@ -4339,6 +4352,7 @@ mod feed_order_tests {
         .unwrap();
         roster.apply(&[genesis], now_ms()).unwrap();
         let network = Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: network_id,
@@ -4481,6 +4495,7 @@ mod feed_order_tests {
             });
         let local_key = local.public;
         let network = Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: network_id,

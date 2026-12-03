@@ -23,6 +23,8 @@ pub struct Config {
     pub max_description: usize,
     /// Limits for the router protocols.
     pub portmap: portmap::Config,
+    /// Override automatic IPv4 gateway selection.
+    pub gateway: Option<std::net::Ipv4Addr>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -33,6 +35,7 @@ impl Default for Config {
             renewal_cutoff: Duration::from_secs(60),
             max_description: 16 << 10,
             portmap: portmap::Config::default(),
+            gateway: None,
         }
     }
 }
@@ -69,7 +72,7 @@ impl Inner {
         if self.router.is_some() {
             return Ok(std::net::Ipv4Addr::new(192, 0, 2, 1));
         }
-        portmap::gateway()
+        self.config.gateway.map_or_else(portmap::gateway, Ok)
     }
     async fn source(
         &self,
@@ -144,6 +147,10 @@ impl Mapper {
     }
     /// Forget a router failure after a network change.
     pub async fn reset(&self) {
+        self.reset_now();
+    }
+    /// Request a retry after a network change.
+    pub fn request_reset(&self) {
         self.reset_now();
     }
     pub(crate) fn reset_now(&self) {

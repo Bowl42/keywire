@@ -14,7 +14,7 @@ pub(super) struct Runtime {
     offers: Arc<tokio::sync::Semaphore>,
 }
 impl Runtime {
-    fn new(config: rtc::Config) -> Result<Self, Error> {
+    pub(super) fn new(config: rtc::Config) -> Result<Self, Error> {
         let slots = rtc::SetupLimiter::new(&config).map_err(|_| Error::Configuration)?;
         let offers = Arc::new(tokio::sync::Semaphore::new(config.max_setups));
         Ok(Self {

@@ -16,6 +16,44 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[test]
+fn shared_dial_errors_preserve_every_network_error_in_the_source_chain() {
+    use std::error::Error as _;
+
+    let error = Error::Shared(Arc::new(Error::UnreachableCause(Box::new(
+        Error::Forward {
+            target: "peer".into(),
+            source: Box::new(Error::Busy),
+        },
+    ))));
+    let unreachable = error.source().unwrap();
+    let shared = unreachable.downcast_ref::<Arc<Error>>().unwrap();
+    assert!(matches!(shared.as_ref(), Error::UnreachableCause(_)));
+    let forwarding = unreachable.source().unwrap();
+    assert!(matches!(
+        forwarding.downcast_ref::<Box<Error>>().map(Box::as_ref),
+        Some(Error::Forward { target, .. }) if target == "peer"
+    ));
+    let busy = forwarding.source().unwrap();
+    assert!(matches!(
+        busy.downcast_ref::<Box<Error>>().map(Box::as_ref),
+        Some(Error::Busy)
+    ));
+    assert_eq!(
+        error.to_string(),
+        "peer unreachable: forwarding to peer: too many pending handshakes"
+    );
+
+    let direct = Error::Shared(Arc::new(Error::Unreachable));
+    assert!(matches!(
+        direct
+            .source()
+            .and_then(|cause| cause.downcast_ref::<Arc<Error>>())
+            .map(Arc::as_ref),
+        Some(Error::Unreachable)
+    ));
+}
+
 struct DroppablePath {
     inner: FramedStream<tokio::io::DuplexStream>,
     drop_sends: Arc<std::sync::atomic::AtomicBool>,
@@ -378,6 +416,7 @@ async fn streams_from_different_peers_are_accepted_in_turn() {
     .unwrap();
     roster.apply(&[grant], now() + 10).unwrap();
     let other = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -436,6 +475,7 @@ async fn streams_from_different_peers_are_accepted_in_turn() {
 async fn connections_from_independent_devices_with_one_key_are_retained() {
     let (owner, first, _, _, network, owner_key, member_key) = fixtures();
     let second = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -487,6 +527,7 @@ async fn peer_connection_limit_closes_the_oldest_before_ranking() {
         fixtures_with_peer_limit(vec![], vec![], true, true, 2);
     let make_member = || {
         Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network,
@@ -771,6 +812,7 @@ async fn owner_forward_requests_report_status_reset_and_connect_automatically() 
         .unwrap();
     member.roster().apply(&[grant], now() + 2).unwrap();
     let carrier_network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -906,6 +948,11 @@ async fn owner_forward_requests_report_status_reset_and_connect_automatically() 
     member.roster().apply(&[endpoint], now() + 4).unwrap();
     status.store(3, Ordering::SeqCst);
     let failure = member.node([1; 16]).connect().await.unwrap_err();
+    let cause = std::error::Error::source(&failure).unwrap();
+    assert!(matches!(
+        cause.downcast_ref::<Arc<Error>>().map(Arc::as_ref),
+        Some(Error::UnreachableCause(_))
+    ));
     assert!(matches!(
         failure,
         Error::Shared(ref shared)
@@ -978,6 +1025,7 @@ async fn owner_forward_requests_report_status_reset_and_connect_automatically() 
     .unwrap();
     owner.roster().apply(&[grant], now() + 3).unwrap();
     let other_network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -1178,6 +1226,7 @@ fn fixtures_with_limits(
     ));
     let host_secret = Arc::new(keywire::hostsecret::HostSecret::new(path, "test-host").unwrap());
     let cfg = |keypair, roster, extensions, passive| Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -1857,6 +1906,65 @@ async fn roster_change_triggers_automatic_owner_dial() {
 }
 
 #[tokio::test]
+async fn roster_change_resets_the_automatic_dial_backoff() {
+    let (owner, member, _, signer, network, _, _) =
+        fixtures_with_options(vec![], vec![], true, false);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (attempts, mut observed) = tokio::sync::mpsc::channel(4);
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+            if attempts.send(()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let endpoint = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 5,
+            seq: (now() + 2) as u64,
+            name: "owner".into(),
+            endpoints: vec![format!("ws://{address}/")],
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    member.roster().apply(&[endpoint], now() + 2).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(observed.try_recv().is_err());
+    let grant = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 1,
+            seq: (now() + 3) as u64,
+            subject_noise_key: Keypair::from_private([44; 32]).public.to_vec().into(),
+            expires_ms: (now() + 3_600_000) as u64,
+            name: "another member".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    member.roster().apply(&[grant], now() + 3).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    owner.close();
+    member.close();
+    server.abort();
+}
+
+#[tokio::test]
 async fn automatic_owner_dial_reconnects_after_the_connection_closes() {
     use keywire::path::{MAX_WIRE_MESSAGE, WebSocketPath};
 
@@ -2155,6 +2263,7 @@ async fn saturated_probe_slots_defer_ranking_for_other_peers() {
     .unwrap();
     roster.apply(&[grant], now() + 10).unwrap();
     let config = |keypair, limits| Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -2684,6 +2793,7 @@ async fn failed_attachment_ends_previously_created_feeds() {
         .unwrap()
         .on_attach(|_| Err(AttachError));
     let cfg = Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -2711,6 +2821,7 @@ async fn strict_configuration_rejects_mismatched_roster_key_and_services() {
     use keywire::network::extension::Extension;
     let (existing, other, roster, _, network, _, _) = fixtures();
     let make = || Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -2746,14 +2857,115 @@ async fn strict_configuration_rejects_mismatched_roster_key_and_services() {
     let mut cfg = make();
     cfg.limits.extension_streams = tokio::sync::Semaphore::MAX_PERMITS + 1;
     assert!(matches!(Network::new(cfg), Err(Error::Configuration)));
+    let mut cfg = make();
+    cfg.limits.relay_pairings = tokio::sync::Semaphore::MAX_PERMITS + 1;
+    assert!(matches!(Network::new(cfg), Err(Error::Configuration)));
+    let mut cfg = make();
+    cfg.limits.relay_pairings = tokio::sync::Semaphore::MAX_PERMITS;
+    let boundary = Network::new(cfg).unwrap();
+    boundary.close();
     existing.close();
     other.close();
+}
+
+#[tokio::test]
+async fn ik_credentials_are_refused_when_roster_persistence_fails() {
+    use keywire::roster::store::{Roster, RosterStore, StoreError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct FailingStore {
+        inner: MemoryStore,
+        fail: AtomicBool,
+        failures: AtomicUsize,
+    }
+    impl RosterStore for FailingStore {
+        fn load(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+            self.inner.load()
+        }
+        fn save(&self, records: &[Vec<u8>]) -> Result<(), StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                self.failures.fetch_add(1, Ordering::SeqCst);
+                Err(StoreError::Failure("save failed".into()))
+            } else {
+                self.inner.save(records)
+            }
+        }
+    }
+
+    let (old_owner, member, _, signer, network, owner_key, member_key) = fixtures();
+    let store = Arc::new(FailingStore::default());
+    let (roster, _) = Roster::open(network, "keywire", store.clone(), now()).unwrap();
+    let genesis = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: 1,
+            subject_noise_key: owner_key.to_vec().into(),
+            subject_signing_key: signer.public().to_vec().into(),
+            name: "owner".into(),
+            node_id: vec![1; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    roster.apply(&[genesis], now()).unwrap();
+    let before = roster.snapshot().unwrap().records();
+    store.fail.store(true, Ordering::SeqCst);
+    let roster = Arc::new(roster);
+    let owner = Network::new(Config {
+        stun: Vec::new(),
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network,
+            keypair: Keypair::from_private([1; 32]),
+            features: 0,
+            timeout: Duration::from_secs(2),
+            loopback: None,
+        },
+        host_secret: None,
+        domain: Default::default(),
+        roster: roster.clone(),
+        limits: Limits::default(),
+        compression: Mode::Off,
+        passive: true,
+        extensions: vec![],
+    })
+    .unwrap();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        member.dial_path(FramedStream::new(left), owner_key),
+        owner.accept_path(FramedStream::new(right)),
+    );
+    assert!(dial.is_err());
+    assert!(matches!(
+        accept,
+        Err(Error::Roster(keywire::roster::store::Error::Store(
+            StoreError::Failure(ref message)
+        ))) if message == "save failed"
+    ));
+    assert_eq!(store.failures.load(Ordering::SeqCst), 1);
+    assert_eq!(roster.snapshot().unwrap().records(), before);
+    assert!(
+        roster
+            .snapshot()
+            .unwrap()
+            .admit(&member_key, now())
+            .is_none()
+    );
+    assert_eq!(store.load().unwrap(), before);
+    old_owner.close();
+    owner.close();
+    member.close();
 }
 
 #[tokio::test]
 async fn stun_configuration_is_strict_and_bounded() {
     let (existing, other, roster, _, network, _, _) = fixtures();
     let make = || Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -2779,19 +2991,33 @@ async fn stun_configuration_is_strict_and_bounded() {
         vec!["stun.example.test:3478".into(); 2],
         (0..9).map(|i| format!("s{i}.test:3478")).collect(),
     ] {
+        let mut cfg = make();
+        cfg.stun = invalid.clone();
+        assert!(matches!(Network::new(cfg), Err(Error::Configuration)));
+        let mut cfg = make();
+        cfg.stun = invalid;
         assert!(matches!(
-            Network::new_with_stun(make(), &invalid),
+            Network::new_with_clock(cfg, Arc::new(now)),
             Err(Error::Configuration)
         ));
     }
     let servers: Vec<String> = (0..8).map(|i| format!("s{i}.test:3478")).collect();
-    let configured = Network::new_with_stun(make(), &servers).unwrap();
+    let mut cfg = make();
+    cfg.stun = servers.clone();
+    let configured = Network::new(cfg).unwrap();
     assert_eq!(configured.stun_addresses().unwrap(), servers);
-    let ipv6 = Network::new_with_stun(make(), &["[::1]:3478".into()]).unwrap();
+    let mut cfg = make();
+    cfg.stun = servers.clone();
+    let clocked = Network::new_with_clock(cfg, Arc::new(now)).unwrap();
+    assert_eq!(clocked.stun_addresses().unwrap(), servers);
+    let mut cfg = make();
+    cfg.stun = vec!["[::1]:3478".into()];
+    let ipv6 = Network::new(cfg).unwrap();
     assert_eq!(ipv6.stun_addresses().unwrap(), ["[::1]:3478"]);
     let default = Network::new(make()).unwrap();
     assert!(default.stun_addresses().unwrap().is_empty());
     configured.close();
+    clocked.close();
     ipv6.close();
     default.close();
     existing.close();
@@ -2824,6 +3050,7 @@ async fn rtc_offer_order_follows_current_roles_and_noise_keys() {
     .unwrap();
     owner_roster.apply(&[grant], now() + 2).unwrap();
     let config = |keypair, roster| Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -3112,6 +3339,7 @@ async fn pending_handshakes_are_bounded() {
         ..Limits::default()
     };
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -3214,6 +3442,7 @@ async fn silent_websocket_handshake_times_out() {
 
     let (existing, other, roster, _, network_id, _, _) = fixtures();
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -3261,6 +3490,7 @@ async fn network_change_probes_and_closes_silent_connections() {
 
     let (existing, other, roster, _, network_id, _, peer_key) = fixtures();
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -3316,6 +3546,7 @@ async fn network_change_probes_registered_relay_carriers() {
 
     let (existing, other, roster, _, network_id, _, _) = fixtures();
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -3387,6 +3618,7 @@ async fn repeated_network_change_probes_new_connections_without_waiting() {
     .unwrap();
     roster.apply(&[grant], now() + 10).unwrap();
     let config = |keypair, limits| Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -3461,6 +3693,7 @@ async fn passive_network_watches_silent_owner_paths_and_recovery() {
 
     let (owner, existing, _, _, network_id, owner_key, member_key) = fixtures();
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -3695,6 +3928,7 @@ async fn failed_credential_persistence_refuses_handshake_without_mutation() {
     let (roster, _) = Roster::open(network, "keywire", store.clone(), now()).unwrap();
     let roster = Arc::new(roster);
     let server = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -3791,6 +4025,7 @@ async fn direct_dial_sends_and_persists_the_full_credential_chain() {
     );
 
     let make_config = |keypair, roster| Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -4090,6 +4325,7 @@ async fn member_expiry_is_applied_at_the_admission_check() {
     };
     let roster = make_roster();
     let config = |keypair, roster| Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -4593,6 +4829,7 @@ async fn owner_forwards_between_members_and_revocation_resets_the_pipe() {
         .unwrap();
     requester.roster().apply(&[grant], now() + 2).unwrap();
     let target = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -4810,6 +5047,7 @@ async fn forwarding_network_limit_and_setup_timeout_release_slots() {
     .unwrap();
     roster.apply(&[grant], now() + 2).unwrap();
     let other = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -4957,6 +5195,7 @@ async fn forwarded_handshake_merges_credentials_for_an_unknown_member() {
             .is_none()
     );
     let target = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -5100,6 +5339,7 @@ async fn forwarded_connections_end_with_either_carrier_network_or_stream() {
             .unwrap();
         member.roster().apply(&[grant], now() + 2).unwrap();
         let target = Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network,
@@ -5221,6 +5461,7 @@ async fn owner_does_not_forward_to_a_node_forwarded_target() {
     .unwrap();
     roster.apply(&[grant], now() + 2).unwrap();
     let requester = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -5376,6 +5617,7 @@ async fn unknown_dialed_peer_stays_connected_until_revoked() {
     roster.apply(&[genesis], now()).unwrap();
     let roster = Arc::new(roster);
     let client = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -5414,6 +5656,24 @@ async fn unknown_dialed_peer_stays_connected_until_revoked() {
         keywire::network::StreamPeerRole::Unknown
     );
     assert_eq!(peers[0].path.kind, keywire::network::PathKind::Direct);
+    {
+        use tokio::io::AsyncReadExt;
+        let carrier = server.node([1; 16]).connect().await.unwrap();
+        let mut signal = carrier.session().open_service_stream(7).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), signal.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<keywire::mux::ResetError>()),
+            Some(&keywire::mux::ResetError {
+                code: keywire::mux::CODE_CANCEL,
+                remote: true
+            })
+        );
+    }
     let outgoing = client.open_stream(server_key, false).await.unwrap();
     outgoing.write(b"request").await.unwrap();
     let (peer, incoming) = server.accept_stream().await.unwrap();
@@ -5514,6 +5774,7 @@ async fn unknown_dials_are_bounded_and_revocation_closes_unadmitted_peer() {
     let second_pair = Keypair::from_private([56; 32]);
     let second_key = second_pair.public;
     let second = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -5551,6 +5812,7 @@ async fn unknown_dials_are_bounded_and_revocation_closes_unadmitted_peer() {
     roster.apply(&[genesis], now()).unwrap();
     let roster = Arc::new(roster);
     let client = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -5641,6 +5903,7 @@ async fn unknown_forwarded_peer_keeps_forwarded_route_and_stream_identity() {
             .is_none()
     );
     let target = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -5769,6 +6032,7 @@ async fn extension_callbacks_start_after_unknown_peer_is_admitted() {
     roster.apply(&[genesis], now()).unwrap();
     let roster = Arc::new(roster);
     let client = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -5894,6 +6158,7 @@ async fn forwarding_uses_a_direct_carrier_admitted_after_dialing() {
         .apply(&[genesis, requester_grant, target_grant.clone()], now() + 2)
         .unwrap();
     let target = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -6207,6 +6472,7 @@ async fn rtc_automatically_upgrades_between_members() {
     .unwrap();
     roster.apply(&[grant], now() + 3).unwrap();
     let other = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -6387,9 +6653,76 @@ async fn rtc_upgrade_carries_authenticated_stream_data() {
 }
 
 #[tokio::test]
+async fn rtc_service_establishes_an_authenticated_direct_connection() {
+    let (owner, member, _, _, _, owner_key, member_key) = fixtures();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (outgoing, incoming) = tokio::join!(
+        member.dial_path(FramedStream::new(left), owner_key),
+        owner.accept_path(FramedStream::new(right))
+    );
+    let outgoing = outgoing.unwrap();
+    let _incoming = incoming.unwrap();
+    let direct = tokio::time::timeout(Duration::from_secs(10), member.upgrade_rtc(&outgoing))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct.peer_key(), owner_key);
+    let sent = direct.open_stream().await.unwrap();
+    let (peer, received) = tokio::time::timeout(Duration::from_secs(5), owner.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(peer.key, member_key);
+    sent.write(b"rtc").await.unwrap();
+    let mut bytes = [0; 3];
+    assert_eq!(received.read(&mut bytes).await.unwrap(), 3);
+    assert_eq!(&bytes, b"rtc");
+    owner.close();
+    member.close();
+}
+
+#[tokio::test]
+async fn rtc_service_refuses_a_second_offer_until_the_first_ends() {
+    use tokio::io::AsyncReadExt;
+    let (owner, member, _, _, _, owner_key, _) = fixtures();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (outgoing, incoming) = tokio::join!(
+        member.dial_path(FramedStream::new(left), owner_key),
+        owner.accept_path(FramedStream::new(right))
+    );
+    let outgoing = outgoing.unwrap();
+    let _incoming = incoming.unwrap();
+    let mut first = outgoing.session().open_service_stream(7).await.unwrap();
+    let mut second = outgoing.session().open_service_stream(7).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), second.read_u8())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<keywire::mux::ResetError>()),
+        Some(&keywire::mux::ResetError {
+            code: keywire::mux::CODE_CANCEL,
+            remote: true
+        })
+    );
+    first.reset(keywire::mux::CODE_CANCEL).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let direct = tokio::time::timeout(Duration::from_secs(5), member.upgrade_rtc(&outgoing))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct.peer_key(), owner_key);
+    owner.close();
+    member.close();
+}
+
+#[tokio::test]
 async fn network_close_releases_a_bounded_roster_watch() {
     let (existing, other, roster, _, network, _, _) = fixtures();
     let make_config = || Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -6425,4 +6758,44 @@ async fn network_close_releases_a_bounded_roster_watch() {
     }
     existing.close();
     other.close();
+}
+
+#[tokio::test]
+async fn malformed_rtc_offer_resets_signalling_on_both_device_connections() {
+    use keywire::path::Path;
+    let (owner, member, _, _, _, owner_key, _) = fixtures();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (outgoing, incoming) = tokio::join!(
+        member.dial_path(FramedStream::new(left), owner_key),
+        owner.accept_path(FramedStream::new(right))
+    );
+    let outgoing = outgoing.unwrap();
+    let incoming = incoming.unwrap();
+    for session in [outgoing.session(), incoming.session()] {
+        let stream = session.open_service_stream(7).await.unwrap();
+        let signal = FramedStream::from_mux(stream);
+        signal.send(b"invalid session description").await.unwrap();
+        let mut frame = [0; 1024];
+        let error = tokio::time::timeout(Duration::from_secs(2), signal.receive(&mut frame))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<keywire::mux::ResetError>()),
+            Some(&keywire::mux::ResetError {
+                code: keywire::mux::CODE_CANCEL,
+                remote: true
+            })
+        );
+    }
+    let sent = outgoing.open_stream().await.unwrap();
+    let (_, received) = owner.accept_stream().await.unwrap();
+    sent.write(b"ok").await.unwrap();
+    let mut bytes = [0; 2];
+    assert_eq!(received.read(&mut bytes).await.unwrap(), 2);
+    assert_eq!(&bytes, b"ok");
+    owner.close();
+    member.close();
 }

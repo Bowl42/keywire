@@ -55,16 +55,23 @@ async fn dial_url_rejects_invalid_url_and_bounds_the_websocket_upgrade() {
     use keywire::{identity::Keypair, proto::v1::RelayHello, relay::client};
     use std::time::Duration;
     use tokio::{io::AsyncReadExt, net::TcpListener};
-    let result = client::dial_url(
-        "http://relay.test",
-        [1; 32],
-        Keypair::from_private([2; 32]),
-        Duration::from_secs(1),
-        |_| RelayHello::default(),
-        mux::Config::default(),
-    )
-    .await;
-    assert!(matches!(result, Err(client::Error::InvalidUrl)));
+    for url in [
+        "http://relay.test".to_owned(),
+        format!("ws://{}", "a".repeat(1 << 20)),
+    ] {
+        let result = client::dial_url(
+            &url,
+            [1; 32],
+            Keypair::from_private([2; 32]),
+            Duration::from_secs(1),
+            |_| RelayHello::default(),
+            mux::Config::default(),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(matches!(error, client::Error::InvalidUrl));
+        assert!(error.to_string().len() <= 256);
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
