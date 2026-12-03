@@ -1403,7 +1403,9 @@ dependencies = [
  "getrandom 0.3.4",
  "keywire",
  "rusqlite",
+ "stats_alloc",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

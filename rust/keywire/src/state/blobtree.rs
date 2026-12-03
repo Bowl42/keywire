@@ -44,6 +44,14 @@ pub fn chunks(size: u64, chunk_size: u64) -> Result<u64, Error> {
     Ok(size / chunk_size + u64::from(!size.is_multiple_of(chunk_size)))
 }
 
+// Allocate exactly the previously bounded number of hashes.
+pub(super) fn hash_list(count: u64) -> Result<Vec<[u8; 32]>, Error> {
+    if count > MAX_BLOB_CHUNKS {
+        return Err(Error::TooLarge);
+    }
+    Ok(vec![[0; 32]; count as usize])
+}
+
 /// SHA-256 of the concatenated chunk hashes.
 pub fn digest(hashes: &[[u8; 32]]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -137,4 +145,24 @@ pub fn hash_blob_at(
         hashes.push(h.finalize().into());
     }
     Ok((digest(&hashes), hashes))
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn hash_list_has_exactly_the_bounded_declared_count() {
+        for count in [0, 1, 2, 2_000, MAX_BLOB_CHUNKS] {
+            let list = hash_list(count).unwrap();
+            assert_eq!(list.len(), count as usize);
+            assert_eq!(list.capacity(), count as usize);
+            assert!(list.iter().all(|hash| *hash == [0; 32]));
+        }
+        assert!(matches!(
+            hash_list(MAX_BLOB_CHUNKS + 1),
+            Err(Error::TooLarge)
+        ));
+        assert!(matches!(hash_list(u64::MAX), Err(Error::TooLarge)));
+    }
 }

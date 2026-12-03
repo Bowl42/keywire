@@ -733,7 +733,9 @@ mod tests {
                     .await
                     .unwrap();
             }
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.ended())
+                .await
+                .unwrap();
             let mut buffer = [0; 1];
             let error =
                 tokio::time::timeout(std::time::Duration::from_secs(1), stream.read(&mut buffer))

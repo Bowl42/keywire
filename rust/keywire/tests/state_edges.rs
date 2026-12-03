@@ -425,3 +425,22 @@ fn random_access_blob_hashing_checks_cancellation_and_short_reads() {
         matches!(blobtree::hash_blob_at(|_, _| Ok(0), 1, 65536, || false), Err(blobtree::Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
     );
 }
+
+#[test]
+fn open_refuses_core_service_and_excessive_debounce() {
+    use keywire::state::{config::Timeouts, limits::Limits, query_server::QueryServer};
+    use std::time::Duration;
+    assert!(QueryServer::new(3, Limits::default(), Timeouts::default(), 1).is_err());
+    assert!(
+        QueryServer::new(
+            16,
+            Limits::default(),
+            Timeouts {
+                debounce: Duration::from_secs(86_400),
+                ..Default::default()
+            },
+            1
+        )
+        .is_err()
+    );
+}

@@ -369,5 +369,11 @@ mod tests {
         ));
         declaration.access = Access::MEMBERS;
         assert!(build(vec![declaration]).is_ok());
+        let mut shared = Collection::shared("shared");
+        shared.view = Some(Arc::new(View));
+        assert!(matches!(build(vec![shared]), Err(Error::Options)));
+        let mut shared = Collection::shared("shared");
+        shared.shared.max_id = 300;
+        assert!(build(vec![shared]).is_err());
     }
 }
