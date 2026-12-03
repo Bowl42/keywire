@@ -162,6 +162,63 @@ async fn invite_and_knock_pairing() {
 }
 
 #[tokio::test]
+async fn pairing_refuses_other_handshake_patterns_before_approval() {
+    use keywire::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let signer = Signer::from_seed(&[9; 32]);
+    let owner = Keypair::from_private([1; 32]);
+    let network = Domain::new("keywire").unwrap().network_id(&signer.public());
+    let roster = roster(&owner, &signer, network);
+    let opts = options(owner, network, 0);
+    for pattern in [0, 1, 4, 5, 6, 255] {
+        let approved = AtomicBool::new(false);
+        let (a, b) = tokio::io::duplex(1024);
+        let client = FramedStream::new(a);
+        let server = FramedStream::new(b);
+        client
+            .send(&[keywire::noise::VERSION, pattern, 0])
+            .await
+            .unwrap();
+        let first = connection::read_first(&server, Duration::from_secs(2)).await;
+        if pattern == 1 || pattern == 5 {
+            assert!(matches!(
+                pair_connection::accept(
+                    &server,
+                    &opts,
+                    &first.unwrap(),
+                    &[],
+                    true,
+                    false,
+                    &roster,
+                    &signer,
+                    NOW,
+                    |_| {
+                        approved.store(true, Ordering::SeqCst);
+                        std::future::ready(Approval {
+                            allow: true,
+                            ..Default::default()
+                        })
+                    }
+                )
+                .await,
+                Err(pair_connection::Error::Refused)
+            ));
+        } else {
+            assert!(matches!(first, Err(connection::Error::Framing(_))));
+        }
+        assert!(!approved.load(Ordering::SeqCst));
+        let mut reply = [0; 16];
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), client.receive(&mut reply))
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn leaving_during_approval_cancels_the_wait_without_granting() {
     use tokio::sync::oneshot;
 
@@ -266,6 +323,8 @@ async fn network_dispatch_pairing_tracks_the_connection() {
         limits::Limits,
         network::{Config, Network, pair::Service},
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let invite_reads = Arc::new(AtomicUsize::new(0));
     let signer = Arc::new(Signer::from_seed(&[9; 32]));
     let owner = Keypair::from_private([1; 32]);
     let client = Keypair::from_private([2; 32]);
@@ -294,11 +353,15 @@ async fn network_dispatch_pairing_tracks_the_connection() {
     let client_network = Network::new(cfg(client.clone(), client_roster)).unwrap();
     server.set_pairing(Some(Service {
         signer,
-        invites: Arc::new(|| {
-            vec![Invite {
-                id: [4; 16],
-                secret: [7; 32],
-            }]
+        invites: Arc::new({
+            let invite_reads = invite_reads.clone();
+            move || {
+                invite_reads.fetch_add(1, Ordering::SeqCst);
+                vec![Invite {
+                    id: [4; 16],
+                    secret: [7; 32],
+                }]
+            }
         }),
         approve: Arc::new(|_| {
             Box::pin(async {
@@ -329,6 +392,7 @@ async fn network_dispatch_pairing_tracks_the_connection() {
         server.accept_path(FramedStream::new(b))
     );
     assert!(!dial.unwrap().is_empty());
+    assert_eq!(invite_reads.load(Ordering::SeqCst), 1);
     let accepted = accept.unwrap();
     assert_eq!(accepted.peer_key(), client.public);
     // The newly paired connection must accept forwarded IK streams too.
@@ -370,6 +434,7 @@ async fn network_dispatch_pairing_tracks_the_connection() {
         .pair(&url, owner.public, Some([7; 32]), request, None, |_| {})
         .await
         .unwrap();
+    assert_eq!(invite_reads.load(Ordering::SeqCst), 2);
     server.close();
     client_network.close();
     task.await.unwrap().unwrap();
@@ -823,14 +888,18 @@ async fn failed_roster_save_does_not_acknowledge_pairing() {
 #[tokio::test]
 async fn each_open_invite_matches_its_identifier() {
     for count in [1usize, 8] {
-        for selected in 0..=count {
+        for (selected, signed) in
+            (0..=count).flat_map(|selected| [(selected, false), (selected, true)])
+        {
             let signer = Signer::from_seed(&[9; 32]);
             let owner = Keypair::from_private([1; 32]);
             let client = Keypair::from_private([2; 32]);
             let network = Domain::new("keywire").unwrap().network_id(&signer.public());
             let roster = roster(&owner, &signer, network);
             let server_options = options(owner.clone(), network, 0);
-            let client_options = options(client, network, 0);
+            let client_options = options(client.clone(), network, 0);
+            let seed = [46; 32];
+            let signing_key = identity::signing_public_key(&seed);
             let invites: Vec<_> = (0..count)
                 .map(|i| Invite {
                     id: [(i + 1) as u8; 16],
@@ -843,6 +912,11 @@ async fn each_open_invite_matches_its_identifier() {
             let request = PairRequest {
                 kind: 1,
                 name: "device".into(),
+                signing_key: if signed {
+                    signing_key.to_vec().into()
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             };
             let accept = async {
@@ -875,7 +949,7 @@ async fn each_open_invite_matches_its_identifier() {
                 owner.public,
                 Some([(selected + 11) as u8; 32]),
                 request,
-                None,
+                signed.then_some(&seed),
                 NOW,
                 |_| {},
             );
@@ -886,10 +960,39 @@ async fn each_open_invite_matches_its_identifier() {
                     "wrong secret with {count} invites"
                 );
             } else {
-                assert!(
-                    dial.is_ok() && accept.is_ok(),
-                    "count {count}, position {selected}"
+                let completed = dial.unwrap();
+                assert!(accept.is_ok(), "count {count}, position {selected}");
+                let grant = record::parse(&completed.credentials[0], &network, "keywire")
+                    .unwrap()
+                    .payload;
+                assert_eq!(grant.subject_noise_key.as_ref(), client.public);
+                assert_eq!(
+                    grant.subject_signing_key.as_ref(),
+                    if signed { signing_key.as_slice() } else { &[] }
                 );
+                let member = roster
+                    .snapshot()
+                    .unwrap()
+                    .members(NOW)
+                    .into_iter()
+                    .find(|member| member.noise_key == client.public)
+                    .unwrap();
+                assert_eq!(
+                    member.signing_key,
+                    if signed { signing_key } else { [0; 32] }
+                );
+                if !signed {
+                    use prost::Message;
+                    let expected = RecordPayload {
+                        kind: grant.kind,
+                        seq: grant.seq,
+                        subject_noise_key: client.public.to_vec().into(),
+                        expires_ms: grant.expires_ms,
+                        name: "device".into(),
+                        ..Default::default()
+                    };
+                    assert_eq!(&completed.credentials[0][97..], expected.encode_to_vec());
+                }
             }
         }
     }
@@ -1452,4 +1555,78 @@ async fn approval_checks_expiration_against_current_roster_clock() {
             .admit(&client.public, NOW)
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn pairing_refuses_second_message_payload_before_sending_request() {
+    use keywire::{
+        noise::{self, Handshake, NoisePattern, Pattern},
+        pairing::PairMessageError,
+        path::Path,
+    };
+    let server = Keypair::from_private([1; 32]);
+    let client = Keypair::from_private([2; 32]);
+    let network = [3; 32];
+    let secret = [7; 32];
+    for payload in [&[][..], &b"x"[..]] {
+        let (a, b) = tokio::io::duplex(65536);
+        let dial_path = FramedStream::new(a);
+        let server_path = FramedStream::new(b);
+        let opts = options(client.clone(), network, 0);
+        let dial = async {
+            pair_connection::dial(
+                &dial_path,
+                &opts,
+                server.public,
+                Some(secret),
+                PairRequest {
+                    kind: 1,
+                    name: "device".into(),
+                    ..Default::default()
+                },
+                None,
+                NOW,
+                |_| {},
+            )
+            .await
+        };
+        let respond = async {
+            let first = connection::read_first(&server_path, Duration::from_secs(2))
+                .await
+                .unwrap();
+            let (pattern, message) = noise::parse_header(first.bytes()).unwrap();
+            assert_eq!(pattern, Pattern::Pair);
+            let mut hs = Handshake::new(noise::Config {
+                pattern: NoisePattern::XxPsk3,
+                initiator: false,
+                static_key: server.clone(),
+                prologue: noise::prologue(Pattern::Pair, &network, "example.test").unwrap(),
+                remote_static: None,
+                psk: Some(secret),
+                ephemeral: None,
+            })
+            .unwrap();
+            assert!(hs.read_message(message).unwrap().is_empty());
+            server_path
+                .send(&hs.write_message(payload).unwrap())
+                .await
+                .unwrap();
+            let mut third = [0; noise::MAX_MESSAGE];
+            let received =
+                tokio::time::timeout(Duration::from_secs(2), server_path.receive(&mut third)).await;
+            let sent_request = matches!(received, Ok(Ok(n)) if n > 0);
+            server_path.close().await.unwrap();
+            sent_request
+        };
+        let (result, sent_request) = tokio::join!(dial, respond);
+        assert_eq!(sent_request, payload.is_empty());
+        if !payload.is_empty() {
+            assert!(matches!(
+                result,
+                Err(pair_connection::Error::Message(
+                    PairMessageError::UnexpectedPayload
+                ))
+            ));
+        }
+    }
 }

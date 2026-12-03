@@ -533,6 +533,13 @@ async fn compressed_stream_roundtrip_and_plain_blocks() {
         assert_eq!(&got[120_000..], b"secret");
     };
     tokio::join!(writing, reading);
+    let (plain, peer) = tokio::join!(a.open_stream(), b.accept_stream());
+    let (plain, peer) = (plain.unwrap(), peer.unwrap());
+    assert!(!plain.compressed() && !peer.compressed());
+    plain.write(b"plain").await.unwrap();
+    let mut payload = [0; 5];
+    assert_eq!(peer.read(&mut payload).await.unwrap(), 5);
+    assert_eq!(&payload, b"plain");
     a.close();
     b.close();
 }
@@ -576,6 +583,18 @@ async fn compression_memory_exhaustion_refuses_stream() {
         error,
         keywire::connection_stream::StreamError::CompressionMemory
     ));
+    let peer_error = out.read(&mut [0]).await.unwrap_err();
+    assert!(
+        matches!(peer_error, keywire::connection_stream::StreamError::Io(ref e)
+        if e.get_ref().and_then(|source| source.downcast_ref::<mux::ResetError>())
+            == Some(&mux::ResetError { code: mux::CODE_REFUSED, remote: true }))
+    );
+    let (plain, peer) = tokio::join!(a.open_stream(), b.accept_stream());
+    let (plain, peer) = (plain.unwrap(), peer.unwrap());
+    plain.write(b"still here").await.unwrap();
+    let mut data = [0; 10];
+    assert_eq!(peer.read(&mut data).await.unwrap(), data.len());
+    assert_eq!(&data, b"still here");
     a.close();
     b.close();
 }
@@ -586,14 +605,43 @@ async fn direct_loopback_requires_matching_proofs_and_auto_disables_compression(
         connection::LoopbackSecret,
         path::{MAX_WIRE_MESSAGE, WebSocketPath},
     };
-    for matching in [true, false] {
+    for (matching_secret, matching_host, has_secret, force, proxy) in [
+        (true, true, true, false, false),
+        (false, true, true, false, false),
+        (true, false, true, false, false),
+        (true, true, false, false, false),
+        (true, true, true, true, false),
+        (true, true, true, false, true),
+    ] {
+        let matching = matching_secret && matching_host && has_secret && !proxy;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let server_address = listener.local_addr().unwrap();
+        let (address, proxy_task) = if proxy {
+            let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = proxy_listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let (mut source, _) = proxy_listener.accept().await.unwrap();
+                let mut destination = tokio::net::TcpStream::connect(server_address)
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut source, &mut destination).await;
+            });
+            (address, Some(task))
+        } else {
+            (server_address, None)
+        };
         let mut a_cfg = config(1, FEATURE_ENCODINGS);
         let mut b_cfg = config(2, FEATURE_ENCODINGS);
-        a_cfg.loopback = Some(LoopbackSecret::new([7; 32], "host").unwrap());
-        b_cfg.loopback =
-            Some(LoopbackSecret::new([if matching { 7 } else { 8 }; 32], "host").unwrap());
+        if has_secret {
+            a_cfg.loopback = Some(LoopbackSecret::new([7; 32], "host").unwrap());
+            b_cfg.loopback = Some(
+                LoopbackSecret::new(
+                    [if matching_secret { 7 } else { 8 }; 32],
+                    if matching_host { "host" } else { "other-host" },
+                )
+                .unwrap(),
+            );
+        }
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let path = WebSocketPath::accept_tcp(socket, MAX_WIRE_MESSAGE)
@@ -609,13 +657,15 @@ async fn direct_loopback_requires_matching_proofs_and_auto_disables_compression(
         });
         let client_cfg = {
             let mut c = config(1, FEATURE_ENCODINGS);
-            c.loopback = Some(LoopbackSecret::new([7; 32], "host").unwrap());
+            if has_secret {
+                c.loopback = Some(LoopbackSecret::new([7; 32], "host").unwrap());
+            }
             c
         };
         let path = WebSocketPath::dial(&format!("ws://{address}/"), MAX_WIRE_MESSAGE)
             .await
             .unwrap();
-        let a = connection::dial(
+        let mut a = connection::dial(
             path,
             &client_cfg,
             config(2, 0).keypair.public,
@@ -625,14 +675,24 @@ async fn direct_loopback_requires_matching_proofs_and_auto_disables_compression(
         .await
         .unwrap();
         let b = server.await.unwrap();
+        if force {
+            a.configure_compression(
+                keywire::compress::negotiation::Mode::Force,
+                4 * 1024 * 1024,
+                Duration::from_secs(1),
+            );
+        }
         assert_eq!(a.loopback(), matching);
         assert_eq!(b.loopback(), matching);
         let (out, incoming) = tokio::join!(a.open_stream_with_compression(true), b.accept_stream());
         let (out, incoming) = (out.unwrap(), incoming.unwrap());
-        assert_eq!(out.compressed(), !matching);
-        assert_eq!(incoming.compressed(), !matching);
+        assert_eq!(out.compressed(), !matching || force);
+        assert_eq!(incoming.compressed(), !matching || force);
         a.close();
         b.close();
+        if let Some(task) = proxy_task {
+            task.abort();
+        }
     }
 }
 
@@ -709,7 +769,7 @@ async fn host_secret_without_name_uses_the_system_hostname_for_loopback() {
 
 #[tokio::test]
 async fn malformed_compressed_stream_is_reset() {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (a, b) = tokio::io::duplex(131_080);
     let a_cfg = config(1, FEATURE_ENCODINGS);
     let b_cfg = config(2, FEATURE_ENCODINGS);
@@ -738,7 +798,7 @@ async fn malformed_compressed_stream_is_reset() {
         b.accept_stream()
     );
     let (mut out, incoming) = (out.unwrap(), incoming.unwrap());
-    out.write_all(&[0]).await.unwrap();
+    out.write_all(&[0x02, 0x01, 0x03]).await.unwrap();
     let error = incoming.read(&mut [0; 64]).await.unwrap_err();
     assert!(matches!(
         error,
@@ -748,6 +808,24 @@ async fn malformed_compressed_stream_is_reset() {
         .await
         .unwrap();
     assert!(out.failed());
+    let reset = out.read(&mut [0]).await.unwrap_err();
+    assert_eq!(
+        reset
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<mux::ResetError>()),
+        Some(&mux::ResetError {
+            code: mux::CODE_CANCEL,
+            remote: true
+        })
+    );
+    let (next, peer) = tokio::join!(a.open_stream_with_compression(true), b.accept_stream());
+    let (next, peer) = (next.unwrap(), peer.unwrap());
+    assert!(next.compressed() && peer.compressed());
+    next.write(b"still connected").await.unwrap();
+    next.flush().await.unwrap();
+    let mut data = [0; 15];
+    assert_eq!(peer.read(&mut data).await.unwrap(), data.len());
+    assert_eq!(&data, b"still connected");
     a.close();
     b.close();
 }
@@ -1314,4 +1392,131 @@ async fn path_reporting_oversized_reply_is_refused_and_closed() {
         Err(connection::Error::Framing(keywire::noise::Error::TooLarge))
     ));
     assert!(closed.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn toggling_stream_compression_switches_between_plain_and_deflate_blocks() {
+    use tokio::io::AsyncReadExt;
+    let (left, right) = tokio::io::duplex(131_080);
+    let dial_config = config(1, FEATURE_ENCODINGS);
+    let accept_config = config(2, FEATURE_ENCODINGS);
+    let mut roster = Roster {
+        key: dial_config.keypair.public,
+        admitted: true,
+    };
+    let (dialed, accepted) = tokio::join!(
+        connection::dial(
+            FramedStream::new(left),
+            &dial_config,
+            accept_config.keypair.public,
+            &[],
+            mux::Config::default()
+        ),
+        connection::accept(
+            FramedStream::new(right),
+            &accept_config,
+            &mut roster,
+            mux::Config::default()
+        )
+    );
+    let (dialed, accepted) = (dialed.unwrap(), accepted.unwrap());
+    let (raw, stream) = tokio::join!(
+        dialed
+            .session()
+            .open_encoded_stream(0, mux::ENCODING_DEFLATE),
+        accepted.accept_stream()
+    );
+    let (mut raw, stream) = (raw.unwrap(), stream.unwrap());
+    stream.set_write_compression(false);
+    let secret = b"a secret, sent as it is";
+    stream.write(secret).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut plain = vec![0; secret.len() + 1];
+    tokio::time::timeout(Duration::from_secs(2), raw.read_exact(&mut plain))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usize::from(plain[0]), secret.len() * 2 + 1);
+    assert_eq!(&plain[1..], secret);
+    stream.set_write_compression(true);
+    stream.write(&b"compressed ".repeat(50)).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut header = [0];
+    tokio::time::timeout(Duration::from_secs(2), raw.read_exact(&mut header))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(header[0] & 1, 0, "block must be deflated");
+    dialed.close();
+    accepted.close();
+}
+
+#[tokio::test]
+async fn decoding_budget_is_released_for_every_stream_end() {
+    use keywire::compress::{CONTEXT_BYTES, DECODE_BLOCK_BYTES, negotiation::Mode};
+    let (a, b) = tokio::io::duplex(131_080);
+    let a_cfg = config(1, FEATURE_ENCODINGS);
+    let b_cfg = config(2, FEATURE_ENCODINGS);
+    let mut roster = Roster {
+        key: a_cfg.keypair.public,
+        admitted: true,
+    };
+    let (a, b) = tokio::join!(
+        connection::dial(
+            FramedStream::new(a),
+            &a_cfg,
+            b_cfg.keypair.public,
+            &[],
+            mux::Config::default()
+        ),
+        connection::accept(
+            FramedStream::new(b),
+            &b_cfg,
+            &mut roster,
+            mux::Config::default()
+        )
+    );
+    let (a, mut b) = (a.unwrap(), b.unwrap());
+    b.configure_compression(
+        Mode::Force,
+        CONTEXT_BYTES + DECODE_BLOCK_BYTES,
+        Duration::ZERO,
+    );
+    let mut retained = Vec::with_capacity(200);
+    for index in 0..200 {
+        let (out, incoming) = tokio::join!(a.open_stream_with_compression(true), b.accept_stream());
+        let (out, incoming) = (out.unwrap(), incoming.unwrap());
+        out.write(&vec![42; 4000]).await.unwrap();
+        out.drain().await.unwrap();
+        let mut data = [0; 4000];
+        let mut offset = 0;
+        while offset < data.len() {
+            let read = incoming.read(&mut data[offset..]).await.unwrap();
+            assert!(read > 0);
+            offset += read;
+        }
+        match index % 4 {
+            0 => {
+                out.reset(mux::CODE_REFUSED).await.unwrap();
+                assert!(incoming.read(&mut [0; 1]).await.is_err());
+            }
+            1 => incoming.reset(mux::CODE_REFUSED).await.unwrap(),
+            2 => {
+                incoming.close().await.unwrap();
+                out.reset(mux::CODE_REFUSED).await.unwrap();
+            }
+            _ => {
+                out.close_write().await.unwrap();
+                incoming.close_write().await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), incoming.ended())
+                    .await
+                    .unwrap();
+            }
+        }
+        tokio::task::yield_now().await;
+        retained.push(incoming);
+    }
+    assert_eq!(retained.len(), 200);
+    a.close();
+    b.close();
 }

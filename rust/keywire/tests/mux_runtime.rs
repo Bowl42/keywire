@@ -534,16 +534,22 @@ async fn service_routing_and_encodings() {
         let _ = service_tx.try_send(stream);
     })
     .unwrap();
-    let mut outbound = a.open_encoded_stream(16, 1).await.unwrap();
-    outbound.write_all(b"payload").await.unwrap();
-    let mut inbound = service_rx.recv().await.unwrap();
-    assert_eq!(inbound.encoding(), 1);
-    let mut got = [0; 7];
-    inbound.read_exact(&mut got).await.unwrap();
-    assert_eq!(&got, b"payload");
-    let _application = a.open_service_stream(0).await.unwrap();
-    let application = b.accept_stream().await.unwrap();
-    assert_eq!(application.encoding(), 0);
+    for encoding in [0, 1] {
+        for service in [0, 16] {
+            let mut outbound = a.open_encoded_stream(service, encoding).await.unwrap();
+            assert_eq!(outbound.encoding(), encoding);
+            outbound.write_all(b"payload").await.unwrap();
+            let mut inbound = if service == 0 {
+                b.accept_stream().await.unwrap()
+            } else {
+                service_rx.recv().await.unwrap()
+            };
+            assert_eq!(inbound.encoding(), encoding);
+            let mut got = [0; 7];
+            inbound.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"payload");
+        }
+    }
     a.close();
     b.close();
 }
@@ -667,12 +673,17 @@ async fn goaway_follows_open_and_drains_after_streams_end() {
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(b.open_stream(), Err(SessionError::GoingAway)));
     outbound.write_all(b"before drain").await.unwrap();
+    inbound.write_all(b"reply").await.unwrap();
     outbound.shutdown().await.unwrap();
     inbound.shutdown().await.unwrap();
     let mut data = Vec::new();
     inbound.read_to_end(&mut data).await.unwrap();
     assert_eq!(data, b"before drain");
+    let mut reply = Vec::new();
+    outbound.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(reply, b"reply");
     timeout(Duration::from_secs(2), async {
         while a.error().is_none() || b.error().is_none() {
             tokio::task::yield_now().await;
@@ -798,6 +809,7 @@ async fn remote_reset_preserves_code_and_origin() {
     let mut outbound = a.open_stream().unwrap();
     let mut inbound = b.accept_stream().await.unwrap();
     inbound.reset(37).unwrap();
+    assert!(inbound.write_all(b"after reset").await.is_err());
     let mut byte = [0];
     let error = outbound.read(&mut byte).await.unwrap_err();
     assert_eq!(
@@ -2160,47 +2172,89 @@ async fn service_reply_without_credit_refuses_without_blocking_reader() {
 }
 
 #[tokio::test]
-async fn closing_between_service_and_encoding_refuses_stream() {
+async fn closing_or_timing_out_between_service_and_encoding_refuses_stream() {
     use keywire::mux::{Frame, RecordFrames, encode_frame};
     use tokio::time::{Duration, timeout};
-    let (outgoing, mut sent) = mpsc::channel(8);
-    let (incoming, receive) = mpsc::channel(8);
-    let session = Session::new(
-        Arc::new(MemoryRecords {
-            tx: outgoing,
-            rx: Mutex::new(receive),
-        }),
-        Config {
-            encodings: true,
-            ..Config::default()
-        },
-    )
-    .unwrap();
-    let mut record = encode_frame(&Frame::Open { stream: 1 }).unwrap();
-    record.extend(
-        encode_frame(&Frame::Data {
-            stream: 1,
-            data: &[0],
-        })
-        .unwrap(),
-    );
-    record.extend(encode_frame(&Frame::Close { stream: 1 }).unwrap());
-    incoming.send(record).await.unwrap();
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let record = sent.recv().await.unwrap();
-            if RecordFrames::new(&record)
-                .unwrap()
-                .any(|frame| matches!(frame.unwrap(), Frame::Reset { stream: 1, code: 1 }))
-            {
-                break;
-            }
+    for close in [false, true] {
+        let (outgoing, mut sent) = mpsc::channel(8);
+        let (incoming, receive) = mpsc::channel(8);
+        let session = Session::new(
+            Arc::new(MemoryRecords {
+                tx: outgoing,
+                rx: Mutex::new(receive),
+            }),
+            Config {
+                encodings: true,
+                service_timeout: Duration::from_millis(25),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let mut record = encode_frame(&Frame::Open { stream: 1 }).unwrap();
+        record.extend(
+            encode_frame(&Frame::Data {
+                stream: 1,
+                data: &[0],
+            })
+            .unwrap(),
+        );
+        if close {
+            record.extend(encode_frame(&Frame::Close { stream: 1 }).unwrap());
         }
-    })
-    .await
-    .unwrap();
-    assert_eq!(session.error(), None);
-    session.close();
+        incoming.send(record).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let record = sent.recv().await.unwrap();
+                if RecordFrames::new(&record)
+                    .unwrap()
+                    .any(|frame| matches!(frame.unwrap(), Frame::Reset { stream: 1, code: 1 }))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.error(), None);
+        session.close();
+    }
+}
+
+#[tokio::test]
+async fn unknown_encodings_on_application_and_extension_close_the_session() {
+    use keywire::mux::{Frame, SessionError, encode_frame};
+    use tokio::time::{Duration, timeout};
+    for prefix in [[0, 2], [16, 255]] {
+        let (outgoing, _sent) = mpsc::channel(8);
+        let (incoming, receive) = mpsc::channel(8);
+        let session = Session::new(
+            Arc::new(MemoryRecords {
+                tx: outgoing,
+                rx: Mutex::new(receive),
+            }),
+            Config {
+                encodings: true,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let mut record = encode_frame(&Frame::Open { stream: 1 }).unwrap();
+        record.extend(
+            encode_frame(&Frame::Data {
+                stream: 1,
+                data: &prefix,
+            })
+            .unwrap(),
+        );
+        incoming.send(record).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), session.closed())
+                .await
+                .unwrap(),
+            SessionError::Protocol,
+            "prefix {prefix:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3142,5 +3196,349 @@ async fn goaway_refusal_precedes_stream_limit_and_large_reset_is_refused() {
         session.open_stream(),
         Err(SessionError::GoingAway)
     ));
+    session.close();
+}
+
+#[tokio::test]
+async fn close_discards_incoming_data_returns_credit_and_retires_streams() {
+    use keywire::mux::STREAM_WINDOW;
+    use tokio::time::{Duration, timeout};
+    let (a_tx, b_rx) = mpsc::channel(16);
+    let (b_tx, a_rx) = mpsc::channel(16);
+    let a = Session::new(
+        Arc::new(MemoryRecords {
+            tx: a_tx,
+            rx: Mutex::new(a_rx),
+        }),
+        Config {
+            dialer: true,
+            ..raw_config()
+        },
+    )
+    .unwrap();
+    let b = Session::new(
+        Arc::new(MemoryRecords {
+            tx: b_tx,
+            rx: Mutex::new(b_rx),
+        }),
+        raw_config(),
+    )
+    .unwrap();
+    let stream = a.open_stream().unwrap();
+    let mut peer = b.accept_stream().await.unwrap();
+    peer.write_all(&vec![7; STREAM_WINDOW as usize / 2])
+        .await
+        .unwrap();
+    stream.close().unwrap();
+    timeout(
+        Duration::from_secs(5),
+        peer.write_all(&vec![8; 4 * STREAM_WINDOW as usize]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut received = Vec::new();
+    timeout(Duration::from_secs(5), peer.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(received.is_empty());
+    peer.close().unwrap();
+    timeout(Duration::from_secs(5), async {
+        while a.stream_count() != 0 || b.stream_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    a.close();
+    b.close();
+}
+
+#[tokio::test]
+async fn close_ends_a_write_waiting_for_stream_credit() {
+    use keywire::mux::STREAM_WINDOW;
+    use tokio::time::{Duration, timeout};
+    let session = Session::new(Arc::new(SilentRecords), raw_config()).unwrap();
+    let mut stream = session.open_stream().unwrap();
+    stream
+        .write_all(&vec![0; STREAM_WINDOW as usize])
+        .await
+        .unwrap();
+    let control = stream.clone();
+    let blocked = tokio::spawn(async move { stream.write_all(&[1]).await });
+    tokio::task::yield_now().await;
+    assert!(!blocked.is_finished());
+    control.close().unwrap();
+    assert!(
+        timeout(Duration::from_secs(2), blocked)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    session.close();
+}
+
+#[tokio::test]
+async fn prepared_session_does_not_accept_before_start() {
+    use keywire::mux::{Frame, encode_frame};
+    use tokio::time::{Duration, timeout};
+    let (outgoing, _sent) = mpsc::channel(8);
+    let (incoming, receive) = mpsc::channel(8);
+    let mut record = encode_frame(&Frame::Open { stream: 1 }).unwrap();
+    record.extend(
+        encode_frame(&Frame::Data {
+            stream: 1,
+            data: &[0],
+        })
+        .unwrap(),
+    );
+    incoming.send(record).await.unwrap();
+    let prepared = Session::prepare(
+        Arc::new(MemoryRecords {
+            tx: outgoing,
+            rx: Mutex::new(receive),
+        }),
+        raw_config(),
+    )
+    .unwrap();
+    assert!(
+        timeout(
+            Duration::from_millis(30),
+            prepared.session().accept_stream()
+        )
+        .await
+        .is_err()
+    );
+    let session = prepared.start();
+    let stream = timeout(Duration::from_secs(2), session.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stream.id(), 1);
+    session.close();
+}
+
+#[tokio::test]
+async fn reserved_credit_times_out_returns_unused_bytes_and_resumes_after_read() {
+    use keywire::mux::{ReservationError, STREAM_WINDOW};
+    use tokio::time::{Duration, Instant, timeout};
+    let (a_tx, b_rx) = mpsc::channel(16);
+    let (b_tx, a_rx) = mpsc::channel(16);
+    let a = Session::new(
+        Arc::new(MemoryRecords {
+            tx: a_tx,
+            rx: Mutex::new(a_rx),
+        }),
+        Config {
+            dialer: true,
+            ..raw_config()
+        },
+    )
+    .unwrap();
+    let b = Session::new(
+        Arc::new(MemoryRecords {
+            tx: b_tx,
+            rx: Mutex::new(b_rx),
+        }),
+        raw_config(),
+    )
+    .unwrap();
+    let mut stream = a.open_stream().unwrap();
+    let mut peer = b.accept_stream().await.unwrap();
+    let fill = vec![7; STREAM_WINDOW as usize - 10];
+    stream.write_all(&fill).await.unwrap();
+    stream.set_write_deadline(Some(Instant::now() + Duration::from_millis(30)));
+    assert_eq!(
+        stream.reserve(11, false).await,
+        Err(ReservationError::Timeout)
+    );
+    stream.set_write_deadline(None);
+    assert_eq!(stream.reserve(10, false).await, Ok(false));
+    stream.write_reserved(b"abc", 10).unwrap();
+    assert_eq!(stream.reserve(7, false).await, Ok(false));
+    stream.write_reserved(&[], 7).unwrap();
+    let send = tokio::spawn(async move {
+        stream.reserve(70_000, false).await.unwrap();
+        stream.write_reserved(&vec![9; 70_000], 70_000).unwrap();
+    });
+    let mut received = vec![0; fill.len() + 3 + 70_000];
+    timeout(Duration::from_secs(5), peer.read_exact(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    send.await.unwrap();
+    assert_eq!(&received[..fill.len()], &fill);
+    assert_eq!(&received[fill.len()..fill.len() + 3], b"abc");
+    assert!(received[fill.len() + 3..].iter().all(|byte| *byte == 9));
+    a.close();
+    b.close();
+}
+
+#[tokio::test]
+async fn unknown_services_are_reset_without_closing_application_connection() {
+    use keywire::mux::ResetError;
+    use tokio::time::{Duration, timeout};
+    let (a_tx, b_rx) = mpsc::channel(16);
+    let (b_tx, a_rx) = mpsc::channel(16);
+    let a = Session::new(
+        Arc::new(MemoryRecords {
+            tx: a_tx,
+            rx: Mutex::new(a_rx),
+        }),
+        Config {
+            dialer: true,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let b = Session::new(
+        Arc::new(MemoryRecords {
+            tx: b_tx,
+            rx: Mutex::new(b_rx),
+        }),
+        Config::default(),
+    )
+    .unwrap();
+    for service in [1, 2, 3, 9, 15, 16, 255] {
+        let mut stream = a.open_service_stream(service).await.unwrap();
+        let error = timeout(Duration::from_secs(2), stream.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<ResetError>()),
+            Some(&ResetError {
+                code: 1,
+                remote: true
+            }),
+            "service {service}"
+        );
+    }
+    let mut stream = a.open_service_stream(0).await.unwrap();
+    let mut peer = timeout(Duration::from_secs(2), b.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    stream.write_all(b"payload").await.unwrap();
+    let mut data = [0; 7];
+    peer.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"payload");
+    a.close();
+    b.close();
+}
+
+#[tokio::test]
+async fn registered_core_services_dispatch_on_service_byte_alone() {
+    use tokio::time::{Duration, timeout};
+    let (a_tx, b_rx) = mpsc::channel(16);
+    let (b_tx, a_rx) = mpsc::channel(16);
+    let a = Session::new(
+        Arc::new(MemoryRecords {
+            tx: a_tx,
+            rx: Mutex::new(a_rx),
+        }),
+        Config {
+            dialer: true,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let b = Session::new(
+        Arc::new(MemoryRecords {
+            tx: b_tx,
+            rx: Mutex::new(b_rx),
+        }),
+        Config::default(),
+    )
+    .unwrap();
+    let (sender, mut incoming) = mpsc::channel(3);
+    for service in [1, 2, 3] {
+        let sender = sender.clone();
+        b.register_service(service, move |stream| {
+            let _ = sender.try_send(stream);
+        })
+        .unwrap();
+        let stream = a.open_service_stream(service).await.unwrap();
+        let mut peer = timeout(Duration::from_secs(2), incoming.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer.id(), stream.id());
+        peer.reset(0).unwrap();
+    }
+    a.close();
+    b.close();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rtt_ignores_mismatched_stale_and_duplicate_pongs() {
+    use keywire::mux::{Frame, decode_frame, encode_frame};
+    use tokio::time::{Duration, advance};
+    let (outgoing, mut sent) = mpsc::channel(8);
+    let (incoming, receive) = mpsc::channel(8);
+    let session = Session::new(
+        Arc::new(MemoryRecords {
+            tx: outgoing,
+            rx: Mutex::new(receive),
+        }),
+        raw_config(),
+    )
+    .unwrap();
+    let first = sent.recv().await.unwrap();
+    let Frame::Ping(first) = decode_frame(&first).unwrap().0 else {
+        panic!("expected ping")
+    };
+    assert_eq!(session.rtt(), Duration::ZERO);
+    advance(Duration::from_millis(80)).await;
+    let mut wrong = first;
+    wrong[0] ^= 1;
+    incoming
+        .send(encode_frame(&Frame::Pong(wrong)).unwrap())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(session.rtt(), Duration::ZERO);
+    incoming
+        .send(encode_frame(&Frame::Pong(first)).unwrap())
+        .await
+        .unwrap();
+    for _ in 0..32 {
+        if !session.rtt().is_zero() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(session.rtt(), Duration::from_millis(80));
+    let probe = {
+        let session = session.clone();
+        tokio::spawn(async move { session.probe(Duration::from_secs(1)).await })
+    };
+    let second = sent.recv().await.unwrap();
+    let Frame::Ping(second) = decode_frame(&second).unwrap().0 else {
+        panic!("expected ping")
+    };
+    advance(Duration::from_millis(160)).await;
+    incoming
+        .send(encode_frame(&Frame::Pong(first)).unwrap())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(session.rtt(), Duration::from_millis(80));
+    incoming
+        .send(encode_frame(&Frame::Pong(second)).unwrap())
+        .await
+        .unwrap();
+    probe.await.unwrap().unwrap();
+    assert_eq!(session.rtt(), Duration::from_millis(90));
+    incoming
+        .send(encode_frame(&Frame::Pong(second)).unwrap())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(session.rtt(), Duration::from_millis(90));
     session.close();
 }

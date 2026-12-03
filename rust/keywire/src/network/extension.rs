@@ -266,3 +266,7 @@ mod tests {
         assert!(feed.state().closed);
     }
 }
+
+#[cfg(test)]
+#[path = "role_feed_tests.rs"]
+mod role_feed_tests;
