@@ -38,6 +38,7 @@ fn defaults_and_zero_values() {
         compression_idle: Duration::ZERO,
         stream_window: 0,
         conn_window: 0,
+        max_stream_buffer: 0,
     };
     assert_eq!(zero.normalized().unwrap(), defaults);
     assert_eq!(defaults.unadmitted_conns, 64);
@@ -57,12 +58,14 @@ fn defaults_and_zero_values() {
     custom.keep_alive = Duration::ZERO;
     custom.max_streams = 0;
     custom.stream_window = 0;
+    custom.max_stream_buffer = 0;
     custom.race_head_start = Duration::ZERO;
     custom.indirect_attempt = Duration::ZERO;
     assert_eq!(custom.normalized().unwrap(), defaults);
     let config = defaults.mux_config().unwrap();
     assert_eq!(config.max_streams, 256);
     assert_eq!(config.stream_window, mux::STREAM_WINDOW);
+    assert_eq!(config.max_stream_buffer, mux::MAX_STREAM_WINDOW);
 }
 
 #[test]
@@ -70,6 +73,7 @@ fn largest_windows_and_valid_custom_limits_are_preserved() {
     let limits = Limits {
         stream_window: mux::MAX_STREAM_WINDOW,
         conn_window: mux::MAX_CONN_WINDOW,
+        max_stream_buffer: 262_144,
         max_streams: 19,
         accept_backlog: 7,
         extension_streams: 5,
@@ -85,6 +89,7 @@ fn largest_windows_and_valid_custom_limits_are_preserved() {
     let config = limits.mux_config().unwrap();
     assert_eq!(config.stream_window, mux::MAX_STREAM_WINDOW);
     assert_eq!(config.conn_window, mux::MAX_CONN_WINDOW);
+    assert_eq!(config.max_stream_buffer, 262_144);
     assert_eq!(config.max_streams, 19);
     assert_eq!(config.accept_backlog, 7);
     assert_eq!(config.max_extension_streams, 5);
@@ -138,6 +143,17 @@ fn refuses_invalid_windows_and_timers() {
             .normalized()
             .unwrap_err(),
             LimitsError::Window
+        );
+    }
+    for size in [1, mux::MAX_STREAM_WINDOW + 1] {
+        assert_eq!(
+            Limits {
+                max_stream_buffer: size,
+                ..Limits::default()
+            }
+            .normalized()
+            .unwrap_err(),
+            LimitsError::StreamBuffer
         );
     }
     assert_eq!(

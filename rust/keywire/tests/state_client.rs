@@ -46,6 +46,21 @@ fn networks_with_compression(
     compression: Mode,
     features: u64,
 ) -> (Network, Network, [u8; 32]) {
+    networks_with_limits(
+        client_ext,
+        server,
+        compression,
+        features,
+        NetworkLimits::default(),
+    )
+}
+fn networks_with_limits(
+    client_ext: Extension,
+    server: Extension,
+    compression: Mode,
+    features: u64,
+    limits: NetworkLimits,
+) -> (Network, Network, [u8; 32]) {
     let signer = Signer::from_seed(&[9; 32]);
     let id = network_id(&signer.public(), "keywire").unwrap();
     let owner = Keypair::from_private([1; 32]);
@@ -105,7 +120,7 @@ fn networks_with_compression(
         roster: roster(),
         domain: Default::default(),
         host_secret: Some(host_secret.clone()),
-        limits: NetworkLimits::default(),
+        limits: limits.clone(),
         compression,
         passive: true,
         extensions,
@@ -15334,7 +15349,17 @@ async fn shared_sync_compresses_only_declared_collections() {
 }
 
 #[tokio::test]
-async fn revocation_ends_compressed_channel_drain_before_or_after_handler_returns() {
+async fn revocation_ends_compressed_channel_before_handler_returns() {
+    revocation_ends_compressed_channel_drain(true).await;
+}
+
+#[tokio::test]
+async fn revocation_ends_compressed_channel_after_handler_returns() {
+    revocation_ends_compressed_channel_drain(false).await;
+}
+
+async fn revocation_ends_compressed_channel_drain(revoke_before_return: bool) {
+    use keywire::path::Path;
     use keywire::state::{
         authorization::Authorizer,
         config::{Access, RequestOptions, Timeouts},
@@ -15342,7 +15367,29 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
         query_server::{Admission, ChannelHandlerError, ChannelRoutes, QueryServer},
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    for revoke_before_return in [true, false] {
+    struct GatedPath {
+        inner: FramedStream<tokio::io::DuplexStream>,
+        blocked: tokio::sync::watch::Receiver<bool>,
+    }
+    impl Path for GatedPath {
+        async fn send(&self, message: &[u8]) -> std::io::Result<()> {
+            let mut blocked = self.blocked.clone();
+            while *blocked.borrow_and_update() {
+                blocked
+                    .changed()
+                    .await
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            }
+            self.inner.send(message).await
+        }
+        async fn receive(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.receive(buffer).await
+        }
+        async fn close(&self) -> std::io::Result<()> {
+            self.inner.close().await
+        }
+    }
+    {
         let limits = Limits::default();
         let allowed = Arc::new(AtomicBool::new(true));
         let authorizer = Arc::new(
@@ -15360,6 +15407,7 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
                 .unwrap();
         let routes = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
         let sent = Arc::new(tokio::sync::Notify::new());
+        let start = Arc::new(tokio::sync::Notify::new());
         let finish = Arc::new(tokio::sync::Notify::new());
         let released = Arc::new(tokio::sync::Notify::new());
         let releases = Arc::new(AtomicUsize::new(0));
@@ -15375,21 +15423,24 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
                 {
                     let sent = sent.clone();
                     let finish = finish.clone();
+                    let start = start.clone();
                     move |_, _, _, channel| {
                         let sent = sent.clone();
                         let finish = finish.clone();
+                        let start = start.clone();
                         async move {
+                            start.notified().await;
                             let mut seed = 1u64;
-                            for _ in 0..240 {
-                                let mut bytes = vec![0; 4096];
-                                for byte in &mut bytes {
-                                    seed ^= seed << 13;
-                                    seed ^= seed >> 7;
-                                    seed ^= seed << 17;
-                                    *byte = seed as u8;
-                                }
+                            let mut bytes = vec![0; 80 * 4096];
+                            for byte in &mut bytes {
+                                seed ^= seed << 13;
+                                seed ^= seed >> 7;
+                                seed ^= seed << 17;
+                                *byte = seed as u8;
+                            }
+                            for bytes in bytes.chunks(4096) {
                                 channel
-                                    .send(&bytes)
+                                    .send(bytes)
                                     .await
                                     .map_err(|_| ChannelHandlerError::Internal)?;
                             }
@@ -15417,12 +15468,24 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
             .unwrap();
         server.serve_channels(routes).unwrap();
         let ext = Extension::new(16, |_, _| async {}).unwrap();
-        let (client, owner, owner_key) =
-            networks_with_compression(ext, server.extension().unwrap(), Mode::Force, 1);
+        let (client, owner, owner_key) = networks_with_limits(
+            ext,
+            server.extension().unwrap(),
+            Mode::Force,
+            1,
+            NetworkLimits {
+                max_stream_buffer: 262_144,
+                ..Default::default()
+            },
+        );
         let (left, right) = tokio::io::duplex(131_080);
+        let (block, blocked) = tokio::sync::watch::channel(false);
         let (dial, accept) = tokio::join!(
             client.dial_path(FramedStream::new(left), owner_key),
-            owner.accept_path(FramedStream::new(right))
+            owner.accept_path(GatedPath {
+                inner: FramedStream::new(right),
+                blocked
+            })
         );
         let conn = dial.unwrap();
         let _accepted = accept.unwrap();
@@ -15446,6 +15509,8 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
         .await
         .unwrap();
         assert!(matches!(opened.body, Some(Body::ChannelOpened(_))));
+        block.send_replace(true);
+        start.notify_one();
         tokio::time::timeout(Duration::from_secs(5), sent.notified())
             .await
             .unwrap();
@@ -15459,6 +15524,7 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
             .await
             .unwrap()
             .unwrap();
+        block.send_replace(false);
         if revoke_before_return {
             finish.notify_one();
         }

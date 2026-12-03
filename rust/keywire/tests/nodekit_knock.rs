@@ -88,6 +88,64 @@ async fn cancelled_knock_releases_gate_and_starts_cooldown() {
 }
 
 #[tokio::test]
+async fn invite_passes_during_an_active_knock_and_acceptance_reopens_gate() {
+    let gate = Arc::new(KnockGate::new(Duration::from_secs(60)));
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, finish) = tokio::sync::oneshot::channel();
+    let active_gate = gate.clone();
+    let active = tokio::spawn(async move {
+        active_gate
+            .approve(pairing(Pattern::Knock), |_| async {
+                entered.send(()).unwrap();
+                finish.await.unwrap();
+                Approval {
+                    allow: true,
+                    ..Approval::default()
+                }
+            })
+            .await
+    });
+    started.await.unwrap();
+
+    let calls = AtomicUsize::new(0);
+    let blocked = gate
+        .approve(pairing(Pattern::Knock), |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Approval {
+                allow: true,
+                ..Approval::default()
+            }
+        })
+        .await;
+    assert!(!blocked.allow);
+    let invite = gate
+        .approve(pairing(Pattern::Pair), |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Approval {
+                allow: true,
+                temporary: true,
+                ..Approval::default()
+            }
+        })
+        .await;
+    assert!(invite.allow && invite.temporary);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    release.send(()).unwrap();
+    assert!(active.await.unwrap().allow);
+    assert!(
+        gate.approve(pairing(Pattern::Knock), |_| async {
+            Approval {
+                allow: true,
+                ..Approval::default()
+            }
+        })
+        .await
+        .allow
+    );
+}
+
+#[tokio::test]
 async fn unrepresentable_cooldown_stays_closed_after_refusal() {
     let gate = KnockGate::new(Duration::MAX);
     assert!(

@@ -377,6 +377,35 @@ async fn member_expiring_during_persistence_remains_a_successful_join() {
 }
 
 #[tokio::test]
+async fn oversized_join_data_is_refused_after_endpoint_validation_and_dial() {
+    let (host, network, _coordinator, url) = host().await;
+    let mut opts = options(&host, "http://node.example".into(), "device");
+    opts.data = vec![7; 1024 * 1024];
+    assert!(matches!(
+        join::owner(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &opts,
+            |_| {}
+        )
+        .await,
+        Err(join::Error::Network(keywire::network::Error::Configuration))
+    ));
+    opts.url = url;
+    let ids = MemoryIdentity::default();
+    let store = Arc::new(MemoryStore::default());
+    assert!(matches!(
+        join::owner(&ids, store.clone(), &opts, |_| {}).await,
+        Err(join::Error::Network(keywire::network::Error::Pairing(
+            keywire::pair_connection::Error::Request(_)
+        )))
+    ));
+    assert!(ids.load().unwrap().is_none());
+    assert!(store.load().unwrap().is_empty());
+    network.close();
+}
+
+#[tokio::test]
 async fn invalid_join_is_refused_before_consulting_the_clock() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (host, network, _coordinator, url) = host().await;

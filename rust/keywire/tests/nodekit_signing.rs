@@ -93,6 +93,60 @@ fn renewal_and_keep_preserve_member_signing_authority() {
 }
 
 #[test]
+fn regular_member_renewal_preserves_fields_and_obeys_attempt_interval() {
+    use std::time::Duration;
+
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let start = 1_800_000_000_000;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            start,
+        )
+        .unwrap(),
+    );
+    let key = [7; 32];
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(key.into());
+    grant.name = "member".into();
+    grant.meta = vec![4];
+    grant.expires_ms = (start + 30 * DAY) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, start)
+        .unwrap();
+    let renewal = Renewal::new(
+        node.clone(),
+        Config {
+            renew_before: Duration::from_secs(30 * 24 * 60 * 60),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!renewal.renew(key, start).unwrap());
+    let due = start + DAY;
+    assert!(renewal.renew(key, due).unwrap());
+    let snapshot = node.roster.snapshot().unwrap();
+    let member = snapshot
+        .members(due)
+        .into_iter()
+        .find(|m| m.noise_key == key)
+        .unwrap();
+    assert_eq!(member.expires_ms, (due + 30 * DAY) as u64);
+    assert_eq!(member.name, "member");
+    assert_eq!(member.meta, [4]);
+    assert!(!member.temporary);
+    assert!(!renewal.renew(key, due + DAY - 1).unwrap());
+    assert!(renewal.renew(key, due + DAY).unwrap());
+    assert!(!renewal.renew([8; 32], due + DAY).unwrap());
+}
+
+#[test]
 fn temporary_member_renewal_obeys_the_due_boundary() {
     const HOUR: i64 = 60 * 60 * 1000;
     let start = 1_800_000_000_000;
@@ -433,6 +487,83 @@ async fn renewal_run_only_renews_connected_members() {
     })
     .await
     .unwrap();
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn renewal_rechecks_time_after_the_connected_callback() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
+
+    let now = 1_800_000_000_000i64;
+    let key = [33; 32];
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(key.into());
+    grant.name = "member".into();
+    grant.expires_ms = (now + 2_000) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    let renewal = Arc::new(
+        Renewal::new(
+            node.clone(),
+            Config {
+                temporary_every: Duration::from_millis(10),
+                ..Config::default()
+            },
+        )
+        .unwrap(),
+    );
+    let clock = Arc::new(AtomicI64::new(now));
+    let checked = Arc::new(tokio::sync::Notify::new());
+    let task = tokio::spawn({
+        let clock = clock.clone();
+        let checked = checked.clone();
+        async move {
+            let connected_clock = clock.clone();
+            renewal
+                .run_with_clock(
+                    move |candidate| {
+                        if candidate != key {
+                            return false;
+                        }
+                        connected_clock.store(now + 3_000, Ordering::SeqCst);
+                        checked.notify_one();
+                        true
+                    },
+                    move || clock.load(Ordering::SeqCst),
+                    |error| panic!("renewal failed: {error}"),
+                )
+                .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), checked.notified())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    let member = node
+        .roster
+        .snapshot()
+        .unwrap()
+        .members(now)
+        .into_iter()
+        .find(|member| member.noise_key == key)
+        .unwrap();
+    assert_eq!(member.expires_ms, (now + 2_000) as u64);
     task.abort();
     let _ = task.await;
 }

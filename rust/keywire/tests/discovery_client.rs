@@ -132,6 +132,15 @@ async fn nearby_and_reach_requests_and_refusals() {
         client.reach("https://example.org", "bad").await,
         Err(Error::Url)
     ));
+    assert!(matches!(
+        client.reach("http://relay.example/", "23456789").await,
+        Err(Error::Url)
+    ));
+    let oversized_relay = format!("ws://relay.example/{}", "a".repeat(200));
+    assert!(matches!(
+        client.nearby(&oversized_relay).await,
+        Err(Error::Url)
+    ));
     for status in [429, 503] {
         let (url, _) = server(status, vec![]).await;
         assert!(matches!(client.nearby(&url).await, Err(Error::Busy)));

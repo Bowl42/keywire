@@ -76,6 +76,13 @@ pub struct Member {
     domain: Domain,
 }
 impl Member {
+    pub(super) fn from_join(identity: Identity, roster: Arc<Roster>, domain: Domain) -> Self {
+        Self {
+            identity,
+            roster,
+            domain,
+        }
+    }
     /// Opens a kept member, even if its membership has expired.
     pub fn open(
         ids: &dyn IdentityStore,
@@ -137,26 +144,29 @@ impl Member {
         lapsing_now_ms: i64,
         lapsing: Duration,
     ) -> Result<Status, Error> {
-        self.status_with_lapsing_clock(roster_now_ms, || lapsing_now_ms, lapsing)
+        self.status_with_lapsing_clock(|| roster_now_ms, || lapsing_now_ms, lapsing)
     }
-    fn status_with_lapsing_clock(
-        &self,
-        roster_now_ms: i64,
-        lapsing_clock: impl FnOnce() -> i64,
-        lapsing: Duration,
-    ) -> Result<Status, Error> {
-        let state = self.roster.snapshot()?;
+    fn standing_with_clock(&self, clock: &mut impl FnMut() -> i64) -> Result<Standing, Error> {
         let key = self.identity.keypair.public();
-        let standing = if state.revoked(&key) {
+        Ok(if self.roster.revoked(&key)? {
             Standing::Revoked
-        } else if state.admit(&key, roster_now_ms).is_some() {
+        } else if self.roster.admits_with_clock(&key, clock)? {
             Standing::Ok
         } else {
             Standing::Expired
-        };
-        let expires_ms = if standing == Standing::Ok {
-            state
-                .members(roster_now_ms)
+        })
+    }
+    fn status_with_lapsing_clock(
+        &self,
+        mut roster_clock: impl FnMut() -> i64,
+        lapsing_clock: impl FnOnce() -> i64,
+        lapsing: Duration,
+    ) -> Result<Status, Error> {
+        let key = self.identity.keypair.public();
+        let standing = self.standing_with_clock(&mut roster_clock)?;
+        let expires_ms = if self.standing_with_clock(&mut roster_clock)? == Standing::Ok {
+            self.roster
+                .members_with_clock(&mut roster_clock)?
                 .into_iter()
                 .find(|m| m.noise_key == key)
                 .map(|m| m.expires_ms)
@@ -205,8 +215,19 @@ impl Member {
         mut clock: impl FnMut() -> i64,
         changed: impl FnMut(Status),
     ) -> Result<(), Error> {
-        self.watch_status(every, || self.status(clock(), lapsing), changed)
-            .await
+        let clock = std::cell::RefCell::new(&mut clock);
+        self.watch_status(
+            every,
+            move || {
+                self.status_with_lapsing_clock(
+                    || (clock.borrow_mut())(),
+                    || (clock.borrow_mut())(),
+                    lapsing,
+                )
+            },
+            changed,
+        )
+        .await
     }
     /// Watches status using separate admission and lapsing clocks.
     pub async fn watch_with_clocks(
@@ -219,7 +240,7 @@ impl Member {
     ) -> Result<(), Error> {
         self.watch_status(
             every,
-            || self.status_with_lapsing_clock(roster_clock(), &mut lapsing_clock, lapsing),
+            || self.status_with_lapsing_clock(&mut roster_clock, &mut lapsing_clock, lapsing),
             changed,
         )
         .await
@@ -285,6 +306,61 @@ async fn watch_loop(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn status_reads_admission_again_before_reading_expiration() {
+        use crate::{
+            nodekit::{
+                identity::MemoryIdentity,
+                node::{Node, SelfInfo},
+            },
+            roster::store::{Grant, GrantKind, MemoryStore},
+        };
+        let now = 1_800_000_000_000;
+        let domain = Domain::default();
+        let node = Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: Vec::new(),
+            },
+            &domain,
+            now,
+        )
+        .unwrap();
+        let identity = Identity::from_private([7; 32], [8; 32], node.identity.network);
+        let mut grant = Grant::new(GrantKind::Member);
+        grant.noise = Some(identity.keypair.public().into());
+        grant.name = "member".into();
+        grant.expires_ms = (now + 1_000) as u64;
+        node.roster
+            .grant(&node.identity.signer(), &grant, now)
+            .unwrap();
+        let member = Member::from_join(identity, node.roster.clone(), domain);
+        for expired_at in [1, 2] {
+            let mut reads = 0;
+            let status = member
+                .status_with_lapsing_clock(
+                    || {
+                        let result = if reads >= expired_at {
+                            now + 400_000
+                        } else {
+                            now
+                        };
+                        reads += 1;
+                        result
+                    },
+                    || panic!("no expiration means no lapsing clock read"),
+                    Duration::ZERO,
+                )
+                .unwrap();
+            assert_eq!(status.standing, Standing::Ok);
+            assert_eq!(status.expires_ms, None);
+            assert!(!status.lapsing);
+            assert_eq!(reads, expired_at + 1);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn roster_notifications_do_not_restart_the_clock() {

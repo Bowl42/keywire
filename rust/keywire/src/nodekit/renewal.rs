@@ -98,11 +98,45 @@ impl Renewal {
     }
     /// Renews a running member when due; reports whether an attempt was made.
     pub fn renew(&self, key: [u8; 32], now_ms: i64) -> Result<bool, Error> {
+        self.renew_with_clock(key, || now_ms)
+    }
+    /// Renews a member using a clock sampled after the renewal lock is acquired.
+    pub fn renew_with_clock(
+        &self,
+        key: [u8; 32],
+        clock: impl FnOnce() -> i64,
+    ) -> Result<bool, Error> {
         let mut attempted = self.attempted.lock().map_err(|_| Error::Poisoned)?;
-        let members = self.node.roster.snapshot()?.members(now_ms);
+        let snapshot = self.node.roster.snapshot()?;
+        let now_ms = clock();
+        let members = snapshot.members(now_ms);
+        Self::prune(&mut attempted, &members);
+        self.renew_member(key, &mut attempted, &members, now_ms)
+    }
+    /// Renews with separate roster and renewal clocks, sampled in Go's order.
+    pub fn renew_with_clocks(
+        &self,
+        key: [u8; 32],
+        roster_clock: impl FnOnce() -> i64,
+        renewal_clock: impl FnOnce() -> i64,
+    ) -> Result<bool, Error> {
+        let mut attempted = self.attempted.lock().map_err(|_| Error::Poisoned)?;
+        let members = self.node.roster.members_with_clock(roster_clock)?;
+        Self::prune(&mut attempted, &members);
+        self.renew_member(key, &mut attempted, &members, renewal_clock())
+    }
+    fn prune(attempted: &mut BTreeMap<[u8; 32], i64>, members: &[Member]) {
         if attempted.len() > members.len() {
             attempted.retain(|k, _| members.iter().any(|m| &m.noise_key == k));
         }
+    }
+    fn renew_member(
+        &self,
+        key: [u8; 32],
+        attempted: &mut BTreeMap<[u8; 32], i64>,
+        members: &[Member],
+        now_ms: i64,
+    ) -> Result<bool, Error> {
         if now_ms < 0 {
             return Ok(false);
         }
@@ -135,8 +169,32 @@ impl Renewal {
     }
     /// Converts an unexpired temporary member to regular membership.
     pub fn keep(&self, key: [u8; 32], now_ms: i64) -> Result<bool, Error> {
+        self.keep_with_clock(key, || now_ms)
+    }
+    /// Keeps a temporary member using a clock sampled after the renewal lock is acquired.
+    pub fn keep_with_clock(
+        &self,
+        key: [u8; 32],
+        clock: impl FnOnce() -> i64,
+    ) -> Result<bool, Error> {
         let _guard = self.attempted.lock().map_err(|_| Error::Poisoned)?;
+        let now_ms = clock();
         let members = self.node.roster.snapshot()?.members(now_ms);
+        self.keep_member(key, &members, now_ms)
+    }
+    /// Keeps a member using separate renewal and roster clocks, sampled in Go's order.
+    pub fn keep_with_clocks(
+        &self,
+        key: [u8; 32],
+        renewal_clock: impl FnOnce() -> i64,
+        roster_clock: impl FnOnce() -> i64,
+    ) -> Result<bool, Error> {
+        let _guard = self.attempted.lock().map_err(|_| Error::Poisoned)?;
+        let now_ms = renewal_clock();
+        let members = self.node.roster.members_with_clock(roster_clock)?;
+        self.keep_member(key, &members, now_ms)
+    }
+    fn keep_member(&self, key: [u8; 32], members: &[Member], now_ms: i64) -> Result<bool, Error> {
         if now_ms < 0 {
             return Ok(false);
         }
@@ -170,6 +228,17 @@ impl Renewal {
         &self,
         connected: impl Fn([u8; 32]) -> bool,
         clock: impl Fn() -> i64,
+        failed: impl FnMut(Error),
+    ) {
+        self.run_with_clocks(connected, &clock, &clock, failed)
+            .await;
+    }
+    /// Periodically renews connected members with separate roster and renewal clocks.
+    pub async fn run_with_clocks(
+        &self,
+        connected: impl Fn([u8; 32]) -> bool,
+        roster_clock: impl Fn() -> i64,
+        renewal_clock: impl Fn() -> i64,
         mut failed: impl FnMut(Error),
     ) {
         let interval = self.temporary_every;
@@ -181,12 +250,15 @@ impl Renewal {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticks.tick().await;
-            let now = clock();
-            match self.node.roster.snapshot() {
-                Ok(state) => {
-                    for member in state.members(now) {
+            match self.node.roster.members_with_clock(&roster_clock) {
+                Ok(members) => {
+                    for member in members {
                         if connected(member.noise_key)
-                            && let Err(e) = self.renew(member.noise_key, now)
+                            && let Err(e) = self.renew_with_clocks(
+                                member.noise_key,
+                                &roster_clock,
+                                &renewal_clock,
+                            )
                         {
                             failed(e);
                         }
@@ -195,5 +267,160 @@ impl Renewal {
                 Err(e) => failed(e.into()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        identity::Domain,
+        nodekit::{identity::MemoryIdentity, node::SelfInfo},
+        roster::store::MemoryStore,
+    };
+
+    #[test]
+    fn renewal_reads_its_clock_after_acquiring_the_attempt_lock() {
+        let now = 1_800_000_000_000;
+        let node = Arc::new(
+            Node::open(
+                &MemoryIdentity::default(),
+                Arc::new(MemoryStore::default()),
+                &SelfInfo {
+                    name: "owner".into(),
+                    meta: Vec::new(),
+                },
+                &Domain::default(),
+                now,
+            )
+            .unwrap(),
+        );
+        let renewal = Renewal::new(node, Config::default()).unwrap();
+        assert!(
+            !renewal
+                .renew_with_clock([3; 32], || {
+                    assert!(renewal.attempted.try_lock().is_err());
+                    now
+                })
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn keeping_samples_the_clock_under_lock_and_refuses_an_expired_member() {
+        let now = 1_800_000_000_000;
+        let node = Arc::new(
+            Node::open(
+                &MemoryIdentity::default(),
+                Arc::new(MemoryStore::default()),
+                &SelfInfo {
+                    name: "owner".into(),
+                    meta: Vec::new(),
+                },
+                &Domain::default(),
+                now,
+            )
+            .unwrap(),
+        );
+        let key = [3; 32];
+        let mut grant = Grant::new(GrantKind::Member);
+        grant.noise = Some(key.into());
+        grant.name = "temporary".into();
+        grant.expires_ms = (now + 1000) as u64;
+        grant.temporary = true;
+        node.roster
+            .grant(&node.identity.signer(), &grant, now)
+            .unwrap();
+        let renewal = Renewal::new(node.clone(), Config::default()).unwrap();
+        assert!(
+            !renewal
+                .keep_with_clock(key, || {
+                    assert!(renewal.attempted.try_lock().is_err());
+                    now + 1000
+                })
+                .unwrap()
+        );
+        assert!(
+            renewal
+                .keep_with_clock(key, || {
+                    assert!(renewal.attempted.try_lock().is_err());
+                    now + 1
+                })
+                .unwrap()
+        );
+        let members = node.roster.snapshot().unwrap().members(now + 1);
+        let member = members
+            .iter()
+            .find(|member| member.noise_key == key)
+            .unwrap();
+        assert!(!member.temporary);
+        assert_eq!(
+            member.expires_ms,
+            (now + 1 + DEFAULT_LIFETIME.as_millis() as i64) as u64
+        );
+    }
+
+    #[test]
+    fn separate_roster_and_renewal_clocks_follow_go_order() {
+        use std::cell::RefCell;
+        let now = 1_800_000_000_000;
+        let node = Arc::new(
+            Node::open(
+                &MemoryIdentity::default(),
+                Arc::new(MemoryStore::default()),
+                &SelfInfo {
+                    name: "owner".into(),
+                    meta: Vec::new(),
+                },
+                &Domain::default(),
+                now,
+            )
+            .unwrap(),
+        );
+        let key = [4; 32];
+        let mut grant = Grant::new(GrantKind::Member);
+        grant.noise = Some(key.into());
+        grant.name = "temporary".into();
+        grant.expires_ms = (now + 1000) as u64;
+        grant.temporary = true;
+        node.roster
+            .grant(&node.identity.signer(), &grant, now)
+            .unwrap();
+        let renewal = Renewal::new(node, Config::default()).unwrap();
+        let order = RefCell::new(Vec::new());
+        assert!(
+            !renewal
+                .renew_with_clocks(
+                    key,
+                    || {
+                        order.borrow_mut().push("roster");
+                        now + 400_000
+                    },
+                    || {
+                        order.borrow_mut().push("renewal");
+                        now + 1
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(*order.borrow(), ["roster", "renewal"]);
+        order.borrow_mut().clear();
+        assert!(
+            !renewal
+                .keep_with_clocks(
+                    key,
+                    || {
+                        order.borrow_mut().push("renewal");
+                        now + 1000
+                    },
+                    || {
+                        order.borrow_mut().push("roster");
+                        now
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(*order.borrow(), ["renewal", "roster"]);
+        assert!(renewal.keep_with_clocks(key, || now + 1, || now).unwrap());
     }
 }
