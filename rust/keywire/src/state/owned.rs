@@ -821,7 +821,7 @@ mod work_tests {
         let view = state.wake("view", true).unwrap();
         let mut row_changes = row.sender.subscribe();
         let mut view_changes = view.sender.subscribe();
-        let mut all_changes = state.view_signal();
+        let all_changes = state.view_signal();
         state.update(|tx| tx.put("items", "a", b"value")).unwrap();
         assert!(!row_changes.has_changed().unwrap());
         assert!(view_changes.has_changed().unwrap());

@@ -14,3 +14,11 @@ missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Dozens of integration-test binaries link the whole crate: keep debug info
+# to line tables so a checkout's build stays a few gigabytes.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
