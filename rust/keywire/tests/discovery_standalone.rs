@@ -23,6 +23,46 @@ async fn request(handler: &DiscoveryHandler, input: &[u8]) -> String {
 }
 
 #[tokio::test]
+async fn blocked_responses_release_the_request_slot_after_write_timeout() {
+    let directory = Arc::new(
+        Directory::new(Config {
+            requests: 1,
+            write_timeout: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let handler = DiscoveryHandler::new(directory);
+    for (method, path, body) in [
+        ("GET", "/nearby", &b""[..]),
+        ("PUT", "/nearby", &b""[..]),
+        ("POST", "/reach", &b"{\"code\":\"ABCD2345\"}"[..]),
+    ] {
+        // One byte of capacity forces every response to wait for the reader.
+        let (_reader, mut stream) = tokio::io::duplex(1);
+        let headers = [("Content-Length", &b"19"[..])];
+        let parsed_request = DiscoveryRequest {
+            peer: "127.0.0.1".parse().unwrap(),
+            method,
+            path,
+            headers: if body.is_empty() { &[] } else { &headers },
+            buffered_body: body,
+        };
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                handler.serve_request(&mut stream, parsed_request),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        );
+        let reply = request(&handler, b"GET /nearby HTTP/1.1\r\nHost: relay\r\n\r\n").await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn router_can_dispatch_parsed_requests_and_keep_unmatched_paths() {
     let directory = Arc::new(Directory::new(Config::default()).unwrap());
     let handler = DiscoveryHandler::new(directory)

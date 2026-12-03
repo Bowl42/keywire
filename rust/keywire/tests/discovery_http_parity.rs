@@ -329,7 +329,8 @@ async fn stalled_listing_is_refused_and_reach_expires_while_reading_body() {
     )
     .unwrap();
     let (relay, address, task) = serve(DirectoryConfig {
-        listing_timeout: Duration::from_millis(100),
+        listing_timeout: Duration::from_secs(1),
+        listings_per_minute: 3,
         body_timeout: Duration::from_secs(2),
         ..Default::default()
     })
@@ -360,6 +361,18 @@ async fn stalled_listing_is_refused_and_reach_expires_while_reading_body() {
 
     let mut stalled = session.open_service_stream(6).await.unwrap();
     stalled.write_all(&[0, 0]).await.unwrap();
+    // The second exchange is answered without sending a listing body.
+    // It must not consume one of the session's minute-long allowance.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut concurrent = session.open_service_stream(6).await.unwrap();
+    let size = tokio::time::timeout(Duration::from_millis(500), concurrent.read_u32())
+        .await
+        .unwrap()
+        .unwrap() as usize;
+    assert!(size <= discovery::MAX_RESULT);
+    let mut result = vec![0; size];
+    concurrent.read_exact(&mut result).await.unwrap();
+    assert_eq!(discovery::decode_result(&result).unwrap().0, Status::Busy);
     let size = tokio::time::timeout(Duration::from_secs(2), stalled.read_u32())
         .await
         .unwrap()
@@ -388,6 +401,29 @@ async fn stalled_listing_is_refused_and_reach_expires_while_reading_body() {
     let mut result = vec![0; size];
     stream.read_exact(&mut result).await.unwrap();
     assert_eq!(discovery::decode_result(&result).unwrap().0, Status::Ok);
+
+    // The stalled attempt and the successful listing used two of the three
+    // slots; the concurrent BUSY response did not consume a slot.
+    let mut third = session.open_service_stream(6).await.unwrap();
+    third
+        .write_all(&discovery::frame(&listing.encode().unwrap(), discovery::MAX_LISTING).unwrap())
+        .await
+        .unwrap();
+    third.shutdown().await.unwrap();
+    let size = third.read_u32().await.unwrap() as usize;
+    assert!(size <= discovery::MAX_RESULT);
+    let mut result = vec![0; size];
+    third.read_exact(&mut result).await.unwrap();
+    assert_eq!(discovery::decode_result(&result).unwrap().0, Status::Ok);
+    let mut limited = session.open_service_stream(6).await.unwrap();
+    let size = tokio::time::timeout(Duration::from_millis(500), limited.read_u32())
+        .await
+        .unwrap()
+        .unwrap() as usize;
+    assert!(size <= discovery::MAX_RESULT);
+    let mut result = vec![0; size];
+    limited.read_exact(&mut result).await.unwrap();
+    assert_eq!(discovery::decode_result(&result).unwrap().0, Status::Busy);
 
     let body = b"{\"code\":\"23456789\"}";
     let mut slow = TcpStream::connect(address).await.unwrap();
@@ -579,6 +615,52 @@ async fn name_proofs_and_malformed_listings_preserve_the_previous_listing() {
     )
     .await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    // Go checks the proof at the instant the listing stream is accepted,
+    // even when its body arrives after a record crosses the retention limit.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let expires = now_ms - 7 * 24 * 60 * 60 * 1000 + 2500;
+    let member = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 1,
+            seq: expires - 1000,
+            subject_noise_key: vec![5; 32].into(),
+            expires_ms: expires,
+            name: "member".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let delayed = Listing {
+        nearby: true,
+        name_records: vec![name, member],
+        ..Default::default()
+    };
+    let bytes = frame(&delayed);
+    let mut stream = session.open_service_stream(6).await.unwrap();
+    stream.write_all(&bytes[..1]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while send(&session, &frame(&Listing::default())).await != Status::Busy {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    stream.write_all(&bytes[1..]).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let size = stream.read_u32().await.unwrap() as usize;
+    assert!(size <= discovery::MAX_RESULT);
+    let mut result = vec![0; size];
+    stream.read_exact(&mut result).await.unwrap();
+    assert_eq!(discovery::decode_result(&result).unwrap().0, Status::Ok);
+    assert_eq!(send(&session, &bytes).await, Status::Invalid);
     relay.close();
     task.await.unwrap();
     session.close();
