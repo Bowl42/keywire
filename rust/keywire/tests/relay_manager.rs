@@ -28,6 +28,11 @@ async fn failed_attempts_retry_and_invalid_reconfiguration_is_atomic() {
         Err(Error::Watch(_))
     ));
     assert_eq!(manager.status()[0].url, "ws://relay.test");
+    for _ in 0..10 {
+        manager.set_urls(vec!["ws://relay.test".into()]).unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
     tokio::time::advance(Duration::from_secs(2)).await;
     while attempts.load(Ordering::SeqCst) < 2 {
         changed.changed().await.unwrap();

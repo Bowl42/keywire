@@ -73,6 +73,18 @@ fn relay_path_fuzz_seeds_bind_the_network() {
     let upper = format!("/relay/{}", hex::encode_upper(id));
     assert_eq!(relay_url_network(&lower), Some(id));
     assert_eq!(relay_url_network(&upper), None);
+    let text = hex::encode(id);
+    assert_eq!(relay_url_network(&format!("/relay/{text}")), Some(id));
+    for path in [
+        format!("/{text}/"),
+        format!("/{}", &text[..62]),
+        format!("/{text}00"),
+        format!("/relay/{text}?x"),
+        format!("/{}", "g".repeat(64)),
+        format!("/{}{}", "AB".repeat(16), &text[32..]),
+    ] {
+        assert_eq!(relay_url_network(&path), None, "{path}");
+    }
     let url = relay_network_url("wss://relay.example/", &id).unwrap();
     assert_eq!(relay_url_network(&url), Some(id));
     assert!(url.ends_with(&lower));
@@ -136,12 +148,50 @@ async fn encrypted_credential_fuzz_seeds_only_admit_the_authenticated_peer() {
         timeout: Duration::from_secs(2),
         loopback: None,
     };
+    use prost::Message;
     let valid = noise::encode_credentials(&[&grant], 0, &[], &[]).unwrap();
-    for (payload, expected) in [(valid, true), (vec![], false), (vec![0x0a, 0], false)] {
+    let mut forged = grant.clone();
+    forged[33] ^= 1;
+    let forged = noise::encode_credentials(&[&forged], 0, &[], &[]).unwrap();
+    let foreign = record::sign(
+        &signer,
+        &[42; 32],
+        &RecordPayload {
+            kind: 1,
+            seq: now as u64,
+            subject_noise_key: initiator.public.to_vec().into(),
+            name: "member".into(),
+            expires_ms: (now + 3_600_000) as u64,
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let foreign = noise::encode_credentials(&[&foreign], 0, &[], &[]).unwrap();
+    let oversized = keywire::proto::v1::Credentials {
+        records: vec![grant.clone().into(); 17],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    for (name, payload, known, expected) in [
+        ("valid", valid, false, true),
+        ("unknown empty", vec![], false, false),
+        ("known empty", vec![], true, true),
+        ("known forged record", forged.clone(), true, true),
+        ("forged", forged, false, false),
+        ("other network", foreign, false, false),
+        ("seventeen records", oversized.clone(), false, false),
+        ("known seventeen records", oversized, true, false),
+        ("malformed", vec![0xff], false, false),
+        ("empty record", vec![0x0a, 0], false, false),
+    ] {
         let (left, right) = tokio::io::duplex(131_080);
         let path = FramedStream::new(left);
         let mut roster = State::new(network, "keywire").unwrap();
         roster.apply(std::slice::from_ref(&genesis), now).unwrap();
+        if known {
+            roster.apply(std::slice::from_ref(&grant), now).unwrap();
+        }
         let mut admission = connection::RosterAdmission {
             roster: &mut roster,
             now_ms: now,
@@ -175,9 +225,13 @@ async fn encrypted_credential_fuzz_seeds_only_admit_the_authenticated_peer() {
                 mux::Config::default()
             )
         );
-        assert_eq!(answered, expected);
-        assert_eq!(accepted.is_ok(), expected);
-        assert_eq!(roster.admit(&initiator.public, now).is_some(), expected);
+        assert_eq!(answered, expected, "{name}");
+        assert_eq!(accepted.is_ok(), expected, "{name}");
+        assert_eq!(
+            roster.admit(&initiator.public, now).is_some(),
+            expected || known,
+            "{name}"
+        );
         assert!(roster.admit(&[42; 32], now).is_none());
         if let Ok(conn) = accepted {
             assert_eq!(conn.peer_key(), initiator.public);

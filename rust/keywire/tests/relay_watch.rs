@@ -90,11 +90,16 @@ async fn watch_reports_changes_and_service_is_bound_to_current_manager() {
     let registration = r.register("ws://host", a).unwrap();
     watch.changed().await.unwrap();
     assert_eq!(watch.registrations().len(), 1);
-    assert!(matches!(
-        r.open_service(&registration, 7, Duration::from_secs(1))
-            .await,
-        Err(Error::InvalidService)
-    ));
+    for service in [0, 1, 2, 3, 4, 5, 7, 15, 16, 255] {
+        assert!(
+            matches!(
+                r.open_service(&registration, service, Duration::from_secs(1))
+                    .await,
+                Err(Error::InvalidService)
+            ),
+            "service {service} was accepted"
+        );
+    }
     assert!(matches!(
         other
             .open_service(&registration, 6, Duration::from_secs(1))

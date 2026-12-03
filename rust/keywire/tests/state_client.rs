@@ -85,6 +85,7 @@ fn networks_with_extensions(
     ));
     let host_secret = Arc::new(keywire::hostsecret::HostSecret::new(path, "test-host").unwrap());
     let cfg = |keypair, extensions| Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: id,

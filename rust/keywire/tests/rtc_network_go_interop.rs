@@ -106,6 +106,7 @@ fn network(info: &serde_json::Value) -> (Network, [u8; 32]) {
     let (roster, _) = Roster::open(id, "keywire", Arc::new(MemoryStore::default()), now).unwrap();
     roster.apply(&records, now).unwrap();
     let net = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: id,

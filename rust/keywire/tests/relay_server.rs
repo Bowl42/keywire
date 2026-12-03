@@ -1117,6 +1117,7 @@ async fn network_tracks_relayed_forward_and_prefers_direct_upgrade() {
             .apply(&[genesis.clone(), membership.clone()], now)
             .unwrap();
         Network::new(NetworkConfig {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network,
