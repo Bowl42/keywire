@@ -12,8 +12,12 @@ import (
 
 // rtcAPI answers with detached, write-blocking data channels that carry a
 // whole wire message each.
-var rtcAPI = sync.OnceValue(func() *webrtc.API {
+var rtcAPI = sync.OnceValue(func() *webrtc.API { return newRTCAPI(false) })
+var rtcLoopbackAPI = sync.OnceValue(func() *webrtc.API { return newRTCAPI(true) })
+
+func newRTCAPI(loopback bool) *webrtc.API {
 	var s webrtc.SettingEngine
+	s.SetIncludeLoopbackCandidate(loopback)
 	s.DetachDataChannels()
 	s.EnableDataChannelBlockWrite(true)
 	s.SetSCTPMaxMessageSize(maxWireMessage)
@@ -26,7 +30,14 @@ var rtcAPI = sync.OnceValue(func() *webrtc.API {
 	// holds a nomination that never completes.
 	s.SetIPFilter(func(ip net.IP) bool { return !ip.IsLinkLocalUnicast() })
 	return webrtc.NewAPI(webrtc.WithSettingEngine(s))
-})
+}
+
+func (n *Network) rtcAPI() *webrtc.API {
+	if n.cfg.RTCIncludeLoopback {
+		return rtcLoopbackAPI()
+	}
+	return rtcAPI()
+}
 
 // rtcPath carries one wire message per data channel message. Closing it
 // closes its peer connection.

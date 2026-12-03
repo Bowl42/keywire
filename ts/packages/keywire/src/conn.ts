@@ -637,6 +637,8 @@ export interface SavedConn {
 // Conn is an authenticated, encrypted connection to one peer.
 export class Conn {
   readonly peer: Bytes;
+  // isWebRTC says the underlying path is a WebRTC data channel.
+  readonly isWebRTC: boolean;
   // features are the bits both sides stated in the handshake
   // (FEATURE_STREAM_ENCODINGS).
   readonly features: bigint;
@@ -666,6 +668,7 @@ export class Conn {
     compressionMode: CompressionMode = "auto",
   ) {
     this.peer = peer;
+    this.isWebRTC = path.webrtc === true;
     this.features = features;
     this.#ciphers = hs.ciphers();
     const { send, recv } = this.#ciphers;

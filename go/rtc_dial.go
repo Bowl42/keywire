@@ -36,7 +36,7 @@ func (n *Network) dialRTC(ctx context.Context, via *Conn) (*Conn, error) {
 		return nil, err
 	}
 	signal := newFramedStream(st)
-	path, err := offerRTC(ctx, signal, n.stunServers(), n.portmap)
+	path, err := offerRTCWithAPI(ctx, signal, n.stunServers(), n.portmap, n.rtcAPI())
 	_ = signal.Close()
 	if err != nil {
 		return nil, err
@@ -55,7 +55,11 @@ func (n *Network) dialRTC(ctx context.Context, via *Conn) (*Conn, error) {
 
 // offerRTC offers a data channel over signal and returns it once open.
 func offerRTC(ctx context.Context, signal msgPath, ice []webrtc.ICEServer, ports *portMapper) (*rtcPath, error) {
-	pc, err := rtcAPI().NewPeerConnection(webrtc.Configuration{ICEServers: ice})
+	return offerRTCWithAPI(ctx, signal, ice, ports, rtcAPI())
+}
+
+func offerRTCWithAPI(ctx context.Context, signal msgPath, ice []webrtc.ICEServer, ports *portMapper, api *webrtc.API) (*rtcPath, error) {
+	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: ice})
 	if err != nil {
 		return nil, err
 	}

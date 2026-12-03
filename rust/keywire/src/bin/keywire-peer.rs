@@ -1759,10 +1759,18 @@ mod tests {
             "--inflate-oracle".into(),
             "-deflate-oracle=true".into(),
             "-inflate-oracle=0".into(),
+            "-rtc-loopback".into(),
         ])
         .unwrap();
         assert!(opts.deflate_oracle);
         assert!(!opts.inflate_oracle);
+        assert!(opts.rtc_loopback);
+        assert!(
+            !options(["-rtc-loopback=false".into()])
+                .unwrap()
+                .rtc_loopback
+        );
+        assert!(options(["-rtc-loopback=invalid".into()]).is_err());
         assert!(options(["-inflate-oracle=invalid".into()]).is_err());
         assert!(options(["-unknown".into()]).is_err());
         assert!(options(["---inflate-oracle".into()]).is_err());
@@ -1776,6 +1784,7 @@ mod tests {
         assert!(usage.starts_with("Usage of peer:\n"));
         assert!(usage.contains("  -allow string\n"));
         assert!(usage.contains("  -deflate-oracle\n"));
+        assert!(usage.contains("  -rtc-loopback\n"));
     }
 
     #[test]
@@ -1873,6 +1882,7 @@ struct Options {
     guest: String,
     loopback_secret: Option<String>,
     discovery_relay: Option<String>,
+    rtc_loopback: bool,
     inflate_oracle: bool,
     deflate_oracle: bool,
 }
@@ -1896,7 +1906,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, Box<dyn st
             options.help = true;
             break;
         }
-        if matches!(name, "inflate-oracle" | "deflate-oracle") {
+        if matches!(name, "inflate-oracle" | "deflate-oracle" | "rtc-loopback") {
             let value = match inline.unwrap_or("true") {
                 "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
                 "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
@@ -1907,10 +1917,10 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, Box<dyn st
                     .into());
                 }
             };
-            if name == "inflate-oracle" {
-                options.inflate_oracle = value;
-            } else {
-                options.deflate_oracle = value;
+            match name {
+                "inflate-oracle" => options.inflate_oracle = value,
+                "deflate-oracle" => options.deflate_oracle = value,
+                _ => options.rtc_loopback = value,
             }
             continue;
         }
@@ -1965,6 +1975,10 @@ fn print_usage(output: &mut impl Write, program: &str) -> io::Result<()> {
     writeln!(
         output,
         "  -loopback-secret string\n    \tabsolute path of the loopback secret file every Network of the peer uses (keywire's default if empty)"
+    )?;
+    writeln!(
+        output,
+        "  -rtc-loopback\n    \tinclude loopback candidates in the echo Node WebRTC path"
     )?;
     writeln!(
         output,
@@ -4298,6 +4312,13 @@ async fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         true,
         vec![statement_service, state_extension()?],
     )?;
+    if options.rtc_loopback {
+        echo.configure_rtc(keywire::rtc::Config {
+            local_candidates: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port_mapper: None,
+            ..Default::default()
+        })?;
+    }
     let fresh = network(
         kp.clone(),
         fresh_roster,

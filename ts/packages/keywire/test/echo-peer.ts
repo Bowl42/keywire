@@ -112,7 +112,7 @@ export async function setup(project: TestProject): Promise<void> {
   // not in the user's cache directory.
   const args = ["-allow", clientPublic, "-invite", invite, "-relay", relay.url];
   args.push("-loopback-secret", join(dirname(bin), "loopback-secret"));
-  args.push("-discovery-relay", relay.url);
+  args.push("-discovery-relay", relay.url, "-rtc-loopback");
   child = spawn(bin, [...args, "-guest", guest.public], {
     stdio: ["ignore", "pipe", "inherit"],
   });
