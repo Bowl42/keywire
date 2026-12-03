@@ -107,6 +107,26 @@ async fn websocket_upgrade_performs_admission_and_session() {
         http::Config::default(),
     )
     .await;
+    assert!(
+        WebSocketPath::dial(&format!("ws://{address}/"), MAX_WIRE_MESSAGE)
+            .await
+            .is_err()
+    );
+    let wrong_url = format!("ws://{address}/relay/{}", "07".repeat(32));
+    let wrong = WebSocketPath::dial(&wrong_url, MAX_WIRE_MESSAGE)
+        .await
+        .unwrap();
+    assert!(
+        keywire::relay::dial(
+            &wrong,
+            network,
+            owner.clone(),
+            Duration::from_secs(2),
+            |_| RelayHello::default()
+        )
+        .await
+        .is_err()
+    );
     let url = format!("ws://{address}/relay/{}", hex::encode(network));
     let path = WebSocketPath::dial(&url, MAX_WIRE_MESSAGE).await.unwrap();
     let prepared = client::connect(
@@ -157,6 +177,85 @@ async fn pending_limit_is_applied_before_network_validation() {
     path.close().await.unwrap();
     relay.close();
     task.await.unwrap();
+    let host = Host::new(relay, http::Config::default()).unwrap();
+    for path in ["/", "/healthz"] {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let request = tokio::spawn(async move {
+            client
+                .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            reply
+        });
+        host.serve_connection(server, "127.0.0.1".parse().unwrap())
+            .await;
+        let reply = request.await.unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 503"));
+    }
+}
+
+#[tokio::test]
+async fn caller_managed_connections_obey_host_capacity() {
+    let relay = Relay::new(Config::new(Keypair::from_private([3; 32]))).unwrap();
+    let host = Host::new(
+        relay.clone(),
+        http::Config {
+            max_connections: 1,
+            ..http::Config::default()
+        },
+    )
+    .unwrap();
+    let (mut first_client, first_server) = tokio::io::duplex(1024);
+    let first_host = host.clone();
+    let first = tokio::spawn(async move {
+        first_host
+            .serve_connection(first_server, "127.0.0.1".parse().unwrap())
+            .await;
+    });
+    first_client.write_all(b"GET ").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (mut second_client, second_server) = tokio::io::duplex(1024);
+    host.serve_connection(second_server, "127.0.0.1".parse().unwrap())
+        .await;
+    let mut reply = Vec::new();
+    second_client.read_to_end(&mut reply).await.unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 503"));
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    relay.close();
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_caller_connection_has_bounded_response_time() {
+    let relay = Relay::new(Config::new(Keypair::from_private([3; 32]))).unwrap();
+    let host = Host::new(
+        relay.clone(),
+        http::Config {
+            max_connections: 1,
+            header_timeout: Duration::from_millis(100),
+            ..http::Config::default()
+        },
+    )
+    .unwrap();
+    let (_first_client, first_server) = tokio::io::duplex(16);
+    let first_host = host.clone();
+    let first = tokio::spawn(async move {
+        first_host
+            .serve_connection(first_server, "127.0.0.1".parse().unwrap())
+            .await;
+    });
+    tokio::task::yield_now().await;
+    let (_unread, blocked_server) = tokio::io::duplex(1);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        host.serve_connection(blocked_server, "127.0.0.1".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    first.abort();
+    relay.close();
 }
 
 #[tokio::test]
@@ -531,10 +630,15 @@ async fn incompatible_websocket_protocol_is_closed_with_4002() {
     .await;
     let url = format!("ws://{address}/relay/{}", "01".repeat(32));
     let mut request = url.into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert("sec-websocket-protocol", "keywire.v2".parse().unwrap());
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        "other.v1, keywire.v2, keywire.v3".parse().unwrap(),
+    );
+    let (mut socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(
+        response.headers().get("sec-websocket-protocol").unwrap(),
+        "keywire.v2"
+    );
     let frame = tokio::time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()

@@ -38,9 +38,13 @@ fn revocation_codes_and_admission_vectors() {
     .unwrap();
     for v in vectors.merges {
         let id = bytes(&v.network).try_into().unwrap();
-        let store = MemoryGuestRosterStore::new(2).unwrap();
+        let store = FaultStore {
+            inner: Arc::new(MemoryGuestRosterStore::new(2).unwrap()),
+            fail: Arc::new(Mutex::new(None)),
+        };
         store.save(id, &records(&v.guest_roster)).unwrap();
-        let mut mgr = GuestRosters::new(store, [0; 32], Domain::default(), 2).unwrap();
+        let before = store.load(id).unwrap();
+        let mut mgr = GuestRosters::new(store.clone(), [0; 32], Domain::default(), 2).unwrap();
         let msg = bytes(&v.message);
         let mut frame = (msg.len() as u32).to_be_bytes().to_vec();
         frame.extend_from_slice(&msg);
@@ -48,6 +52,7 @@ fn revocation_codes_and_admission_vectors() {
         assert_eq!(result.is_ok(), v.accepted, "{}", v.name);
         if let Err(e) = result {
             assert_eq!(e.code(), Some(v.code.as_str()), "{}", v.name);
+            assert_eq!(store.load(id).unwrap(), before, "{}", v.name);
         }
         let state = mgr.snapshot(id, v.now_ms).unwrap();
         assert_eq!(
@@ -405,4 +410,209 @@ fn full_store_and_anonymous_only() {
     assert!(result.grantee.anonymous);
     assert!(result.token.is_none());
     assert_eq!(result.grantee.id, key);
+}
+
+#[derive(Debug)]
+struct ListedNetworks {
+    values: Vec<[u8; 32]>,
+    fail: bool,
+}
+impl GuestRosterStore for ListedNetworks {
+    fn networks(&self) -> Result<Vec<[u8; 32]>, StoreError> {
+        if self.fail {
+            Err(StoreError::Failure("injected".into()))
+        } else {
+            Ok(self.values.clone())
+        }
+    }
+    fn load(&self, _: [u8; 32]) -> Result<Vec<Vec<u8>>, StoreError> {
+        Err(StoreError::Missing)
+    }
+    fn save(&self, _: [u8; 32], _: &[Vec<u8>]) -> Result<(), StoreError> {
+        Ok(())
+    }
+    fn delete(&self, _: [u8; 32]) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn configuration_rejects_invalid_store_lists_and_network_limits() {
+    let serving = [1; 32];
+    for (values, fail) in [
+        (vec![serving], false),
+        (vec![[2; 32], [2; 32]], false),
+        (Vec::new(), true),
+    ] {
+        assert!(
+            GuestRosters::new(
+                ListedNetworks { values, fail },
+                serving,
+                Domain::default(),
+                1,
+            )
+            .is_err()
+        );
+    }
+    let store = || ListedNetworks {
+        values: Vec::new(),
+        fail: false,
+    };
+    assert!(
+        GuestRosters::new(
+            store(),
+            serving,
+            Domain::default(),
+            guest::MAX_GUEST_NETWORKS + 1
+        )
+        .is_err()
+    );
+    assert!(
+        GuestRosters::new(
+            store(),
+            serving,
+            Domain::default(),
+            guest::MAX_GUEST_NETWORKS
+        )
+        .is_ok()
+    );
+    assert_eq!(guest::DEFAULT_GUEST_NETWORKS, 64);
+}
+
+#[test]
+fn overfull_restarted_store_keeps_revocations_and_refuses_new_networks() {
+    let vectors: Vectors = serde_json::from_str(include_str!(
+        "../../../testdata/vectors/guest/revocations.json"
+    ))
+    .unwrap();
+    let revoke = vectors
+        .merges
+        .iter()
+        .find(|v| v.name == "a revoke of the device")
+        .unwrap();
+    let revoked_network: [u8; 32] = bytes(&revoke.network).try_into().unwrap();
+    let cases: Vec<Hello> =
+        serde_json::from_str(include_str!("../../../testdata/vectors/guest/hello.json")).unwrap();
+    let valid = cases
+        .iter()
+        .find(|case| case.name == "valid-share")
+        .unwrap();
+    let serving: [u8; 32] = bytes(&valid.serving_network).try_into().unwrap();
+    let hello = guest::decode_hello(&bytes(&valid.guest_hello)).unwrap();
+    let key = bytes(&valid.remote_static).try_into().unwrap();
+    let context = AdmissionContext {
+        hello: &hello,
+        key,
+        node: [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        now_ms: valid.now_ms,
+        anonymous_only: false,
+    };
+    let store = FaultStore {
+        inner: Arc::new(MemoryGuestRosterStore::new(4).unwrap()),
+        fail: Arc::new(Mutex::new(None)),
+    };
+    store
+        .save(revoked_network, &records(&revoke.guest_roster))
+        .unwrap();
+    let mut original = GuestRosters::new(store.clone(), serving, Domain::default(), 3).unwrap();
+    let message = bytes(&revoke.message);
+    let mut frame = (message.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&message);
+    original
+        .apply_frame(revoked_network, &frame, revoke.now_ms)
+        .unwrap();
+    drop(original);
+    use keywire::{
+        identity::{Keypair, Signer},
+        proto::v1::RecordPayload,
+        roster::{network_id, record},
+    };
+    let mut additional = Vec::new();
+    for seed in [31_u8, 32] {
+        let signer = Signer::from_seed(&[seed; 32]);
+        let network = network_id(&signer.public(), "keywire").unwrap();
+        let owner = Keypair::from_private([seed; 32]);
+        let member = Keypair::from_private([seed + 10; 32]);
+        let genesis = record::sign(
+            &signer,
+            &network,
+            &RecordPayload {
+                kind: 3,
+                seq: 1,
+                subject_noise_key: owner.public.to_vec().into(),
+                subject_signing_key: signer.public().to_vec().into(),
+                node_id: vec![seed; 16].into(),
+                name: "owner".into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        let membership = record::sign(
+            &signer,
+            &network,
+            &RecordPayload {
+                kind: 1,
+                seq: valid.now_ms as u64,
+                subject_noise_key: member.public.to_vec().into(),
+                expires_ms: (valid.now_ms + 3_600_000) as u64,
+                name: "member".into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        let revoked = record::sign(
+            &signer,
+            &network,
+            &RecordPayload {
+                kind: 2,
+                seq: (valid.now_ms + 1) as u64,
+                subject_noise_key: member.public.to_vec().into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        store.save(network, &[genesis.clone(), revoked]).unwrap();
+        additional.push((network, vec![genesis, membership], member.public));
+    }
+    let mut restarted = GuestRosters::new(store, serving, Domain::default(), 2).unwrap();
+    assert_eq!(restarted.networks().len(), 3);
+    let retained = restarted.snapshot(revoked_network, revoke.now_ms).unwrap();
+    assert!(!guest::roster_admits(
+        &retained,
+        &records(&revoke.credentials),
+        bytes(&revoke.remote_static).try_into().unwrap(),
+        revoke.now_ms
+    ));
+    for (network, credentials, key) in &additional {
+        let retained = restarted.snapshot(*network, valid.now_ms + 1).unwrap();
+        assert!(!guest::roster_admits(
+            &retained,
+            credentials,
+            *key,
+            valid.now_ms + 1
+        ));
+    }
+    let decision = |_: &guest::Token, _: guest::Grantee| ShareDecision {
+        honored: true,
+        value: ShareGrant {
+            grant: vec![],
+            expires_ms: 0,
+        },
+    };
+    assert!(matches!(
+        restarted.admit(&context, decision),
+        Err(RosterError::Full)
+    ));
+    assert!(restarted.forget(additional[0].0).unwrap());
+    assert!(matches!(
+        restarted.admit(&context, decision),
+        Err(RosterError::Full)
+    ));
+    assert!(restarted.forget(additional[1].0).unwrap());
+    let admitted = restarted.admit(&context, decision).unwrap();
+    assert!(restarted.networks().contains(&admitted.grantee.id));
+    assert!(restarted.networks().contains(&revoked_network));
 }

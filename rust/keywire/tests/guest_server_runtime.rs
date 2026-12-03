@@ -30,16 +30,23 @@ use std::{
 struct GatedReply {
     inner: FramedStream<tokio::io::DuplexStream>,
     first: std::sync::atomic::AtomicBool,
+    after_send: bool,
     started: Arc<tokio::sync::Notify>,
     resume: Arc<tokio::sync::Notify>,
 }
 impl keywire::path::Path for GatedReply {
     async fn send(&self, message: &[u8]) -> std::io::Result<()> {
-        if !self.first.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let first = !self.first.swap(true, std::sync::atomic::Ordering::AcqRel);
+        if first && !self.after_send {
             self.started.notify_one();
             self.resume.notified().await;
         }
-        self.inner.send(message).await
+        self.inner.send(message).await?;
+        if first && self.after_send {
+            self.started.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(())
     }
     async fn receive(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
         self.inner.receive(buffer).await
@@ -93,6 +100,8 @@ impl Authority for CountingAuthority {
 struct FaultGuestStore {
     inner: keywire::guest::MemoryGuestRosterStore,
     fail_save: std::sync::atomic::AtomicBool,
+    fail_load: std::sync::atomic::AtomicBool,
+    fail_delete: std::sync::atomic::AtomicBool,
     saves: std::sync::atomic::AtomicUsize,
     block_save: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
@@ -103,6 +112,9 @@ impl keywire::guest::GuestRosterStore for FaultGuestStore {
         self.inner.networks()
     }
     fn load(&self, network: [u8; 32]) -> Result<Vec<Vec<u8>>, keywire::guest::StoreError> {
+        if self.fail_load.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(keywire::guest::StoreError::Failure("load failed".into()));
+        }
         self.inner.load(network)
     }
     fn save(
@@ -124,6 +136,9 @@ impl keywire::guest::GuestRosterStore for FaultGuestStore {
         self.inner.save(network, records)
     }
     fn delete(&self, network: [u8; 32]) -> Result<(), keywire::guest::StoreError> {
+        if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(keywire::guest::StoreError::Failure("delete failed".into()));
+        }
         self.inner.delete(network)
     }
 }
@@ -261,6 +276,20 @@ async fn anonymous_share_application_stream_and_close() {
     assert_eq!(peer.grantee.id, cfg.keypair.public);
     assert!(peer.grantee.anonymous);
     assert_eq!(peer.grant.as_deref(), Some(b"grant".as_slice()));
+    assert!(server.guest_networks().is_empty());
+    let statement = keywire::statement::Statement::sign(
+        &Signer::from_seed(&[8; 32]),
+        &[8; 32],
+        "test",
+        b"data",
+        "keywire",
+    )
+    .unwrap();
+    assert!(
+        server
+            .verify_guest_statement([8; 32], &statement, "test", &[], now())
+            .is_err()
+    );
     let (out, incoming) = tokio::join!(client.connection().open_stream(), server.accept_stream());
     let (out, (_, incoming)) = (out.unwrap(), incoming.unwrap());
     out.write(b"hello").await.unwrap();
@@ -271,6 +300,73 @@ async fn anonymous_share_application_stream_and_close() {
     tokio::time::timeout(Duration::from_secs(1), conn.closed())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn anonymous_admission_binds_the_static_key_and_hides_ended_shares() {
+    use tokio::io::AsyncReadExt;
+    let (server, cfg, hello, _) = fixtures(true, 4);
+    let (client, accepted) = connect(&server, &cfg, &hello).await;
+    let client = client.unwrap();
+    let (peer, accepted) = accepted.unwrap();
+    assert!(peer.grantee.anonymous);
+    assert_eq!(peer.grantee.id, cfg.keypair.public);
+    let wrong = HandshakeConfig {
+        keypair: Keypair::from_private([81; 32]),
+        ..cfg.clone()
+    };
+    let (dial, accepted_wrong) = connect(&server, &wrong, &hello).await;
+    assert!(dial.is_err() && accepted_wrong.is_err());
+    let mut invalid_records = hello.clone();
+    invalid_records.records.push(vec![0; 98].into());
+    let (dial, accepted_wrong) = connect(&server, &cfg, &invalid_records).await;
+    assert!(dial.is_err() && accepted_wrong.is_err());
+    let (invite_only, accepted_invite) = connect(&server, &wrong, &GuestHello::default()).await;
+    let invite_only = invite_only.unwrap();
+    let (peer, accepted_invite) = accepted_invite.unwrap();
+    assert!(peer.grantee.anonymous);
+    assert_eq!(peer.grantee.id, wrong.keypair.public);
+    for service in [0, 1, 2, 3] {
+        let mut stream = invite_only
+            .connection()
+            .session()
+            .open_service_stream(service)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut [0]))
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+    client.connection().close();
+    accepted.close();
+    invite_only.connection().close();
+    accepted_invite.close();
+    server.close();
+
+    let (server, cfg, hello, _) = fixtures(false, 4);
+    let (ended, _) = connect(&server, &cfg, &hello).await;
+    assert!(matches!(
+        ended,
+        Err(guest_connection::Error::Handshake(
+            keywire::guest_runtime::Error::ShareEnded
+        ))
+    ));
+    let wrong = HandshakeConfig {
+        keypair: Keypair::from_private([81; 32]),
+        ..cfg
+    };
+    let (other, _) = connect(&server, &wrong, &hello).await;
+    assert!(other.is_err());
+    assert!(!matches!(
+        other,
+        Err(guest_connection::Error::Handshake(
+            keywire::guest_runtime::Error::ShareEnded
+        ))
+    ));
+    server.close();
 }
 
 #[tokio::test]
@@ -295,6 +391,92 @@ async fn guest_limit_and_share_ended_are_enforced() {
             keywire::guest_runtime::Error::ShareEnded
         ))
     ));
+}
+
+#[tokio::test]
+async fn invalid_application_grants_are_refused_without_changing_the_roster() {
+    #[derive(Debug)]
+    struct InvalidGrant(bool);
+    impl Authority for InvalidGrant {
+        fn admit(&self, _: &Token, _: Grantee) -> ShareDecision {
+            ShareDecision {
+                honored: true,
+                value: ShareGrant {
+                    grant: if self.0 {
+                        vec![1; 4097]
+                    } else {
+                        b"grant".to_vec()
+                    },
+                    expires_ms: if self.0 { 0 } else { now() - 1 },
+                },
+            }
+        }
+        fn accept(
+            &self,
+            _: AcceptRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, AcceptError>> + Send + '_>> {
+            Box::pin(async { Err(AcceptError::Refused) })
+        }
+    }
+    for oversized in [false, true] {
+        let (server, cfg, hello, roster) =
+            fixtures_with_authority(Arc::new(InvalidGrant(oversized)), Limits::default());
+        let before = roster.snapshot().unwrap().records();
+        let (client, accepted) = connect(&server, &cfg, &hello).await;
+        assert!(client.is_err());
+        assert!(accepted.is_err());
+        if oversized {
+            assert!(!matches!(
+                client,
+                Err(guest_connection::Error::Handshake(
+                    keywire::guest_runtime::Error::ShareEnded
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                client,
+                Err(guest_connection::Error::Handshake(
+                    keywire::guest_runtime::Error::ShareEnded
+                ))
+            ));
+        }
+        assert_eq!(roster.snapshot().unwrap().records(), before);
+        server.close();
+    }
+    let (server, cfg, hello, roster) = fixtures(true, 4);
+    let node = Keypair::from_private([1; 32]);
+    let network = keywire::network::Network::new(keywire::network::Config {
+        stun: Vec::new(),
+        handshake: HandshakeConfig {
+            keypair: node.clone(),
+            ..cfg.clone()
+        },
+        host_secret: None,
+        domain: Domain::default(),
+        roster,
+        limits: Limits::default(),
+        compression: keywire::compress::negotiation::Mode::Auto,
+        passive: true,
+        extensions: vec![],
+    })
+    .unwrap();
+    let (left, right) = tokio::io::duplex(131_072);
+    let domain = Domain::default();
+    let (dial, accept) = tokio::join!(
+        guest_connection::dial_path(
+            FramedStream::new(left),
+            &cfg,
+            node.public,
+            &hello,
+            &domain,
+            now(),
+            mux::Config::default()
+        ),
+        network.accept_path(FramedStream::new(right))
+    );
+    assert!(dial.is_err() && accept.is_err());
+    network.close();
+    server.close();
 }
 
 #[tokio::test]
@@ -612,6 +794,8 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
     let store = Arc::new(FaultGuestStore {
         inner: MemoryGuestRosterStore::new(4).unwrap(),
         fail_save: std::sync::atomic::AtomicBool::new(false),
+        fail_load: std::sync::atomic::AtomicBool::new(false),
+        fail_delete: std::sync::atomic::AtomicBool::new(false),
         saves: std::sync::atomic::AtomicUsize::new(0),
         block_save: std::sync::atomic::AtomicBool::new(false),
         entered: tokio::sync::Notify::new(),
@@ -637,7 +821,10 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
         compression: keywire::compress::negotiation::Mode::Auto,
         invite_timeout: Duration::ZERO,
         revocation_timeout: Duration::ZERO,
-        on_roster_error: Some(Arc::new(move |network, code, _| {
+        on_roster_error: Some(Arc::new(move |network, code, error| {
+            if code == "full" {
+                assert!(matches!(error, guest::rosters::RosterError::Full));
+            }
             assert_eq!(
                 hook_server
                     .lock()
@@ -652,6 +839,35 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
     };
     let server = GuestServer::new(server_config.clone()).unwrap();
     *server_slot.lock().unwrap() = Some(server.clone());
+    let mut invite_only = hello.clone();
+    invite_only.share = None;
+    let (untracked_client, untracked_server) = connect(&server, &cfg, &invite_only).await;
+    let untracked_client = untracked_client.unwrap();
+    let (_, untracked_server) = untracked_server.unwrap();
+    assert!(server.guest_networks().is_empty());
+    untracked_client.connection().close();
+    untracked_server.close();
+    let other_key = Keypair::from_private([25; 32]);
+    let other_member = record::sign(
+        &guest_owner,
+        &guest_network,
+        &RecordPayload {
+            kind: 1,
+            seq: (stamp - 7) as u64,
+            subject_noise_key: other_key.public.to_vec().into(),
+            name: "other member".into(),
+            expires_ms: (stamp + 3_600_000) as u64,
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let survivor_cfg = HandshakeConfig {
+        keypair: other_key,
+        ..cfg.clone()
+    };
+    let mut survivor_hello = hello.clone();
+    survivor_hello.records = vec![other_member.into(), guest_genesis.clone().into()];
     // Hold an invite-only handshake after judgment while another connection
     // tracks the network and pushes the held guest's revocation.
     let (a, b) = tokio::io::duplex(131072);
@@ -660,6 +876,7 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
     let gated = GatedReply {
         inner: FramedStream::new(b),
         first: std::sync::atomic::AtomicBool::new(false),
+        after_send: true,
         started: started.clone(),
         resume: resume.clone(),
     };
@@ -685,26 +902,61 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
         .await
         .unwrap();
     assert!(server.guest_networks().is_empty());
-    let (pushing, accepted) = connect(&server, &cfg, &hello).await;
+    let held_client = tokio::time::timeout(Duration::from_secs(2), held_client)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (pushing, accepted) = connect(&server, &survivor_cfg, &survivor_hello).await;
     let pushing = pushing.unwrap();
     let (_, accepted) = accepted.unwrap();
-    let _ = guest_revocation_runtime::push(
+    let (live, live_server) = connect(&server, &cfg, &hello).await;
+    let live = live.unwrap();
+    let (_, live_server) = live_server.unwrap();
+    let mut forged = revoke.clone();
+    forged[40] ^= 1;
+    assert!(
+        guest_revocation_runtime::push(
+            pushing.connection().session(),
+            &[guest_genesis.clone(), forged],
+            Duration::from_secs(2),
+        )
+        .await
+        .is_err()
+    );
+    assert!(store.load(guest_network).unwrap().is_empty());
+    assert_eq!(
+        errors.lock().unwrap().last(),
+        Some(&(guest_network, "signature"))
+    );
+    assert!(accepted.error().is_none());
+    assert!(live_server.error().is_none());
+    guest_revocation_runtime::push(
         pushing.connection().session(),
         &[guest_genesis.clone(), revoke.clone()],
         Duration::from_secs(2),
     )
-    .await;
-    tokio::time::timeout(Duration::from_secs(2), accepted.closed())
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), live_server.closed())
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), live.connection().closed())
+        .await
+        .unwrap();
+    assert!(accepted.error().is_none());
+    let (_, refused) = connect(&server, &cfg, &hello).await;
+    assert!(refused.is_err());
+    pushing.connection().close();
+    accepted.close();
     resume.notify_one();
     assert!(matches!(
         held.await.unwrap(),
         Err(guest_server::Error::Refused)
     ));
-    if let Ok(client) = held_client.await.unwrap() {
-        client.connection().close();
-    }
+    tokio::time::timeout(Duration::from_secs(2), held_client.connection().closed())
+        .await
+        .unwrap();
     server.forget_guest_network(guest_network).unwrap();
     admit_count.store(0, std::sync::atomic::Ordering::SeqCst);
     errors.lock().unwrap().clear();
@@ -713,6 +965,29 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
     let (guest_peer, conn) = accepted.unwrap();
     assert_eq!(guest_peer.name, "member");
     assert_eq!(server.guest_networks(), vec![guest_network]);
+    assert!(store.load(guest_network).unwrap().is_empty());
+    assert!(conn.error().is_none());
+    guest_revocation_runtime::push(
+        client.connection().session(),
+        std::slice::from_ref(&guest_genesis),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.load(guest_network).unwrap(),
+        vec![guest_genesis.clone()]
+    );
+    let saves = store.saves.load(std::sync::atomic::Ordering::SeqCst);
+    guest_revocation_runtime::push(
+        client.connection().session(),
+        std::slice::from_ref(&guest_genesis),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.saves.load(std::sync::atomic::Ordering::SeqCst), saves);
+    assert!(errors.lock().unwrap().is_empty());
     assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     let other_owner = Signer::from_seed(&[24; 32]);
     let other_network = network_id(&other_owner.public(), "keywire").unwrap();
@@ -770,6 +1045,13 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
         &[(other_network, "full")]
     );
     assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (same_network, accepted) = connect(&server, &cfg, &hello).await;
+    let same_network = same_network.unwrap();
+    let (_, accepted) = accepted.unwrap();
+    assert_eq!(server.guest_networks(), vec![guest_network]);
+    same_network.connection().close();
+    accepted.close();
+    assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 2);
     let statement = keywire::statement::Statement::sign(
         &guest_signer,
         &guest_network,
@@ -791,8 +1073,26 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
         errors.lock().unwrap().as_slice(),
         &[(other_network, "full"), (guest_network, "load")]
     );
-    assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 2);
     store.save(guest_network, &[]).unwrap();
+    store
+        .fail_load
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_, refused) = connect(&server, &cfg, &hello).await;
+    assert!(refused.is_err());
+    assert_eq!(
+        errors.lock().unwrap().last(),
+        Some(&(guest_network, "load"))
+    );
+    store
+        .fail_load
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let (recovered, accepted) = connect(&server, &cfg, &hello).await;
+    let recovered = recovered.unwrap();
+    let (_, accepted) = accepted.unwrap();
+    recovered.connection().close();
+    accepted.close();
+    assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 3);
     store
         .fail_save
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -816,6 +1116,12 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
         errors.lock().unwrap().last(),
         Some(&(guest_network, "save"))
     );
+    let (readmitted, accepted) = connect(&server, &cfg, &hello).await;
+    let readmitted = readmitted.unwrap();
+    let (_, accepted) = accepted.unwrap();
+    readmitted.connection().close();
+    accepted.close();
+    assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 4);
     store
         .fail_save
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -902,17 +1208,66 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
     );
     let (_, refused) = connect(&server, &cfg, &hello).await;
     assert!(refused.is_err());
-    assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (_, refused_invite) = connect(&server, &cfg, &invite_only).await;
+    assert!(refused_invite.is_err());
+    assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 4);
     let restarted = GuestServer::new(server_config).unwrap();
     assert_eq!(restarted.guest_networks(), vec![guest_network]);
     let (_, refused) = connect(&restarted, &cfg, &hello).await;
     assert!(refused.is_err());
+    let (other_guest, other_accepted) = connect(&restarted, &survivor_cfg, &survivor_hello).await;
+    let (_, other_accepted) = other_accepted.unwrap();
+    let other_guest = other_guest.unwrap();
+    assert_eq!(restarted.guest_networks(), vec![guest_network]);
+    other_guest.connection().close();
+    other_accepted.close();
     restarted.close();
+    let (survivor, accepted) = connect(&server, &survivor_cfg, &survivor_hello).await;
+    let survivor = survivor.unwrap();
+    let (_, accepted) = accepted.unwrap();
+    store
+        .fail_delete
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(server.forget_guest_network(guest_network).is_err());
+    assert_eq!(
+        errors.lock().unwrap().last(),
+        Some(&(guest_network, "delete"))
+    );
+    assert_eq!(server.guest_networks(), vec![guest_network]);
+    assert!(accepted.error().is_none());
+    let (_, refused) = connect(&server, &cfg, &hello).await;
+    assert!(refused.is_err());
+    store
+        .fail_delete
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     server.forget_guest_network(guest_network).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), accepted.closed())
+        .await
+        .unwrap();
+    survivor.connection().close();
     assert!(store.load(guest_network).is_err());
+    assert!(server.guest_networks().is_empty());
     let (client, accepted) = connect(&server, &cfg, &hello).await;
-    assert!(accepted.is_ok());
-    client.unwrap().connection().close();
+    let client = client.unwrap();
+    let (_, accepted) = accepted.unwrap();
+    assert_eq!(server.guest_networks(), vec![guest_network]);
+    let (survivor, survivor_accepted) = connect(&server, &survivor_cfg, &survivor_hello).await;
+    let survivor = survivor.unwrap();
+    let (_, survivor_accepted) = survivor_accepted.unwrap();
+    guest_revocation_runtime::push(
+        survivor.connection().session(),
+        &[guest_genesis.clone(), revoke.clone()],
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), accepted.closed())
+        .await
+        .unwrap();
+    client.connection().close();
+    survivor.connection().close();
+    survivor_accepted.close();
+    server.forget_guest_network(guest_network).unwrap();
 
     let (guest_roster, _) = Roster::open(
         guest_network,
@@ -1227,7 +1582,8 @@ impl Authority for RedeemAuthority {
         &self,
         request: AcceptRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, AcceptError>> + Send + '_>> {
-        assert_eq!(request.data, b"hello");
+        assert_eq!(request.data.len(), guest::MAX_INVITE_DATA);
+        assert!(request.data.iter().all(|byte| *byte == 7));
         Box::pin(async { Ok(self.share.clone()) })
     }
 }
@@ -1344,11 +1700,12 @@ async fn anonymous_invite_redeems_once_for_verified_share() {
             Err(guest_connection::Error::Refused)
         ));
     }
+    let data = vec![7; guest::MAX_INVITE_DATA];
     let returned = client
         .accept_invite(
             &invite,
             &invite_key,
-            b"hello",
+            &data,
             &[],
             stamp,
             Duration::from_secs(2),
@@ -1573,6 +1930,64 @@ async fn anonymous_invite_only_guests_share_a_connection_limit() {
 }
 
 #[tokio::test]
+async fn anonymous_share_connections_are_limited_per_key_and_close_by_share() {
+    let limits = Limits {
+        guest_conns: 4,
+        guest_conns_per_network: 1,
+        ..Limits::default()
+    };
+    let (server, cfg, hello, roster) = fixtures_with_limits(true, limits);
+    let (first, accepted) = connect(&server, &cfg, &hello).await;
+    let first = first.unwrap();
+    let (_, accepted) = accepted.unwrap();
+    let (_, duplicate) = connect(&server, &cfg, &hello).await;
+    assert!(matches!(duplicate, Err(guest_server::Error::Busy)));
+    let second_cfg = HandshakeConfig {
+        keypair: Keypair::from_private([3; 32]),
+        ..cfg.clone()
+    };
+    let node = Keypair::from_private([1; 32]).public;
+    let stamp = now();
+    let token = guest::sign_token(
+        &TokenPayload {
+            kind: 2,
+            node_id: vec![1; 16].into(),
+            share_id: vec![3; 16].into(),
+            grantee: second_cfg.keypair.public.to_vec().into(),
+            anonymous: true,
+            grant: b"grant".to_vec().into(),
+            ..Default::default()
+        },
+        cfg.network,
+        stamp,
+        &Domain::default(),
+        &Signer::from_seed(&[9; 32]),
+        &roster.snapshot().unwrap().credentials(&node, stamp),
+        node,
+    )
+    .unwrap();
+    let second_hello = GuestHello {
+        share: Some(proto::decode(&token).unwrap()),
+        ..Default::default()
+    };
+    let (second, second_accepted) = connect(&server, &second_cfg, &second_hello).await;
+    let second = second.unwrap();
+    let (_, second_accepted) = second_accepted.unwrap();
+    server.close_guests([3; 16]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            first.connection().closed(),
+            accepted.closed(),
+            second.connection().closed(),
+            second_accepted.closed()
+        );
+    })
+    .await
+    .unwrap();
+    server.close();
+}
+
+#[tokio::test]
 async fn guest_handshake_capacity_refuses_excess_work() {
     let limits = Limits {
         guest_handshakes: 1,
@@ -1631,6 +2046,7 @@ async fn guest_handshake_moves_from_member_to_guest_capacity() {
         let gated = GatedReply {
             inner: FramedStream::new(server_path),
             first: std::sync::atomic::AtomicBool::new(false),
+            after_send: false,
             started: started.clone(),
             resume: resume.clone(),
         };
@@ -1700,6 +2116,70 @@ async fn guest_handshake_moves_from_member_to_guest_capacity() {
         guest.connection().close();
         network.close();
     }
+}
+
+#[tokio::test]
+async fn relay_discovery_service_refuses_guest_sessions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    #[derive(Debug, Default)]
+    struct Service(AtomicUsize);
+    impl keywire::relay::server::Service for Service {
+        fn registered(&self, _: Arc<keywire::relay::server::Registration>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn ended(&self, _: Arc<keywire::relay::server::Registration>) {}
+        fn serve(
+            &self,
+            _: Arc<keywire::relay::server::Registration>,
+            _: mux::Stream,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+    let (_guest_server, cfg, hello, _) = fixtures(true, 4);
+    let service = Arc::new(Service::default());
+    let mut config = keywire::relay::server::Config::new(Keypair::from_private([90; 32]));
+    config.service = Some(service.clone());
+    let relay = keywire::relay::server::Relay::new(config).unwrap();
+    let (left, right) = tokio::io::duplex(131_080);
+    let serving = relay.clone();
+    let network = cfg.network;
+    let task = tokio::spawn(async move { serving.serve(FramedStream::new(right), network).await });
+    let prepared = keywire::relay::client::connect(
+        FramedStream::new(left),
+        network,
+        cfg.keypair,
+        Duration::from_secs(2),
+        |_| proto::v1::RelayHello {
+            guest: Some(hello),
+            ..Default::default()
+        },
+        mux::Config::default(),
+    )
+    .await
+    .unwrap();
+    let session = prepared.start();
+    let mut stream = session.open_service_stream(6).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), stream.read_u8())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<mux::ResetError>()),
+        Some(&mux::ResetError {
+            code: mux::CODE_REFUSED,
+            remote: true
+        })
+    );
+    assert_eq!(service.0.load(Ordering::SeqCst), 0);
+    relay.close();
+    task.await.unwrap().unwrap();
+    session.close();
 }
 
 #[tokio::test]
@@ -2243,6 +2723,21 @@ async fn relay_source_refreshes_on_network_change_and_rejects_invalid_lists() {
     *urls.lock().unwrap() = vec![first.clone(), first.clone()];
     network.network_changed();
     wait_urls(&network, &[]).await;
+    for invalid in [
+        vec![
+            "wss://a.example/".into(),
+            "wss://b.example/".into(),
+            "wss://c.example/".into(),
+        ],
+        vec!["https://a.example/".into()],
+    ] {
+        *urls.lock().unwrap() = vec![first.clone()];
+        network.network_changed();
+        wait_urls(&network, std::slice::from_ref(&first)).await;
+        *urls.lock().unwrap() = invalid;
+        network.network_changed();
+        wait_urls(&network, &[]).await;
+    }
     *urls.lock().unwrap() = vec![second.clone()];
     network.network_changed();
     wait_urls(&network, std::slice::from_ref(&second)).await;
@@ -2865,6 +3360,27 @@ fn relay_admission_refuses_mixed_credentials_and_wrong_guest_binding() {
     let mut guest_records = base.clone();
     guest_records.guest.as_mut().unwrap().records = records.into_iter().map(Into::into).collect();
     cases.push(("anonymous guest records", guest_records));
+    let signed_network_share = guest::sign_token(
+        &TokenPayload {
+            kind: 2,
+            node_id: vec![1; 16].into(),
+            share_id: vec![3; 16].into(),
+            grantee: cfg.keypair.public.to_vec().into(),
+            grant: b"grant".to_vec().into(),
+            ..Default::default()
+        },
+        cfg.network,
+        now(),
+        &Domain::default(),
+        &Signer::from_seed(&[9; 32]),
+        &roster.snapshot().unwrap().credentials(&node, now()),
+        node,
+    )
+    .unwrap();
+    let mut network_share = base.clone();
+    network_share.guest.as_mut().unwrap().share =
+        Some(proto::decode(&signed_network_share).unwrap());
+    cases.push(("network share without network identity", network_share));
     let mut knock = base.clone();
     knock.knock = true;
     cases.push(("knock", knock));
@@ -3076,7 +3592,9 @@ async fn rust_relay_forwards_guests_and_members_to_registered_owner() {
     })
     .unwrap();
     owner.attach_guest_server(server).unwrap();
-    let relay = Relay::new(RelayConfig::new(Keypair::from_private([5; 32]))).unwrap();
+    let mut relay_config = RelayConfig::new(Keypair::from_private([5; 32]));
+    relay_config.sessions.guests = 1;
+    let relay = Relay::new(relay_config).unwrap();
     let (a, b) = tokio::io::duplex(131_072);
     let (registered, accepted) = tokio::join!(
         owner.register_guest_relay_path(FramedStream::new(a)),
