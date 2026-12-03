@@ -12,6 +12,18 @@ pub(super) struct Runtime {
     config: rtc::Config,
     slots: rtc::SetupLimiter,
     offers: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    offer_hook: std::sync::Mutex<Option<OfferHook>>,
+}
+#[cfg(test)]
+type OfferFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Conn, Error>> + Send>>;
+#[cfg(test)]
+struct OfferHook(Box<dyn Fn(Conn) -> OfferFuture + Send + Sync>);
+#[cfg(test)]
+impl std::fmt::Debug for OfferHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OfferHook")
+    }
 }
 impl Runtime {
     pub(super) fn new(config: rtc::Config) -> Result<Self, Error> {
@@ -21,6 +33,8 @@ impl Runtime {
             config,
             slots,
             offers,
+            #[cfg(test)]
+            offer_hook: std::sync::Mutex::new(None),
         })
     }
 }
@@ -37,6 +51,8 @@ impl Default for Runtime {
             config,
             slots,
             offers,
+            #[cfg(test)]
+            offer_hook: std::sync::Mutex::new(None),
         }
     }
 }
@@ -199,6 +215,23 @@ impl Network {
             }),
         })
     }
+    async fn member_rtc_offer(&self, carrier: &Conn, runtime: &Runtime) -> Result<Conn, Error> {
+        #[cfg(not(test))]
+        let _ = runtime;
+        #[cfg(test)]
+        {
+            let offer = runtime
+                .offer_hook
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|hook| (hook.0)(carrier.clone()));
+            if let Some(offer) = offer {
+                return offer.await;
+            }
+        }
+        self.upgrade_rtc(carrier).await
+    }
     pub(super) fn maybe_upgrade_rtc(&self, carrier: &Conn) {
         if self.0.cfg.passive
             || !carrier
@@ -251,7 +284,7 @@ impl Network {
                     let Ok(_permit) = runtime.offers.clone().try_acquire_owned() else {
                         continue;
                     };
-                    if network.upgrade_rtc(&carrier).await.is_ok() {
+                    if network.member_rtc_offer(&carrier, &runtime).await.is_ok() {
                         return;
                     }
                     retry = retry
@@ -263,6 +296,10 @@ impl Network {
         tokio::spawn(work);
     }
 }
+
+#[cfg(test)]
+#[path = "rtc_tests.rs"]
+mod tests;
 fn local_ips(max: usize) -> Result<Vec<IpAddr>, Error> {
     let interfaces = if_addrs::get_if_addrs()?;
     let usable = |ip: IpAddr| match ip {
