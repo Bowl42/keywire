@@ -217,6 +217,7 @@ mod tests {
                 node: [0; 16],
                 forwarded: false,
                 relayed: false,
+                guest: None,
             },
             kind: Kind::Query,
             name: "route".into(),

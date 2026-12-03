@@ -370,6 +370,23 @@ pub fn guest_identity(
     ))
 }
 
+pub(crate) fn guest_device_name(
+    grantee: Grantee,
+    credentials: &[Vec<u8>],
+    key: Key,
+    now: i64,
+    domain: &Domain,
+) -> Result<String, Error> {
+    if grantee.anonymous {
+        return Ok(String::new());
+    }
+    let state = merge_credentials(grantee.id, domain, credentials, now)?;
+    match state.admit(&key, now) {
+        Some((Role::Member, name)) => Ok(name.to_owned()),
+        _ => Err(Error::Credentials),
+    }
+}
+
 /// Checks the bounds on a guest name proof.
 pub fn valid_name_records(grantee: Grantee, records: &[Vec<u8>]) -> bool {
     records.is_empty()

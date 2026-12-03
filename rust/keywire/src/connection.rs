@@ -182,6 +182,37 @@ impl Conn {
     pub fn guest_peer(&self) -> Option<&crate::guest_server::GuestPeer> {
         self.guest.as_ref()
     }
+    pub(crate) fn state_peer(&self) -> Option<crate::network::Peer> {
+        if let Some(peer) = self.peer() {
+            return Some(peer.clone());
+        }
+        let guest = self.guest_peer()?.clone();
+        Some(crate::network::Peer {
+            key: guest.key,
+            role: crate::roster::state::Role::Guest,
+            name: guest.name.clone(),
+            node: [0; 16],
+            forwarded: guest.forwarded,
+            relayed: guest.relayed,
+            guest: Some(guest),
+        })
+    }
+    pub(crate) fn state_admitted(
+        &self,
+    ) -> Option<(crate::roster::state::Role, crate::roster::state::Role)> {
+        if let Some(admitted) = self.admitted() {
+            return Some(admitted);
+        }
+        let (server, id) = self.guest_server.as_ref()?;
+        if self.guest.is_some() && server.upgrade()?.guest_current(*id) {
+            Some((
+                crate::roster::state::Role::Owner,
+                crate::roster::state::Role::Guest,
+            ))
+        } else {
+            None
+        }
+    }
     pub(crate) fn attach_guest(
         &mut self,
         server: Weak<crate::guest_server::Inner>,

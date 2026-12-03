@@ -33,6 +33,9 @@ impl SyncRoutes {
         }))
     }
     pub(super) fn connected(self: &Arc<Self>, conn: Conn, dialer: bool) {
+        if conn.guest_peer().is_some() {
+            return;
+        }
         let slots = Arc::new(Semaphore::new(self.limits.syncs_per_conn as usize));
         self.connections
             .lock()
