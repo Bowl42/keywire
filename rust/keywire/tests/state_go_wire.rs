@@ -424,10 +424,29 @@ fn huge_declared_payload_does_not_read_the_payload() {
         bytes.extend(&message);
         let header_len = bytes.len();
         // No payload bytes are provided: any attempt to read them fails.
-        let mut input = Cursor::new(bytes);
+        let mut input = Cursor::new(&bytes);
         let head = wire::read_head(&mut input, 8 << 20, 64, COUNTS).unwrap();
         assert_eq!(head.payload, size);
         drop(head);
         assert_eq!(input.position() as usize, header_len);
+        let mut input = Cursor::new(&bytes);
+        assert!(matches!(
+            wire::read_head(&mut input, 8 << 20, 64, COUNTS)
+                .unwrap()
+                .rest(),
+            Err(wire::Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
     }
+}
+
+#[test]
+fn oversized_frame_length_is_refused_before_reading_its_body() {
+    let mut bytes = (1u32 << 31).to_be_bytes().to_vec();
+    bytes.extend_from_slice(b"unread body");
+    let mut input = Cursor::new(bytes);
+    assert!(matches!(
+        wire::read(&mut input, 1024, COUNTS),
+        Err(wire::Error::Frame)
+    ));
+    assert_eq!(input.position(), 4);
 }

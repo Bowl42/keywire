@@ -38,6 +38,10 @@ impl Wakes {
             sender: sender.clone(),
         })
     }
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
     pub(crate) fn notify(&self, name: &str) {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((sender, _)) = entries.get(name) {

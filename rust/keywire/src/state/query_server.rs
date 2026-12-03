@@ -59,6 +59,9 @@ pub enum RefusalReason {
     /// An admission callback supplied an internal refusal reason.
     #[error("state admission refused: {0}")]
     Admission(#[source] Arc<dyn std::error::Error + Send + Sync>),
+    /// A query handler failed with a private error.
+    #[error("state query handler failed: {0}")]
+    Handler(#[source] Arc<dyn std::error::Error + Send + Sync>),
     /// A request or handler failed with this State code and message.
     #[error("state request refused: {code}: {message}")]
     Failure {
@@ -76,6 +79,7 @@ struct RefusalScope {
     version: Option<u32>,
     rejection: Option<Rejection>,
     admission: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    handler: Option<Arc<dyn std::error::Error + Send + Sync>>,
     command_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     command_indeterminate: Arc<std::sync::atomic::AtomicBool>,
     work: Option<crate::state::owned::WorkGuard>,
@@ -116,11 +120,15 @@ fn mark_application_refusal(code: &str, message: &str) {
 fn mark_admission_failure(reason: Option<Arc<dyn std::error::Error + Send + Sync>>) {
     let _ = REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().admission = reason);
 }
+fn mark_handler_failure(reason: Arc<dyn std::error::Error + Send + Sync>) {
+    let _ = REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().handler = Some(reason));
+}
 fn clear_application_refusal() {
     let _ = REFUSAL_SCOPE.try_with(|scope| {
         let mut scope = scope.borrow_mut();
         scope.rejection = None;
         scope.admission = None;
+        scope.handler = None;
     });
 }
 fn observe_timeout(message: &str) {
@@ -156,7 +164,11 @@ pub(super) fn observe_refusal(code: &str, message: &str) {
                 "version" => scope
                     .version
                     .map(|version| RefusalReason::Version { version }),
-                "internal" => scope.admission.clone().map(RefusalReason::Admission),
+                "internal" => scope
+                    .admission
+                    .clone()
+                    .map(RefusalReason::Admission)
+                    .or_else(|| scope.handler.clone().map(RefusalReason::Handler)),
                 _ => None,
             }
             .or_else(|| {
@@ -179,7 +191,7 @@ pub(super) fn observe_refusal(code: &str, message: &str) {
         observer(peer, &name, code, &reason);
     }
 }
-type QueryFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Rejection>> + Send>>;
+type QueryFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, QueryHandlerError>> + Send>>;
 type Handler = Arc<dyn Fn(QueryContext, Peer, Vec<u8>) -> QueryFuture + Send + Sync>;
 type AdmissionFuture = Pin<Box<dyn Future<Output = Admission> + Send>>;
 type Admitter = Arc<dyn Fn(QueryContext, Peer, String, usize) -> AdmissionFuture + Send + Sync>;
@@ -226,6 +238,22 @@ pub struct Rejection {
     pub code: String,
     /// Explanation sent to the caller.
     pub message: String,
+}
+/// A query handler's public rejection or private failure.
+#[derive(Debug, thiserror::Error)]
+pub enum QueryHandlerError {
+    /// Refuse the request with an application code and message.
+    #[error(transparent)]
+    Rejected(#[from] Rejection),
+    /// Fail internally; the cause is available to the local refusal observer.
+    #[error("query handler failed: {0}")]
+    Internal(#[source] Arc<dyn std::error::Error + Send + Sync>),
+}
+impl QueryHandlerError {
+    /// Wrap an internal cause without disclosing it to the peer.
+    pub fn internal(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Internal(Arc::new(error))
+    }
 }
 /// A decision made before a request payload is read.
 ///
@@ -660,6 +688,40 @@ impl QueryServer {
             true,
         )?;
         let route = Route {
+            handler: Arc::new(move |_, peer, args| {
+                let result = handler(peer, args);
+                Box::pin(async move { result.await.map_err(QueryHandlerError::from) })
+            }),
+            admit: None,
+            limits,
+        };
+        self.routes
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .insert(name, access, route)?;
+        Ok(())
+    }
+    /// Register a query whose handler may return a private internal error.
+    ///
+    /// Internal causes are available to the local refusal observer; peers
+    /// receive only the generic internal failure.
+    pub fn handle_fallible<F, Fut>(
+        &self,
+        name: &str,
+        access: Access,
+        options: RequestOptions,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        F: Fn(Peer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, QueryHandlerError>> + Send + 'static,
+    {
+        let limits = options.validate(
+            self.limits.max_query_args as usize,
+            self.timeouts.request,
+            true,
+        )?;
+        let route = Route {
             handler: Arc::new(move |_, peer, args| Box::pin(handler(peer, args))),
             admit: None,
             limits,
@@ -691,9 +753,78 @@ impl QueryServer {
             true,
         )?;
         let route = Route {
+            handler: Arc::new(move |_, peer, args| {
+                let result = handler(peer, args);
+                Box::pin(async move { result.await.map_err(QueryHandlerError::from) })
+            }),
+            admit: Some(Arc::new(move |_, peer, name, len| {
+                Box::pin(admit(peer, name, len))
+            })),
+            limits,
+        };
+        self.routes
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .insert(name, access, route)?;
+        Ok(())
+    }
+    /// Register a fallible query with admission before its payload is read.
+    pub fn handle_fallible_with_admission<F, Fut, A, AdmitFut>(
+        &self,
+        name: &str,
+        access: Access,
+        options: RequestOptions,
+        handler: F,
+        admit: A,
+    ) -> Result<(), Error>
+    where
+        F: Fn(Peer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, QueryHandlerError>> + Send + 'static,
+        A: Fn(Peer, String, usize) -> AdmitFut + Send + Sync + 'static,
+        AdmitFut: Future<Output = Admission> + Send + 'static,
+    {
+        let limits = options.validate(
+            self.limits.max_query_args as usize,
+            self.timeouts.request,
+            true,
+        )?;
+        let route = Route {
             handler: Arc::new(move |_, peer, args| Box::pin(handler(peer, args))),
             admit: Some(Arc::new(move |_, peer, name, len| {
                 Box::pin(admit(peer, name, len))
+            })),
+            limits,
+        };
+        self.routes
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .insert(name, access, route)?;
+        Ok(())
+    }
+    /// Register a fallible query and admission hook with request contexts.
+    pub fn handle_fallible_with_context<F, Fut, A, AdmitFut>(
+        &self,
+        name: &str,
+        access: Access,
+        options: RequestOptions,
+        handler: F,
+        admit: A,
+    ) -> Result<(), Error>
+    where
+        F: Fn(QueryContext, Peer, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, QueryHandlerError>> + Send + 'static,
+        A: Fn(QueryContext, Peer, String, usize) -> AdmitFut + Send + Sync + 'static,
+        AdmitFut: Future<Output = Admission> + Send + 'static,
+    {
+        let limits = options.validate(
+            self.limits.max_query_args as usize,
+            self.timeouts.request,
+            true,
+        )?;
+        let route = Route {
+            handler: Arc::new(move |ctx, peer, args| Box::pin(handler(ctx, peer, args))),
+            admit: Some(Arc::new(move |ctx, peer, name, len| {
+                Box::pin(admit(ctx, peer, name, len))
             })),
             limits,
         };
@@ -724,7 +855,10 @@ impl QueryServer {
             true,
         )?;
         let route = Route {
-            handler: Arc::new(move |ctx, peer, args| Box::pin(handler(ctx, peer, args))),
+            handler: Arc::new(move |ctx, peer, args| {
+                let result = handler(ctx, peer, args);
+                Box::pin(async move { result.await.map_err(QueryHandlerError::from) })
+            }),
             admit: Some(Arc::new(move |ctx, peer, name, len| {
                 Box::pin(admit(ctx, peer, name, len))
             })),
@@ -877,6 +1011,7 @@ impl QueryServer {
                     version: None,
                     rejection: None,
                     admission: None,
+                    handler: None,
                     command_cancel: command_cancel.clone(),
                     command_indeterminate: command_indeterminate.clone(),
                     work: work.as_ref().map(|work| work.child()),
@@ -1382,7 +1517,7 @@ impl QueryServer {
         let result = tokio::select! {
             result = &mut task => match result {
                 Ok(result) => result,
-                Err(_) => Err(Rejection { code: String::new(), message: String::new() }),
+                Err(_) => Err(QueryHandlerError::internal(std::io::Error::other("query handler task failed"))),
             },
             _ = stream.ended() => { cancel.send_replace(true); return; },
                 _ = guard.denied() => { cancel.send_replace(true); self.fail(stream.as_ref(), "forbidden", "this peer may not make this request", vec![]).await; return; },
@@ -1438,7 +1573,9 @@ impl QueryServer {
             })
         } else {
             match result {
-                Err(err) if wire::valid_code(&err.code) && wire::valid_message(&err.message) => {
+                Err(QueryHandlerError::Rejected(err))
+                    if wire::valid_code(&err.code) && wire::valid_message(&err.message) =>
+                {
                     Body::Failure(state::Failure {
                         code: err.code,
                         message: err.message,
@@ -1450,7 +1587,15 @@ impl QueryServer {
                     message: "the query took too long".into(),
                     supported: vec![],
                 }),
-                Err(_) => Body::Failure(state::Failure {
+                Err(QueryHandlerError::Internal(reason)) => {
+                    mark_handler_failure(reason);
+                    Body::Failure(state::Failure {
+                        code: "internal".into(),
+                        message: "the request failed".into(),
+                        supported: vec![],
+                    })
+                }
+                Err(QueryHandlerError::Rejected(_)) => Body::Failure(state::Failure {
                     code: "internal".into(),
                     message: "the request failed".into(),
                     supported: vec![],
@@ -1632,3 +1777,6 @@ fn still_allowed(conn: &Conn, access: Access) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod guest_tests;
