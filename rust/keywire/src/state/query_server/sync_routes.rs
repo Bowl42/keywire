@@ -497,6 +497,7 @@ mod tests {
             limits: crate::limits::Limits::default(),
             compression: Mode::Auto,
             passive: true,
+            stun: Vec::new(),
             extensions: vec![extension],
         };
         let limits = Limits::default();
@@ -710,6 +711,7 @@ mod tests {
             limits: crate::limits::Limits::default(),
             compression: Mode::Auto,
             passive: true,
+            stun: Vec::new(),
             extensions: vec![extension],
         };
         let limits = Limits::default();
