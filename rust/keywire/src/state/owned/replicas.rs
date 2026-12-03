@@ -375,6 +375,65 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
+    async fn shared_local_writes_enforce_limits_and_keep_tombstones() {
+        use crate::state::limits::SharedLimits;
+        let limits = Limits::default();
+        let mut collection = Collection::shared("kv");
+        collection.participants = Participants::Admitted;
+        collection.shared = SharedLimits {
+            max_id: 4,
+            max_value: 4,
+            max_entries: 2,
+            max_bytes: 9,
+            ..Default::default()
+        };
+        let state = Arc::new(
+            OwnedState::open(
+                Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+                Declarations::new(vec![collection], limits, 1).unwrap(),
+                limits,
+            )
+            .unwrap(),
+        );
+        state
+            .attach(Attachment {
+                local_key: [7; 32],
+                role: RoleFeed::new(Some(Role::Owner)),
+            })
+            .unwrap();
+        for (id, data) in [("", "x"), ("toolong", "x"), ("a", "12345"), ("a\tb", "x")] {
+            assert!(
+                state
+                    .update(|tx| tx.put("kv", id, data.as_bytes()))
+                    .is_err()
+            );
+        }
+        state
+            .update(|tx| {
+                tx.put("kv", "a", b"1234")?;
+                tx.put("kv", "b", b"1")
+            })
+            .unwrap();
+        assert!(matches!(
+            state.update(|tx| tx.put("kv", "c", b"")),
+            Err(Error::Full)
+        ));
+        assert!(matches!(
+            state.update(|tx| tx.put("kv", "b", b"1234")),
+            Err(Error::Full)
+        ));
+        state.update(|tx| tx.delete("kv", "b")).unwrap();
+        assert!(matches!(
+            state.update(|tx| tx.put("kv", "c", b"")),
+            Err(Error::Full)
+        ));
+        state.update(|tx| tx.put("kv", "a", b"2")).unwrap();
+        state.update(|tx| tx.put("kv", "a", b"3")).unwrap();
+        assert_eq!(state.get("kv", "a").unwrap().unwrap().data, b"3");
+        state.close_async().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn demotion_during_merge_discards_the_committed_row() {
         use crate::state::store::{CommandKey, Outcome, Page, StoreError, StoreTx};
         use std::sync::{
@@ -1095,6 +1154,102 @@ mod tests {
         assert!(batch.reset && batch.rows.is_empty());
         watch.close();
         resumed.close();
+        state.close_async().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_discards_all_shared_rows_and_wakes_watchers() {
+        let limits = Limits::default();
+        let mut admitted = Collection::shared("admitted");
+        admitted.participants = Participants::Admitted;
+        let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+        let state = Arc::new(
+            OwnedState::open(
+                store.clone(),
+                Declarations::new(vec![Collection::shared("owners"), admitted], limits, 2).unwrap(),
+                limits,
+            )
+            .unwrap(),
+        );
+        let feed = RoleFeed::new(Some(Role::Owner));
+        state
+            .attach(Attachment {
+                local_key: [7; 32],
+                role: feed.clone(),
+            })
+            .unwrap();
+        state
+            .update(|tx| {
+                tx.put("owners", "secret", b"v")?;
+                tx.put("admitted", "shared", b"v")
+            })
+            .unwrap();
+        let watch = state.watch("owners", None).unwrap();
+        assert!(watch.next().await.unwrap().synced);
+        feed.set(None, false);
+        let reset = tokio::time::timeout(Duration::from_secs(2), watch.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reset.reset && reset.rows.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let owners = store.read_rows("owners", 0, 10, 1024).unwrap();
+                let admitted = store.read_rows("admitted", 0, 10, 1024).unwrap();
+                if owners.rows.is_empty() && owners.floor > 0 && admitted.rows.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.get("owners", "secret"),
+            Err(Error::Forbidden)
+        ));
+        assert!(matches!(
+            state.get("admitted", "shared"),
+            Err(Error::Forbidden)
+        ));
+        watch.close();
+        state.close_async().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attachment_is_ready_once_and_feed_end_stops_state() {
+        let limits = Limits::default();
+        let state = Arc::new(
+            OwnedState::open(
+                Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+                Declarations::new(vec![Collection::shared("shared")], limits, 1).unwrap(),
+                limits,
+            )
+            .unwrap(),
+        );
+        let feed = RoleFeed::new(Some(Role::Owner));
+        state
+            .attach(Attachment {
+                local_key: [7; 32],
+                role: feed.clone(),
+            })
+            .unwrap();
+        state.update(|tx| tx.put("shared", "a", b"v")).unwrap();
+        assert!(matches!(
+            state.attach(Attachment {
+                local_key: [7; 32],
+                role: feed.clone()
+            }),
+            Err(Error::AlreadyAttached)
+        ));
+        feed.end();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(state.update(|_| Ok(())), Err(Error::Stopped)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         state.close_async().await.unwrap();
     }
 

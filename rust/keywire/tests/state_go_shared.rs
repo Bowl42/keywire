@@ -509,6 +509,11 @@ fn shared_role_generation_refuses_old_replica_after_demotion() {
     role.owner_since = 3;
     assert!(!role_allows(Participants::Owners, role, 1));
     assert!(role_allows(Participants::Owners, role, 3));
+    role.role = None;
+    assert!(!role_allows(Participants::Owners, role, 1));
+    role.role = Some(Role::Member);
+    role.admitted_since = 3;
+    assert!(!role_allows(Participants::Admitted, role, 1));
     role.closed = true;
     assert!(!role_allows(Participants::Admitted, role, 3));
     assert!(may_share(Participants::Owners, Role::Owner, Role::Owner));

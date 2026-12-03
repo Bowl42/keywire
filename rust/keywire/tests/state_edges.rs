@@ -19,6 +19,11 @@ fn frame(message: &[u8]) -> Vec<u8> {
 
 #[test]
 fn head_stops_before_payload_and_checks_cuts() {
+    let mut oversized = Cursor::new(4097u32.to_be_bytes());
+    assert!(matches!(
+        wire::read_head(&mut oversized, 4096, 64, COUNTS),
+        Err(wire::Error::Frame)
+    ));
     let msg = [8, 1, 58, 10, 10, 3, b's', b'u', b'm', 18, 3, 1, 2, 3];
     let bytes = frame(&msg);
     let mut cursor = Cursor::new(&bytes);
@@ -128,6 +133,24 @@ fn blob_refuses_before_read_and_hash_pages_are_bounded() {
         blobtree::chunks(u64::MAX, 65536).unwrap(),
         u64::MAX / 65536 + 1
     );
+    let chunk = blobtree::MIN_CHUNK_SIZE;
+    for (size, expected) in [
+        (0, 0),
+        (1, 1),
+        (chunk, 1),
+        (chunk + 1, 2),
+        (u64::MAX, u64::MAX / chunk + 1),
+        (u64::MAX - 1, u64::MAX / chunk + 1),
+        (u64::MAX - u64::MAX % chunk, u64::MAX / chunk),
+    ] {
+        assert_eq!(blobtree::chunks(size, chunk).unwrap(), expected);
+    }
+    for size in [u64::MAX, u64::MAX - 1, u64::MAX - chunk + 2] {
+        assert!(matches!(
+            blobtree::hash_blob(NoRead, size, chunk),
+            Err(blobtree::Error::TooLarge)
+        ));
+    }
     let mut list = [[0; 32]; 2];
     assert!(blobtree::take_hashes(&mut list, 0, &[]).is_err());
     assert!(blobtree::take_hashes(&mut list, 0, &[1; 31]).is_err());
@@ -370,6 +393,8 @@ fn head_checks_name_id_and_body_order_before_payload() {
         (128, 2),
         (16383, 2),
         (16384, 3),
+        ((1u64 << 63) - 1, 9),
+        (1u64 << 63, 10),
         (u64::MAX, 10),
     ] {
         assert_eq!(wire::varint_len(n), len);

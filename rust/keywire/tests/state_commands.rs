@@ -129,7 +129,7 @@ fn outcome_capacity_and_reopening_preserve_outcomes() {
     let epoch = commands.epoch();
     let outcome = commands.execute(command(1), |_| Ok(())).unwrap();
     assert!(matches!(
-        commands.execute(command(2), |_| Ok(())),
+        commands.execute(command(2), |_| panic!("full outcome store ran the handler")),
         Err(Error::Busy)
     ));
     drop(commands);
@@ -686,4 +686,59 @@ fn outcome_clock_resumes_and_longer_retention_keeps_epoch_and_replay() {
     );
     let next = commands.execute(command(2), |_| Ok(())).unwrap();
     assert!(next.at >= 5_400_000);
+}
+
+#[test]
+fn expired_outcomes_make_room_and_original_command_runs_again() {
+    use keywire::state::store::{Outcome, OutcomeMeta, Store};
+    let limits = Limits {
+        max_outcomes: 2,
+        outcome_age: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+    let declarations =
+        Declarations::new(vec![Collection::owned("items", Access::MEMBERS)], limits, 1).unwrap();
+    let state = Arc::new(OwnedState::open(store.clone(), declarations, limits).unwrap());
+    store
+        .update(&mut |tx| {
+            tx.set_outcome_meta(OutcomeMeta {
+                epoch: [4; 16],
+                store_epoch: state.epoch(),
+                clock: 3_600_001,
+                age_ms: 3_600_000,
+            })?;
+            for id in [1, 2] {
+                tx.put_outcome(
+                    key(id),
+                    Outcome {
+                        name: "change".into(),
+                        digest: [8; 32],
+                        at: 0,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let commands = Commands::open(state).unwrap();
+    let calls = AtomicUsize::new(0);
+    commands
+        .execute(command(3), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    commands
+        .execute(command(1), |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        commands.status(key(1)).unwrap(),
+        Status::Recorded(_)
+    ));
 }
