@@ -2,50 +2,20 @@
 
 package keywire
 
-import (
-	"context"
-	"errors"
+import "context"
 
-	"github.com/pion/datachannel"
-	"github.com/pion/webrtc/v4"
-)
+// InteropRTCUpgrade invokes the Network's normal service-7 upgrade.
+func (n *Network) InteropRTCUpgrade(ctx context.Context, remote Key) error {
+	carrier := n.primary(remote)
+	if carrier == nil {
+		return ErrUnreachable
+	}
+	_, err := n.dialRTC(ctx, carrier)
+	return err
+}
 
-// InteropRTC attaches an already negotiated channel to the normal connection protocol.
-// It is available only to interoperability test helpers.
-func (n *Network) InteropRTC(ctx context.Context, pc *webrtc.PeerConnection, dc datachannel.ReadWriteCloser, dial bool, remote Key) (*Conn, error) {
-	path := &rtcPath{pc: pc, dc: dc, release: func() {}}
-	if dial {
-		hs, err := dialHandshake(ctx, path, n.cfg.App, n.cfg.Network, n.cfg.Keypair, remote, n.cfg.Roster.Credentials(n.cfg.Keypair.Public), n.cfg.features())
-		if err != nil {
-			_ = path.Close()
-			return nil, err
-		}
-		conn := n.track(newConn(path, hs, n.cfg.Roster.peer(remote), true, n.cfg.Limits, n.cfg.Roster, n.setupConn), false)
-		if conn == nil {
-			return nil, ErrClosed
-		}
-		return conn, nil
-	}
-	first, err := path.ReadInto(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	if len(first) < headerSize || first[0] != wireVersion || first[1] != patternIK {
-		_ = path.Close()
-		return nil, errors.New("invalid handshake header")
-	}
-	hs, peer, err := acceptIK(ctx, path, n.cfg, first[headerSize:])
-	if err != nil {
-		_ = path.Close()
-		return nil, err
-	}
-	if peer.Key != remote || peer.Role == RoleGuest {
-		_ = path.Close()
-		return nil, errors.New("unexpected peer")
-	}
-	conn := n.track(n.acceptedConn(path, hs, peer), true)
-	if conn == nil {
-		return nil, ErrClosed
-	}
-	return conn, nil
+// InteropPrimaryRTC reports whether the Network's selected path is WebRTC.
+func (n *Network) InteropPrimaryRTC(remote Key) bool {
+	conn := n.primary(remote)
+	return conn != nil && conn.rtc
 }
