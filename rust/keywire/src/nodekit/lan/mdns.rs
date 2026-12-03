@@ -104,6 +104,14 @@ async fn send_multicast(
     bytes: &[u8],
     interfaces: &[Ipv4Addr],
 ) -> io::Result<()> {
+    send_to_interfaces(socket, bytes, interfaces, multicast()).await
+}
+async fn send_to_interfaces(
+    socket: &UdpSocket,
+    bytes: &[u8],
+    interfaces: &[Ipv4Addr],
+    destination: SocketAddr,
+) -> io::Result<()> {
     let mut success = false;
     let mut last_error = None;
     for interface in interfaces {
@@ -111,7 +119,7 @@ async fn send_multicast(
             last_error = Some(e);
             continue;
         }
-        match socket.send_to(bytes, multicast()).await {
+        match socket.send_to(bytes, destination).await {
             Ok(_) => success = true,
             Err(e) => last_error = Some(e),
         }
@@ -147,12 +155,75 @@ fn put_name(out: &mut Vec<u8>, name: &str) {
     }
     out.push(0);
 }
+#[cfg(test)]
 fn question(service: &str) -> Vec<u8> {
+    question_name(&service_name(service))
+}
+#[cfg(test)]
+fn question_name(name: &str) -> Vec<u8> {
     let mut out = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    put_name(&mut out, &service_name(service));
+    put_name(&mut out, name);
     put_u16(&mut out, 12);
     put_u16(&mut out, 1);
     out
+}
+fn outbound_question(name: &str) -> io::Result<Vec<u8>> {
+    let mut id = [0; 2];
+    getrandom::fill(&mut id).map_err(|_| io::Error::other("DNS query randomness unavailable"))?;
+    let encoded = encode_presentation_name(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid DNS name"))?;
+    let mut query = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    query.extend_from_slice(&encoded);
+    put_u16(&mut query, 12);
+    put_u16(&mut query, 1);
+    query[..2].copy_from_slice(&id);
+    Ok(query)
+}
+fn encode_presentation_name(name: &str) -> Option<Vec<u8>> {
+    let bytes = name.as_bytes();
+    if bytes == b"." {
+        return Some(vec![0]);
+    }
+    let mut out = vec![0];
+    let mut label = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut value = bytes[i];
+        i += 1;
+        if value == b'.' {
+            let len = out.len() - label - 1;
+            if len == 0 || len > 63 {
+                return None;
+            }
+            out[label] = len as u8;
+            if i == bytes.len() {
+                out.push(0);
+                return (out.len() <= 255).then_some(out);
+            }
+            label = out.len();
+            out.push(0);
+            continue;
+        }
+        if value == b'\\' {
+            value = *bytes.get(i)?;
+            i += 1;
+            if value.is_ascii_digit()
+                && bytes.get(i).is_some_and(u8::is_ascii_digit)
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            {
+                let number = u16::from(value - b'0') * 100
+                    + u16::from(bytes[i] - b'0') * 10
+                    + u16::from(bytes[i + 1] - b'0');
+                value = u8::try_from(number).ok()?;
+                i += 2;
+            }
+        }
+        if out.len() - label > 63 || out.len() >= 254 {
+            return None;
+        }
+        out.push(value);
+    }
+    None
 }
 fn record(out: &mut Vec<u8>, name: &str, kind: u16, ttl: u32, body: &[u8]) {
     put_name(out, name);
@@ -301,9 +372,15 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Option<String> {
     let mut cursor = *pos;
     let mut end = None;
     let mut out = String::new();
-    for _ in 0..128 {
+    let mut wire_len = 0usize;
+    let mut pointers = 0;
+    for _ in 0..256 {
         let len = *bytes.get(cursor)?;
         if len & 0xc0 == 0xc0 {
+            pointers += 1;
+            if pointers > 126 {
+                return None;
+            }
             let next = usize::from(len & 0x3f) << 8 | usize::from(*bytes.get(cursor + 1)?);
             if end.is_none() {
                 end = Some(cursor + 2);
@@ -320,14 +397,32 @@ fn read_name(bytes: &[u8], pos: &mut usize) -> Option<String> {
         cursor += 1;
         if len == 0 {
             *pos = end.unwrap_or(cursor);
+            if out.is_empty() {
+                out.push('.');
+            }
             return Some(out);
         }
         let label = bytes.get(cursor..cursor + usize::from(len))?;
-        let text = std::str::from_utf8(label).ok()?;
-        if out.len() + text.len() + 1 > 255 {
+        wire_len += label.len() + 1;
+        if wire_len >= 255 {
             return None;
         }
-        out.push_str(text);
+        for &byte in label {
+            if matches!(
+                byte,
+                b'.' | b' ' | b'\'' | b'@' | b';' | b'(' | b')' | b'"' | b'\\'
+            ) {
+                out.push('\\');
+                out.push(char::from(byte));
+            } else if !(b' '..=b'~').contains(&byte) {
+                out.push('\\');
+                out.push(char::from(b'0' + byte / 100));
+                out.push(char::from(b'0' + byte / 10 % 10));
+                out.push(char::from(b'0' + byte % 10));
+            } else {
+                out.push(char::from(byte));
+            }
+        }
         out.push('.');
         cursor += usize::from(len);
     }
@@ -346,22 +441,54 @@ struct DnsRecord {
     name: String,
     data: Data,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
+struct PendingEntry {
+    name: String,
+    port: u16,
+    txt: Option<Vec<u8>>,
+    ipv4: Option<Ipv4Addr>,
+    has_ipv6: bool,
+    sent: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 struct Cache {
-    records: Vec<DnsRecord>,
+    entries: Vec<PendingEntry>,
+    names: Vec<(String, usize)>,
+    last: Option<usize>,
 }
 impl Cache {
+    fn ensure(&mut self, name: &str) -> Option<usize> {
+        if let Some((_, index)) = self.names.iter().find(|(key, _)| key == name) {
+            return Some(*index);
+        }
+        if self.names.len() == MAX_CACHED_RECORDS || self.entries.len() == MAX_CACHED_RECORDS {
+            return None;
+        }
+        let index = self.entries.len();
+        self.entries.push(PendingEntry {
+            name: name.to_owned(),
+            ..Default::default()
+        });
+        self.names.push((name.to_owned(), index));
+        Some(index)
+    }
+    fn alias(&mut self, name: &str, index: usize) {
+        if let Some((_, old)) = self.names.iter_mut().find(|(key, _)| key == name) {
+            *old = index;
+        } else if self.names.len() < MAX_CACHED_RECORDS {
+            self.names.push((name.to_owned(), index));
+        }
+    }
     fn packet(&mut self, bytes: &[u8]) {
-        if bytes.len() < 12
-            || bytes.len() > MAX_PACKET
-            || u16_at(bytes, 2).unwrap_or(0) & 0x8000 == 0
-        {
+        self.last = None;
+        if bytes.len() < 12 || bytes.len() > MAX_PACKET {
             return;
         }
         let questions = usize::from(u16_at(bytes, 4).unwrap_or(0));
-        let count = usize::from(u16_at(bytes, 6).unwrap_or(0))
-            + usize::from(u16_at(bytes, 8).unwrap_or(0))
-            + usize::from(u16_at(bytes, 10).unwrap_or(0));
+        let answers = usize::from(u16_at(bytes, 6).unwrap_or(0));
+        let authorities = usize::from(u16_at(bytes, 8).unwrap_or(0));
+        let count = answers + authorities + usize::from(u16_at(bytes, 10).unwrap_or(0));
         let mut pos = 12;
         for _ in 0..questions {
             if read_name(bytes, &mut pos).is_none() || bytes.get(pos..pos + 4).is_none() {
@@ -370,11 +497,11 @@ impl Cache {
             pos += 4;
         }
         let mut updates = Vec::new();
-        for _ in 0..count {
+        for index in 0..count {
             let Some(name) = read_name(bytes, &mut pos) else {
                 return;
             };
-            let (Some(kind), Some(class), Some(ttl), Some(len)) = (
+            let (Some(kind), Some(_class), Some(_ttl), Some(len)) = (
                 u16_at(bytes, pos),
                 u16_at(bytes, pos + 2),
                 u32_at(bytes, pos + 4),
@@ -387,100 +514,109 @@ impl Cache {
                 Some(end) if end <= bytes.len() => end,
                 _ => return,
             };
-            let data = if class & 0x7fff != 1 {
-                None
-            } else {
-                match kind {
-                    12 => {
-                        let mut p = pos;
-                        read_name(bytes, &mut p).filter(|_| p == end).map(Data::Ptr)
-                    }
-                    33 if len >= 7 => {
-                        let mut p = pos + 6;
-                        let port = u16_at(bytes, pos + 4);
-                        match (port, read_name(bytes, &mut p)) {
-                            (Some(port), Some(host)) if p == end => Some(Data::Srv { port, host }),
-                            _ => None,
-                        }
-                    }
-                    16 => Some(Data::Txt(bytes[pos..end].to_vec())),
-                    1 if len == 4 => Some(Data::A(Ipv4Addr::new(
-                        bytes[pos],
-                        bytes[pos + 1],
-                        bytes[pos + 2],
-                        bytes[pos + 3],
-                    ))),
-                    28 if len == 16 => {
-                        let mut octets = [0; 16];
-                        octets.copy_from_slice(&bytes[pos..end]);
-                        Some(Data::Aaaa(Ipv6Addr::from(octets)))
-                    }
-                    _ => None,
+            let data = match kind {
+                12 => {
+                    let mut p = pos;
+                    read_name(bytes, &mut p).filter(|_| p == end).map(Data::Ptr)
                 }
+                33 if len >= 7 => {
+                    let mut p = pos + 6;
+                    let port = u16_at(bytes, pos + 4);
+                    match (port, read_name(bytes, &mut p)) {
+                        (Some(port), Some(host)) if p == end => Some(Data::Srv { port, host }),
+                        _ => None,
+                    }
+                }
+                16 => {
+                    let mut offset = pos;
+                    while offset < end {
+                        offset += 1 + usize::from(bytes[offset]);
+                    }
+                    (offset == end).then(|| Data::Txt(bytes[pos..end].to_vec()))
+                }
+                1 if len == 4 => Some(Data::A(Ipv4Addr::new(
+                    bytes[pos],
+                    bytes[pos + 1],
+                    bytes[pos + 2],
+                    bytes[pos + 3],
+                ))),
+                28 if len == 16 => {
+                    let mut octets = [0; 16];
+                    octets.copy_from_slice(&bytes[pos..end]);
+                    Some(Data::Aaaa(Ipv6Addr::from(octets)))
+                }
+                _ => None,
             };
             pos = end;
-            if class & 0x7fff == 1 && matches!(kind, 1 | 12 | 28 | 33) && data.is_none() {
+            if matches!(kind, 1 | 12 | 16 | 28 | 33) && data.is_none() {
                 return;
             }
-            if let Some(data) = data
+            if (index < answers || index >= answers + authorities)
+                && let Some(data) = data
                 && updates.len() < MAX_CACHED_RECORDS
             {
-                updates.push((DnsRecord { name, data }, ttl));
+                updates.push(DnsRecord { name, data });
             }
         }
-        for (record, ttl) in updates {
-            if ttl == 0 {
-                self.records.retain(|old| old != &record);
-                continue;
+        for record in updates {
+            let index = match &record.data {
+                Data::Ptr(target) => self.ensure(target),
+                _ => self.ensure(&record.name),
+            };
+            let Some(index) = index else { continue };
+            match record.data {
+                Data::Ptr(_) => (),
+                Data::Srv { port, host } => {
+                    if host != record.name {
+                        self.alias(&host, index);
+                    }
+                    self.entries[index].port = port;
+                }
+                Data::Txt(txt) => self.entries[index].txt = Some(txt),
+                Data::A(ip) => self.entries[index].ipv4 = Some(ip),
+                Data::Aaaa(_) => self.entries[index].has_ipv6 = true,
             }
-            if matches!(record.data, Data::Srv { .. } | Data::Txt(_)) {
-                self.records.retain(|old| {
-                    !(old.name == record.name
-                        && std::mem::discriminant(&old.data)
-                            == std::mem::discriminant(&record.data))
-                });
-            }
-            if !self.records.contains(&record) && self.records.len() < MAX_CACHED_RECORDS {
-                self.records.push(record);
-            }
+            self.last = Some(index);
         }
     }
+    fn collect(
+        &mut self,
+        service: &str,
+        prefixes: &[(Ipv4Addr, u8)],
+        result: &mut Vec<Found>,
+    ) -> Option<String> {
+        let index = self.last?;
+        let entry = &mut self.entries[index];
+        if entry.port == 0 || entry.txt.is_none() || (entry.ipv4.is_none() && !entry.has_ipv6) {
+            return Some(entry.name.clone());
+        }
+        if entry.sent {
+            return None;
+        }
+        // The Go client emits each complete entry once, including entries
+        // that the keywire discovery layer subsequently refuses.
+        entry.sent = true;
+        let txt = entry.txt.as_deref()?;
+        if !entry.name.ends_with(&format!(".{}", service_name(service))) {
+            return None;
+        }
+        if let Some(found) = parse_txt(txt, entry.port, entry.ipv4, prefixes) {
+            if let Some(old) = result.iter_mut().find(|old| old.key == found.key) {
+                *old = found;
+            } else if result.len() < MAX_FOUND {
+                result.push(found);
+            }
+        }
+        None
+    }
+    #[cfg(test)]
     fn found(&self, service: &str, prefixes: &[(Ipv4Addr, u8)]) -> Vec<Found> {
-        let wanted = service_name(service);
-        let mut result: Vec<Found> = Vec::with_capacity(MAX_FOUND);
-        for srv in &self.records {
-            let Data::Srv { port, host } = &srv.data else {
-                continue;
-            };
-            let instance = &srv.name;
-            if !instance.ends_with(&format!(".{wanted}")) {
-                continue;
-            }
-            let Some(txt) = self.records.iter().find_map(|r| match &r.data {
-                Data::Txt(txt) if &r.name == instance => Some(txt.as_slice()),
-                _ => None,
-            }) else {
-                continue;
-            };
-            let resolved = self.records.iter().find_map(|r| match r.data {
-                Data::A(addr) if r.name == *host => Some(addr),
-                _ => None,
-            });
-            if resolved.is_none()
-                && !self
-                    .records
-                    .iter()
-                    .any(|r| r.name == *host && matches!(r.data, Data::Aaaa(_)))
-            {
-                continue;
-            }
-            if let Some(found) = parse_txt(txt, *port, resolved, prefixes) {
-                if let Some(old) = result.iter_mut().find(|old| old.key == found.key) {
-                    *old = found;
-                } else if result.len() < MAX_FOUND {
-                    result.push(found);
-                }
-            }
+        let mut cache = self.clone();
+        let mut result = Vec::with_capacity(MAX_FOUND);
+        for index in 0..cache.entries.len() {
+            cache.entries[index].sent = false;
+            cache.last = Some(index);
+            let _ = cache.collect(service, prefixes, &mut result);
         }
         result.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
         result
@@ -632,18 +768,35 @@ pub async fn discover(service: &str, wait: Duration) -> Result<Vec<Found>, Error
     let deadline = Instant::now().checked_add(wait).ok_or(Error::Timeout)?;
     let (multicast, interfaces) = socket()?;
     let unicast = query_socket()?;
-    send_multicast(&unicast, &question(service), &interfaces).await?;
+    send_multicast(
+        &unicast,
+        &outbound_question(&service_name(service))?,
+        &interfaces,
+    )
+    .await?;
     let prefixes = local_prefixes();
-    collect_answers(&multicast, &unicast, service, &prefixes, deadline).await
+    collect_answers(
+        &multicast,
+        &unicast,
+        service,
+        &prefixes,
+        &interfaces,
+        self::multicast(),
+        deadline,
+    )
+    .await
 }
 async fn collect_answers(
     multicast: &UdpSocket,
     unicast: &UdpSocket,
     service: &str,
     prefixes: &[(Ipv4Addr, u8)],
+    interfaces: &[Ipv4Addr],
+    followup_destination: SocketAddr,
     deadline: Instant,
 ) -> Result<Vec<Found>, Error> {
     let mut cache = Cache::default();
+    let mut found = Vec::with_capacity(MAX_FOUND);
     let mut multicast_buf = vec![0; MAX_PACKET];
     let mut unicast_buf = vec![0; MAX_PACKET];
     loop {
@@ -661,12 +814,25 @@ async fn collect_answers(
             }
         };
         match timeout_at(deadline, received).await {
-            Ok(Ok(())) => (),
+            Ok(Ok(())) => {
+                if let Some(name) = cache.collect(service, prefixes, &mut found) {
+                    // Go ignores a failed follow-up and keeps listening. The
+                    // search deadline still bounds this socket operation.
+                    if let Ok(query) = outbound_question(&name) {
+                        let _ = timeout_at(
+                            deadline,
+                            send_to_interfaces(unicast, &query, interfaces, followup_destination),
+                        )
+                        .await;
+                    }
+                }
+            }
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => break,
         }
     }
-    Ok(cache.found(service, prefixes))
+    found.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.cmp(&b.key)));
+    Ok(found)
 }
 type ActiveAdvert = (Advert, Arc<UdpSocket>, Vec<Ipv4Addr>, JoinHandle<()>);
 
@@ -820,6 +986,8 @@ mod tests {
             &unicast,
             &first.service,
             &[],
+            &[],
+            super::multicast(),
             Instant::now() + Duration::from_millis(100),
         )
         .await
@@ -827,6 +995,101 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(found.iter().any(|node| node.key == first.key));
         assert!(found.iter().any(|node| node.key == second.key));
+    }
+    #[tokio::test]
+    async fn discovery_retains_the_first_complete_datagram_during_the_search() {
+        let multicast = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let unicast = query_socket().unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let first = advert();
+        let mut changed = first.clone();
+        changed.name = "Changed node".into();
+        let target = multicast.local_addr().unwrap();
+        for (advert, ttl) in [(&first, 120), (&changed, 120), (&changed, 0)] {
+            sender
+                .send_to(&advertisement(advert, ttl).unwrap(), target)
+                .await
+                .unwrap();
+        }
+        let found = collect_answers(
+            &multicast,
+            &unicast,
+            &first.service,
+            &[],
+            &[],
+            super::multicast(),
+            Instant::now() + Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, first.name);
+    }
+    #[tokio::test]
+    async fn discovery_queries_incomplete_entries_and_accepts_the_response() {
+        let multicast = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let unicast = query_socket().unwrap();
+        let responder = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ad = advert();
+        let records = AdvertRecords::new(&ad, 120).unwrap();
+        let mut answer = Answer::new(0);
+        answer.add(&records.ptr).unwrap();
+        responder
+            .send_to(&answer.finish().unwrap(), multicast.local_addr().unwrap())
+            .await
+            .unwrap();
+        let interfaces = [Ipv4Addr::LOCALHOST];
+        let collect = collect_answers(
+            &multicast,
+            &unicast,
+            &ad.service,
+            &[],
+            &interfaces,
+            responder.local_addr().unwrap(),
+            Instant::now() + Duration::from_secs(1),
+        );
+        let respond = async {
+            let mut buf = [0; MAX_PACKET];
+            let (len, source) =
+                tokio::time::timeout(Duration::from_millis(500), responder.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut position = 12;
+            assert_eq!(
+                read_name(&buf[..len], &mut position).as_deref(),
+                Some(records.instance.as_str())
+            );
+            assert_eq!(u16_at(&buf[..len], position), Some(12));
+            assert_eq!(u16_at(&buf[..len], position + 2), Some(1));
+            responder
+                .send_to(&advertisement(&ad, 120).unwrap(), source)
+                .await
+                .unwrap();
+        };
+        let (found, ()) = tokio::join!(collect, respond);
+        let found = found.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, ad.key);
+    }
+    #[test]
+    fn malformed_txt_rejects_the_entire_packet() {
+        let ad = advert();
+        let records = AdvertRecords::new(&ad, 120).unwrap();
+        let mut bad_txt = Vec::new();
+        record(&mut bad_txt, &records.instance, 16, 120, &[5, b'a']);
+        let mut answer = Answer::new(0);
+        answer.add(&records.srv).unwrap();
+        answer.add(&bad_txt).unwrap();
+        answer.add(&records.addresses[0]).unwrap();
+        let mut cache = Cache::default();
+        cache.packet(&answer.finish().unwrap());
+        assert!(cache.entries.is_empty());
+        cache.packet(&advertisement(&ad, 120).unwrap());
+        let mut found = Vec::new();
+        cache.collect(&ad.service, &[], &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, ad.key);
     }
     #[test]
     fn complete_entries_need_an_address_but_not_a_ptr() {
@@ -860,6 +1123,97 @@ mod tests {
         assert_eq!(ipv6_only.found(&ad.service, &[]).len(), 1);
     }
     #[test]
+    fn discovery_emits_only_the_last_entry_touched_by_each_packet() {
+        let first = advert();
+        let mut second = first.clone();
+        second.key = [3; 32];
+        second.name = "Second node".into();
+        let a = AdvertRecords::new(&first, 120).unwrap();
+        let b = AdvertRecords::new(&second, 120).unwrap();
+        let mut answer = Answer::new(0);
+        for record in [
+            &a.srv,
+            &a.txt,
+            &a.addresses[0],
+            &b.srv,
+            &b.txt,
+            &b.addresses[0],
+        ] {
+            answer.add(record).unwrap();
+        }
+        let mut cache = Cache::default();
+        let mut found = Vec::new();
+        cache.packet(&answer.finish().unwrap());
+        let _ = cache.collect(&first.service, &[], &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, second.key);
+
+        let mut answer = Answer::new(0);
+        answer.add(&a.txt).unwrap();
+        cache.packet(&answer.finish().unwrap());
+        let _ = cache.collect(&first.service, &[], &mut found);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|entry| entry.key == first.key));
+    }
+    #[test]
+    fn incomplete_entry_requests_the_instance_and_complete_entries_do_not() {
+        let ad = advert();
+        let records = AdvertRecords::new(&ad, 120).unwrap();
+        let mut cache = Cache::default();
+        let mut found = Vec::new();
+        let mut answer = Answer::new(0);
+        answer.add(&records.ptr).unwrap();
+        cache.packet(&answer.finish().unwrap());
+        let name = cache.collect(&ad.service, &[], &mut found).unwrap();
+        assert_eq!(name, records.instance);
+        let query = question_name(&name);
+        assert_eq!(u16_at(&query, 2), Some(0));
+        assert_eq!(u16_at(&query, 4), Some(1));
+        let mut position = 12;
+        assert_eq!(
+            read_name(&query, &mut position).as_deref(),
+            Some(name.as_str())
+        );
+        assert_eq!(u16_at(&query, position), Some(12));
+        assert_eq!(u16_at(&query, position + 2), Some(1));
+        assert_eq!(position + 4, query.len());
+        let ids = (0..16)
+            .map(|_| {
+                let outbound = outbound_question(&name).unwrap();
+                assert_eq!(&outbound[2..], &query[2..]);
+                [outbound[0], outbound[1]]
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(ids.len() > 1);
+
+        cache.packet(&advertisement(&ad, 120).unwrap());
+        assert!(cache.collect(&ad.service, &[], &mut found).is_none());
+        assert_eq!(found.len(), 1);
+        cache.packet(&advertisement(&ad, 120).unwrap());
+        assert!(cache.collect(&ad.service, &[], &mut found).is_none());
+        assert_eq!(found.len(), 1);
+        cache.packet(&question(&ad.service));
+        assert!(cache.collect(&ad.service, &[], &mut found).is_none());
+    }
+    #[test]
+    fn srv_alias_discards_an_address_received_before_the_alias() {
+        let ad = advert();
+        let records = AdvertRecords::new(&ad, 120).unwrap();
+        let mut cache = Cache::default();
+        let mut first = Answer::new(0);
+        first.add(&records.addresses[0]).unwrap();
+        cache.packet(&first.finish().unwrap());
+        let mut second = Answer::new(0);
+        second.add(&records.srv).unwrap();
+        second.add(&records.txt).unwrap();
+        cache.packet(&second.finish().unwrap());
+        assert!(cache.found(&ad.service, &[]).is_empty());
+        let mut third = Answer::new(0);
+        third.add(&records.addresses[0]).unwrap();
+        cache.packet(&third.finish().unwrap());
+        assert_eq!(cache.found(&ad.service, &[]).len(), 1);
+    }
+    #[test]
     fn records_round_trip_select_addresses_and_goodbye() {
         let ad = advert();
         let packet = advertisement(&ad, 120).unwrap();
@@ -878,7 +1232,86 @@ mod tests {
         );
         assert!(cache.found("_other._tcp", &[]).is_empty());
         cache.packet(&advertisement(&ad, 0).unwrap());
-        assert!(cache.found(&ad.service, &[]).is_empty());
+        assert_eq!(cache.found(&ad.service, &[]).len(), 1);
+    }
+    #[test]
+    fn discovery_keeps_first_complete_entry_when_records_change_or_disappear() {
+        let advert = advert();
+        let mut cache = Cache::default();
+        let mut found = Vec::new();
+        cache.packet(&advertisement(&advert, 120).unwrap());
+        let _ = cache.collect(&advert.service, &[], &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, advert.name);
+
+        let mut changed = advert.clone();
+        changed.name = "Changed node".into();
+        cache.packet(&advertisement(&changed, 120).unwrap());
+        let _ = cache.collect(&advert.service, &[], &mut found);
+        assert_eq!(found[0].name, advert.name);
+        cache.packet(&advertisement(&changed, 0).unwrap());
+        let _ = cache.collect(&advert.service, &[], &mut found);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, advert.name);
+
+        let mut zero_ttl = Cache::default();
+        zero_ttl.packet(&advertisement(&advert, 0).unwrap());
+        assert_eq!(zero_ttl.found(&advert.service, &[]).len(), 1);
+
+        // The Go mDNS client sends a complete entry only once, even if
+        // its first TXT data is invalid and a later packet corrects it.
+        let records = AdvertRecords::new(&advert, 120).unwrap();
+        let mut bad_txt = records.txt.clone();
+        let version = bad_txt.windows(3).position(|v| v == b"v=1").unwrap();
+        bad_txt[version + 2] = b'2';
+        let mut answer = Answer::new(0);
+        answer.add(&records.srv).unwrap();
+        answer.add(&bad_txt).unwrap();
+        answer.add(&records.addresses[0]).unwrap();
+        let mut cache = Cache::default();
+        let mut found = Vec::new();
+        cache.packet(&answer.finish().unwrap());
+        let _ = cache.collect(&advert.service, &[], &mut found);
+        assert!(cache.entries.iter().any(|entry| entry.sent));
+        assert!(found.is_empty());
+        cache.packet(&advertisement(&advert, 120).unwrap());
+        let _ = cache.collect(&advert.service, &[], &mut found);
+        assert!(found.is_empty());
+    }
+    #[test]
+    fn discovery_ignores_authority_records_but_accepts_additional_records() {
+        let advert = advert();
+        let mut packet = advertisement(&advert, 120).unwrap();
+        let records = u16_at(&packet, 6).unwrap();
+        packet[6..8].copy_from_slice(&0u16.to_be_bytes());
+        packet[8..10].copy_from_slice(&records.to_be_bytes());
+        let mut cache = Cache::default();
+        cache.packet(&packet);
+        assert!(cache.found(&advert.service, &[]).is_empty());
+        packet[8..10].copy_from_slice(&0u16.to_be_bytes());
+        packet[10..12].copy_from_slice(&records.to_be_bytes());
+        cache.packet(&packet);
+        assert_eq!(cache.found(&advert.service, &[]).len(), 1);
+    }
+    #[test]
+    fn discovery_accepts_record_classes_like_the_go_mdns_client() {
+        let advert = advert();
+        let mut packet = advertisement(&advert, 120).unwrap();
+        let count = u16_at(&packet, 6).unwrap();
+        let mut pos = 12;
+        for _ in 0..count {
+            read_name(&packet, &mut pos).unwrap();
+            packet[pos + 2..pos + 4].copy_from_slice(&3u16.to_be_bytes());
+            let len = usize::from(u16_at(&packet, pos + 8).unwrap());
+            pos += 10 + len;
+        }
+        let mut cache = Cache::default();
+        cache.packet(&packet);
+        assert_eq!(cache.found(&advert.service, &[]).len(), 1);
+        packet[2..4].copy_from_slice(&0u16.to_be_bytes());
+        let mut query_cache = Cache::default();
+        query_cache.packet(&packet);
+        assert_eq!(query_cache.found(&advert.service, &[]).len(), 1);
     }
     #[test]
     fn wire_records_interoperate_with_go_mdns() {
@@ -1014,7 +1447,39 @@ mod tests {
         for n in 0..q.len() {
             cache.packet(&q[..n]);
         }
-        assert!(cache.records.is_empty());
+        assert!(cache.entries.is_empty());
+    }
+    #[test]
+    fn dns_presentation_names_round_trip_arbitrary_label_bytes() {
+        let raw = [4, b'a', b'.', b'\\', 255, 4, b't', b'e', b's', b't', 0];
+        let mut position = 0;
+        let name = read_name(&raw, &mut position).unwrap();
+        assert_eq!(name, r"a\.\\\255.test.");
+        assert_eq!(position, raw.len());
+        assert_eq!(encode_presentation_name(&name).unwrap(), raw);
+        let query = outbound_question(&name).unwrap();
+        assert_eq!(&query[12..12 + raw.len()], raw);
+        assert_eq!(read_name(&[0], &mut 0).as_deref(), Some("."));
+        assert_eq!(encode_presentation_name(".").unwrap(), [0]);
+        for invalid in ["no-final-dot", "a..b.", r"a\999.", r"a\"] {
+            assert!(encode_presentation_name(invalid).is_none());
+        }
+        let mut chain = Vec::new();
+        for i in 0..126u16 {
+            let next = (i + 1) * 2;
+            chain.push(0xc0 | (next >> 8) as u8);
+            chain.push(next as u8);
+        }
+        chain.extend_from_slice(&[1, b'a', 1, b'b', 0]);
+        assert_eq!(read_name(&chain, &mut 0).as_deref(), Some("a.b."));
+        let mut chain = Vec::new();
+        for i in 0..127u16 {
+            let next = (i + 1) * 2;
+            chain.push(0xc0 | (next >> 8) as u8);
+            chain.push(next as u8);
+        }
+        chain.extend_from_slice(&[1, b'a', 1, b'b', 0]);
+        assert!(read_name(&chain, &mut 0).is_none());
     }
     #[test]
     fn questions_follow_go_name_type_and_header_rules() {

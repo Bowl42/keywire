@@ -35,6 +35,65 @@ fn node() -> discovery::Node {
         info: vec![1, 2, 3],
     }
 }
+
+#[tokio::test]
+async fn customized_transport_retains_headers_and_never_follows_redirects() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-keywire-test", "custom".parse().unwrap());
+    let builder = reqwest::Client::builder()
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::limited(10));
+    let client = Client::with_builder(builder, std::time::Duration::from_secs(2)).unwrap();
+    let (url, request) = server(200, b"[]".to_vec()).await;
+    assert!(client.nearby(&url).await.unwrap().is_empty());
+    assert!(
+        String::from_utf8(request.await.unwrap())
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("x-keywire-test: custom\r\n")
+    );
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let target_address = target.local_addr().unwrap();
+    let response = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(stream.read(&mut request).await.unwrap() > 0);
+        stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://{target_address}/nearby\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    });
+    assert!(matches!(client.nearby(&url).await, Err(Error::Status(302))));
+    response.await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), target.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn customized_transport_uses_the_supplied_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(stream.read(&mut request).await.unwrap() > 0);
+        let mut byte = [0];
+        stream.read(&mut byte).await.unwrap()
+    });
+    let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60));
+    let client = Client::with_builder(builder, std::time::Duration::from_millis(50)).unwrap();
+    assert!(matches!(client.nearby(&url).await, Err(Error::Http(error)) if error.is_timeout()));
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
 #[tokio::test]
 async fn nearby_and_reach_requests_and_refusals() {
     let client = Client::with_defaults().unwrap();

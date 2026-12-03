@@ -140,6 +140,7 @@ fn build(package: &str, name: &str) -> PathBuf {
 pub fn helper(name: &str) -> PathBuf {
     static CONNECTION: OnceLock<PathBuf> = OnceLock::new();
     static PAIR: OnceLock<PathBuf> = OnceLock::new();
+    static LAN: OnceLock<PathBuf> = OnceLock::new();
     match name {
         "connection" => CONNECTION
             .get_or_init(|| {
@@ -156,6 +157,9 @@ pub fn helper(name: &str) -> PathBuf {
                     "keywire-interop-pair-dialer",
                 )
             })
+            .clone(),
+        "lan" => LAN
+            .get_or_init(|| build("./internal/interop/lan", "keywire-interop-lan"))
             .clone(),
         _ => panic!("unknown interop helper"),
     }

@@ -439,11 +439,16 @@ fn wire(listing: &Listing, code: &str, until: Option<Instant>, now: Instant) -> 
     }
 }
 fn jitter(delay: Duration) -> Duration {
-    let mut bytes = [0; 2];
+    let mut bytes = [0; 8];
     let _ = getrandom::fill(&mut bytes);
-    let factor = 800u128 + u128::from(u16::from_be_bytes(bytes)) * 400 / 65535;
-    Duration::from_millis((delay.as_millis() * factor / 1000).min(u64::MAX as u128) as u64)
+    jitter_sample(delay, u64::from_be_bytes(bytes) >> 11)
 }
+fn jitter_sample(delay: Duration, sample: u64) -> Duration {
+    let fraction = sample as f64 / (1_u64 << 53) as f64;
+    let nanos = delay.as_nanos() as f64 * (0.8 + 0.4 * fraction);
+    Duration::from_nanos(nanos.min(u64::MAX as f64) as u64)
+}
+
 async fn run(
     shared: Arc<Mutex<Shared>>,
     registrations: Registrations,
@@ -606,5 +611,21 @@ async fn run(
         state.page_changes.take();
         state.pages.clear();
         state.page_regs.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_jitter_keeps_submillisecond_precision() {
+        let delay = Duration::from_nanos(10_000_123);
+        assert_eq!(jitter_sample(delay, 0), Duration::from_nanos(8_000_098));
+        assert_eq!(jitter_sample(delay, 1_u64 << 52), delay);
+        assert_eq!(
+            jitter_sample(delay, (1_u64 << 53) - 1),
+            Duration::from_nanos(12_000_147)
+        );
     }
 }

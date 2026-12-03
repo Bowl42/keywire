@@ -37,11 +37,14 @@ async fn denied_knocks_cool_down_but_invites_pass() {
             Approval {
                 allow: true,
                 temporary: true,
-                ..Approval::default()
+                expires_ms: 1_800_003_600_000,
+                meta: vec![1, 2, 3],
             }
         })
         .await;
     assert!(result.allow && result.temporary);
+    assert_eq!(result.expires_ms, 1_800_003_600_000);
+    assert_eq!(result.meta, [1, 2, 3]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 #[tokio::test]
@@ -142,6 +145,54 @@ async fn cooldown_uses_the_supplied_clock() {
                 ..Default::default()
             }
         })
+        .await
+        .allow
+    );
+}
+
+#[tokio::test]
+async fn clock_is_read_on_entry_and_again_on_refusal() {
+    use std::time::Instant;
+
+    let gate = KnockGate::new(Duration::from_secs(10));
+    let start = Instant::now();
+    let calls = AtomicUsize::new(0);
+    let clock = || {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        start + Duration::from_secs(if call == 0 { 0 } else { 9 })
+    };
+    assert!(
+        !gate
+            .approve_with_clock(pairing(Pattern::Knock), clock, |_| async {
+                Approval::default()
+            })
+            .await
+            .allow
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let approve = |_| async {
+        Approval {
+            allow: true,
+            ..Default::default()
+        }
+    };
+    assert!(
+        !gate
+            .approve_with_clock(
+                pairing(Pattern::Knock),
+                || start + Duration::from_secs(10),
+                approve
+            )
+            .await
+            .allow
+    );
+    assert!(
+        gate.approve_with_clock(
+            pairing(Pattern::Knock),
+            || start + Duration::from_secs(19),
+            approve
+        )
         .await
         .allow
     );
