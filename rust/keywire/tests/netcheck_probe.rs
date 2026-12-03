@@ -49,6 +49,45 @@ async fn check_compares_ports_and_preserves_order() {
 }
 
 #[tokio::test]
+async fn probes_share_one_ipv4_socket_across_distinct_servers() {
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let servers = vec![
+        first.local_addr().unwrap().to_string(),
+        second.local_addr().unwrap().to_string(),
+    ];
+    let respond = |socket: UdpSocket| {
+        tokio::spawn(async move {
+            let mut request = [0; 256];
+            let (size, peer) = socket.recv_from(&mut request).await.unwrap();
+            assert!(size >= 20);
+            let id = request[8..20].try_into().unwrap();
+            socket
+                .send_to(&stun::binding_response(id, peer), peer)
+                .await
+                .unwrap();
+            peer
+        })
+    };
+    let first = respond(first);
+    let second = respond(second);
+    let report = netcheck::check(&Config {
+        stun: servers,
+        stun_timeout: Duration::from_secs(1),
+        portmap_timeout: Duration::from_millis(10),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    assert_eq!(first, second);
+    assert_eq!(report.servers[0].ipv4, Some(first));
+    assert_eq!(report.servers[1].ipv4, Some(second));
+    assert_eq!(report.ports_vary, Some(false));
+}
+
+#[tokio::test]
 async fn mapped_ipv6_server_uses_the_ipv4_socket() {
     let (server, task) = server("192.0.2.4:1234".parse().unwrap()).await;
     let port = server.parse::<SocketAddr>().unwrap().port();

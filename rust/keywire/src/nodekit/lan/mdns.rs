@@ -63,33 +63,51 @@ fn socket() -> io::Result<(UdpSocket, Vec<Ipv4Addr>)> {
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
     socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT).into())?;
-    let mut joined = Vec::with_capacity(64);
-    if let Ok(interfaces) = if_addrs::get_if_addrs() {
-        for interface in interfaces {
-            if !interface.is_oper_up() {
-                continue;
-            }
-            if let IpAddr::V4(addr) = interface.ip() {
-                if addr.is_unspecified() || joined.contains(&addr) {
-                    continue;
-                }
-                if socket.join_multicast_v4(&MULTICAST, &addr).is_ok() {
-                    joined.push(addr);
-                }
-                if joined.len() == 64 {
-                    break;
-                }
-            }
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    let addresses = interfaces.into_iter().filter_map(|interface| {
+        if !interface.is_oper_up() {
+            return None;
         }
-    }
-    if joined.is_empty() {
+        match interface.ip() {
+            IpAddr::V4(addr) => Some(addr),
+            IpAddr::V6(_) => None,
+        }
+    });
+    let (mut interfaces, joined) = join_interfaces(addresses, |addr| {
+        socket.join_multicast_v4(&MULTICAST, &addr)
+    });
+    if !joined {
         socket.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED)?;
-        joined.push(Ipv4Addr::UNSPECIFIED);
+    }
+    if interfaces.is_empty() {
+        interfaces.push(Ipv4Addr::UNSPECIFIED);
     }
     socket.set_multicast_loop_v4(true)?;
     socket.set_multicast_ttl_v4(255)?;
     socket.set_nonblocking(true)?;
-    Ok((UdpSocket::from_std(socket.into())?, joined))
+    Ok((UdpSocket::from_std(socket.into())?, interfaces))
+}
+fn join_interfaces(
+    addresses: impl IntoIterator<Item = Ipv4Addr>,
+    mut join: impl FnMut(Ipv4Addr) -> io::Result<()>,
+) -> (Vec<Ipv4Addr>, bool) {
+    let mut interfaces = Vec::with_capacity(64);
+    let mut joined = false;
+    for addr in addresses {
+        if addr.is_unspecified() || interfaces.contains(&addr) {
+            continue;
+        }
+        if interfaces.len() == 64 {
+            if !addr.is_loopback() && interfaces.iter().all(Ipv4Addr::is_loopback) {
+                interfaces.pop();
+            } else {
+                continue;
+            }
+        }
+        joined |= join(addr).is_ok();
+        interfaces.push(addr);
+    }
+    (interfaces, joined)
 }
 fn query_socket() -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -107,14 +125,14 @@ async fn send_multicast(
     send_to_interfaces(socket, bytes, interfaces, multicast()).await
 }
 #[derive(Default)]
-struct InterfaceSends {
+struct InterfaceAttempts {
     has_non_loopback: bool,
     non_loopback_success: bool,
     loopback_success: bool,
     non_loopback_error: Option<io::Error>,
     loopback_error: Option<io::Error>,
 }
-impl InterfaceSends {
+impl InterfaceAttempts {
     fn record(&mut self, interface: Ipv4Addr, result: io::Result<()>) {
         if interface.is_loopback() {
             match result {
@@ -147,7 +165,7 @@ async fn send_to_interfaces(
     interfaces: &[Ipv4Addr],
     destination: SocketAddr,
 ) -> io::Result<()> {
-    let mut sends = InterfaceSends::default();
+    let mut sends = InterfaceAttempts::default();
     for &interface in interfaces {
         let result = match socket2::SockRef::from(socket).set_multicast_if_v4(&interface) {
             Ok(()) => socket.send_to(bytes, destination).await.map(|_| ()),
@@ -977,10 +995,53 @@ mod tests {
         }
     }
     #[test]
+    fn failed_membership_does_not_hide_a_non_loopback_send_failure() {
+        let loopback = Ipv4Addr::LOCALHOST;
+        let lan = Ipv4Addr::new(192, 0, 2, 1);
+        let (interfaces, joined) = join_interfaces([loopback, lan], |addr| {
+            if addr == lan {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "join denied",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(joined);
+        assert_eq!(interfaces, [loopback, lan]);
+        let mut attempts = InterfaceAttempts::default();
+        for addr in interfaces {
+            let result = if addr == lan {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "send denied",
+                ))
+            } else {
+                Ok(())
+            };
+            attempts.record(addr, result);
+        }
+        assert_eq!(
+            attempts.finish().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let (interfaces, joined) = join_interfaces([lan], |_| Err(io::Error::other("denied")));
+        assert!(!joined);
+        assert_eq!(interfaces, [lan]);
+        let loopbacks = (1..=64).map(|last| Ipv4Addr::new(127, 0, 0, last));
+        let (interfaces, joined) = join_interfaces(loopbacks.chain([lan]), |_| Ok(()));
+        assert!(joined);
+        assert_eq!(interfaces.len(), 64);
+        assert!(interfaces.contains(&lan));
+    }
+
+    #[test]
     fn multicast_requires_a_successful_non_loopback_send_when_available() {
         let loopback = Ipv4Addr::LOCALHOST;
         let lan = Ipv4Addr::new(192, 0, 2, 1);
-        let mut sends = InterfaceSends::default();
+        let mut sends = InterfaceAttempts::default();
         sends.record(loopback, Ok(()));
         sends.record(
             lan,
@@ -994,7 +1055,7 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
 
-        let mut sends = InterfaceSends::default();
+        let mut sends = InterfaceAttempts::default();
         sends.record(
             lan,
             Err(io::Error::new(
@@ -1008,17 +1069,17 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
 
-        let mut sends = InterfaceSends::default();
+        let mut sends = InterfaceAttempts::default();
         sends.record(loopback, Ok(()));
         assert!(sends.finish().is_ok());
-        let mut sends = InterfaceSends::default();
+        let mut sends = InterfaceAttempts::default();
         sends.record(
             loopback,
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
         );
         sends.record(lan, Ok(()));
         assert!(sends.finish().is_ok());
-        assert!(InterfaceSends::default().finish().is_err());
+        assert!(InterfaceAttempts::default().finish().is_err());
     }
     #[tokio::test]
     async fn multicast_send_accepts_loopback_when_it_is_the_only_interface() {

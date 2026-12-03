@@ -464,7 +464,7 @@ async fn publisher_obeys_debounce_and_throttle_boundaries() {
             meta: vec![7],
         },
         endpoints: vec![endpoint.into()],
-        relays: vec![],
+        relays: vec!["wss://relay.example".into()],
     };
     let endpoints = || {
         node.roster.snapshot().unwrap().owners()[0]
@@ -479,6 +479,10 @@ async fn publisher_obeys_debounce_and_throttle_boundaries() {
     tokio::time::advance(Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
     assert_eq!(endpoints(), ["ws://a.example"]);
+    let snapshot = node.roster.snapshot().unwrap();
+    let owner = &snapshot.owners()[0];
+    assert_eq!(owner.meta, [7]);
+    assert_eq!(owner.relays, ["wss://relay.example"]);
 
     publisher.set(record("ws://b.example")).unwrap();
     tokio::task::yield_now().await;

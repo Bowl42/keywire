@@ -82,7 +82,7 @@ impl Invites {
     }
     /// Opens an invitation, drawing its identifier and secret from the OS.
     pub fn open(&self, ttl: Duration) -> Result<(Invite, Instant), Error> {
-        self.open_with(ttl, Instant::now(), |bytes| {
+        self.open_with_clock(ttl, Instant::now, |bytes| {
             getrandom::fill(bytes).map_err(|_| Error::Random)
         })
     }
@@ -91,13 +91,22 @@ impl Invites {
         &self,
         ttl: Duration,
         now: Instant,
+        random: impl FnMut(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<(Invite, Instant), Error> {
+        self.open_with_clock(ttl, || now, random)
+    }
+    fn open_with_clock(
+        &self,
+        ttl: Duration,
+        clock: impl FnOnce() -> Instant,
         mut random: impl FnMut(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(Invite, Instant), Error> {
         if !(MIN_TTL..=self.max_ttl).contains(&ttl) {
             return Err(Error::Ttl);
         }
-        let expires = now.checked_add(ttl).ok_or(Error::Ttl)?;
         let mut open = self.open.lock().map_err(|_| Error::Poisoned)?;
+        let now = clock();
+        let expires = now.checked_add(ttl).ok_or(Error::Ttl)?;
         reclaim(&mut open, now);
         if open.len() >= MAX_INVITES {
             return Err(Error::Full);
@@ -159,6 +168,32 @@ impl Default for Invites {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_reads_the_clock_after_locking_and_reclaims_expired_invites() {
+        let invites = Invites::default();
+        let start = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let draw = |bytes: &mut [u8]| {
+            bytes.fill(5);
+            Ok(())
+        };
+        let (first, _) = invites.open_with(ttl, start, draw).unwrap();
+        let later = start + Duration::from_secs(2);
+        let (second, expires) = invites
+            .open_with_clock(
+                ttl,
+                || {
+                    assert!(invites.open.try_lock().is_err());
+                    later
+                },
+                draw,
+            )
+            .unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(expires, later + ttl);
+        assert_eq!(invites.list(later).unwrap().len(), 1);
+    }
 
     #[test]
     fn removed_slot_is_cleared_before_shrinking() {
