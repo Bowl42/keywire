@@ -126,6 +126,37 @@ jobs:
 
       - run: make lint-rust test-rust
 
+  rust-os:
+    name: Rust tests on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      # The test vectors are compared byte for byte: check them out as
+      # committed, not with CRLF line endings.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The interop tests build and start the Go peer and helpers.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --locked --workspace --all-features
+
   go-os:
     name: Go tests on ${{ matrix.os }}
     strategy:
