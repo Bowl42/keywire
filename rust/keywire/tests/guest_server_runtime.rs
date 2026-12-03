@@ -3408,3 +3408,168 @@ async fn guest_through_rust_relay_reaches_attached_node() {
     relay.close();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn lost_guest_roster_file_refuses_revoked_and_unrevoked_guests() {
+    use keywire::{guest::GuestRosterStore, nodekit::store::GuestRosterDir};
+    let stamp = now();
+    let owner = Signer::from_seed(&[9; 32]);
+    let serving = network_id(&owner.public(), "keywire").unwrap();
+    let server_key = Keypair::from_private([1; 32]);
+    let serving_genesis = record::sign(
+        &owner,
+        &serving,
+        &RecordPayload {
+            kind: 3,
+            seq: 1,
+            subject_noise_key: server_key.public.to_vec().into(),
+            subject_signing_key: owner.public().to_vec().into(),
+            name: "owner".into(),
+            node_id: vec![1; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let (serving_roster, _) =
+        Roster::open(serving, "keywire", Arc::new(MemoryStore::default()), stamp).unwrap();
+    serving_roster
+        .apply(std::slice::from_ref(&serving_genesis), stamp)
+        .unwrap();
+    let guest_owner = Signer::from_seed(&[21; 32]);
+    let guest_network = network_id(&guest_owner.public(), "keywire").unwrap();
+    let revoked_key = Keypair::from_private([2; 32]);
+    let allowed_key = Keypair::from_private([3; 32]);
+    let guest_genesis = record::sign(
+        &guest_owner,
+        &guest_network,
+        &RecordPayload {
+            kind: 3,
+            seq: (stamp - 10) as u64,
+            subject_noise_key: Keypair::from_private([22; 32]).public.to_vec().into(),
+            subject_signing_key: guest_owner.public().to_vec().into(),
+            name: "guest owner".into(),
+            node_id: vec![2; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let member = |key: &Keypair, seq| {
+        record::sign(
+            &guest_owner,
+            &guest_network,
+            &RecordPayload {
+                kind: 1,
+                seq,
+                subject_noise_key: key.public.to_vec().into(),
+                name: "member".into(),
+                expires_ms: (stamp + 3_600_000) as u64,
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap()
+    };
+    let revoked_member = member(&revoked_key, (stamp - 9) as u64);
+    let allowed_member = member(&allowed_key, (stamp - 8) as u64);
+    let revoke = record::sign(
+        &guest_owner,
+        &guest_network,
+        &RecordPayload {
+            kind: 2,
+            seq: (stamp - 7) as u64,
+            subject_noise_key: revoked_key.public.to_vec().into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let token = guest::sign_token(
+        &TokenPayload {
+            kind: 2,
+            node_id: vec![1; 16].into(),
+            share_id: vec![3; 16].into(),
+            grantee: guest_network.to_vec().into(),
+            grant: b"grant".to_vec().into(),
+            ..Default::default()
+        },
+        serving,
+        stamp,
+        &Domain::default(),
+        &owner,
+        &[serving_genesis],
+        server_key.public,
+    )
+    .unwrap();
+    let make_hello = |record: Vec<u8>| GuestHello {
+        network: guest_network.to_vec().into(),
+        records: vec![guest_genesis.clone().into(), record.into()],
+        share: Some(proto::decode(&token).unwrap()),
+        features: 0,
+    };
+    let handshake = |keypair| HandshakeConfig {
+        app: "example.test".into(),
+        network: serving,
+        keypair,
+        features: 0,
+        timeout: Duration::from_secs(3),
+        loopback: None,
+    };
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).unwrap();
+    let dir = std::env::temp_dir().join(format!("keywire-guest-roster-{}", hex::encode(random)));
+    std::fs::create_dir(&dir).unwrap();
+    let store = Arc::new(GuestRosterDir::new(&dir));
+    let server = GuestServer::new(guest_server::Config {
+        handshake: handshake(server_key),
+        roster: Arc::new(serving_roster),
+        domain: Domain::default(),
+        authority: Arc::new(AuthorityImpl { honors: true }),
+        guest_rosters: Some(store.clone()),
+        anonymous_only: false,
+        limits: Limits::default(),
+        compression: keywire::compress::negotiation::Mode::Auto,
+        invite_timeout: Duration::ZERO,
+        revocation_timeout: Duration::ZERO,
+        on_roster_error: None,
+    })
+    .unwrap();
+    let allowed_cfg = handshake(allowed_key);
+    let revoked_cfg = handshake(revoked_key);
+    let allowed_hello = make_hello(allowed_member);
+    let revoked_hello = make_hello(revoked_member);
+    let (allowed, accepted) = connect(&server, &allowed_cfg, &allowed_hello).await;
+    let allowed = allowed.unwrap();
+    let (_, accepted) = accepted.unwrap();
+    keywire::guest_revocation_runtime::push(
+        allowed.connection().session(),
+        &[guest_genesis.clone(), revoke],
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !store.load(guest_network).unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (_, denied) = connect(&server, &revoked_cfg, &revoked_hello).await;
+    assert!(denied.is_err());
+    allowed.connection().close();
+    tokio::time::timeout(Duration::from_secs(2), accepted.closed())
+        .await
+        .unwrap();
+    std::fs::remove_file(dir.join(format!("{}.json", hex::encode(guest_network)))).unwrap();
+    let (_, denied_revoked) = connect(&server, &revoked_cfg, &revoked_hello).await;
+    assert!(denied_revoked.is_err());
+    let (_, denied_allowed) = connect(&server, &allowed_cfg, &allowed_hello).await;
+    assert!(denied_allowed.is_err());
+    server.close();
+    std::fs::remove_dir_all(dir).unwrap();
+}

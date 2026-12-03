@@ -51,6 +51,20 @@ impl KnockGate {
         F: FnOnce(Pairing) -> Fut,
         Fut: Future<Output = Approval>,
     {
+        self.approve_with_clock(pairing, Instant::now, approve)
+            .await
+    }
+    /// Runs an approver using a caller-supplied clock for the cooldown.
+    pub async fn approve_with_clock<F, Fut>(
+        &self,
+        pairing: Pairing,
+        clock: impl Fn() -> Instant + Sync,
+        approve: F,
+    ) -> Approval
+    where
+        F: FnOnce(Pairing) -> Fut,
+        Fut: Future<Output = Approval>,
+    {
         if pairing.pattern != Pattern::Knock {
             return approve(pairing).await;
         }
@@ -58,9 +72,7 @@ impl KnockGate {
             let Ok(mut state) = self.state.lock() else {
                 return Approval::default();
             };
-            if state.busy
-                || state.indefinitely
-                || state.until.is_some_and(|until| Instant::now() < until)
+            if state.busy || state.indefinitely || state.until.is_some_and(|until| clock() < until)
             {
                 return Approval::default();
             }
@@ -69,13 +81,14 @@ impl KnockGate {
         struct Guard<'a> {
             gate: &'a KnockGate,
             allowed: bool,
+            clock: &'a (dyn Fn() -> Instant + Sync),
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 if let Ok(mut state) = self.gate.state.lock() {
                     state.busy = false;
                     if !self.allowed {
-                        state.until = Instant::now().checked_add(self.gate.cooldown);
+                        state.until = (self.clock)().checked_add(self.gate.cooldown);
                         state.indefinitely = state.until.is_none();
                     }
                 }
@@ -84,6 +97,7 @@ impl KnockGate {
         let mut guard = Guard {
             gate: self,
             allowed: false,
+            clock: &clock,
         };
         let result = approve(pairing).await;
         guard.allowed = result.allow;

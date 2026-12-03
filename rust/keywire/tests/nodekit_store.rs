@@ -320,3 +320,131 @@ fn go_fuzz_file_seeds_round_trip_byte_for_byte() {
     RelayFile::new(&output).save(&urls).unwrap();
     assert_eq!(fs::read(&input).unwrap(), fs::read(&output).unwrap());
 }
+
+#[test]
+fn optional_roster_records_preserve_null_empty_and_missing() {
+    let dir = Temp::new();
+    let path = dir.0.join("roster.json");
+    let store = RosterFile::new(&path);
+    assert_eq!(store.load_optional_records().unwrap(), None);
+    let records = vec![None, Some(vec![]), Some(vec![1, 2, 3])];
+    store.save_optional_records(&records).unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        br#"{"version":1,"records":[null,"","AQID"]}"#
+    );
+    assert_eq!(store.load_optional_records().unwrap(), Some(records));
+    let before = fs::read(&path).unwrap();
+    assert!(store.save_optional_records(&vec![None; 2049]).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::write(&path, br#"{"version":1,"records":[null,"AB=="]}"#).unwrap();
+    assert!(store.load_optional_records().is_err());
+}
+
+#[test]
+fn optional_guest_records_preserve_null_and_fail_closed() {
+    let dir = Temp::new();
+    let store = GuestRosterDir::new(&dir.0);
+    let id = [3; 32];
+    assert!(matches!(
+        store.load_optional_records(id),
+        Err(StoreError::Missing)
+    ));
+    let records = vec![Some(vec![]), None, Some(vec![1])];
+    store.save_optional_records(id, &records).unwrap();
+    assert_eq!(store.load_optional_records(id).unwrap(), records);
+    assert!(matches!(
+        store.save_optional_records(id, &vec![None; 2049]),
+        Err(StoreError::Limit)
+    ));
+    assert_eq!(store.load_optional_records(id).unwrap(), records);
+}
+
+#[test]
+fn roster_trait_objects_preserve_null_and_missing_records() {
+    use keywire::roster::store::MemoryStore;
+    let dir = Temp::new();
+    let stores: Vec<Box<dyn RosterStore>> = vec![
+        Box::new(MemoryStore::default()),
+        Box::new(RosterFile::new(dir.0.join("roster.json"))),
+    ];
+    let records = vec![None, Some(vec![]), Some(vec![1, 2, 3])];
+    for store in stores {
+        assert_eq!(store.load_optional_records().unwrap(), None);
+        store.save_optional_records(&records).unwrap();
+        assert_eq!(
+            store.load_optional_records().unwrap(),
+            Some(records.clone())
+        );
+        assert_eq!(store.load().unwrap(), [vec![], vec![], vec![1, 2, 3]]);
+        store.save(&[]).unwrap();
+        assert_eq!(store.load_optional_records().unwrap(), Some(vec![]));
+    }
+}
+
+#[test]
+fn guest_roster_trait_objects_preserve_null_records_and_capacity() {
+    use keywire::guest::MemoryGuestRosterStore;
+    let dir = Temp::new();
+    let stores: Vec<Box<dyn GuestRosterStore>> = vec![
+        Box::new(MemoryGuestRosterStore::new(1).unwrap()),
+        Box::new(GuestRosterDir::new(&dir.0)),
+    ];
+    let id = [8; 32];
+    let records = vec![None, Some(vec![]), Some(vec![1, 2])];
+    for store in stores {
+        assert!(matches!(
+            store.load_optional_records(id),
+            Err(StoreError::Missing)
+        ));
+        store.save_optional_records(id, &records).unwrap();
+        assert_eq!(store.load_optional_records(id).unwrap(), records);
+        assert_eq!(store.load(id).unwrap(), [vec![], vec![], vec![1, 2]]);
+        assert!(store.save_optional_records(id, &vec![None; 2049]).is_err());
+        assert_eq!(store.load_optional_records(id).unwrap(), records);
+    }
+}
+
+#[test]
+fn default_lossless_store_methods_refuse_unrepresentable_records() {
+    use keywire::roster::store::{MemoryStore, StoreError as RosterError};
+    #[derive(Debug, Default)]
+    struct BasicStore(MemoryStore);
+    impl RosterStore for BasicStore {
+        fn load(&self) -> Result<Vec<Vec<u8>>, RosterError> {
+            self.0.load()
+        }
+        fn save(&self, records: &[Vec<u8>]) -> Result<(), RosterError> {
+            self.0.save(records)
+        }
+    }
+    let store = BasicStore::default();
+    store.save(&[vec![7]]).unwrap();
+    assert!(store.save_optional_records(&[None]).is_err());
+    assert_eq!(
+        store.load_optional_records().unwrap(),
+        Some(vec![Some(vec![7])])
+    );
+    assert!(
+        store
+            .save_optional_records(&vec![Some(vec![]); 2049])
+            .is_err()
+    );
+    assert_eq!(store.load().unwrap(), [vec![7]]);
+}
+
+#[test]
+fn optional_guest_memory_records_respect_network_capacity() {
+    use keywire::guest::MemoryGuestRosterStore;
+    let store = MemoryGuestRosterStore::new(1).unwrap();
+    store.save_optional_records([1; 32], &[None]).unwrap();
+    assert_eq!(
+        store.save_optional_records([2; 32], &[None]),
+        Err(StoreError::Limit)
+    );
+    assert_eq!(store.load_optional_records([1; 32]).unwrap(), [None]);
+    assert!(matches!(
+        store.load_optional_records([2; 32]),
+        Err(StoreError::Missing)
+    ));
+}

@@ -52,10 +52,54 @@ pub fn endpoints(
     port: u16,
     path: &str,
 ) -> Result<Vec<String>, Error> {
+    endpoints_inner(
+        scheme,
+        host,
+        addrs.len(),
+        addrs.iter().copied().map(|addr| (addr, false)),
+        port,
+        path,
+    )
+}
+
+/// Constructs LAN URLs from interface addresses, skipping scoped IPv6 addresses.
+///
+/// IPv4-mapped IPv6 addresses are normalized to IPv4 before checking their
+/// zone, as in Go. The input count is checked before addresses are copied.
+pub fn endpoints_for_interfaces(
+    scheme: &str,
+    host: &str,
+    addrs: &[InterfaceAddress],
+    port: u16,
+    path: &str,
+) -> Result<Vec<String>, Error> {
+    endpoints_inner(
+        scheme,
+        host,
+        addrs.len(),
+        addrs.iter().map(|addr| {
+            (
+                addr.address,
+                addr.zone.as_deref().is_some_and(|zone| !zone.is_empty()),
+            )
+        }),
+        port,
+        path,
+    )
+}
+
+fn endpoints_inner(
+    scheme: &str,
+    host: &str,
+    count: usize,
+    addrs: impl Iterator<Item = (IpAddr, bool)> + Clone,
+    port: u16,
+    path: &str,
+) -> Result<Vec<String>, Error> {
     if scheme != "ws" && scheme != "wss" {
         return Err(Error::Scheme);
     }
-    if addrs.len() > MAX_ENDPOINT_ADDRS {
+    if count > MAX_ENDPOINT_ADDRS {
         return Err(Error::Addresses);
     }
     if !host.is_empty()
@@ -75,7 +119,7 @@ pub fn endpoints(
     {
         return Err(Error::PortOrPath);
     }
-    let mut out = Vec::with_capacity((addrs.len() + 1).min(MAX_ENDPOINT_ADDRS));
+    let mut out = Vec::with_capacity((count + 1).min(MAX_ENDPOINT_ADDRS));
     let mut add = |url: String| {
         if out.len() < MAX_ENDPOINT_ADDRS && crate::urls::endpoint(&url) && !out.contains(&url) {
             out.push(url);
@@ -85,12 +129,15 @@ pub fn endpoints(
         add(format!("{scheme}://{host}.local:{port}{path}"));
     }
     for v4 in [true, false] {
-        for &addr in addrs {
-            let addr = match addr {
-                IpAddr::V6(a) => a.to_ipv4_mapped().map_or(addr, IpAddr::V4),
-                _ => addr,
+        for (addr, zoned) in addrs.clone() {
+            let (addr, zoned) = match addr {
+                IpAddr::V6(a) => a
+                    .to_ipv4_mapped()
+                    .map_or((addr, zoned), |v4| (IpAddr::V4(v4), false)),
+                IpAddr::V4(_) => (addr, false),
             };
-            if addr.is_ipv4() != v4
+            if zoned
+                || addr.is_ipv4() != v4
                 || addr.is_unspecified()
                 || addr.is_loopback()
                 || addr.is_multicast()
@@ -250,7 +297,7 @@ pub const MAX_INTERFACE_ADDRS: usize = 256;
 pub struct InterfaceAddress {
     /// The normalized IP address.
     pub address: IpAddr,
-    /// Interface zone for a link-local IPv6 address.
+    /// Interface zone for an IPv6 address; an empty value means no zone.
     pub zone: Option<String>,
 }
 /// Lists local addresses on active interfaces, sorted and deduplicated.

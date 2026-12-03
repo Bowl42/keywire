@@ -150,7 +150,28 @@ impl Renewal {
         Ok(true)
     }
     /// Periodically renews connected members until the future is dropped.
-    pub async fn run(&self, connected: impl Fn([u8; 32]) -> bool, mut failed: impl FnMut(Error)) {
+    pub async fn run(&self, connected: impl Fn([u8; 32]) -> bool, failed: impl FnMut(Error)) {
+        self.run_with_clock(
+            connected,
+            || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            },
+            failed,
+        )
+        .await;
+    }
+    /// Periodically renews connected members using a caller-supplied wall clock.
+    ///
+    /// The clock returns milliseconds since the Unix epoch. Scheduling uses a
+    /// monotonic timer independently of that clock.
+    pub async fn run_with_clock(
+        &self,
+        connected: impl Fn([u8; 32]) -> bool,
+        clock: impl Fn() -> i64,
+        mut failed: impl FnMut(Error),
+    ) {
         let interval = self.temporary_every;
         let Some(start) = tokio::time::Instant::now().checked_add(interval) else {
             failed(Error::Config);
@@ -160,9 +181,7 @@ impl Renewal {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticks.tick().await;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+            let now = clock();
             match self.node.roster.snapshot() {
                 Ok(state) => {
                     for member in state.members(now) {

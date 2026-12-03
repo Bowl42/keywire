@@ -306,3 +306,52 @@ fn json_answer_compatibility_and_refusals() {
         assert!(decode_nearby(s.as_bytes()).is_err());
     }
 }
+
+#[test]
+fn same_network_policies_cover_all_go_address_cases() {
+    use keywire::discovery::SameNetwork::{
+        PrivateNetworks, SameAddress, SameAddressOrIpv6Prefix64,
+    };
+    let cases = [
+        (SameAddress, "203.0.113.1", "203.0.113.1", true),
+        (SameAddress, "203.0.113.1", "203.0.113.2", false),
+        (SameAddress, "10.1.2.3", "192.168.50.7", false),
+        (SameAddress, "10.1.2.3", "10.1.2.4", false),
+        (SameAddress, "::1", "127.0.0.1", false),
+        (SameAddress, "2001:db8::1", "2001:db8::2", false),
+        (
+            SameAddressOrIpv6Prefix64,
+            "2001:db8::1",
+            "2001:db8::2",
+            true,
+        ),
+        (
+            SameAddressOrIpv6Prefix64,
+            "2001:db8::1",
+            "2001:db8:0:1::1",
+            false,
+        ),
+        (SameAddressOrIpv6Prefix64, "10.1.2.3", "10.1.2.4", false),
+        (
+            SameAddressOrIpv6Prefix64,
+            "203.0.113.1",
+            "203.0.113.1",
+            true,
+        ),
+        (PrivateNetworks, "10.1.2.3", "192.168.50.7", true),
+        (PrivateNetworks, "::1", "fe80::1", true),
+        (PrivateNetworks, "10.1.2.3", "203.0.113.1", false),
+        (PrivateNetworks, "203.0.113.1", "203.0.113.2", false),
+    ];
+    for (policy, left, right, expected) in cases {
+        assert_eq!(
+            policy.matches(Some(left.parse().unwrap()), Some(right.parse().unwrap())),
+            expected,
+            "{policy:?}: {left}, {right}"
+        );
+    }
+    for policy in [SameAddress, SameAddressOrIpv6Prefix64, PrivateNetworks] {
+        assert!(!policy.matches(None, None));
+        assert!(!policy.matches(None, Some("10.0.0.1".parse().unwrap())));
+    }
+}

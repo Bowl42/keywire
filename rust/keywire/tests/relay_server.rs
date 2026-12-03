@@ -525,6 +525,102 @@ async fn discovery_service_lists_resolves_expires_and_withdraws() {
 }
 
 #[tokio::test]
+async fn discovery_releases_listing_slot_before_answering() {
+    use keywire::{
+        discovery::{self, Listing, Status},
+        relay::discovery::{Config as DirectoryConfig, Directory},
+    };
+    let (owner, _, network, genesis, _) = fixture();
+    let directory = std::sync::Arc::new(Directory::new(DirectoryConfig::default()).unwrap());
+    let mut config = Config::new(Keypair::from_private([3; 32]));
+    config.service = Some(directory);
+    let relay = Relay::new(config).unwrap();
+    let (owner, task) = connected(
+        relay.clone(),
+        network,
+        owner,
+        RelayHello {
+            records: vec![genesis.into()],
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    wait_sessions(&relay, 1).await;
+    for byte in 0..3 {
+        let listing = Listing {
+            info: vec![byte],
+            ..Default::default()
+        };
+        assert_eq!(publish(&owner, &listing).await, Status::Ok);
+    }
+    let mut stream = owner.open_service_stream(6).await.unwrap();
+    stream
+        .write_all(&discovery::frame(&[0xff, 0xff], discovery::MAX_LISTING).unwrap())
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    let length = stream.read_u32().await.unwrap() as usize;
+    assert!(length <= discovery::MAX_RESULT);
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.unwrap();
+    assert_eq!(discovery::decode_result(&body).unwrap().0, Status::Invalid);
+    relay.close();
+    task.await.unwrap().unwrap();
+    owner.close();
+}
+
+#[tokio::test]
+async fn discovery_refuses_concurrent_listings_until_stalled_stream_ends() {
+    use keywire::{
+        discovery::{Listing, Status},
+        relay::discovery::{Config as DirectoryConfig, Directory},
+    };
+    let (owner, _, network, genesis, _) = fixture();
+    let directory = std::sync::Arc::new(
+        Directory::new(DirectoryConfig {
+            listing_timeout: Duration::from_millis(500),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut config = Config::new(Keypair::from_private([3; 32]));
+    config.service = Some(directory);
+    let relay = Relay::new(config).unwrap();
+    let (owner, task) = connected(
+        relay.clone(),
+        network,
+        owner,
+        RelayHello {
+            records: vec![genesis.into()],
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    wait_sessions(&relay, 1).await;
+    let mut stalled = owner.open_service_stream(6).await.unwrap();
+    stalled.write_all(&[0]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(publish(&owner, &Listing::default()).await, Status::Busy);
+    stalled.reset(keywire::mux::CODE_CANCEL).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match publish(&owner, &Listing::default()).await {
+                Status::Ok => break,
+                Status::Busy => tokio::time::sleep(Duration::from_millis(10)).await,
+                other => panic!("unexpected listing status: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    relay.close();
+    task.await.unwrap().unwrap();
+    owner.close();
+}
+
+#[tokio::test]
 async fn discovery_service_enforces_listing_rate_and_frame_bounds() {
     use keywire::{
         discovery::{self, Listing, Status},
@@ -631,10 +727,17 @@ async fn discovery_collision_is_atomic_and_registration_cleanup_releases_code() 
     assert_eq!(publish(&one, &listing).await, Status::Ok);
     assert_eq!(publish(&two, &listing).await, Status::Collision);
     assert_eq!(directory.reach("23456789").unwrap().network, network);
-    one.close();
-    one_task.await.unwrap().unwrap();
+    let short = Listing {
+        reach_ttl_ms: 50,
+        ..listing.clone()
+    };
+    assert_eq!(publish(&one, &short).await, Status::Ok);
+    tokio::time::sleep(Duration::from_millis(75)).await;
     assert!(directory.reach("23456789").is_none());
     assert_eq!(publish(&two, &listing).await, Status::Ok);
+    assert_eq!(directory.reach("23456789").unwrap().network, network2);
+    one.close();
+    one_task.await.unwrap().unwrap();
     assert_eq!(directory.reach("23456789").unwrap().network, network2);
     relay.close();
     two_task.await.unwrap().unwrap();
@@ -1309,4 +1412,86 @@ async fn relay_pairing_refusals_do_not_grant_membership() {
         owner_task.await.unwrap().unwrap();
         pair_task.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn discovery_replaced_session_keeps_only_its_own_listing() {
+    use keywire::{
+        discovery::{Listing, Status},
+        relay::discovery::{Config as DirectoryConfig, Directory},
+    };
+    let (owner, _, network, genesis, _) = fixture();
+    let directory = std::sync::Arc::new(
+        Directory::new(DirectoryConfig {
+            max_sessions: 1,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut config = Config::new(Keypair::from_private([3; 32]));
+    config.service = Some(directory.clone());
+    let relay = Relay::new(config).unwrap();
+    let (old, old_task) = connected(
+        relay.clone(),
+        network,
+        owner.clone(),
+        RelayHello {
+            records: vec![genesis.clone().into()],
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    wait_sessions(&relay, 1).await;
+    assert_eq!(
+        publish(
+            &old,
+            &Listing {
+                nearby: true,
+                reach: "ABCD2345".into(),
+                reach_ttl_ms: 60_000,
+                ..Default::default()
+            }
+        )
+        .await,
+        Status::Ok
+    );
+    assert!(directory.reach("ABCD2345").is_some());
+    let (new, new_task) = connected(
+        relay.clone(),
+        network,
+        owner,
+        RelayHello {
+            records: vec![genesis.into()],
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    assert_eq!(
+        publish(
+            &new,
+            &Listing {
+                nearby: true,
+                reach: "WXYZ2345".into(),
+                reach_ttl_ms: 60_000,
+                ..Default::default()
+            }
+        )
+        .await,
+        Status::Ok
+    );
+    tokio::time::timeout(Duration::from_secs(2), old.closed())
+        .await
+        .unwrap();
+    old_task.await.unwrap().unwrap();
+    assert!(directory.reach("ABCD2345").is_none());
+    assert_eq!(directory.reach("WXYZ2345").unwrap().name, "owner");
+    assert_eq!(
+        directory.nearby(Some("127.0.0.1".parse().unwrap())).len(),
+        1
+    );
+    relay.close();
+    new_task.await.unwrap().unwrap();
+    new.close();
 }
