@@ -6,6 +6,31 @@ use std::{future::pending, time::Duration};
 use tokio::sync::oneshot;
 
 #[tokio::test]
+async fn keepalive_refuses_zero_and_unrepresentable_intervals() {
+    let (a, _b) = tokio::io::duplex(1024);
+    let path = FramedStream::new(a);
+    for interval in [
+        Duration::ZERO,
+        Duration::from_nanos(i64::MAX as u64 + 1),
+        Duration::MAX,
+    ] {
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                keep_alive(&path, interval, pending::<Result<(), WaitError>>())
+            )
+            .await,
+            Ok(Err(WaitError::InvalidInterval))
+        ));
+    }
+    assert!(
+        keep_alive(&path, Duration::from_nanos(1), async { Ok(()) })
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
 async fn keepalives_allow_a_long_wait_then_done() {
     let (a, b) = tokio::io::duplex(1024);
     let dialer = FramedStream::new(a);

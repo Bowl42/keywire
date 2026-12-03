@@ -1455,7 +1455,7 @@ async fn role_feed_observes_member_expiry_without_a_connection() {
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
-            keypair: Keypair::from_private([1; 32]),
+            keypair: Keypair::from_private([2; 32]),
             features: 0,
             timeout: Duration::from_secs(10),
             loopback: None,
@@ -1477,6 +1477,10 @@ async fn role_feed_observes_member_expiry_without_a_connection() {
         .unwrap()
         .unwrap();
     assert_eq!(feed.state().roster, 2);
+    assert_eq!(
+        feed.state().role,
+        Some(keywire::roster::state::Role::Member)
+    );
     network.close();
     a.close();
     b.close();
@@ -2735,4 +2739,77 @@ async fn invalid_extension_configuration_never_calls_attach() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     a.close();
     b.close();
+}
+
+#[tokio::test]
+async fn role_feed_counts_each_admission_change_and_guest_share_close() {
+    use keywire::{
+        network::extension::Extension,
+        roster::{
+            state::Role,
+            store::{Grant, GrantKind},
+        },
+    };
+    let (sender, mut incoming) = tokio::sync::mpsc::channel(1);
+    let extension = Extension::new(16, |_, _| async {})
+        .unwrap()
+        .on_attach(move |attachment| {
+            sender.try_send(attachment).unwrap();
+            Ok(())
+        });
+    let (owner, member_network, _, signer, _, _, member_key) =
+        fixtures_with_extensions(vec![], vec![extension]);
+    let feed = incoming.recv().await.unwrap().role;
+    let mut events = feed.subscribe();
+    let roster = member_network.roster();
+    let other = Keypair::from_private([43; 32]);
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(other.public.into());
+    grant.name = "other".into();
+    grant.expires_ms = (now() + 3_600_000) as u64;
+    roster.grant(&signer, &grant, now() + 10).unwrap();
+    events.changed().await.unwrap();
+    assert_eq!((feed.state().roster, feed.state().generation), (2, 1));
+    grant.expires_ms += 60_000;
+    roster.grant(&signer, &grant, now() + 20).unwrap();
+    events.changed().await.unwrap();
+    assert_eq!((feed.state().roster, feed.state().generation), (3, 1));
+    let mut revoke = Grant::new(GrantKind::Revoke);
+    revoke.noise = Some(other.public.into());
+    roster.grant(&signer, &revoke, now() + 30).unwrap();
+    events.changed().await.unwrap();
+    assert_eq!((feed.state().roster, feed.state().generation), (4, 1));
+    let new_owner = Signer::from_seed(&[46; 32]);
+    let mut add = Grant::new(GrantKind::OwnerAdd);
+    add.noise = Some(Keypair::from_private([45; 32]).public.into());
+    add.signing = Some(ed25519_dalek::VerifyingKey::from_bytes(&new_owner.public()).unwrap());
+    add.name = "owner".into();
+    roster.grant(&signer, &add, now() + 40).unwrap();
+    events.changed().await.unwrap();
+    assert_eq!((feed.state().roster, feed.state().generation), (5, 1));
+    let mut remove = Grant::new(GrantKind::OwnerRemove);
+    remove.signing = add.signing;
+    roster.grant(&signer, &remove, now() + 50).unwrap();
+    events.changed().await.unwrap();
+    assert_eq!((feed.state().roster, feed.state().generation), (6, 1));
+    member_network.close_guests([1; 16]);
+    events.changed().await.unwrap();
+    assert_eq!((feed.state().roster, feed.state().generation), (7, 1));
+    let own_signer = Signer::from_seed(&[47; 32]);
+    let mut promote = Grant::new(GrantKind::OwnerAdd);
+    promote.noise = Some(member_key.into());
+    promote.signing = Some(ed25519_dalek::VerifyingKey::from_bytes(&own_signer.public()).unwrap());
+    promote.name = "self".into();
+    roster.grant(&signer, &promote, now() + 60).unwrap();
+    events.changed().await.unwrap();
+    assert_eq!(
+        (
+            feed.state().roster,
+            feed.state().generation,
+            feed.state().role
+        ),
+        (8, 2, Some(Role::Owner))
+    );
+    owner.close();
+    member_network.close();
 }

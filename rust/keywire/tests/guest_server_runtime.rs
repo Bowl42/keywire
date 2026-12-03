@@ -971,6 +971,8 @@ async fn guest_extensions_work_both_directions_and_require_share() {
         .register_extension(
             guest_server::Extension::new(16, |peer, _conn, stream| async move {
                 assert!(peer.grantee.anonymous);
+                assert_eq!(peer.grant.as_deref(), Some(&b"grant"[..]));
+                assert_eq!(stream.guest_peer(), Some(&peer));
                 let mut data = [0; 5];
                 stream.read(&mut data).await.unwrap();
                 stream.write(&data).await.unwrap();
@@ -987,6 +989,8 @@ async fn guest_extensions_work_both_directions_and_require_share() {
     let (client, accepted) = connect(&server, &cfg, &hello).await;
     let client = client.unwrap();
     let (_, conn) = accepted.unwrap();
+    assert!(conn.admitted().is_none());
+    assert!(client.connection().admitted().is_none());
     let outgoing = client.open_extension(16, false).await.unwrap();
     outgoing.write(b"hello").await.unwrap();
     let mut data = [0; 5];
@@ -999,10 +1003,28 @@ async fn guest_extensions_work_both_directions_and_require_share() {
     let node_stream = node_stream.unwrap();
     let (service, guest_stream) = guest_stream.unwrap();
     assert_eq!(service, 16);
+    assert_eq!(
+        guest_stream.peer_key(),
+        Keypair::from_private([1; 32]).public
+    );
     node_stream.write(b"other").await.unwrap();
     guest_stream.read(&mut data).await.unwrap();
     assert_eq!(&data, b"other");
+    guest_stream.write(b"pong").await.unwrap();
+    let mut response = [0; 4];
+    assert_eq!(
+        node_stream.read(&mut response).await.unwrap(),
+        response.len()
+    );
+    assert_eq!(&response, b"pong");
     assert!(server.open_extension(&conn, 17, false).await.is_err());
+    for service in [17, 18, u8::MAX] {
+        let rejected = client.open_extension(service, false).await.unwrap();
+        let error = rejected.read(&mut [0]).await.unwrap_err();
+        assert!(
+            matches!(error, keywire::connection_stream::StreamError::Io(ref e) if e.get_ref().and_then(|source| source.downcast_ref::<mux::ResetError>()) == Some(&mux::ResetError { code: mux::CODE_REFUSED, remote: true }))
+        );
+    }
     assert_eq!(connected.load(std::sync::atomic::Ordering::SeqCst), 1);
     conn.close();
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -1013,12 +1035,57 @@ async fn guest_extensions_work_both_directions_and_require_share() {
     .await
     .unwrap();
     assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(client.accept_extension().await.is_err());
     let invite_only = GuestHello::default();
     let (client, accepted) = connect(&server, &cfg, &invite_only).await;
     let client = client.unwrap();
     let (_, conn) = accepted.unwrap();
     assert!(client.open_extension(16, false).await.is_err());
+    assert!(client.accept_extension().await.is_err());
     assert!(server.open_extension(&conn, 16, false).await.is_err());
+    for service in [16, 17] {
+        let mut raw = client
+            .connection()
+            .session()
+            .open_service_stream(service)
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read(&mut raw, &mut [0]),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<mux::ResetError>()),
+            Some(&mux::ResetError {
+                code: mux::CODE_REFUSED,
+                remote: true
+            })
+        );
+    }
+    let mut raw = conn.session().open_service_stream(16).await.unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read(&mut raw, &mut [0]),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<mux::ResetError>()),
+        Some(&mux::ResetError {
+            code: mux::CODE_REFUSED,
+            remote: true
+        })
+    );
+    assert_eq!(connected.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 1);
     conn.close();
 }
 
@@ -1731,20 +1798,31 @@ async fn guest_extension_streams_are_bounded() {
     );
     let client = client.unwrap();
     let (_, conn) = accepted.unwrap();
-    let _first = server.open_extension(&conn, 16, false).await.unwrap();
+    let first = server.open_extension(&conn, 16, false).await.unwrap();
+    let mut second = conn.session().open_service_stream(16).await.unwrap();
+    let mut byte = [0];
+    let error = tokio::time::timeout(Duration::from_secs(1), second.read(&mut byte))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<mux::ResetError>()),
+        Some(&mux::ResetError {
+            code: mux::CODE_REFUSED,
+            remote: true
+        })
+    );
     let (_service, first_guest) =
         tokio::time::timeout(Duration::from_secs(1), client.accept_extension())
             .await
             .unwrap()
             .unwrap();
-    let mut second = conn.session().open_service_stream(16).await.unwrap();
-    let mut byte = [0];
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), second.read(&mut byte))
-            .await
-            .unwrap()
-            .is_err()
-    );
+    first_guest.write(b"x").await.unwrap();
+    first_guest.close_write().await.unwrap();
+    assert_eq!(first.read(&mut byte).await.unwrap(), 1);
+    assert_eq!(&byte, b"x");
     first_guest.close().await.unwrap();
     conn.close();
 }

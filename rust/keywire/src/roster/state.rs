@@ -636,6 +636,13 @@ impl State {
         }
         Some((a.role, &a.name))
     }
+    /// Returns the stable node ID for an owner whose node ID is not in conflict.
+    pub fn node_of(&self, noise: &[u8; 32]) -> Option<[u8; 16]> {
+        self.owners
+            .iter()
+            .find(|owner| &owner.noise_key == noise && !owner.conflict)
+            .map(|owner| owner.node_id)
+    }
     /// Returns the active owners in signing-key order.
     pub fn owners(&self) -> &[Owner] {
         &self.owners

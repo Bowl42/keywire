@@ -1750,7 +1750,10 @@ async fn unreachable_peer_preserves_the_last_dial_error() {
 async fn extensions_require_both_roles_and_support_compressed_streams() {
     use keywire::network::extension::Extension;
     use keywire::roster::state::Role;
-    assert!(Extension::new(15, |_, _| async {}).is_err());
+    for service in [0, 1, 7, 15] {
+        assert!(Extension::new(service, |_, _| async {}).is_err());
+    }
+    assert!(Extension::new(255, |_, _| async {}).is_ok());
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let sender_extension = Extension::new(16, |_, _| async {}).unwrap();
     let receiver_extension = Extension::new(16, move |conn, stream| {
@@ -2847,6 +2850,15 @@ async fn strict_configuration_rejects_mismatched_roster_key_and_services() {
     let mut cfg = make();
     cfg.handshake.keypair.public = [5; 32];
     assert!(matches!(Network::new(cfg), Err(Error::Configuration)));
+    let mut cfg = make();
+    cfg.handshake.keypair = Keypair::from_private([0; 32]);
+    cfg.handshake.keypair.public = [0; 32];
+    assert!(matches!(Network::new(cfg), Err(Error::Configuration)));
+    for mode in [Mode::Auto, Mode::Off, Mode::Force] {
+        let mut cfg = make();
+        cfg.compression = mode;
+        Network::new(cfg).unwrap().close();
+    }
     let mut cfg = make();
     cfg.domain = keywire::identity::Domain::new("another").unwrap();
     assert!(matches!(Network::new(cfg), Err(Error::Configuration)));
@@ -6798,4 +6810,302 @@ async fn malformed_rtc_offer_resets_signalling_on_both_device_connections() {
     assert_eq!(&bytes, b"ok");
     owner.close();
     member.close();
+}
+
+#[tokio::test]
+async fn pair_rejects_unheld_signing_key_before_dialing() {
+    use keywire::{pair_connection, proto::v1::PairRequest};
+    let (network, other, _, _, _, _, remote) = fixtures();
+    let key = Signer::from_seed(&[46; 32]).public();
+    let request = PairRequest {
+        kind: 1,
+        name: "Phone".into(),
+        signing_key: key.to_vec().into(),
+        ..Default::default()
+    };
+    for seed in [None, Some(&[45; 32])] {
+        let result = network
+            .pair(
+                "ws://127.0.0.1:1/",
+                remote,
+                Some([7; 32]),
+                request.clone(),
+                seed,
+                |_| {},
+            )
+            .await;
+        assert!(
+            matches!(result, Err(Error::Pairing(pair_connection::Error::Refused))),
+            "{result:?}"
+        );
+    }
+    network.close();
+    other.close();
+}
+
+#[tokio::test]
+async fn extension_attachment_reports_unadmitted_initial_role() {
+    use keywire::network::extension::Extension;
+    let (existing, other, roster, _, network, _, _) = fixtures();
+    let local = Keypair::from_private([44; 32]);
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let extension = Extension::new(16, |_, _| async {})
+        .unwrap()
+        .on_attach(move |attachment| {
+            sender.try_send(attachment).unwrap();
+            Ok(())
+        });
+    let config = Config {
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network,
+            keypair: local.clone(),
+            features: 0,
+            timeout: Duration::from_secs(2),
+            loopback: None,
+        },
+        host_secret: None,
+        domain: Default::default(),
+        roster,
+        limits: Limits::default(),
+        compression: Mode::Auto,
+        passive: true,
+        extensions: vec![extension],
+        stun: Vec::new(),
+    };
+    let network = Network::new(config).unwrap();
+    let attachment = receiver.recv().await.unwrap();
+    assert_eq!(attachment.local_key, local.public);
+    let state = attachment.role.state();
+    assert_eq!(
+        (
+            state.role,
+            state.generation,
+            state.admitted_since,
+            state.owner_since,
+            state.roster
+        ),
+        (None, 1, 0, 0, 1)
+    );
+    network.close();
+    existing.close();
+    other.close();
+}
+
+#[tokio::test]
+async fn invalid_configuration_neither_attaches_extensions_nor_consumes_roster_watchers() {
+    use keywire::network::extension::Extension;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (existing, other, source, _, network, _, _) = fixtures();
+    let roster_limits = keywire::roster::state::Limits {
+        watchers: 1,
+        ..Default::default()
+    };
+    let (roster, _) = Roster::open_with_limits(
+        network,
+        "keywire",
+        Arc::new(MemoryStore::default()),
+        now(),
+        roster_limits,
+    )
+    .unwrap();
+    roster
+        .apply(&source.snapshot().unwrap().records(), now())
+        .unwrap();
+    let roster = Arc::new(roster);
+    let attached = Arc::new(AtomicUsize::new(0));
+    let count = attached.clone();
+    let extension = Extension::new(16, |_, _| async {})
+        .unwrap()
+        .on_attach(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    for case in 0..5 {
+        let mut cfg = Config {
+            handshake: HandshakeConfig {
+                app: "example.test".into(),
+                network,
+                keypair: Keypair::from_private([1; 32]),
+                features: 0,
+                timeout: Duration::from_secs(2),
+                loopback: None,
+            },
+            host_secret: None,
+            domain: Default::default(),
+            roster: roster.clone(),
+            limits: Limits::default(),
+            compression: Mode::Auto,
+            passive: true,
+            extensions: vec![extension.clone()],
+            stun: Vec::new(),
+        };
+        match case {
+            0 => cfg.handshake.app.clear(),
+            1 => cfg.handshake.keypair.public = [0; 32],
+            2 => cfg.stun.push("not an address".into()),
+            3 => cfg.extensions.push(extension.clone()),
+            4 => cfg.limits.pending_handshakes = tokio::sync::Semaphore::MAX_PERMITS + 1,
+            _ => unreachable!(),
+        }
+        assert!(Network::new(cfg).is_err(), "case {case}");
+        assert_eq!(attached.load(Ordering::SeqCst), 0);
+        let token = roster.watch(Arc::new(|| {})).unwrap();
+        roster.unwatch(token).unwrap();
+    }
+    existing.close();
+    other.close();
+}
+
+#[tokio::test]
+async fn closing_a_guest_share_notifies_feeds_without_a_guest_server() {
+    use keywire::network::extension::Extension;
+    use keywire::roster::state::Role;
+    let (sender, mut incoming) = tokio::sync::mpsc::channel(1);
+    let extension = Extension::new(16, |_, _| async {})
+        .unwrap()
+        .on_attach(move |attachment| {
+            sender.try_send(attachment).unwrap();
+            Ok(())
+        });
+    let (owner, member, _, _, _, _, _) = fixtures_with_extensions(vec![], vec![extension]);
+    let feed = incoming.recv().await.unwrap().role;
+    let mut changes = feed.subscribe();
+    assert_eq!(
+        (
+            feed.state().role,
+            feed.state().generation,
+            feed.state().roster
+        ),
+        (Some(Role::Member), 1, 1)
+    );
+    for expected in [2, 3] {
+        member.close_guests([1; 16]);
+        tokio::time::timeout(Duration::from_secs(2), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                feed.state().role,
+                feed.state().generation,
+                feed.state().roster
+            ),
+            (Some(Role::Member), 1, expected)
+        );
+    }
+    owner.close();
+    member.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_attaches_after_watcher_and_before_any_automatic_dial() {
+    use keywire::{
+        network::extension::Extension,
+        roster::store::{Grant, GrantKind},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (old_owner, old_member, source, signer, network_id, _, _) = fixtures();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+    let limits = keywire::roster::state::Limits {
+        watchers: 1,
+        ..Default::default()
+    };
+    let (roster, _) = Roster::open_with_limits(
+        network_id,
+        "keywire",
+        Arc::new(MemoryStore::default()),
+        now(),
+        limits,
+    )
+    .unwrap();
+    roster
+        .apply(&source.snapshot().unwrap().records(), now())
+        .unwrap();
+    let mut node = Grant::new(GrantKind::Node);
+    node.name = "owner".into();
+    node.endpoints = vec![endpoint];
+    roster.grant(&signer, &node, now() + 1).unwrap();
+    let roster = Arc::new(roster);
+    let local = Keypair::from_private([44; 32]);
+    let attached = Arc::new(AtomicBool::new(false));
+    let early = Arc::new(AtomicBool::new(false));
+    let observed = attached.clone();
+    let early_dial = early.clone();
+    let accept = tokio::spawn(async move {
+        if listener.accept().await.is_ok() && !observed.load(Ordering::SeqCst) {
+            early_dial.store(true, Ordering::SeqCst);
+        }
+    });
+    let callback_roster = roster.clone();
+    let callback_signer = signer.clone();
+    let callback_attached = attached.clone();
+    let key = local.public;
+    let (sender, mut incoming) = tokio::sync::mpsc::channel(1);
+    let extension = Extension::new(16, |_, _| async {})
+        .unwrap()
+        .on_attach(move |attachment| {
+            assert!(callback_roster.watch(Arc::new(|| {})).is_err());
+            let mut grant = Grant::new(GrantKind::Member);
+            grant.noise = Some(key.into());
+            grant.name = "self".into();
+            grant.expires_ms = (now() + 3_600_000) as u64;
+            callback_roster
+                .grant(&callback_signer, &grant, now() + 10)
+                .unwrap();
+            callback_attached.store(true, Ordering::SeqCst);
+            sender.try_send(attachment).unwrap();
+            Ok(())
+        });
+    let network = Network::new(Config {
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network: network_id,
+            keypair: local,
+            features: 0,
+            timeout: Duration::from_secs(2),
+            loopback: None,
+        },
+        host_secret: None,
+        domain: Default::default(),
+        roster,
+        limits: Limits::default(),
+        compression: Mode::Auto,
+        passive: false,
+        extensions: vec![extension],
+        stun: Vec::new(),
+    })
+    .unwrap();
+    let feed = incoming.recv().await.unwrap().role;
+    assert_eq!(
+        (feed.state().role, feed.state().generation),
+        (Some(keywire::roster::state::Role::Member), 2)
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!early.load(Ordering::SeqCst));
+    network.close();
+    accept.abort();
+    old_owner.close();
+    old_member.close();
+}
+
+#[test]
+fn domain_validation_covers_ascii_boundaries_and_default() {
+    use keywire::identity::Domain;
+    for invalid in [
+        "",
+        "has space",
+        "nul\0",
+        "line\n",
+        "é",
+        "\x7f",
+        &"a".repeat(65),
+    ] {
+        assert!(Domain::new(invalid).is_err(), "accepted {invalid:?}");
+    }
+    for valid in ["keywire", "example.alpha", "!~", &"a".repeat(64)] {
+        assert_eq!(Domain::new(valid).unwrap().as_str(), valid);
+    }
+    assert_eq!(Domain::new("keywire").unwrap(), Domain::default());
 }
