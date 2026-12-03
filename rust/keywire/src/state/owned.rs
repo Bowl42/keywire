@@ -799,6 +799,46 @@ mod work_tests {
         time::Duration,
     };
 
+    #[tokio::test]
+    async fn closed_watch_releases_its_pending_wake() {
+        use crate::state::{
+            collections::{Collection, Declarations},
+            config::Access,
+            limits::Limits,
+            store::{MemLimits, MemStore},
+        };
+        let limits = Limits::default();
+        let mut collection = Collection::owned("p/", Access::MEMBERS);
+        collection.prefix = true;
+        let state = Arc::new(
+            super::OwnedState::open(
+                Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+                Declarations::new(vec![collection], limits, 1).unwrap(),
+                limits,
+            )
+            .unwrap(),
+        );
+        for index in 0..50 {
+            let watch = Arc::new(state.watch(&format!("p/{index}"), None).unwrap());
+            assert!(watch.next().await.unwrap().synced);
+            let waiting = {
+                let watch = watch.clone();
+                tokio::spawn(async move { watch.next().await })
+            };
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while state.wakes.count() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            watch.close();
+            assert!(matches!(waiting.await.unwrap(), Err(super::Error::Closed)));
+            assert_eq!(state.wakes.count(), 0);
+        }
+        state.close_async().await.unwrap();
+    }
+
     #[test]
     fn stopping_rejects_new_work_but_waits_for_children() {
         let work = Arc::new(Work::default());

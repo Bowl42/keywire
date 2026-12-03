@@ -149,9 +149,12 @@ fn prefix_limits_and_usage() {
     ));
     for prefix in [
         "1abc",
+        "_a",
         "A",
         "a-b",
         "a.b",
+        "a b",
+        "a;",
         "abcdefghijklmnopqrstuvwxyz1234567",
     ] {
         assert!(
@@ -166,6 +169,14 @@ fn prefix_limits_and_usage() {
             .is_err()
         );
     }
+    let longest = Store::new(
+        &path,
+        Options {
+            prefix: "a".repeat(32),
+            ..Options::default()
+        },
+    );
+    assert!(longest.is_ok());
     drop(s);
     assert!(matches!(
         Store::new(
@@ -243,6 +254,30 @@ fn native_writes_commit_and_rollback_with_rows() {
         ] {
             assert!(n.execute(sql, []).is_err(), "{sql}");
         }
+        for sql in [
+            "BEGIN",
+            "begin immediate",
+            "COMMIT",
+            "  commit;",
+            "ROLLBACK",
+            "rollback to x",
+            "SAVEPOINT x",
+            "RELEASE x",
+            "END",
+            "/* c */ END TRANSACTION",
+            "-- c\nATTACH 'x' AS y",
+            "DETACH y",
+            "PRAGMA synchronous=OFF",
+            "pRaGmA journal_mode",
+            "VACUUM",
+            "ANALYZE",
+            "REINDEX",
+        ] {
+            assert!(
+                matches!(n.execute(sql, []), Err(StoreError::StatementRefused)),
+                "{sql}"
+            );
+        }
         let count = n.query(
             "SELECT count(*) FROM records WHERE id != ?",
             params!["missing"],
@@ -291,6 +326,14 @@ fn version_ceiling_and_limits_validation() {
     let path = dir.path().join("state.db");
     init(&path);
     let s = open(&path);
+    assert_eq!(
+        s.usage().unwrap().limits,
+        Limits {
+            rows: 10_000_000,
+            bytes: 16 << 30,
+            collections: 65_536
+        }
+    );
     s.update(&mut |t| {
         t.put(
             "c",
@@ -2680,4 +2723,384 @@ fn native_schema_changes_through_query_refresh_and_bound_metadata() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn native_command_effects_commit_roll_back_and_replay_atomically() {
+    use keywire::state::{
+        collections::{Collection, Declarations},
+        config::Access,
+        limits::Limits as StateLimits,
+        owned::{
+            OwnedState,
+            commands::{Command, Commands, HandlerError},
+        },
+        store::CommandKey,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native-command.db");
+    init(&path);
+    Connection::open(&path)
+        .unwrap()
+        .execute("CREATE TABLE records(id TEXT PRIMARY KEY)", [])
+        .unwrap();
+    let store = Arc::new(open(&path));
+    let limits = StateLimits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            store.clone(),
+            Declarations::new(vec![Collection::owned("rows", Access::MEMBERS)], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = Commands::open(state.clone()).unwrap();
+    let calls = AtomicUsize::new(0);
+    let key = |id| CommandKey {
+        peer: [3; 32],
+        id: [id; 16],
+    };
+    let command = |id, name| Command {
+        key: key(id),
+        name,
+        payload: b"",
+        deadline: None,
+    };
+    let first = commands
+        .execute(command(1, "ok"), |tx| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let native = tx.native().unwrap();
+            assert!(native.is::<Tx>());
+            assert!(!native.is::<String>());
+            native
+                .downcast_mut::<Tx>()
+                .unwrap()
+                .execute("INSERT INTO records VALUES(?)", ["committed"])
+                .unwrap();
+            tx.put("rows", "committed", b"v")?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!first.rejected);
+    assert_eq!(store.outcome(key(1)).unwrap().unwrap().name, "ok");
+    assert_eq!(
+        commands
+            .execute(command(1, "ok"), |_| panic!("replay ran"))
+            .unwrap(),
+        first
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let rejected = commands
+        .execute(command(2, "rejected"), |tx| {
+            tx.native()
+                .unwrap()
+                .downcast_mut::<Tx>()
+                .unwrap()
+                .execute("INSERT INTO records VALUES(?)", ["rejected"])
+                .unwrap();
+            tx.put("rows", "rejected", b"v")?;
+            Err(HandlerError::Rejected {
+                code: "no".into(),
+                message: "refused".into(),
+            })
+        })
+        .unwrap();
+    assert!(rejected.rejected);
+    assert!(
+        commands
+            .execute(command(3, "failed"), |tx| {
+                tx.native()
+                    .unwrap()
+                    .downcast_mut::<Tx>()
+                    .unwrap()
+                    .execute("INSERT INTO records VALUES(?)", ["failed"])
+                    .unwrap();
+                tx.put("rows", "failed", b"v")?;
+                Err(HandlerError::Failed(keywire::state::owned::Error::Invalid))
+            })
+            .is_err()
+    );
+    let db = Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM records", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(state.get("rows", "committed").unwrap().unwrap().data, b"v");
+    assert!(state.get("rows", "rejected").unwrap().is_none());
+    assert!(state.get("rows", "failed").unwrap().is_none());
+    assert!(store.outcome(key(3)).unwrap().is_none());
+    state
+        .update(|tx| {
+            tx.native()
+                .unwrap()
+                .downcast_mut::<Tx>()
+                .unwrap()
+                .execute("INSERT INTO records VALUES(?)", ["update"])
+                .unwrap();
+            tx.put("rows", "update", b"v")
+        })
+        .unwrap();
+    assert!(
+        state
+            .update(|tx| {
+                tx.native()
+                    .unwrap()
+                    .downcast_mut::<Tx>()
+                    .unwrap()
+                    .execute("INSERT INTO records VALUES(?)", ["update-fail"])
+                    .unwrap();
+                tx.put("rows", "update-fail", b"v")?;
+                Err::<(), _>(keywire::state::owned::Error::Invalid)
+            })
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM records", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(state.get("rows", "update-fail").unwrap().is_none());
+    drop(commands);
+    store
+        .update(&mut |tx| {
+            let mut meta = tx.outcome_meta()?.unwrap();
+            meta.clock = meta.clock.saturating_add(meta.age_ms).saturating_add(1);
+            tx.set_outcome_meta(meta)
+        })
+        .unwrap();
+    let commands = Commands::open(state).unwrap();
+    assert!(commands.expire().unwrap() >= 1);
+    commands
+        .execute(command(1, "ok"), |tx| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tx.native()
+                .unwrap()
+                .downcast_mut::<Tx>()
+                .unwrap()
+                .execute("INSERT INTO records VALUES(?)", ["replayed"])
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM records", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn indeterminate_native_command_commit_stops_state() {
+    use keywire::state::{
+        collections::{Collection, Declarations},
+        config::Access,
+        limits::Limits as StateLimits,
+        owned::{
+            OwnedState,
+            commands::{Command, Commands, Error as CommandError},
+        },
+        store::{CommandKey, Outcome, Page, StoreTx},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Indeterminate {
+        inner: Store,
+        armed: AtomicBool,
+    }
+    impl keywire::state::store::Store for Indeterminate {
+        fn open(&self) -> Result<[u8; 16], StoreError> {
+            self.inner.open()
+        }
+        fn update(
+            &self,
+            f: &mut dyn FnMut(&mut dyn StoreTx) -> Result<(), StoreError>,
+        ) -> Result<(), StoreError> {
+            self.inner.update(f)?;
+            if self.armed.load(Ordering::SeqCst) {
+                Err(StoreError::Indeterminate("commit".into()))
+            } else {
+                Ok(())
+            }
+        }
+        fn read_rows(
+            &self,
+            name: &str,
+            after: u64,
+            limit: usize,
+            bytes: usize,
+        ) -> Result<Page, StoreError> {
+            self.inner.read_rows(name, after, limit, bytes)
+        }
+        fn outcome(&self, key: CommandKey) -> Result<Option<Outcome>, StoreError> {
+            self.inner.outcome(key)
+        }
+        fn close(&self) -> Result<(), StoreError> {
+            self.inner.close()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indeterminate.db");
+    init(&path);
+    Connection::open(&path)
+        .unwrap()
+        .execute("CREATE TABLE records(id TEXT PRIMARY KEY)", [])
+        .unwrap();
+    let store = Arc::new(Indeterminate {
+        inner: open(&path),
+        armed: AtomicBool::new(false),
+    });
+    let limits = StateLimits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            store.clone(),
+            Declarations::new(vec![Collection::owned("rows", Access::MEMBERS)], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = Commands::open(state.clone()).unwrap();
+    store.armed.store(true, Ordering::SeqCst);
+    let result = commands.execute(
+        Command {
+            key: CommandKey {
+                peer: [1; 32],
+                id: [1; 16],
+            },
+            name: "write",
+            payload: b"",
+            deadline: None,
+        },
+        |tx| {
+            tx.native()
+                .unwrap()
+                .downcast_mut::<Tx>()
+                .unwrap()
+                .execute("INSERT INTO records VALUES(?)", ["committed"])
+                .unwrap();
+            tx.put("rows", "a", b"v")?;
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(CommandError::State(keywire::state::owned::Error::Store(
+            StoreError::Indeterminate(_)
+        )))
+    ));
+    assert!(matches!(
+        state.update(|_| Ok(())),
+        Err(keywire::state::owned::Error::Stopped)
+    ));
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM records", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    state.close().unwrap();
+}
+
+#[test]
+fn separate_custom_prefixes_have_independent_limits_and_no_default_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prefixes.db");
+    init(&path);
+    let a = Store::new(
+        &path,
+        Options {
+            prefix: "a_".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b = Store::new(
+        &path,
+        Options {
+            prefix: "b_".into(),
+            limits: Limits {
+                rows: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (store, id) in [(&a, "x"), (&a, "y"), (&b, "z")] {
+        store
+            .update(&mut |tx| {
+                tx.put(
+                    "c",
+                    Row {
+                        id: id.into(),
+                        data: id.as_bytes().to_vec(),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let rows_a = a.read_rows("c", 0, 10, 1024).unwrap().rows;
+    let rows_b = b.read_rows("c", 0, 10, 1024).unwrap().rows;
+    assert_eq!(rows_a.len(), 2);
+    assert_eq!(rows_b.len(), 1);
+    assert_eq!(rows_b[0].id, "z");
+    assert!(
+        b.update(&mut |tx| {
+            tx.put(
+                "c",
+                Row {
+                    id: "other".into(),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .is_err()
+    );
+    let db = Connection::open(&path).unwrap();
+    let defaults: u32 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'keywire_state_%'", [], |row| row.get(0)).unwrap();
+    assert_eq!(defaults, 0);
+}
+
+#[test]
+fn row_reads_during_update_see_only_committed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read-during-update.db");
+    init(&path);
+    let store = open(&path);
+    store
+        .update(&mut |tx| {
+            tx.put(
+                "c",
+                Row {
+                    id: "a".into(),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .update(&mut |tx| {
+            tx.put(
+                "c",
+                Row {
+                    id: "b".into(),
+                    ..Default::default()
+                },
+            )?;
+            for _ in 0..3 {
+                let rows = store.read_rows("c", 0, 10, 1024)?.rows;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].id, "a");
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.read_rows("c", 0, 10, 1024).unwrap().rows.len(), 2);
 }

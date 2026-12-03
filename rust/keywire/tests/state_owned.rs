@@ -233,7 +233,10 @@ async fn local_watch_snapshots_resumes_and_closes() {
             }),
         )
         .unwrap();
-    assert!(reset.next().await.unwrap().reset);
+    let reset_batch = reset.next().await.unwrap();
+    assert!(reset_batch.reset);
+    assert_eq!(reset_batch.rows.len(), 1);
+    assert_eq!(reset_batch.rows[0].id, "a");
     let waiter = {
         let watch = watch.clone();
         tokio::spawn(async move { watch.next().await })
@@ -621,6 +624,20 @@ async fn dropped_collections_reset_preexisting_cursors_and_wake_watchers() {
         assert!(resumed.reset && resumed.synced);
         assert_eq!(resumed.rows.len(), 1);
         assert_eq!(resumed.rows[0].id, "c");
+        let followed = watch.next().await.unwrap();
+        assert!(!followed.reset && followed.synced);
+        assert_eq!(followed.rows[0].id, "c");
+        let after_drop = followed.cursor;
+        state.update(|tx| tx.put(&name, "d", b"four")).unwrap();
+        let resumed = state
+            .watch(&name, Some(after_drop))
+            .unwrap()
+            .next()
+            .await
+            .unwrap();
+        assert!(!resumed.reset && resumed.synced);
+        assert_eq!(resumed.rows.len(), 1);
+        assert_eq!(resumed.rows[0].id, "d");
     }
 }
 
@@ -777,4 +794,15 @@ fn transactions_copy_input_and_enforce_byte_budget() {
         Err(Error::Full)
     ));
     assert!(state.get("items", "b").unwrap().is_none());
+}
+
+#[test]
+fn memory_state_has_no_native_transaction_handle() {
+    let state = state(Limits::default(), 1);
+    state
+        .update(|tx| {
+            assert!(tx.native().is_none());
+            Ok(())
+        })
+        .unwrap();
 }

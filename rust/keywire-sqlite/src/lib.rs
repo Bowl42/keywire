@@ -1524,11 +1524,28 @@ mod tests {
             "ANALYZE",
             "REINDEX",
             "CREATE TRIGGER x",
+            "EXPLAIN SELECT 1",
+            "(SELECT 1)",
+            "1",
         ] {
             assert!(
                 matches!(check_statement(sql), Err(StoreError::StatementRefused)),
                 "{sql}"
             );
+        }
+        for sql in [
+            "SELECT 1",
+            "VALUES (1)",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "INSERT INTO t VALUES (1)",
+            "REPLACE INTO t VALUES (1)",
+            "UPDATE t SET x = 1",
+            "DELETE FROM t",
+            "CREATE TABLE t (x)",
+            "DROP TABLE t",
+            "ALTER TABLE t ADD y",
+        ] {
+            assert!(check_statement(sql).is_ok(), "{sql}");
         }
     }
     #[test]
