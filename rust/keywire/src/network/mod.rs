@@ -8,6 +8,7 @@ mod guest_relays;
 /// Pairing configuration and network helpers.
 pub mod pair;
 mod race;
+mod rtc;
 mod rtc_accept;
 mod rtc_policy;
 mod rtc_signal;
@@ -143,6 +144,9 @@ pub enum Error {
     /// WebSocket setup failed.
     #[error(transparent)]
     WebSocket(#[from] crate::path::WebSocketError),
+    /// The peer-to-peer transport setup failed.
+    #[error(transparent)]
+    Rtc(#[from] crate::rtc_transport::Error),
     /// The device handshake failed.
     #[error(transparent)]
     Handshake(#[from] connection::Error),
@@ -666,6 +670,7 @@ pub(crate) struct Inner {
     changed: Mutex<Option<watch::Sender<u64>>>,
     scheduler_changed: watch::Sender<u64>,
     pending: Arc<Semaphore>,
+    rtc: RwLock<Arc<rtc::Runtime>>,
     forwards: Arc<Semaphore>,
     probes: Arc<Semaphore>,
     watcher: Mutex<Option<u64>>,
@@ -1464,6 +1469,7 @@ impl Network {
         let inner = Arc::new(Inner {
             clock: clock::Source(clock),
             pending: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
+            rtc: RwLock::new(Arc::new(rtc::Runtime::default())),
             forwards: Arc::new(Semaphore::new(cfg.limits.forwards_per_network)),
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             cfg,
@@ -1709,6 +1715,8 @@ impl Network {
                 if network.0.reset_scheduler.swap(false, Ordering::AcqRel) {
                     scheduler.reset_all();
                 }
+                let (first_upgrade, upgrade_every) = network.rtc_owner_upgrade_timing();
+                scheduler.set_upgrade_timing(first_upgrade, upgrade_every);
                 let snapshot = match network.0.cfg.roster.snapshot() {
                     Ok(snapshot) => snapshot,
                     Err(_) => break,
@@ -1763,7 +1771,11 @@ impl Network {
                     .checked_add(network.0.cfg.limits.node_watch_interval)
                     .map(|watch| next.map_or(watch, |retry| retry.min(watch)))
                     .or(next);
-                for round in rounds {
+                for mut round in rounds {
+                    let mut endpoints = Vec::with_capacity(crate::peer_scheduler::MAX_ENDPOINTS);
+                    while let Some(endpoint) = round.next_endpoint(false) {
+                        endpoints.push(endpoint.to_owned());
+                    }
                     let has_manager = network
                         .0
                         .relay_manager
@@ -1790,6 +1802,7 @@ impl Network {
                                 round.key,
                                 false,
                                 Some(relay.into_iter().collect()),
+                                Some(endpoints),
                             )
                             .await
                             .is_ok();
@@ -2053,11 +2066,7 @@ impl Network {
         ready: watch::Sender<Option<u64>>,
     ) -> Result<(), mux::SessionError> {
         self.install_forward_service(session, ready.clone())?;
-        // Until an RTC transport is available, reject its signalling stream
-        // with the protocol's cancellation code.
-        session.register_service(7, |mut stream| {
-            let _ = stream.reset(mux::CODE_CANCEL);
-        })?;
+        self.install_rtc_service(session, ready.clone())?;
         let weak = Arc::downgrade(&self.0);
         let slots = Arc::new(Semaphore::new(self.0.cfg.limits.forwarded_per_conn));
         session.register_service(3, move |mut stream| {
@@ -3153,6 +3162,7 @@ impl Network {
         });
         self.0.changed();
         self.probe_peer(key, id);
+        self.maybe_upgrade_rtc(&conn);
         Ok(conn)
     }
     fn probe_peer(&self, key: Key, newest: u64) {
@@ -3519,7 +3529,7 @@ impl Network {
     async fn dial_peer(&self, key: Key) -> Result<Conn, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
         match snapshot.admit(&key, self.0.now_ms()).map(|(role, _)| role) {
-            Some(Role::Owner) => self.dial_owner_with_forwarding(key, true, None).await,
+            Some(Role::Owner) => self.dial_owner_with_forwarding(key, true, None, None).await,
             Some(Role::Member) => self.dial_member(key).await,
             Some(Role::Guest) => Err(Error::Unreachable),
             None => Err(Error::Unreachable),
@@ -3561,6 +3571,7 @@ impl Network {
         key: Key,
         include_forwarders: bool,
         selected_relays: Option<Vec<String>>,
+        selected_endpoints: Option<Vec<String>>,
     ) -> Result<Conn, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
         let owner = snapshot
@@ -3569,7 +3580,8 @@ impl Network {
             .find(|owner| owner.noise_key == key && !owner.conflict)
             .cloned()
             .ok_or(Error::Unreachable)?;
-        let endpoints = owner.endpoints;
+        let scheduler_round = selected_endpoints.is_some();
+        let endpoints = selected_endpoints.unwrap_or(owner.endpoints);
         let relays = selected_relays.unwrap_or(owner.relays);
         let manager = self
             .0
@@ -3583,8 +3595,16 @@ impl Network {
         } else {
             Vec::new()
         };
+        let rtc = if scheduler_round {
+            self.owner_rtc_candidate(key)
+        } else {
+            None
+        };
         let mut candidates = Vec::with_capacity(
-            endpoints.len() + carriers.len() + if manager.is_some() { relays.len() } else { 0 },
+            endpoints.len()
+                + carriers.len()
+                + usize::from(rtc.is_some())
+                + if manager.is_some() { relays.len() } else { 0 },
         );
         for endpoint in endpoints {
             let network = self.clone();
@@ -3600,6 +3620,9 @@ impl Network {
                     })
                 }),
             });
+        }
+        if let Some(rtc) = rtc {
+            candidates.push(rtc);
         }
         for carrier in carriers {
             let network = self.clone();
@@ -3790,6 +3813,7 @@ impl Network {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .wake();
+        self.reset_rtc_mapper();
         self.0.reset_scheduler.store(true, Ordering::Release);
         self.0.changed();
         self.start();

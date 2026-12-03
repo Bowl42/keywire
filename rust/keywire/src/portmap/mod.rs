@@ -104,6 +104,16 @@ pub struct Mapping {
     pub expires: Option<SystemTime>,
     upnp: Option<upnp::Device>,
 }
+#[cfg(test)]
+pub(crate) fn test_mapping(external: SocketAddr, lifetime: Duration) -> Mapping {
+    Mapping {
+        external,
+        external_zone: None,
+        protocol: Protocol::Pcp,
+        expires: SystemTime::now().checked_add(lifetime),
+        upnp: None,
+    }
+}
 /// Failures to create or remove a mapping.
 #[derive(Debug, Error)]
 pub enum Error {

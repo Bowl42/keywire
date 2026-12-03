@@ -32,6 +32,7 @@ spec and the Go code disagree, the Go code wins and the spec is fixed.
 | `statement` | roster.md | statement.go, internal/roster/statement.go | statement/ |
 | `guest` | guest.md | guest*.go, token*.go | guest/ |
 | `mux` | mux.md | internal/mux | mux/ |
+| `rtc`, `rtc_transport`, `rtc_portmap` | paths.md | rtc_*.go | none |
 | `compress` | compression.md | internal/compress | compress/ |
 | `discovery` | discovery.md | discovery/ | discovery/ |
 | `state` | state.md | state/ | state/ |

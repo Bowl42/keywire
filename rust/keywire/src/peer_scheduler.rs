@@ -51,6 +51,8 @@ pub struct Scheduler {
     states: BTreeMap<Key, State>,
     order: Vec<Key>,
     reset_all: bool,
+    first_upgrade: Duration,
+    upgrade_every: Duration,
 }
 impl Scheduler {
     /// Create a scheduler for a local device key.
@@ -60,7 +62,13 @@ impl Scheduler {
             states: BTreeMap::new(),
             order: Vec::new(),
             reset_all: false,
+            first_upgrade: FIRST_UPGRADE,
+            upgrade_every: UPGRADE_EVERY,
         }
+    }
+    pub(crate) fn set_upgrade_timing(&mut self, first: Duration, every: Duration) {
+        self.first_upgrade = first;
+        self.upgrade_every = every;
     }
     /// Replace the roster snapshot, retaining in-flight rounds across changes.
     /// The first 32 entries are considered; their endpoint bounds are checked
@@ -128,7 +136,7 @@ impl Scheduler {
                 state.since = Some(now);
             }
             if owner.indirect && !state.owner.indirect && !self.reset_all {
-                state.due = now.checked_add(jitter(FIRST_UPGRADE, random()));
+                state.due = now.checked_add(jitter(self.first_upgrade, random()));
             }
             state.owner = owner.clone();
             next.insert(owner.key, state);
@@ -199,7 +207,7 @@ impl Scheduler {
         if let Some(state) = self.states.get_mut(key) {
             state.flight = false;
             if state.owner.indirect {
-                state.due = now.checked_add(jitter(UPGRADE_EVERY, random));
+                state.due = now.checked_add(jitter(self.upgrade_every, random));
             } else if success {
                 state.since = Some(now);
             } else {
@@ -368,6 +376,32 @@ impl Round {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_owner_upgrade_timing_controls_both_rounds() {
+        let now = Instant::now();
+        let mut scheduler = Scheduler::new([0; 32]);
+        scheduler.set_upgrade_timing(Duration::from_secs(7), Duration::from_secs(11));
+        let key = [1; 32];
+        let owner = Owner {
+            key,
+            endpoints: vec![],
+            live: false,
+            indirect: true,
+            relays: vec![],
+        };
+        scheduler.update(&[owner], now, 0.5).unwrap();
+        let (rounds, next) = scheduler.due(now + Duration::from_secs(6));
+        assert!(rounds.is_empty());
+        assert_eq!(next, Some(now + Duration::from_secs(7)));
+        let (rounds, _) = scheduler.due(now + Duration::from_secs(7));
+        assert_eq!(rounds.len(), 1);
+        scheduler.complete(&key, false, now + Duration::from_secs(7), 0.5);
+        let (rounds, next) = scheduler.due(now + Duration::from_secs(17));
+        assert!(rounds.is_empty());
+        assert_eq!(next, Some(now + Duration::from_secs(18)));
+        assert_eq!(scheduler.due(now + Duration::from_secs(18)).0.len(), 1);
+    }
 
     #[test]
     fn indirect_upgrades_draw_independent_jitter_in_roster_order() {
