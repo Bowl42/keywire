@@ -316,6 +316,7 @@ async fn local_demotion_ends_row_log_and_channel_streams() {
         limits: crate::limits::Limits::default(),
         compression: Mode::Auto,
         passive: true,
+        stun: Vec::new(),
         extensions,
     };
     let owner_net = Network::new(config(owner, vec![extension])).unwrap();
