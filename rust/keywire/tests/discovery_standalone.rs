@@ -63,6 +63,45 @@ async fn blocked_responses_release_the_request_slot_after_write_timeout() {
 }
 
 #[tokio::test]
+async fn concurrent_requests_are_refused_until_a_slot_is_released() {
+    let directory = Arc::new(
+        Directory::new(Config {
+            requests: 1,
+            write_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let handler = DiscoveryHandler::new(directory);
+    let (mut reader, mut stream) = tokio::io::duplex(1);
+    let blocked_handler = handler.clone();
+    let blocked = tokio::spawn(async move {
+        let parsed_request = DiscoveryRequest {
+            peer: "127.0.0.1".parse().unwrap(),
+            method: "GET",
+            path: "/nearby",
+            headers: &[],
+            buffered_body: &[],
+        };
+        blocked_handler
+            .serve_request(&mut stream, parsed_request)
+            .await
+    });
+    let mut first_byte = [0];
+    tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut first_byte))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_byte[0], b'H');
+    let reply = request(&handler, b"GET /nearby HTTP/1.1\r\nHost: relay\r\n\r\n").await;
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    drop(reader);
+    let _ = blocked.await.unwrap();
+    let reply = request(&handler, b"GET /nearby HTTP/1.1\r\nHost: relay\r\n\r\n").await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
+#[tokio::test]
 async fn router_can_dispatch_parsed_requests_and_keep_unmatched_paths() {
     let directory = Arc::new(Directory::new(Config::default()).unwrap());
     let handler = DiscoveryHandler::new(directory)

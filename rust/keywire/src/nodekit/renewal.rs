@@ -41,6 +41,11 @@ pub enum Error {
     /// A roster operation failed.
     #[error(transparent)]
     Roster(#[from] crate::roster::store::Error),
+    /// A member grant was attempted but could not be committed.
+    ///
+    /// This preserves Go's `true, error` result for `Renew` and `Keep`.
+    #[error("member grant attempt failed: {0}")]
+    GrantAttempt(#[source] crate::roster::store::Error),
     /// The renewal lock was poisoned.
     #[error("renewal lock poisoned")]
     Poisoned,
@@ -83,7 +88,7 @@ impl Renewal {
         now: i64,
         lifetime: Duration,
         temporary: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<(), crate::roster::store::Error> {
         let mut grant = Grant::new(GrantKind::Member);
         grant.noise = Some(member.noise_key.into());
         grant.raw_signing = Some(member.signing_key);
@@ -97,6 +102,7 @@ impl Renewal {
         Ok(())
     }
     /// Renews a running member when due; reports whether an attempt was made.
+    /// A failed grant attempt returns [`Error::GrantAttempt`].
     pub fn renew(&self, key: [u8; 32], now_ms: i64) -> Result<bool, Error> {
         self.renew_with_clock(key, || now_ms)
     }
@@ -164,10 +170,12 @@ impl Renewal {
             return Ok(false);
         }
         attempted.insert(key, now_ms);
-        self.grant(member, now_ms, lifetime, member.temporary)?;
+        self.grant(member, now_ms, lifetime, member.temporary)
+            .map_err(Error::GrantAttempt)?;
         Ok(true)
     }
     /// Converts an unexpired temporary member to regular membership.
+    /// A failed grant attempt returns [`Error::GrantAttempt`].
     pub fn keep(&self, key: [u8; 32], now_ms: i64) -> Result<bool, Error> {
         self.keep_with_clock(key, || now_ms)
     }
@@ -204,7 +212,8 @@ impl Renewal {
         else {
             return Ok(false);
         };
-        self.grant(member, now_ms, self.lifetime, false)?;
+        self.grant(member, now_ms, self.lifetime, false)
+            .map_err(Error::GrantAttempt)?;
         Ok(true)
     }
     /// Periodically renews connected members until the future is dropped.

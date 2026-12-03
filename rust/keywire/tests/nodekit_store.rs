@@ -162,6 +162,35 @@ fn guest_store_round_trip_and_fail_closed() {
 }
 
 #[test]
+fn guest_store_only_lists_regular_roster_files_and_ignores_save_leftovers() {
+    let dir = Temp::new();
+    let store = GuestRosterDir::new(&dir.0);
+    let id = [9; 32];
+    store.save(id, &[]).unwrap();
+
+    let directory = dir.0.join(format!("{}.json", "04".repeat(32)));
+    fs::create_dir(&directory).unwrap();
+    assert!(store.networks().is_err());
+    fs::remove_dir(&directory).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link = dir.0.join(format!("{}.json", "05".repeat(32)));
+        symlink(dir.0.join(format!("{}.json", "09".repeat(32))), &link).unwrap();
+        assert!(store.networks().is_err());
+        fs::remove_file(link).unwrap();
+    }
+
+    // Go ignores interrupted-save names regardless of their entry type.
+    let leftover = dir.0.join(format!("{}.json.partial", "06".repeat(32)));
+    fs::create_dir(&leftover).unwrap();
+    assert_eq!(store.networks().unwrap(), [id]);
+    fs::remove_dir(leftover).unwrap();
+    assert_eq!(store.networks().unwrap(), [id]);
+}
+
+#[test]
 fn tracked_guest_roster_fails_closed_when_its_file_is_lost() {
     use keywire::{guest::rosters::GuestRosters, identity::Domain};
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
@@ -221,6 +250,7 @@ fn identity_and_relay_file_round_trip_and_refusals() {
     store.save(&id).unwrap();
     let restored = store.load().unwrap().unwrap();
     assert_eq!(restored.network, id.network);
+    assert_eq!(restored.keypair.private(), id.keypair.private());
     assert_eq!(restored.keypair.public(), id.keypair.public());
     assert_eq!(restored.signer().public(), id.signer().public());
     #[cfg(unix)]

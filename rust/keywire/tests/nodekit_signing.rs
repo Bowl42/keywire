@@ -286,6 +286,14 @@ fn failed_renewal_spends_the_attempt_interval() {
     node.roster
         .grant(&node.identity.signer(), &grant, now)
         .unwrap();
+    let temporary_key = [9; 32];
+    grant.noise = Some(temporary_key.into());
+    grant.name = "temporary".into();
+    grant.expires_ms = (now + 60_000) as u64;
+    grant.temporary = true;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
     let renewal = Renewal::new(
         node,
         Config {
@@ -296,7 +304,14 @@ fn failed_renewal_spends_the_attempt_interval() {
     )
     .unwrap();
     store.fail.store(true, Ordering::SeqCst);
-    assert!(renewal.renew(key, now).is_err());
+    assert!(matches!(
+        renewal.renew(key, now),
+        Err(keywire::nodekit::renewal::Error::GrantAttempt(_))
+    ));
+    assert!(matches!(
+        renewal.keep(temporary_key, now),
+        Err(keywire::nodekit::renewal::Error::GrantAttempt(_))
+    ));
     store.fail.store(false, Ordering::SeqCst);
     assert!(!renewal.renew(key, now + 1_999).unwrap());
     assert!(renewal.renew(key, now + 2_000).unwrap());

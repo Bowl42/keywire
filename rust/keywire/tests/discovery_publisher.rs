@@ -337,6 +337,14 @@ async fn options_and_listing_validation_precede_publication() {
             ..Default::default()
         },
         Listing {
+            reach_ttl: Duration::from_millis(600_001),
+            ..Default::default()
+        },
+        Listing {
+            name_records: vec![vec![0; 98]; 5],
+            ..Default::default()
+        },
+        Listing {
             name_records: vec![vec![0; 97]],
             ..Default::default()
         },
