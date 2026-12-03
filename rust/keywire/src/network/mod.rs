@@ -187,6 +187,8 @@ pub struct Peer {
     pub forwarded: bool,
     /// Whether a relay carries this connection.
     pub relayed: bool,
+    /// Share and grantee information for a guest connection.
+    pub guest: Option<crate::guest_server::GuestPeer>,
 }
 fn roster_peer(roster: &state::State, key: Key, role: Role, name: &str) -> Peer {
     let node = if role == Role::Owner {
@@ -205,6 +207,7 @@ fn roster_peer(roster: &state::State, key: Key, role: Role, name: &str) -> Peer 
         node,
         forwarded: false,
         relayed: false,
+        guest: None,
     }
 }
 /// The connection-time role of a peer that opened a stream.
@@ -216,12 +219,14 @@ pub enum StreamPeerRole {
     Member,
     /// The peer was admitted as an owner.
     Owner,
+    /// The peer was admitted through a guest share.
+    Guest,
 }
 impl PartialEq<Role> for StreamPeerRole {
     fn eq(&self, other: &Role) -> bool {
         matches!(
             (self, other),
-            (Self::Member, Role::Member) | (Self::Owner, Role::Owner)
+            (Self::Member, Role::Member) | (Self::Owner, Role::Owner) | (Self::Guest, Role::Guest)
         )
     }
 }
@@ -248,6 +253,7 @@ impl From<Peer> for StreamPeer {
             role: match peer.role {
                 Role::Member => StreamPeerRole::Member,
                 Role::Owner => StreamPeerRole::Owner,
+                Role::Guest => StreamPeerRole::Guest,
             },
             name: peer.name,
             node: peer.node,
@@ -258,17 +264,14 @@ impl From<Peer> for StreamPeer {
 }
 impl StreamPeer {
     fn from_connection(conn: &Conn) -> Self {
-        conn.peer()
-            .cloned()
-            .map(Self::from)
-            .unwrap_or_else(|| Self {
-                key: conn.peer_key(),
-                role: StreamPeerRole::Unknown,
-                name: String::new(),
-                node: [0; 16],
-                forwarded: conn.forwarded(),
-                relayed: conn.relayed(),
-            })
+        conn.state_peer().map(Self::from).unwrap_or_else(|| Self {
+            key: conn.peer_key(),
+            role: StreamPeerRole::Unknown,
+            name: String::new(),
+            node: [0; 16],
+            forwarded: conn.forwarded(),
+            relayed: conn.relayed(),
+        })
     }
 }
 /// A peer that opened an application stream to this network.
@@ -3518,6 +3521,7 @@ impl Network {
         match snapshot.admit(&key, self.0.now_ms()).map(|(role, _)| role) {
             Some(Role::Owner) => self.dial_owner_with_forwarding(key, true, None).await,
             Some(Role::Member) => self.dial_member(key).await,
+            Some(Role::Guest) => Err(Error::Unreachable),
             None => Err(Error::Unreachable),
         }
     }

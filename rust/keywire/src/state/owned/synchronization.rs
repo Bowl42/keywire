@@ -126,7 +126,7 @@ impl OwnedState {
         }
         self.replicas.publish(self, indexes)?;
         for name in lapsed.keys() {
-            self.wakes.notify(name);
+            self.notify_rows(name);
         }
         Ok(())
     }
@@ -172,7 +172,7 @@ impl OwnedState {
         self.replicas
             .publish(self, BTreeMap::from([(name.to_owned(), index)]))?;
         if applied > 0 {
-            self.wakes.notify(name);
+            self.notify_rows(name);
             self.push.send_modify(|n| *n = n.wrapping_add(1));
         }
         Ok(())
@@ -188,7 +188,7 @@ impl OwnedState {
             .cloned()
             .collect();
         for name in self.replicas.mark_synced(&eligible)? {
-            self.wakes.notify(&name);
+            self.notify_rows(&name);
         }
         Ok(())
     }

@@ -709,7 +709,8 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
     errors.lock().unwrap().clear();
     let (client, accepted) = connect(&server, &cfg, &hello).await;
     let client = client.unwrap();
-    let (_, conn) = accepted.unwrap();
+    let (guest_peer, conn) = accepted.unwrap();
+    assert_eq!(guest_peer.name, "member");
     assert_eq!(server.guest_networks(), vec![guest_network]);
     assert_eq!(admit_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     let other_owner = Signer::from_seed(&[24; 32]);

@@ -215,6 +215,12 @@ impl Commands {
     pub fn epoch(&self) -> [u8; 16] {
         self.epoch
     }
+    pub(crate) fn stop_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.state.stop_signal()
+    }
+    pub(crate) fn begin_work(&self) -> Option<super::WorkGuard> {
+        self.state.begin_work()
+    }
     fn clock(&self) -> u64 {
         self.base
             .saturating_add(self.opened.elapsed().as_millis().min(u64::MAX as u128) as u64)
@@ -450,5 +456,71 @@ impl Commands {
             Ok(())
         })?;
         Ok(dropped)
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use crate::state::{
+        collections::{Collection, Declarations},
+        config::Access,
+        limits::Limits,
+        store::{MemLimits, MemStore, Store},
+    };
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn close_stops_new_requests_but_allows_started_owned_command_to_commit() {
+        let limits = Limits::default();
+        let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+        let declarations =
+            Declarations::new(vec![Collection::owned("items", Access::MEMBERS)], limits, 1)
+                .unwrap();
+        let state = Arc::new(OwnedState::open(store.clone(), declarations, limits).unwrap());
+        let commands = Arc::new(Commands::open(state.clone()).unwrap());
+        let key = CommandKey {
+            peer: [1; 32],
+            id: [2; 16],
+        };
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let worker = {
+            let commands = commands.clone();
+            std::thread::spawn(move || {
+                commands.execute(
+                    Command {
+                        key,
+                        name: "change",
+                        payload: b"body",
+                        deadline: None,
+                    },
+                    |tx| {
+                        tx.put("items", "row", b"value")?;
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    },
+                )
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let closing = {
+            let state = state.clone();
+            std::thread::spawn(move || state.close())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.is_stopped() {
+            assert!(Instant::now() < deadline, "close did not stop State");
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            state.get("items", "row"),
+            Err(StateError::Stopped)
+        ));
+        release_tx.send(()).unwrap();
+        assert!(!worker.join().unwrap().unwrap().rejected);
+        closing.join().unwrap().unwrap();
+        assert!(store.outcome(key).unwrap().is_some());
     }
 }

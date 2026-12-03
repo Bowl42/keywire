@@ -91,6 +91,8 @@ pub enum Role {
     Member,
     /// An owner device.
     Owner,
+    /// A peer admitted through a guest share, outside the roster.
+    Guest,
 }
 
 /// An owner and its effective node information.

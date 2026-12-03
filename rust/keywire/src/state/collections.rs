@@ -262,6 +262,14 @@ impl Declarations {
     pub fn shared_names(&self) -> &[String] {
         &self.shared
     }
+    pub(super) fn serves_guests(&self) -> bool {
+        self.exact
+            .values()
+            .chain(self.prefixes.iter())
+            .any(|collection| {
+                collection.mode == Mode::Owned && collection.access.contains(Access::GUESTS)
+            })
+    }
 }
 
 #[cfg(test)]

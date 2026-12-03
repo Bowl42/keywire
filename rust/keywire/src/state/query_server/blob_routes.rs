@@ -148,15 +148,18 @@ impl BlobRoutes {
         )?;
         Ok(())
     }
-    pub(super) fn freeze(&self) {
-        self.sources
+    pub(super) fn freeze(&self) -> bool {
+        let sources = self
+            .sources
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .freeze();
-        self.sinks
+        let sinks = self
+            .sinks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .freeze();
+        sources || sinks
     }
     pub(super) async fn serve(
         &self,
@@ -214,6 +217,17 @@ impl BlobRoutes {
                 .map(|r| (r.access, r.handler.clone()))
         };
         let Some((allowed, route)) = route else {
+            if access == Access::GUESTS {
+                server
+                    .fail(
+                        stream.as_ref(),
+                        "forbidden",
+                        "this peer may not make this request",
+                        vec![],
+                    )
+                    .await;
+                return;
+            }
             server
                 .fail(
                     stream.as_ref(),
@@ -291,12 +305,15 @@ impl BlobRoutes {
         let source = route.source;
         let name = request.name.clone();
         let variant = request.variant.to_vec();
+        let tracked_work = track_work();
         let mut task = tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             let result = source.open_blob(ctx, peer, &name, &variant);
             match result {
                 Ok(Some(reader)) => Ok(Some(SourceLease {
                     reader: Some(reader),
                     permit: Some(permit),
+                    work: _tracked_work.as_ref().map(|work| work.child()),
                 })),
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
@@ -328,7 +345,9 @@ impl BlobRoutes {
             }
         };
         let max_blob = self.limits.max_blob;
+        let tracked_work = track_work();
         let metadata = tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             let Some(reader) = source.reader.as_mut() else {
                 return (source, Err(BlobError::Internal));
             };
@@ -432,7 +451,9 @@ impl BlobRoutes {
             let mut hasher = Sha256::new();
             while offset < end {
                 let len = (end - offset).min(buffer.len() as u64) as usize;
+                let tracked_work = track_work();
                 let mut task = tokio::task::spawn_blocking(move || {
+                    let _tracked_work = tracked_work;
                     let result = match source.reader.as_mut() {
                         Some(reader) => reader.read_at(offset, &mut buffer[..len]),
                         None => Err(io::Error::other("source ended")),
@@ -502,6 +523,17 @@ impl BlobRoutes {
                 .map(|r| (r.access, r.handler.clone()))
         };
         let Some((allowed, route)) = route else {
+            if access == Access::GUESTS {
+                server
+                    .fail(
+                        stream.as_ref(),
+                        "forbidden",
+                        "this peer may not make this request",
+                        vec![],
+                    )
+                    .await;
+                return;
+            }
             server
                 .fail(
                     stream.as_ref(),
@@ -591,11 +623,14 @@ impl BlobRoutes {
         let prefix = request.prefix.clone();
         let size = request.size;
         let request_timeout = self.timeouts.request;
+        let tracked_work = track_work();
         let mut task = tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             sink.begin_blob(ctx, peer, &prefix, size, digest)
                 .map(|upload| UploadLease {
                     upload: Some(upload),
                     permit: Some(permit),
+                    work: _tracked_work.as_ref().map(|work| work.child()),
                     committed: false,
                     request_timeout,
                 })
@@ -616,7 +651,9 @@ impl BlobRoutes {
                 return;
             }
         };
+        let tracked_work = track_work();
         let mut task = tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             let held = upload.upload.as_ref().map_or(u64::MAX, |up| up.held());
             (upload, held)
         });
@@ -722,7 +759,9 @@ impl BlobRoutes {
                 return;
             }
             let ctx = conv.context();
+            let tracked_work = track_work();
             let mut task = tokio::task::spawn_blocking(move || {
+                let _tracked_work = tracked_work;
                 let result = match upload.upload.as_mut() {
                     Some(up) => up.write_chunk(ctx, index, &buffer),
                     None => Err(BlobError::Internal),
@@ -766,7 +805,9 @@ impl BlobRoutes {
         }
         upload.committed = true;
         let ctx = conv.context();
+        let tracked_work = track_work();
         let mut task = tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             let result = match upload.upload.as_mut() {
                 Some(up) => up.commit(ctx, &hashes),
                 None => Err(BlobError::Internal),
@@ -892,7 +933,7 @@ impl<'a> Conversation<'a> {
         let sent = matches!(
             tokio::time::timeout_at(
                 self.timer.next(),
-                async_wire::write(self.stream.as_ref(), &env, self.server.frame)
+                async_wire::write(self.stream.as_ref(), &env, self.server.frame())
             )
             .await,
             Ok(Ok(()))
@@ -919,7 +960,7 @@ impl<'a> Conversation<'a> {
             version: if self.first { wire::VERSION } else { 0 },
             body: Some(Body::BlobReady(state::BlobReady { held })),
         };
-        let sent = async_wire::write(self.stream.as_ref(), &env, self.server.frame)
+        let sent = async_wire::write(self.stream.as_ref(), &env, self.server.frame())
             .await
             .is_ok();
         drop(write);
@@ -936,7 +977,7 @@ impl<'a> Conversation<'a> {
             max_collections: self.server.limits.max_collections as usize,
         };
         let result = tokio::select! {
-            value = tokio::time::timeout_at(self.timer.next(), async_wire::read(self.stream.as_ref(), self.server.frame, counts)) => value,
+            value = tokio::time::timeout_at(self.timer.next(), async_wire::read(self.stream.as_ref(), self.server.frame(), counts)) => value,
             _ = self.guard.denied() => { self.forbidden().await; return Err(()); },
         };
         match result {
@@ -988,7 +1029,7 @@ impl<'a> Conversation<'a> {
         if matches!(
             tokio::time::timeout(
                 self.server.timeouts.request,
-                async_wire::write(self.stream.as_ref(), &env, self.server.frame)
+                async_wire::write(self.stream.as_ref(), &env, self.server.frame())
             )
             .await,
             Ok(Ok(()))
@@ -1002,6 +1043,7 @@ impl<'a> Conversation<'a> {
 struct SourceLease {
     reader: Option<Box<dyn BlobReader>>,
     permit: Option<OwnedSemaphorePermit>,
+    work: Option<crate::state::owned::WorkGuard>,
 }
 impl Drop for SourceLease {
     fn drop(&mut self) {
@@ -1009,12 +1051,15 @@ impl Drop for SourceLease {
             return;
         };
         let permit = self.permit.take();
+        let work = self.work.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
                 let _permit = permit;
+                let _work = work;
                 reader.close();
             });
         } else {
+            let _work = work;
             reader.close();
         }
     }
@@ -1022,6 +1067,7 @@ impl Drop for SourceLease {
 struct UploadLease {
     upload: Option<Box<dyn BlobUpload>>,
     permit: Option<OwnedSemaphorePermit>,
+    work: Option<crate::state::owned::WorkGuard>,
     committed: bool,
     request_timeout: std::time::Duration,
 }
@@ -1031,6 +1077,7 @@ impl Drop for UploadLease {
             return;
         };
         let permit = self.permit.take();
+        let work = self.work.take();
         if self.committed {
             drop(upload);
             drop(permit);
@@ -1044,10 +1091,12 @@ impl Drop for UploadLease {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
                 let _permit = permit;
+                let _work = work;
                 let _cancel = cancel;
                 upload.abort(context);
             });
         } else {
+            let _work = work;
             upload.abort(context);
         }
     }
