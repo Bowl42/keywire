@@ -839,6 +839,96 @@ mod work_tests {
         state.close_async().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn indeterminate_commit_stops_watch_without_publishing_live_rows() {
+        use crate::state::{
+            collections::{Collection, Declarations, Storage},
+            config::Access,
+            limits::Limits,
+            store::{CommandKey, MemLimits, MemStore, Outcome, Page, Store, StoreError, StoreTx},
+        };
+        struct Indeterminate(Arc<MemStore>);
+        impl Store for Indeterminate {
+            fn open(&self) -> Result<[u8; 16], StoreError> {
+                self.0.open()
+            }
+            fn update(
+                &self,
+                f: &mut dyn FnMut(&mut dyn StoreTx) -> Result<(), StoreError>,
+            ) -> Result<(), StoreError> {
+                self.0.update(f)?;
+                Err(StoreError::Indeterminate("commit outcome unknown".into()))
+            }
+            fn read_rows(
+                &self,
+                name: &str,
+                after: u64,
+                limit: usize,
+                max_bytes: usize,
+            ) -> Result<Page, StoreError> {
+                self.0.read_rows(name, after, limit, max_bytes)
+            }
+            fn outcome(&self, key: CommandKey) -> Result<Option<Outcome>, StoreError> {
+                self.0.outcome(key)
+            }
+            fn close(&self) -> Result<(), StoreError> {
+                self.0.close()
+            }
+        }
+        let limits = Limits::default();
+        let declarations = || {
+            let mut live = Collection::owned("live/", Access::MEMBERS);
+            live.prefix = true;
+            live.storage = Storage::Live;
+            Declarations::new(
+                vec![Collection::owned("durable", Access::MEMBERS), live],
+                limits,
+                2,
+            )
+            .unwrap()
+        };
+        let inner = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+        let state = Arc::new(
+            super::OwnedState::open(
+                Arc::new(Indeterminate(inner.clone())),
+                declarations(),
+                limits,
+            )
+            .unwrap(),
+        );
+        let watch = Arc::new(state.watch("durable", None).unwrap());
+        assert!(watch.next().await.unwrap().synced);
+        let waiting = {
+            let watch = watch.clone();
+            tokio::spawn(async move { watch.next().await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.wakes.count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.update(|tx| {
+                tx.put("live/x", "a", b"1")?;
+                tx.put("durable", "a", b"1")
+            }),
+            Err(super::Error::Store(StoreError::Indeterminate(_)))
+        ));
+        assert!(matches!(waiting.await.unwrap(), Err(super::Error::Stopped)));
+        assert!(matches!(
+            state.update(|_| Ok(())),
+            Err(super::Error::Stopped)
+        ));
+        assert!(state.live.read().unwrap().get("live/x", "a").is_none());
+        state.close_async().await.unwrap();
+        let reopened = super::OwnedState::open(inner, declarations(), limits).unwrap();
+        assert_eq!(reopened.get("durable", "a").unwrap().unwrap().data, b"1");
+        assert!(reopened.get("live/x", "a").unwrap().is_none());
+        reopened.close().unwrap();
+    }
+
     #[test]
     fn stopping_rejects_new_work_but_waits_for_children() {
         let work = Arc::new(Work::default());

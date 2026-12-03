@@ -351,6 +351,9 @@ pub enum Error {
     /// A registration lock was poisoned.
     #[error("state query registration lock poisoned")]
     Poisoned,
+    /// The State has stopped or closed.
+    #[error("state stopped")]
+    Stopped,
     /// The authorization revision is exhausted.
     #[error("authorization revision exhausted")]
     Revision,
@@ -953,7 +956,25 @@ impl QueryServer {
         })
     }
     /// Recheck authorization for active requests and wait for the decisions.
+    /// Returns [`Error::Stopped`] if the attached State has stopped or closed.
     pub async fn reauthorize(&self) -> Result<(), Error> {
+        let stop = {
+            let collections = self.collections.lock().unwrap_or_else(|e| e.into_inner());
+            collections
+                .routes
+                .as_ref()
+                .map(|routes| routes.stop_signal())
+        }
+        .or_else(|| {
+            self.commands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|routes| routes.stop_signal())
+        });
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(Error::Stopped);
+        }
         self.guards.reauthorize().await.map_err(|_| Error::Revision)
     }
     fn view_signal(&self) -> Option<tokio::sync::watch::Receiver<u64>> {

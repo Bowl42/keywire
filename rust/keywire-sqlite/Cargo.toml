@@ -17,5 +17,7 @@ rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 getrandom = "0.3"
 
 [dev-dependencies]
+stats_alloc = "0.1"
 keywire = { path = "../keywire", features = ["storetest"] }
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
