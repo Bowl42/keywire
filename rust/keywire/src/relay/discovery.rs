@@ -545,13 +545,19 @@ async fn read_listing<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
 ) -> Result<Listing, ListingReadError> {
     let mut header = [0; 4];
-    stream.read_exact(&mut header).await.map_err(listing_io_error)?;
+    stream
+        .read_exact(&mut header)
+        .await
+        .map_err(listing_io_error)?;
     let size = u32::from_be_bytes(header) as usize;
     if size > discovery::MAX_LISTING {
         return Err(ListingReadError::Invalid);
     }
     let mut data = vec![0; size];
-    stream.read_exact(&mut data).await.map_err(listing_io_error)?;
+    stream
+        .read_exact(&mut data)
+        .await
+        .map_err(listing_io_error)?;
     let mut extra = [0];
     if stream.read(&mut extra).await.map_err(listing_io_error)? != 0 {
         return Err(ListingReadError::Invalid);
@@ -595,7 +601,11 @@ mod tests {
 
     #[tokio::test]
     async fn listing_reads_distinguish_malformed_input_from_transport_failure() {
-        use std::{io, pin::Pin, task::{Context, Poll}};
+        use std::{
+            io,
+            pin::Pin,
+            task::{Context, Poll},
+        };
         use tokio::io::{AsyncRead, ReadBuf};
 
         struct Fault {

@@ -31,6 +31,10 @@ struct Fixture {
     now: i64,
 }
 async fn fixture(sync: bool) -> Fixture {
+    fixture_with_network_limit(sync, Limits::default().forwards_per_network).await
+}
+
+async fn fixture_with_network_limit(sync: bool, network_limit: usize) -> Fixture {
     let signer = Signer::from_seed(&[109; 32]);
     let id = network_id(&signer.public(), "keywire").unwrap();
     let owner_key = Keypair::from_private([101; 32]);
@@ -95,6 +99,7 @@ async fn fixture(sync: bool) -> Fixture {
             roster: Arc::new(roster),
             limits: Limits {
                 forwards_per_conn: 1,
+                forwards_per_network: network_limit,
                 ..Limits::default()
             },
             compression: Mode::Off,
@@ -371,6 +376,66 @@ async fn node_forwards_refuses_bad_targets_and_revokes_both_legs() {
 }
 
 #[tokio::test]
+async fn network_forward_limit_counts_live_pipes_across_connections() {
+    let f = fixture_with_network_limit(false, 1).await;
+    let (to_target, mut target_streams) = tokio::sync::mpsc::channel(2);
+    f.target_conn
+        .session()
+        .register_service(3, move |stream| {
+            let _ = to_target.try_send(stream);
+        })
+        .unwrap();
+    let (to_requester, mut requester_streams) = tokio::sync::mpsc::channel(2);
+    f.requester_conn
+        .session()
+        .register_service(3, move |stream| {
+            let _ = to_requester.try_send(stream);
+        })
+        .unwrap();
+    let mut first = forward::request(
+        f.requester_conn.session(),
+        &f.target_key,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let _delivered = target_streams.recv().await.unwrap();
+    let requester_key = f.requester.local_key();
+    assert!(matches!(
+        forward::request(
+            f.target_conn.session(),
+            &requester_key,
+            Duration::from_secs(2)
+        )
+        .await,
+        Err(forward::Error::Busy)
+    ));
+    first.reset(keywire::mux::CODE_CANCEL).unwrap();
+    let resumed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match forward::request(
+                f.target_conn.session(),
+                &requester_key,
+                Duration::from_secs(1),
+            )
+            .await
+            {
+                Ok(stream) => break stream,
+                Err(forward::Error::Busy) => tokio::task::yield_now().await,
+                Err(error) => panic!("unexpected forward result: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(requester_streams.recv().await.is_some());
+    drop(resumed);
+    f.requester.close();
+    f.target.close();
+    f.owner.close();
+}
+
+#[tokio::test]
 async fn node_enforces_one_hop_and_per_connection_limit() {
     let f = fixture(false).await;
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
@@ -539,6 +604,149 @@ async fn revocation_interrupts_real_forward_before_final_sync() {
     })
     .await
     .unwrap();
+    f.requester.close();
+    f.target.close();
+    f.owner.close();
+}
+
+#[tokio::test]
+async fn forwarded_device_stream_remains_end_to_end_encrypted() {
+    use keywire::path::Path;
+    struct Capture<P> {
+        path: P,
+        observed: Arc<std::sync::Mutex<Vec<u8>>>,
+        total: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl<P: Path> Path for Capture<P> {
+        async fn send(&self, message: &[u8]) -> std::io::Result<()> {
+            self.total
+                .fetch_add(message.len(), std::sync::atomic::Ordering::SeqCst);
+            {
+                let mut observed = self.observed.lock().unwrap();
+                let remaining = 65_536_usize.saturating_sub(observed.len());
+                observed.extend_from_slice(&message[..message.len().min(remaining)]);
+            }
+            self.path.send(message).await
+        }
+        async fn receive(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.path.receive(buffer).await
+        }
+        async fn close(&self) -> std::io::Result<()> {
+            self.path.close().await
+        }
+    }
+    let f = fixture(false).await;
+    let key = Keypair::from_private([102; 32]);
+    let credentials = f
+        .requester
+        .roster()
+        .snapshot()
+        .unwrap()
+        .credentials(&key.public, f.now);
+    let refs: Vec<&[u8]> = credentials.iter().map(Vec::as_slice).collect();
+    let config = HandshakeConfig {
+        app: "example.test".into(),
+        network: f.id,
+        keypair: key.clone(),
+        features: 0,
+        timeout: Duration::from_secs(2),
+        loopback: None,
+    };
+    let observed = Arc::new(std::sync::Mutex::new(Vec::with_capacity(65_536)));
+    let total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stream = forward::request(
+        f.requester_conn.session(),
+        &f.target_key,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let path = Capture {
+        path: FramedStream::from_mux(stream),
+        observed: observed.clone(),
+        total: total.clone(),
+    };
+    let conn = keywire::connection::dial(
+        path,
+        &config,
+        f.target_key,
+        &refs,
+        keywire::mux::Config::default(),
+    )
+    .await
+    .unwrap();
+    let outgoing = conn.open_stream().await.unwrap();
+    let marker = b"distinctive end-to-end forwarding plaintext marker";
+    outgoing.write(marker).await.unwrap();
+    let (peer, incoming) = tokio::time::timeout(Duration::from_secs(2), f.target.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(peer.key, key.public);
+    assert_eq!(peer.role, keywire::network::StreamPeerRole::Member);
+    assert!(peer.forwarded && !peer.relayed);
+    let mut data = vec![0; marker.len()];
+    let mut offset = 0;
+    while offset < data.len() {
+        let count = incoming.read(&mut data[offset..]).await.unwrap();
+        assert_ne!(count, 0);
+        offset += count;
+    }
+    assert_eq!(&data, marker);
+    incoming.write(marker).await.unwrap();
+    let mut reply = vec![0; marker.len()];
+    let mut offset = 0;
+    while offset < reply.len() {
+        let count = outgoing.read(&mut reply[offset..]).await.unwrap();
+        assert_ne!(count, 0);
+        offset += count;
+    }
+    assert_eq!(&reply, marker);
+    let payload = marker.repeat(10_000);
+    tokio::join!(
+        async {
+            let mut offset = 0;
+            while offset < payload.len() {
+                offset += outgoing.write(&payload[offset..]).await.unwrap();
+            }
+            outgoing.close_write().await.unwrap();
+        },
+        async {
+            let mut buffer = [0; 8192];
+            loop {
+                let count = incoming.read(&mut buffer).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                let mut offset = 0;
+                while offset < count {
+                    offset += incoming.write(&buffer[offset..count]).await.unwrap();
+                }
+            }
+            incoming.close_write().await.unwrap();
+        },
+        async {
+            let mut reply = vec![0; payload.len()];
+            let mut offset = 0;
+            while offset < reply.len() {
+                let count = outgoing.read(&mut reply[offset..]).await.unwrap();
+                assert_ne!(count, 0);
+                offset += count;
+            }
+            assert_eq!(reply, payload);
+        }
+    );
+    assert!(total.load(std::sync::atomic::Ordering::SeqCst) >= payload.len());
+    {
+        let captured = observed.lock().unwrap();
+        assert!(captured.len() >= marker.len());
+        assert!(
+            !captured
+                .windows(marker.len())
+                .any(|window| window == marker)
+        );
+    }
+    conn.close();
     f.requester.close();
     f.target.close();
     f.owner.close();

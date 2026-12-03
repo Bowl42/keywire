@@ -468,10 +468,16 @@ async fn automatic_invite_and_knock_pairing_attach_new_peers() {
         let base = format!("ws://{}", listener.local_addr().unwrap());
         let host = Host::new(relay.clone(), http::Config::default()).unwrap();
         let host_task = tokio::spawn(async move { host.serve(listener).await.unwrap() });
-        let invites = Arc::new(std::sync::RwLock::new(vec![Invite {
-            id: [7; 16],
-            secret: [42; 32],
-        }]));
+        let invites = Arc::new(std::sync::RwLock::new(
+            (0..8)
+                .map(|index| Invite {
+                    id: [index + 1; 16],
+                    secret: [if index == 5 { 42 } else { index + 1 }; 32],
+                })
+                .collect(),
+        ));
+        let approved_code = Arc::new(std::sync::Mutex::new(None));
+        let captured_code = approved_code.clone();
         let service = PairingService {
             responder: responder::Config {
                 app: "example.test".into(),
@@ -487,9 +493,16 @@ async fn automatic_invite_and_knock_pairing_attach_new_peers() {
                 pair_timeout: Duration::from_secs(2),
                 idle_timeout: Duration::from_millis(100),
             },
-            approve: Arc::new(|request| {
+            approve: Arc::new(move |request| {
+                let captured_code = captured_code.clone();
                 Box::pin(async move {
+                    *captured_code.lock().unwrap() = Some(request.code.clone());
                     assert_eq!(request.request.name, "new device");
+                    assert_eq!(request.knock, secret.is_none());
+                    assert_eq!(
+                        request.invite,
+                        if secret.is_some() { [6; 16] } else { [0; 16] }
+                    );
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     responder::Approval {
                         allow: true,
@@ -523,6 +536,42 @@ async fn automatic_invite_and_knock_pairing_attach_new_peers() {
             pair_timeout: Duration::from_secs(2),
             keepalive: Duration::from_millis(10),
         };
+        if secret.is_some() {
+            for case in 0..5 {
+                let mut bad = config.clone();
+                let mut target = node;
+                let mut url = base.as_str();
+                match case {
+                    0 => url = "https://relay.invalid/",
+                    1 => target = [0; 16],
+                    2 => target = [8; 16],
+                    3 => bad.secret = Some([0; 32]),
+                    4 => bad.remote = device_key.public(),
+                    _ => unreachable!(),
+                }
+                let refused = pair::dial_network(
+                    &device,
+                    url,
+                    &target,
+                    bad,
+                    pair::Request {
+                        message: PairRequest {
+                            kind: 1,
+                            name: "new device".into(),
+                            ..Default::default()
+                        },
+                        signing_seed: None,
+                    },
+                    |_| {},
+                    mux::Config::default(),
+                )
+                .await;
+                assert!(refused.is_err(), "case {case}");
+            }
+        }
+        let mut displayed_code = String::new();
+        let signing_seed = [46; 32];
+        let signing_key = keywire::identity::signing_public_key(&signing_seed);
         let accepted = pair::dial_network(
             &device,
             &base,
@@ -532,16 +581,41 @@ async fn automatic_invite_and_knock_pairing_attach_new_peers() {
                 message: PairRequest {
                     kind: 1,
                     name: "new device".into(),
+                    signing_key: signing_key.to_vec().into(),
                     ..Default::default()
                 },
-                signing_seed: None,
+                signing_seed: Some(&signing_seed),
             },
-            |_| {},
+            |code| displayed_code = code.to_owned(),
             mux::Config::default(),
         )
         .await
         .unwrap();
+        assert_eq!(
+            approved_code.lock().unwrap().as_deref(),
+            Some(displayed_code.as_str())
+        );
         assert_eq!(accepted.credentials.len(), 2);
+        let mut fresh = keywire::roster::state::State::new(id, "keywire").unwrap();
+        let records: Vec<Vec<u8>> = accepted
+            .credentials
+            .iter()
+            .map(|record| record.to_vec())
+            .collect();
+        assert!(
+            fresh
+                .apply(&records, now + 1_000)
+                .unwrap()
+                .results
+                .iter()
+                .all(|record| record.accepted)
+        );
+        let member = fresh
+            .members(now + 1_000)
+            .into_iter()
+            .find(|member| member.noise_key == device_key.public())
+            .unwrap();
+        assert_eq!(member.signing_key, signing_key);
         assert_eq!(
             device.path(owner_key.public()).unwrap().kind,
             PathKind::Relayed
@@ -564,12 +638,17 @@ async fn automatic_invite_and_knock_pairing_attach_new_peers() {
             .unwrap()
             .unwrap();
         assert!(peer.relayed && peer.forwarded);
+        assert_eq!(peer.role, keywire::network::StreamPeerRole::Member);
         let mut data = [0; 6];
         let mut read = 0;
         while read < data.len() {
             read += incoming.read(&mut data[read..]).await.unwrap();
         }
         assert_eq!(&data, b"paired");
+        incoming.write(b"reply").await.unwrap();
+        let mut reply = [0; 5];
+        assert_eq!(outgoing.read(&mut reply).await.unwrap(), 5);
+        assert_eq!(&reply, b"reply");
         if secret.is_some() {
             invites.write().unwrap().clear();
             let verifier = pair::FreshRosterVerifier {
@@ -607,6 +686,13 @@ async fn automatic_invite_and_knock_pairing_attach_new_peers() {
             assert!(refused.is_err());
         }
         accepted.connection.close();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while owner.connected(device_key.public()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         device.close();
         owner_client.close();
         owner.close();

@@ -119,11 +119,11 @@ async fn relay_invite_handshake_binds_the_actual_noise_transcript() {
     let time = case["now_ms"].as_i64().unwrap();
     let token: v1::Token =
         proto::decode(&hex::decode(case["token"].as_str().unwrap()).unwrap()).unwrap();
-    for valid in [true, false] {
+    for mode in ["valid", "binding", "key", "identity"] {
         let relay_key = Keypair::from_private([5; 32]);
         let guest_key = Keypair::from_private([7; 32]);
         let guest_public = guest_key.public;
-        let invite_key = Signer::from_seed(&[0; 32]);
+        let invite_key = Signer::from_seed(&[if mode == "key" { 3 } else { 0 }; 32]);
         let domain = Domain::default();
         let slots = GuestSessionSlots::default();
         let (a, b) = tokio::io::duplex(131_072);
@@ -149,9 +149,17 @@ async fn relay_invite_handshake_binds_the_actual_noise_transcript() {
             let mut buffer = vec![0; noise::MAX_MESSAGE];
             let length = client.receive(&mut buffer).await.unwrap();
             hs.read_message(&buffer[..length]).unwrap();
-            let binding = if valid { hs.hash() } else { [0; 32] };
+            let binding = if mode == "binding" {
+                [0; 32]
+            } else {
+                hs.hash()
+            };
             let grantee = Grantee {
-                id: guest_public,
+                id: if mode == "identity" {
+                    [8; 32]
+                } else {
+                    guest_public
+                },
                 anonymous: true,
             };
             let signature = guest::sign_invite_proof(&invite_key, &domain, &binding, grantee, true);
@@ -187,6 +195,6 @@ async fn relay_invite_handshake_binds_the_actual_noise_transcript() {
             .await
         };
         let (_, result) = tokio::join!(dial, accept);
-        assert_eq!(result.is_ok(), valid);
+        assert_eq!(result.is_ok(), mode == "valid", "{mode}");
     }
 }

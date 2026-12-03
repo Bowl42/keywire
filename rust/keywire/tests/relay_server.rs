@@ -152,7 +152,43 @@ async fn member_forwards_to_registered_owner_and_relay_carries_bytes() {
         forward::request(&member_session, &[4; 16], Duration::from_secs(2)).await,
         Err(forward::Error::Unreachable)
     ));
+    let other_signer = Signer::from_seed(&[88; 32]);
+    let other_network = network_id(&other_signer.public(), "keywire").unwrap();
+    let other_key = Keypair::from_private([89; 32]);
+    let other_genesis = record::sign(
+        &other_signer,
+        &other_network,
+        &RecordPayload {
+            kind: 3,
+            seq: 1,
+            subject_noise_key: other_key.public.to_vec().into(),
+            subject_signing_key: other_signer.public().to_vec().into(),
+            node_id: vec![8; 16].into(),
+            name: "other".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let (other, other_task) = connected(
+        relay.clone(),
+        other_network,
+        other_key,
+        RelayHello {
+            records: vec![other_genesis.into()],
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    wait_sessions(&relay, 3).await;
+    assert!(matches!(
+        forward::request(&other, &NETWORK_NODE, Duration::from_secs(2)).await,
+        Err(forward::Error::Unreachable)
+    ));
     relay.close();
+    other_task.await.unwrap().unwrap();
+    other.close();
     owner_task.await.unwrap().unwrap();
     member_task.await.unwrap().unwrap();
     owner_session.close();
@@ -190,6 +226,13 @@ async fn pairing_restricts_target_and_one_concurrent_forward() {
     )
     .await;
     wait_sessions(&relay, 2).await;
+    let mut application = pair_session.open_service_stream(0).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), application.read_u8())
+            .await
+            .unwrap()
+            .is_err()
+    );
     assert!(matches!(
         forward::request(&pair_session, &[4; 16], Duration::from_secs(2)).await,
         Err(forward::Error::Refused)
@@ -208,6 +251,200 @@ async fn pairing_restricts_target_and_one_concurrent_forward() {
     pair_task.await.unwrap().unwrap();
     owner_session.close();
     pair_session.close();
+}
+
+#[tokio::test]
+async fn relay_refuses_wrong_network_version_pattern_and_short_header() {
+    use keywire::{noise, path::Path};
+    let network = [7; 32];
+    let mut wrong_network = vec![noise::VERSION, noise::Pattern::Relay as u8];
+    wrong_network.extend_from_slice(&[8; 32]);
+    wrong_network.push(0);
+    let mut wrong_version = vec![noise::VERSION + 1, noise::Pattern::Relay as u8];
+    wrong_version.extend_from_slice(&network);
+    wrong_version.push(0);
+    let mut wrong_pattern = vec![noise::VERSION, noise::Pattern::Ik as u8];
+    wrong_pattern.extend_from_slice(&network);
+    wrong_pattern.push(0);
+    for header in [
+        wrong_network,
+        wrong_version,
+        wrong_pattern,
+        vec![noise::VERSION, 4, 0],
+    ] {
+        let relay = Relay::new(Config::new(Keypair::from_private([3; 32]))).unwrap();
+        let (left, right) = tokio::io::duplex(1024);
+        let path = FramedStream::new(left);
+        let server = relay.clone();
+        let task =
+            tokio::spawn(async move { server.serve(FramedStream::new(right), network).await });
+        path.send(&header).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), path.receive(&mut [0; 1]))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(relay.sessions(), 0);
+        relay.close();
+    }
+}
+
+#[tokio::test]
+async fn invalid_device_credentials_close_the_relay_without_a_reply() {
+    use keywire::path::Path;
+    let (_, member, network, genesis, membership) = fixture();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let signer = Signer::from_seed(&[9; 32]);
+    let expired = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 1,
+            seq: now - 120_000,
+            subject_noise_key: member.public.to_vec().into(),
+            name: "expired".into(),
+            expires_ms: now - 60_000,
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    for (key, hello) in [
+        (
+            Keypair::from_private([91; 32]),
+            RelayHello {
+                records: vec![genesis.clone().into(), membership.clone().into()],
+                ..Default::default()
+            },
+        ),
+        (
+            member.clone(),
+            RelayHello {
+                records: vec![genesis.clone().into(), expired.into()],
+                ..Default::default()
+            },
+        ),
+        (
+            member.clone(),
+            RelayHello {
+                records: vec![vec![0; 98].into(); 17],
+                ..Default::default()
+            },
+        ),
+        (
+            member.clone(),
+            RelayHello {
+                records: vec![genesis.clone().into(), membership.clone().into()],
+                knock: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let relay = Relay::new(Config::new(Keypair::from_private([3; 32]))).unwrap();
+        let (left, right) = tokio::io::duplex(131_080);
+        let path = FramedStream::new(left);
+        let server = relay.clone();
+        let task =
+            tokio::spawn(async move { server.serve(FramedStream::new(right), network).await });
+        keywire::relay::dial(&path, network, key, Duration::from_secs(2), |_| hello)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), path.receive(&mut [0; 1]))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(relay.sessions(), 0);
+        relay.close();
+    }
+    use keywire::noise::{self, Handshake, NoisePattern, Pattern};
+    let relay = Relay::new(Config::new(Keypair::from_private([3; 32]))).unwrap();
+    let (left, right) = tokio::io::duplex(131_080);
+    let path = FramedStream::new(left);
+    let server = relay.clone();
+    let task = tokio::spawn(async move { server.serve(FramedStream::new(right), network).await });
+    let mut handshake = Handshake::new(noise::Config {
+        pattern: NoisePattern::Xx,
+        initiator: true,
+        static_key: member,
+        prologue: noise::relay_prologue(&network),
+        remote_static: None,
+        psk: None,
+        ephemeral: None,
+    })
+    .unwrap();
+    let first = handshake.write_message(&[]).unwrap();
+    path.send(&noise::first_message(Pattern::Relay, &network, &first).unwrap())
+        .await
+        .unwrap();
+    let mut buffer = vec![0; noise::MAX_MESSAGE];
+    let length = path.receive(&mut buffer).await.unwrap();
+    handshake.read_message(&buffer[..length]).unwrap();
+    path.send(&handshake.write_message(&[0xff]).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), path.receive(&mut [0; 1]))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(task.await.unwrap().is_err());
+    assert_eq!(relay.sessions(), 0);
+    relay.close();
+}
+
+#[tokio::test]
+async fn session_limits_close_excess_handshakes_after_the_reply() {
+    for per_network in [false, true] {
+        let (owner, member, network, genesis, membership) = fixture();
+        let mut config = Config::new(Keypair::from_private([3; 32]));
+        if per_network {
+            config.sessions.sessions_per_network = 1;
+        } else {
+            config.sessions.sessions = 1;
+        }
+        let relay = Relay::new(config).unwrap();
+        let (first, first_task) = connected(
+            relay.clone(),
+            network,
+            owner,
+            RelayHello {
+                records: vec![genesis.clone().into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        wait_sessions(&relay, 1).await;
+        let (excess, excess_task) = connected(
+            relay.clone(),
+            network,
+            member,
+            RelayHello {
+                records: vec![genesis.into(), membership.into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), excess.closed())
+            .await
+            .unwrap();
+        assert!(excess_task.await.unwrap().is_err());
+        assert_eq!(relay.sessions(), 1);
+        relay.close();
+        first_task.await.unwrap().unwrap();
+        first.close();
+        excess.close();
+    }
 }
 
 #[tokio::test]
@@ -312,6 +549,10 @@ async fn forward_limits_and_idle_request_timeout_release_slots() {
         .unwrap();
     let _target = rx.recv().await.unwrap();
     assert!(matches!(
+        forward::request(&a, &NETWORK_NODE, Duration::from_secs(1)).await,
+        Err(forward::Error::Busy)
+    ));
+    assert!(matches!(
         forward::request(&b, &NETWORK_NODE, Duration::from_secs(1)).await,
         Err(forward::Error::Busy)
     ));
@@ -380,7 +621,15 @@ struct TestService(std::sync::Mutex<Vec<&'static str>>);
 impl keywire::relay::server::Service for TestService {
     fn registered(&self, registration: std::sync::Arc<keywire::relay::server::Registration>) {
         assert_eq!(registration.node, NETWORK_NODE);
-        assert!(!registration.credentials().is_empty());
+        assert_eq!(registration.key, Keypair::from_private([1; 32]).public);
+        assert_eq!(
+            registration.network,
+            network_id(&Signer::from_seed(&[9; 32]).public(), "keywire").unwrap()
+        );
+        let mut credentials = registration.credentials();
+        assert!(!credentials.is_empty());
+        credentials[0][0] ^= 1;
+        assert_ne!(credentials[0][0], registration.credentials()[0][0]);
         self.0.lock().unwrap().push("registered");
     }
     fn ended(&self, _: std::sync::Arc<keywire::relay::server::Registration>) {
@@ -397,6 +646,116 @@ impl keywire::relay::server::Service for TestService {
             let _ = stream.shutdown().await;
         })
     }
+}
+
+#[derive(Debug, Default)]
+struct GatedService {
+    entered: std::sync::atomic::AtomicBool,
+    served: std::sync::atomic::AtomicBool,
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+impl keywire::relay::server::Service for GatedService {
+    fn registered(&self, _: std::sync::Arc<keywire::relay::server::Registration>) {
+        self.entered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut released = self.release.0.lock().unwrap();
+        while !*released {
+            released = self.release.1.wait(released).unwrap();
+        }
+    }
+    fn ended(&self, _: std::sync::Arc<keywire::relay::server::Registration>) {}
+    fn serve(
+        &self,
+        _: std::sync::Arc<keywire::relay::server::Registration>,
+        mut stream: mux::Stream,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        self.served.store(true, std::sync::atomic::Ordering::SeqCst);
+        let registered = *self.release.0.lock().unwrap();
+        Box::pin(async move {
+            let _ = stream.write_all(&[u8::from(registered)]).await;
+            let _ = stream.shutdown().await;
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_stream_waits_for_registration_callback() {
+    use std::sync::atomic::Ordering;
+    let (owner, _, network, genesis, _) = fixture();
+    let service = std::sync::Arc::new(GatedService::default());
+    let mut config = Config::new(Keypair::from_private([3; 32]));
+    config.service = Some(service.clone());
+    let relay = Relay::new(config).unwrap();
+    let (session, task) = connected(
+        relay.clone(),
+        network,
+        owner,
+        RelayHello {
+            records: vec![genesis.into()],
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !service.entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut stream = session.open_service_stream(6).await.unwrap();
+    stream.write_all(&[0]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let served_early = service.served.load(Ordering::SeqCst);
+    *service.release.0.lock().unwrap() = true;
+    service.release.1.notify_all();
+    assert!(!served_early);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), stream.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    relay.close();
+    task.await.unwrap().unwrap();
+    session.close();
+}
+
+#[tokio::test]
+async fn missing_discovery_service_refuses_owner_streams() {
+    let (owner, _, network, genesis, _) = fixture();
+    let relay = Relay::new(Config::new(Keypair::from_private([3; 32]))).unwrap();
+    let (session, task) = connected(
+        relay.clone(),
+        network,
+        owner,
+        RelayHello {
+            records: vec![genesis.into()],
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    wait_sessions(&relay, 1).await;
+    let mut stream = session.open_service_stream(6).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), stream.read_u8())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<mux::ResetError>()),
+        Some(&mux::ResetError {
+            code: mux::CODE_REFUSED,
+            remote: true
+        })
+    );
+    relay.close();
+    task.await.unwrap().unwrap();
+    session.close();
 }
 
 #[tokio::test]
@@ -433,7 +792,16 @@ async fn service_is_owner_only_and_observes_registration_lifecycle() {
     let mut owner_stream = owner_session.open_service_stream(6).await.unwrap();
     assert_eq!(owner_stream.read_u8().await.unwrap(), 42);
     let mut member_stream = member_session.open_service_stream(6).await.unwrap();
-    assert!(member_stream.read_u8().await.is_err());
+    let error = member_stream.read_u8().await.unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<mux::ResetError>()),
+        Some(&mux::ResetError {
+            code: mux::CODE_REFUSED,
+            remote: true
+        })
+    );
     relay.close();
     owner_task.await.unwrap().unwrap();
     member_task.await.unwrap().unwrap();
@@ -748,9 +1116,30 @@ async fn discovery_collision_is_atomic_and_registration_cleanup_releases_code() 
 async fn forwarded_ik_connects_end_to_end_through_relay() {
     use keywire::{
         connection::{HandshakeConfig, RosterAdmission},
+        path::Path,
         relay::incoming,
         roster::state::State,
     };
+    struct Capture<P> {
+        path: P,
+        observed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+    impl<P: Path> Path for Capture<P> {
+        async fn send(&self, message: &[u8]) -> std::io::Result<()> {
+            {
+                let mut observed = self.observed.lock().unwrap();
+                let remaining = 65_536_usize.saturating_sub(observed.len());
+                observed.extend_from_slice(&message[..message.len().min(remaining)]);
+            }
+            self.path.send(message).await
+        }
+        async fn receive(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.path.receive(buffer).await
+        }
+        async fn close(&self) -> std::io::Result<()> {
+            self.path.close().await
+        }
+    }
     let (owner_key, member_key, network, genesis, membership) = fixture();
     let relay = Relay::new(Config::new(Keypair::from_private([3; 32]))).unwrap();
     let (owner_session, owner_task) = connected(
@@ -807,29 +1196,53 @@ async fn forwarded_ik_connects_end_to_end_through_relay() {
             .await
             .unwrap()
     };
-    let dial = forward::dial_device(
-        &member_session,
-        &NETWORK_NODE,
-        &dial_config,
-        owner_key.public(),
-        &refs,
-        mux::Config::default(),
-        Duration::from_secs(2),
-    );
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(65_536)));
+    let capture = observed.clone();
+    let dial = async {
+        let stream = forward::request(&member_session, &NETWORK_NODE, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let path = Capture {
+            path: FramedStream::from_mux(stream),
+            observed: capture,
+        };
+        keywire::connection::dial(
+            path,
+            &dial_config,
+            owner_key.public(),
+            &refs,
+            mux::Config::default(),
+        )
+        .await
+    };
     let (dialed, accepted) = tokio::join!(dial, accept);
     let dialed = dialed.unwrap();
     let sender = dialed.open_stream().await.unwrap();
     let receiver = accepted.accept_stream().await.unwrap();
+    let marker = b"synthetic relay plaintext marker";
     let mut written = 0;
-    while written < 7 {
-        written += sender.write(&b"private"[written..]).await.unwrap();
+    while written < marker.len() {
+        written += sender.write(&marker[written..]).await.unwrap();
     }
-    let mut data = [0; 7];
+    let mut data = [0; 32];
     let mut read = 0;
     while read < data.len() {
         read += receiver.read(&mut data[read..]).await.unwrap();
     }
-    assert_eq!(&data, b"private");
+    assert_eq!(&data, marker);
+    receiver.write(marker).await.unwrap();
+    let mut reply = [0; 32];
+    let mut read = 0;
+    while read < reply.len() {
+        read += sender.read(&mut reply[read..]).await.unwrap();
+    }
+    assert_eq!(&reply, marker);
+    {
+        let bytes = observed.lock().unwrap();
+        assert!(bytes.len() >= marker.len());
+        assert!(!bytes.windows(marker.len()).any(|window| window == marker));
+    }
+    assert!(!dialed.loopback() && !accepted.loopback());
     assert_eq!(dialed.peer_key(), owner_key.public());
     dialed.close();
     accepted.close();
@@ -932,9 +1345,12 @@ async fn relay_pairing_and_knock_complete_end_to_end_handshakes() {
         )
         .await;
         wait_sessions(&relay, 2).await;
+        let approved_code = Arc::new(std::sync::Mutex::new(None));
+        let captured_code = approved_code.clone();
         let responder = async {
             let path = inbox.recv().await.unwrap().into_path();
             let accepted = responder::accept(path, &config_responder, |pairing| async move {
+                *captured_code.lock().unwrap() = Some(pairing.code.clone());
                 assert_eq!(pairing.request.name, "new device");
                 assert_eq!(pairing.knock, secret.is_none());
                 assert_eq!(
@@ -987,6 +1403,10 @@ async fn relay_pairing_and_knock_complete_end_to_end_handshakes() {
         let (accepted, (path, mut hs)) = tokio::join!(dial, responder);
         let mut accepted = accepted.unwrap();
         assert_eq!(observed.len(), 6);
+        assert_eq!(
+            approved_code.lock().unwrap().as_deref(),
+            Some(observed.as_str())
+        );
         assert_eq!(accepted.confirmation.credentials.len(), 2);
         let (send, recv) = accepted.handshake.ciphers().unwrap();
         let initiator = Session::new(
@@ -1271,7 +1691,7 @@ async fn relay_pairing_refusals_do_not_grant_membership() {
         roster::store::{MemoryStore, Roster},
     };
     use std::sync::Arc;
-    for case in 0..6 {
+    for case in 0..9 {
         let (owner, _, network, genesis, _) = fixture();
         let device = Keypair::from_private([105; 32]);
         let signer = Signer::from_seed(&[9; 32]);
@@ -1283,7 +1703,7 @@ async fn relay_pairing_refusals_do_not_grant_membership() {
             Roster::open(network, "keywire", Arc::new(MemoryStore::default()), now).unwrap();
         roster.apply(std::slice::from_ref(&genesis), now).unwrap();
         let roster = Arc::new(roster);
-        let secret = if case == 0 {
+        let secret = if case == 0 || case == 6 || case == 8 {
             None
         } else {
             Some(if case == 1 { [43; 32] } else { [42; 32] })
@@ -1299,7 +1719,7 @@ async fn relay_pairing_refusals_do_not_grant_membership() {
                 id: [7; 16],
                 secret: [42; 32],
             }])),
-            knocks: false,
+            knocks: case == 6,
             features: 0,
             handshake_timeout: Duration::from_secs(2),
             pair_timeout: Duration::from_secs(1),
@@ -1333,7 +1753,7 @@ async fn relay_pairing_refusals_do_not_grant_membership() {
             Keypair::from_private([104; 32]),
             RelayHello {
                 pair_node: NETWORK_NODE.to_vec().into(),
-                knock: secret.is_none(),
+                knock: case == 7 || (secret.is_none() && case != 8),
                 ..Default::default()
             },
             None,
@@ -1388,7 +1808,7 @@ async fn relay_pairing_refusals_do_not_grant_membership() {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 responder::Approval {
-                    allow: case != 2,
+                    allow: case != 2 && case != 6,
                     expires_ms: if case == 3 { (now - 1) as u64 } else { 0 },
                     temporary: case == 4,
                     meta: Vec::new(),

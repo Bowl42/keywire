@@ -689,6 +689,9 @@ async fn revoked_connection_closes_at_deadline_when_peer_stalls() {
         b.accept_path(FramedStream::new(right))
     );
     let (local, remote) = (local.unwrap(), remote.unwrap());
+    assert!(a.connected(bk));
+    assert_eq!(a.peers().len(), 1);
+    let mut changes = a.watch();
     let (requests, mut request_rx) = tokio::sync::mpsc::channel(4);
     remote
         .session()
@@ -725,6 +728,14 @@ async fn revoked_connection_closes_at_deadline_when_peer_stalls() {
     let before = tokio::time::Instant::now();
     roster.grant(&signer, &grant, now() + 10).unwrap();
     assert!(!a.connected(bk));
+    assert!(a.peers().is_empty());
+    assert!(a.path(bk).is_none());
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert!(matches!(
+        a.open_stream(bk, false).await,
+        Err(keywire::network::Error::Unreachable)
+    ));
     assert!(local.error().is_none());
     tokio::time::timeout(Duration::from_secs(1), request_rx.recv())
         .await
