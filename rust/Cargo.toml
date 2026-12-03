@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["keywire", "keywire-sqlite"]
+members = ["keywire", "keywire-sqlite", "rtc-crypto"]
 
 [workspace.package]
 edition = "2024"
