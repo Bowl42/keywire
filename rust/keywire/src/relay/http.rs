@@ -711,6 +711,84 @@ mod discovery_tests {
     use crate::relay::discovery::Config as DirectoryConfig;
 
     #[tokio::test]
+    async fn default_rate_limits_refuse_before_reading_request_body() {
+        let directory = Directory::new(DirectoryConfig::default()).unwrap();
+        let address = "127.0.0.1".parse().unwrap();
+        for _ in 0..10 {
+            assert!(directory.count(address, true));
+        }
+        let (mut server, mut peer) = tokio::io::duplex(4096);
+        let headers = [httparse::Header {
+            name: "Content-Length",
+            value: b"19",
+        }];
+        // The peer remains open and never supplies the body. Reading it would
+        // leave this request pending until its five-second body timeout.
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            discovery_request(
+                &mut server,
+                &directory,
+                address,
+                "POST",
+                "/reach",
+                &headers,
+                &[],
+            ),
+        )
+        .await
+        .unwrap();
+        drop(server);
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 429"));
+
+        for _ in 0..30 {
+            assert!(directory.count(address, false));
+        }
+        assert!(!directory.count(address, false));
+
+        for i in 0..4095_u32 {
+            let peer = std::net::Ipv4Addr::new(10, (i >> 16) as u8, (i >> 8) as u8, i as u8).into();
+            assert!(directory.count(peer, false));
+        }
+        assert!(directory.count("10.0.0.0".parse().unwrap(), false));
+        assert!(!directory.count("192.0.2.1".parse().unwrap(), false));
+    }
+
+    #[tokio::test]
+    async fn default_request_limit_rejects_the_sixty_fifth_until_a_slot_is_free() {
+        let directory = Directory::new(DirectoryConfig::default()).unwrap();
+        let mut permits = Vec::with_capacity(64);
+        for _ in 0..64 {
+            permits.push(directory.slot().expect("default request slot"));
+        }
+        assert!(directory.slot().is_none());
+
+        async fn nearby(directory: &Directory) -> String {
+            let (mut writer, mut reader) = tokio::io::duplex(4096);
+            discovery_request(
+                &mut writer,
+                directory,
+                "127.0.0.1".parse().unwrap(),
+                "GET",
+                "/nearby",
+                &[],
+                &[],
+            )
+            .await;
+            drop(writer);
+            let mut response = Vec::new();
+            reader.read_to_end(&mut response).await.unwrap();
+            String::from_utf8(response).unwrap()
+        }
+
+        assert!(nearby(&directory).await.starts_with("HTTP/1.1 503"));
+        drop(permits.pop());
+        assert!(nearby(&directory).await.starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
     async fn blocked_responses_release_the_request_slot() {
         let directory = Directory::new(DirectoryConfig {
             requests: 1,

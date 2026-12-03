@@ -59,6 +59,34 @@ fn open_genesis_owner_and_restart() {
         Err(Error::Roster(_)) | Err(Error::NotOwner)
     ));
 }
+
+#[test]
+fn joined_identity_with_missing_roster_does_not_start_a_new_network() {
+    let domain = Domain::default();
+    let original = Identity::generate(&domain).unwrap();
+    let joined = Identity::from_private([7; 32], [8; 32], original.network);
+    assert!(!joined.genesis(&domain));
+    let ids = MemoryIdentity::default();
+    ids.save(&joined).unwrap();
+    let records = Arc::new(MemoryStore::default());
+    assert!(
+        Node::open(
+            &ids,
+            records.clone(),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![]
+            },
+            &domain,
+            1_800_000_000_000,
+        )
+        .is_err()
+    );
+    assert!(records.load().unwrap().is_empty());
+    let saved = ids.load().unwrap().unwrap();
+    assert_eq!(saved.network, joined.network);
+    assert_eq!(saved.keypair.public(), joined.keypair.public());
+}
 #[test]
 fn invalid_initial_self_does_not_persist_identity() {
     let ids = MemoryIdentity::default();

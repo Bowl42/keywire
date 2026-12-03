@@ -443,4 +443,78 @@ mod tests {
         assert_eq!(ids.loads.load(Ordering::SeqCst), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn persistence_reports_both_failures_and_never_saves_identity_after_roster_failure() {
+        #[derive(Debug, Default)]
+        struct FailedIdentity(AtomicUsize);
+        impl IdentityStore for FailedIdentity {
+            fn load(&self) -> Result<Option<Identity>, identity::Error> {
+                Ok(None)
+            }
+            fn save(&self, _: &Identity) -> Result<(), identity::Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(identity::Error::Poisoned)
+            }
+        }
+        #[derive(Debug)]
+        struct FailedRoster {
+            fail_first: bool,
+            saves: AtomicUsize,
+            rollbacks: AtomicUsize,
+        }
+        impl RosterStore for FailedRoster {
+            fn load(&self) -> Result<Vec<Vec<u8>>, store::StoreError> {
+                Ok(Vec::new())
+            }
+            fn save(&self, _: &[Vec<u8>]) -> Result<(), store::StoreError> {
+                self.saves.fetch_add(1, Ordering::SeqCst);
+                if self.fail_first {
+                    Err(store::StoreError::Failure("save failed".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            fn save_optional_records(
+                &self,
+                records: &[Option<Vec<u8>>],
+            ) -> Result<(), store::StoreError> {
+                assert_eq!(records, [None, Some(vec![7])]);
+                self.rollbacks.fetch_add(1, Ordering::SeqCst);
+                Err(store::StoreError::Failure("rollback failed".into()))
+            }
+        }
+
+        let identity = Identity::from_private([1; 32], [2; 32], [3; 32]);
+        let ids = FailedIdentity::default();
+        let old = [None, Some(vec![7])];
+        let roster = FailedRoster {
+            fail_first: true,
+            saves: AtomicUsize::new(0),
+            rollbacks: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            persist(&ids, &roster, &identity, &[vec![1]], &old),
+            Err(Error::Store(store::StoreError::Failure(message))) if message == "save failed"
+        ));
+        assert_eq!(roster.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(roster.rollbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(ids.0.load(Ordering::SeqCst), 0);
+
+        let roster = FailedRoster {
+            fail_first: false,
+            saves: AtomicUsize::new(0),
+            rollbacks: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            persist(&ids, &roster, &identity, &[vec![1]], &old),
+            Err(Error::Rollback {
+                identity: identity::Error::Poisoned,
+                rollback: store::StoreError::Failure(message),
+            }) if message == "rollback failed"
+        ));
+        assert_eq!(roster.saves.load(Ordering::SeqCst), 1);
+        assert_eq!(roster.rollbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(ids.0.load(Ordering::SeqCst), 1);
+    }
 }
