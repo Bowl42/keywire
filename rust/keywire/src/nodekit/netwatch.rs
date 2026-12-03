@@ -123,6 +123,7 @@ fn watch_socket(
                 Err(_) => break,
             }
             match rustix::io::read(&fd, &mut buffer[..]) {
+                Ok(0) => break,
                 Ok(n) => {
                     if changed(&buffer[..n]) {
                         let _ = sender.try_send(());
@@ -387,6 +388,26 @@ mod watcher_tests {
         })
         .await
         .unwrap();
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    #[tokio::test]
+    async fn socket_reader_closes_on_eof_without_signalling_a_change() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader, writer) = UnixStream::pair().unwrap();
+        let mut changes = watch_socket(reader.into(), |_| true).unwrap();
+        drop(writer);
+        let result = tokio::time::timeout(Duration::from_secs(5), changes.receiver.recv())
+            .await
+            .unwrap();
+        assert_eq!(result, None);
     }
     #[tokio::test(start_paused = true)]
     async fn debounces_bursts_and_caps_delay() {

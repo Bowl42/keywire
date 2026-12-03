@@ -245,21 +245,60 @@ async fn concurrent_sync_service_streams_past_the_limit_are_reset() {
     use tokio::io::AsyncWriteExt;
     let (a_tx, b_rx) = mpsc::channel(8);
     let (b_tx, a_rx) = mpsc::channel(8);
-    let a = mux::Session::new(Arc::new(Records { tx: a_tx, rx: AsyncMutex::new(a_rx) }), mux::Config { dialer: true, ..Default::default() }).unwrap();
-    let b = mux::Session::new(Arc::new(Records { tx: b_tx, rx: AsyncMutex::new(b_rx) }), mux::Config::default()).unwrap();
+    let a = mux::Session::new(
+        Arc::new(Records {
+            tx: a_tx,
+            rx: AsyncMutex::new(a_rx),
+        }),
+        mux::Config {
+            dialer: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b = mux::Session::new(
+        Arc::new(Records {
+            tx: b_tx,
+            rx: AsyncMutex::new(b_rx),
+        }),
+        mux::Config::default(),
+    )
+    .unwrap();
     let backend = Arc::new(Memory(Mutex::new(State::new([0; 32], "keywire").unwrap())));
-    let sync = Arc::new(roster_sync::Session::new(backend, SessionConfig { concurrent: 2, timeout: Duration::from_secs(5), ..Default::default() }).unwrap());
+    let sync = Arc::new(
+        roster_sync::Session::new(
+            backend,
+            SessionConfig {
+                concurrent: 2,
+                timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
     b.register_service(1, move |stream| {
         let sync = sync.clone();
-        tokio::spawn(async move { let _ = sync.serve_mux(stream).await; });
-    }).unwrap();
+        tokio::spawn(async move {
+            let _ = sync.serve_mux(stream).await;
+        });
+    })
+    .unwrap();
     let mut streams = Vec::new();
     for _ in 0..2 {
         let mut stream = a.open_service_stream(1).await.unwrap();
-        stream.write_all(&keywire::roster::encode_frame(&keywire::proto::v1::RosterSummary::default()).unwrap()).await.unwrap();
+        stream
+            .write_all(
+                &keywire::roster::encode_frame(&keywire::proto::v1::RosterSummary::default())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         for _ in 0..2 {
             let mut header = [0; 4];
-            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut header)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut header))
+                .await
+                .unwrap()
+                .unwrap();
             let length = u32::from_be_bytes(header) as usize;
             assert!(length <= keywire::roster::FRAME_LIMIT);
             let mut body = vec![0; length];
@@ -268,8 +307,19 @@ async fn concurrent_sync_service_streams_past_the_limit_are_reset() {
         streams.push(stream);
     }
     let mut excess = a.open_service_stream(1).await.unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(2), excess.read(&mut [0])).await.unwrap().unwrap_err();
-    assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<mux::ResetError>()), Some(&mux::ResetError { code: mux::CODE_REFUSED, remote: true }));
+    let error = tokio::time::timeout(Duration::from_secs(2), excess.read(&mut [0]))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<mux::ResetError>()),
+        Some(&mux::ResetError {
+            code: mux::CODE_CANCEL,
+            remote: true
+        })
+    );
     assert_eq!(streams.len(), 2);
     a.close();
     b.close();

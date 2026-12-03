@@ -97,6 +97,16 @@ fn lifetimes_capacity_reclaim_and_single_use() {
             .is_err()
     );
     assert!(store.list(end).unwrap().is_empty());
+    let (reclaimed, reclaimed_end) = store
+        .open_with(MIN_TTL, end, |bytes| {
+            bytes.fill(10);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reclaimed_end, end + MIN_TTL);
+    assert_eq!(store.list(end).unwrap().len(), 1);
+    assert!(!store.use_invite(reclaimed.id, reclaimed_end).unwrap());
+    assert!(store.list(reclaimed_end).unwrap().is_empty());
 }
 #[test]
 fn simultaneous_spenders_only_one_wins() {

@@ -296,9 +296,14 @@ impl Directory {
         }
     }
     pub(crate) fn count(&self, addr: IpAddr, reach: bool) -> bool {
+        self.count_at(addr, reach, Instant::now())
+    }
+    fn count_at(&self, addr: IpAddr, reach: bool, now: Instant) -> bool {
         let mut window = self.0.counts.lock().unwrap_or_else(|e| e.into_inner());
-        if window.since.elapsed() >= Duration::from_secs(60) {
-            window.since = Instant::now();
+        if now < window.since
+            || now.saturating_duration_since(window.since) >= Duration::from_secs(60)
+        {
+            window.since = now;
             window.addresses.clear();
         }
         if !window.addresses.contains_key(&addr)
@@ -545,13 +550,19 @@ async fn read_listing<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
 ) -> Result<Listing, ListingReadError> {
     let mut header = [0; 4];
-    stream.read_exact(&mut header).await.map_err(listing_io_error)?;
+    stream
+        .read_exact(&mut header)
+        .await
+        .map_err(listing_io_error)?;
     let size = u32::from_be_bytes(header) as usize;
     if size > discovery::MAX_LISTING {
         return Err(ListingReadError::Invalid);
     }
     let mut data = vec![0; size];
-    stream.read_exact(&mut data).await.map_err(listing_io_error)?;
+    stream
+        .read_exact(&mut data)
+        .await
+        .map_err(listing_io_error)?;
     let mut extra = [0];
     if stream.read(&mut extra).await.map_err(listing_io_error)? != 0 {
         return Err(ListingReadError::Invalid);
@@ -595,7 +606,11 @@ mod tests {
 
     #[tokio::test]
     async fn listing_reads_distinguish_malformed_input_from_transport_failure() {
-        use std::{io, pin::Pin, task::{Context, Poll}};
+        use std::{
+            io,
+            pin::Pin,
+            task::{Context, Poll},
+        };
         use tokio::io::{AsyncRead, ReadBuf};
 
         struct Fault {
@@ -845,6 +860,27 @@ mod tests {
                 "peer={peer}, headers={values:?}"
             );
         }
+    }
+
+    #[test]
+    fn request_window_resets_for_out_of_order_timestamps() {
+        let directory = Directory::new(Config {
+            reach_per_minute: 1,
+            addresses: 1,
+            ..Config::default()
+        })
+        .unwrap();
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        let second: IpAddr = "192.0.2.2".parse().unwrap();
+        let start = Instant::now();
+        directory.0.counts.lock().unwrap().since = start;
+        let later = start + Duration::from_secs(60);
+        let earlier = start + Duration::from_secs(59);
+        assert!(directory.count_at(first, true, later));
+        assert!(!directory.count_at(first, true, later));
+        assert!(directory.count_at(second, true, earlier));
+        assert!(!directory.count_at(second, true, earlier));
+        assert!(!directory.count_at(first, true, earlier));
     }
 
     #[test]

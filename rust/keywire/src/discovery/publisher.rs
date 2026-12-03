@@ -206,22 +206,29 @@ impl Publisher {
     /// Replaces the listing and draws a new code when a reach lifetime is set.
     /// After the publisher stops, updates remain local and are not sent.
     pub fn publish(&self, listing: &Listing) -> Result<String, Error> {
+        self.publish_with_clock(listing, Instant::now)
+    }
+    fn publish_with_clock(
+        &self,
+        listing: &Listing,
+        clock: impl FnOnce() -> Instant,
+    ) -> Result<String, Error> {
         listing.validate()?;
-        let now = Instant::now();
-        let until = if listing.reach_ttl.is_zero() {
-            None
-        } else {
-            Some(
-                now.checked_add(listing.reach_ttl)
-                    .ok_or(Error::InvalidListing)?,
-            )
-        };
-        let code = if until.is_some() {
+        let code = if !listing.reach_ttl.is_zero() {
             discovery::generate_reach().map_err(|_| Error::Random)?
         } else {
             String::new()
         };
         let mut state = self.shared.lock().map_err(|_| Error::Closed)?;
+        let until = if listing.reach_ttl.is_zero() {
+            None
+        } else {
+            Some(
+                clock()
+                    .checked_add(listing.reach_ttl)
+                    .ok_or(Error::InvalidListing)?,
+            )
+        };
         state.listing = Some(listing.clone());
         state.generation = state.generation.wrapping_add(1);
         state.code.clone_from(&code);
@@ -615,6 +622,60 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_listing_truncates_reach_lifetime_and_withdraws_expired_codes() {
+        let now = Instant::now();
+        let listing = Listing {
+            nearby: true,
+            info: vec![1, 2, 3],
+            ..Default::default()
+        };
+        for (remaining, expected) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(999_999), 0),
+            (Duration::from_millis(1), 1),
+            (Duration::from_nanos(1_999_999), 1),
+            (Duration::from_millis(2), 2),
+        ] {
+            let sent = wire(&listing, "ABCD2345", Some(now + remaining), now);
+            assert_eq!(sent.reach_ttl_ms, expected);
+            assert_eq!(sent.reach, if expected == 0 { "" } else { "ABCD2345" });
+            assert!(sent.nearby);
+            assert_eq!(sent.info, [1, 2, 3]);
+        }
+        let expired = wire(
+            &listing,
+            "ABCD2345",
+            Some(now - Duration::from_secs(1)),
+            now,
+        );
+        assert!(expired.reach.is_empty());
+        assert_eq!(expired.reach_ttl_ms, 0);
+        let no_code = wire(&listing, "", Some(now + Duration::from_secs(1)), now);
+        assert!(no_code.reach.is_empty());
+        assert_eq!(no_code.reach_ttl_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn reach_lifetime_starts_after_the_publisher_lock_is_acquired() {
+        let registrations = Registrations::new(Vec::new()).unwrap();
+        let publisher = Publisher::new(registrations, Options::default()).unwrap();
+        let start = Instant::now();
+        let listing = Listing {
+            reach_ttl: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let code = publisher
+            .publish_with_clock(&listing, || {
+                assert!(publisher.shared.try_lock().is_err());
+                start
+            })
+            .unwrap();
+        let state = publisher.shared.lock().unwrap();
+        assert_eq!(state.code, code);
+        assert_eq!(state.reach_until, Some(start + listing.reach_ttl));
+    }
 
     #[test]
     fn publisher_options_match_go_timing_limits_and_defaults() {

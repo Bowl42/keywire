@@ -42,6 +42,7 @@ pub trait RosterStore: Send + Sync + std::fmt::Debug {
         self.save(&records)
     }
 }
+
 /// Storage failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
@@ -199,6 +200,25 @@ impl Roster {
             .map_err(|_| Error::Poisoned)?
             .state
             .clone())
+    }
+    pub(crate) fn members_with_clock(
+        &self,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<Vec<super::state::Member>, Error> {
+        let inner = self.inner.lock().map_err(|_| Error::Poisoned)?;
+        Ok(inner.state.members(clock()))
+    }
+    pub(crate) fn revoked(&self, key: &[u8; 32]) -> Result<bool, Error> {
+        let inner = self.inner.lock().map_err(|_| Error::Poisoned)?;
+        Ok(inner.state.revoked(key))
+    }
+    pub(crate) fn admits_with_clock(
+        &self,
+        key: &[u8; 32],
+        clock: impl FnOnce() -> i64,
+    ) -> Result<bool, Error> {
+        let inner = self.inner.lock().map_err(|_| Error::Poisoned)?;
+        Ok(inner.state.admit(key, clock()).is_some())
     }
     /// Returns the stable node ID for an owner whose node ID is not in conflict.
     pub fn node_of(&self, noise: &[u8; 32]) -> Result<Option<[u8; 16]>, Error> {
@@ -614,5 +634,44 @@ impl Roster {
             watcher();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod member_clock_tests {
+    use super::*;
+
+    #[test]
+    fn member_scan_samples_time_while_the_roster_is_locked() {
+        let (roster, _) = Roster::open(
+            [3; 32],
+            "keywire",
+            Arc::new(MemoryStore::default()),
+            1_800_000_000_000,
+        )
+        .unwrap();
+        let mut calls = 0;
+        assert!(
+            roster
+                .members_with_clock(|| {
+                    assert!(roster.inner.try_lock().is_err());
+                    calls += 1;
+                    1_800_000_000_000
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(calls, 1);
+        assert!(!roster.revoked(&[7; 32]).unwrap());
+        assert!(
+            !roster
+                .admits_with_clock(&[7; 32], || {
+                    assert!(roster.inner.try_lock().is_err());
+                    calls += 1;
+                    1_800_000_000_000
+                })
+                .unwrap()
+        );
+        assert_eq!(calls, 2);
     }
 }

@@ -374,6 +374,7 @@ async fn publishes_on_replacement_and_forgets_old_page() {
         .unwrap();
     let mut snapshot = publisher.pages();
     assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].relay, "ws://relay.example");
     assert_eq!(snapshot[0].page, "https://pair.example/join");
     snapshot[0].page = "changed".into();
     assert_eq!(publisher.pages()[0].page, "https://pair.example/join");
@@ -403,6 +404,43 @@ async fn publishes_on_replacement_and_forgets_old_page() {
     first.close();
     b.close();
 }
+
+#[tokio::test]
+async fn empty_page_does_not_notify_and_a_later_page_does() {
+    let (registrations, server, mut streams) = setup();
+    let publisher = Publisher::new(registrations.clone(), options()).unwrap();
+    let mut changed = publisher.watch_pages().unwrap();
+    publisher.publish(&Listing::default()).unwrap();
+    let (stream, _) = take(&mut streams).await;
+    answer(stream, Status::Ok, "").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), changed.changed())
+            .await
+            .is_err()
+    );
+    assert!(publisher.pages().is_empty());
+
+    publisher
+        .publish(&Listing {
+            info: vec![1],
+            ..Default::default()
+        })
+        .unwrap();
+    let (stream, listing) = take(&mut streams).await;
+    assert_eq!(listing.info, [1]);
+    answer(stream, Status::Ok, "https://pair.example/join").await;
+    tokio::time::timeout(Duration::from_secs(1), changed.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(publisher.pages()[0].relay, "ws://relay.example");
+    assert_eq!(publisher.pages()[0].page, "https://pair.example/join");
+
+    publisher.close();
+    registrations.close();
+    server.close();
+}
+
 #[tokio::test]
 async fn unserved_service_is_not_retried() {
     let (a, b) = sessions();
@@ -543,6 +581,74 @@ async fn closing_registrations_stops_pending_publication() {
     let mut byte = [0];
     let result = tokio::time::timeout(Duration::from_secs(1), pending.read(&mut byte)).await;
     assert!(matches!(result, Ok(Ok(0) | Err(_))));
+    server.close();
+}
+
+#[tokio::test]
+async fn closing_network_stops_pending_publication() {
+    use keywire::{
+        Limits, Network,
+        identity::Domain,
+        nodekit::{
+            identity::MemoryIdentity,
+            node::{Node, SelfInfo},
+        },
+        roster::store::MemoryStore,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let node = Node::open(
+        &MemoryIdentity::default(),
+        Arc::new(MemoryStore::default()),
+        &SelfInfo {
+            name: "owner".into(),
+            meta: vec![],
+        },
+        &Domain::default(),
+        now,
+    )
+    .unwrap();
+    let network = Network::new(
+        node.network_config("example.test", &Domain::default(), Limits::default())
+            .unwrap(),
+    )
+    .unwrap();
+    let registrations = network.relay_registrations().unwrap();
+    let url = "ws://relay.example";
+    registrations.set_urls(vec![url.into()]).unwrap();
+    let (client, server) = sessions();
+    let (tx, mut streams) = mpsc::channel(1);
+    server
+        .register_service(6, move |stream| {
+            let _ = tx.try_send(stream);
+        })
+        .unwrap();
+    registrations.register(url, client).unwrap();
+    let publisher = Publisher::for_network(&network, options()).unwrap();
+    let mut pages = publisher.watch_pages().unwrap();
+    publisher
+        .publish(&Listing {
+            nearby: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let (mut pending, _) = take(&mut streams).await;
+
+    network.close();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pages.changed().await.is_ok() {}
+    })
+    .await
+    .unwrap();
+    let mut byte = [0];
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), pending.read(&mut byte)).await,
+        Ok(Ok(0) | Err(_))
+    ));
     server.close();
 }
 
