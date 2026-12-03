@@ -135,6 +135,16 @@ async fn exercise_upgrade(owners: bool) {
         .await
         .unwrap();
     assert!(carrier.peer().unwrap().forwarded);
+    let initial = first.open_stream(b.public(), false).await.unwrap();
+    let (peer, received) = second.accept_stream().await.unwrap();
+    assert!(peer.forwarded);
+    initial.write(b"forwarded").await.unwrap();
+    let mut bytes = [0; 9];
+    assert_eq!(received.read(&mut bytes).await.unwrap(), bytes.len());
+    assert_eq!(&bytes, b"forwarded");
+    initial.close().await.unwrap();
+    received.close().await.unwrap();
+    drop((initial, received));
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             if first
@@ -151,6 +161,9 @@ async fn exercise_upgrade(owners: bool) {
     })
     .await
     .unwrap();
+    tokio::time::timeout(Duration::from_secs(12), carrier.closed())
+        .await
+        .expect("forwarded connection was not retired");
     let outgoing = first.open_stream(b.public(), false).await.unwrap();
     let (peer, incoming) = second.accept_stream().await.unwrap();
     assert!(!peer.forwarded);
@@ -158,6 +171,13 @@ async fn exercise_upgrade(owners: bool) {
     let mut bytes = [0; 6];
     assert_eq!(incoming.read(&mut bytes).await.unwrap(), bytes.len());
     assert_eq!(&bytes, b"direct");
+    let outgoing = second.open_stream(a.public(), false).await.unwrap();
+    let (peer, incoming) = first.accept_stream().await.unwrap();
+    assert!(!peer.forwarded);
+    outgoing.write(b"return").await.unwrap();
+    let mut bytes = [0; 6];
+    assert_eq!(incoming.read(&mut bytes).await.unwrap(), bytes.len());
+    assert_eq!(&bytes, b"return");
     first.close();
     second.close();
     owner.close();
