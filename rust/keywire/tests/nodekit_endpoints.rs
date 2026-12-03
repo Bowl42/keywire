@@ -33,6 +33,13 @@ fn merge_order_deduplication_cap_and_refusals() {
         6
     );
     assert!(nodekit::merge_endpoints(&[&["http://a.example"]]).is_err());
+    assert!(nodekit::merge_endpoints(&[&["ws://[fe80::1%25en0]:1/"]]).is_err());
+    let ten: Vec<_> = (1..=10).map(|i| format!("ws://10.0.0.{i}:1/")).collect();
+    let ten_refs: Vec<_> = ten.iter().map(String::as_str).collect();
+    let capped = nodekit::merge_endpoints(&[&["ws://u.example"], &ten_refs]).unwrap();
+    assert_eq!(capped.len(), 6);
+    assert_eq!(capped[0], "ws://u.example");
+    assert_eq!(capped[1], ten[0]);
 }
 
 #[test]
@@ -104,12 +111,18 @@ fn lan_endpoints_order_skips_and_limits() {
 
 #[test]
 fn service_names() {
-    for name in ["_a._tcp", "_a1-b._tcp", "_abcdefghijklmno._tcp"] {
+    for name in [
+        "_kwtest._tcp",
+        "_a._tcp",
+        "_a1-b._tcp",
+        "_abcdefghijklmno._tcp",
+    ] {
         assert!(lan::valid_service(name));
     }
     for name in [
         "",
         "_tcp",
+        "kwtest._tcp",
         "_._tcp",
         "_KW._tcp",
         "_kw._udp",

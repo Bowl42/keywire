@@ -68,6 +68,41 @@ async fn mapped_ipv6_server_uses_the_ipv4_socket() {
     assert_eq!(report.servers[0].ipv6, None);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn ipv6_only_answer_reports_ipv6_and_leaves_port_variation_unknown() {
+    let Ok(socket) = UdpSocket::bind("[::1]:0").await else {
+        // The Go probe leaves IPv6 empty on hosts without an IPv6 socket.
+        return;
+    };
+    let server = socket.local_addr().unwrap().to_string();
+    let mapped: SocketAddr = "[2001:db8::42]:4567".parse().unwrap();
+    let task = tokio::spawn(async move {
+        let mut request = [0; 256];
+        let (size, peer) = socket.recv_from(&mut request).await.unwrap();
+        assert!(size >= 20);
+        let id = request[8..20].try_into().unwrap();
+        socket
+            .send_to(&stun::binding_response(id, mapped), peer)
+            .await
+            .unwrap();
+    });
+    let report = netcheck::check(&Config {
+        stun: vec![server.clone()],
+        stun_timeout: Duration::from_secs(1),
+        portmap_timeout: Duration::from_millis(10),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.servers.len(), 1);
+    assert_eq!(report.servers[0].server, server);
+    assert_eq!(report.servers[0].ipv4, None);
+    assert_eq!(report.servers[0].ipv6, Some(mapped));
+    assert!(report.servers[0].rtt_ms >= 1);
+    assert_eq!(report.ports_vary, None);
+    task.await.unwrap();
+}
 #[tokio::test]
 async fn check_refuses_excessive_inputs_and_invalid_timeouts() {
     let cfg = Config {
