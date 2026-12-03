@@ -85,7 +85,7 @@ func testEcho(t *testing.T, role string, text bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pc.Close()
+	defer func() { _ = pc.Close() }()
 	negotiated, id := true, uint16(0)
 	dc, err := pc.CreateDataChannel("keywire", &webrtc.DataChannelInit{Negotiated: &negotiated, ID: &id})
 	if err != nil {
