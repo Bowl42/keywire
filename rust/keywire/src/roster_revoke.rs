@@ -168,4 +168,20 @@ impl ForwardLinks {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn revoke_with(&self, after_begin: impl FnOnce()) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.revoked {
+            return;
+        }
+        state.revoked = true;
+        after_begin();
+        for (_, (mut left, right)) in std::mem::take(&mut state.links) {
+            let _ = left.reset(mux::CODE_REFUSED);
+            if let Some(mut right) = right {
+                let _ = right.reset(mux::CODE_REFUSED);
+            }
+        }
+    }
 }

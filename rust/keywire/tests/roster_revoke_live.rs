@@ -1418,6 +1418,58 @@ async fn sync_changes_travel_through_a_member_to_another_peer() {
     })
     .await
     .unwrap();
+    // Apply the next revocation through a roster sync and inspect the live
+    // stream in a later roster watcher, before the applying call returns.
+    let (left, right) = tokio::io::duplex(131_080);
+    let (ca_conn, ac_conn) = tokio::join!(
+        c.dial_path(FramedStream::new(left), ak),
+        a.accept_path(FramedStream::new(right))
+    );
+    ca_conn.unwrap();
+    ac_conn.unwrap();
+    let stream = Arc::new(a.open_stream(bk, false).await.unwrap());
+    let (_, incoming) = b.accept_stream().await.unwrap();
+    incoming.write(b"buffered").await.unwrap();
+    incoming.flush().await.unwrap();
+    let (observed, mut observations) = tokio::sync::mpsc::channel(1);
+    let watched_network = a.clone();
+    let watched_roster = roster_a.clone();
+    let watched_stream = stream.clone();
+    let token = roster_a
+        .watch(Arc::new(move || {
+            use std::{
+                future::Future,
+                task::{Context, Poll, Waker},
+            };
+            if !watched_roster.snapshot().unwrap().revoked(&bk) {
+                return;
+            }
+            let mut bytes = [0; 8];
+            let mut read = std::pin::pin!(watched_stream.read(&mut bytes));
+            let mut write = std::pin::pin!(watched_stream.write(b"x"));
+            let mut cx = Context::from_waker(Waker::noop());
+            let refused = |result| {
+                matches!(result, Poll::Ready(Err(StreamError::Io(error)))
+                if error.get_ref().and_then(|source| source.downcast_ref::<mux::ResetError>())
+                    .is_some_and(|reset| reset.code == mux::CODE_REFUSED && !reset.remote))
+            };
+            let ok = refused(read.as_mut().poll(&mut cx))
+                && refused(write.as_mut().poll(&mut cx))
+                && !watched_network.connected(bk)
+                && watched_network.path(bk).is_none();
+            let _ = observed.try_send(ok);
+        }))
+        .unwrap();
+    let mut revoke_member = Grant::new(GrantKind::Revoke);
+    revoke_member.noise = Some(x25519_dalek::PublicKey::from(bk));
+    roster_c.grant(&signer, &revoke_member, now() + 5).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), observations.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    roster_a.unwatch(token).unwrap();
     a.close();
     b.close();
     c.close();

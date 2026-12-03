@@ -509,6 +509,72 @@ async fn streams_from_different_peers_are_accepted_in_turn() {
 }
 
 #[tokio::test]
+async fn connected_peers_are_sorted_by_key_not_connection_order() {
+    let (owner, member, roster, signer, network_id, owner_key, member_key) = fixtures();
+    let other_keypair = Keypair::from_private([3; 32]);
+    let other_key = other_keypair.public;
+    let other_signer = Signer::from_seed(&[33; 32]);
+    let grant = record::sign(
+        &signer,
+        &network_id,
+        &RecordPayload {
+            kind: 3,
+            seq: (now() + 10) as u64,
+            subject_noise_key: other_key.to_vec().into(),
+            subject_signing_key: other_signer.public().to_vec().into(),
+            node_id: vec![3; 16].into(),
+            name: "other owner".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    roster.apply(&[grant], now() + 10).unwrap();
+    let other = Network::new(Config {
+        stun: Vec::new(),
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network: network_id,
+            keypair: other_keypair,
+            features: 0,
+            timeout: Duration::from_secs(10),
+            loopback: None,
+        },
+        roster,
+        domain: Default::default(),
+        host_secret: None,
+        limits: Limits::default(),
+        compression: Mode::Auto,
+        passive: true,
+        extensions: vec![],
+    })
+    .unwrap();
+    let mut devices = [(member_key, &member), (other_key, &other)];
+    devices.sort_by_key(|item| std::cmp::Reverse(item.0));
+    let mut connections = Vec::new();
+    for (_, device) in devices {
+        let (left, right) = tokio::io::duplex(131_080);
+        let (dialed, accepted) = tokio::join!(
+            device.dial_path(FramedStream::new(left), owner_key),
+            owner.accept_path(FramedStream::new(right)),
+        );
+        connections.push((dialed.unwrap(), accepted.unwrap()));
+    }
+    let expected = if member_key < other_key {
+        [member_key, other_key]
+    } else {
+        [other_key, member_key]
+    };
+    let actual: Vec<_> = owner.peers().iter().map(|peer| peer.peer.key).collect();
+    assert_eq!(actual, expected);
+    assert!(expected.iter().all(|key| owner.connected(*key)));
+    drop(connections);
+    owner.close();
+    member.close();
+    other.close();
+}
+
+#[tokio::test]
 async fn connections_from_independent_devices_with_one_key_are_retained() {
     let (owner, first, _, _, network, owner_key, member_key) = fixtures();
     let second = Network::new(Config {
@@ -765,6 +831,43 @@ async fn exercise_forwarded_streams_and_retirement() -> bool {
     assert!(!direct.session().going_away());
     assert!(relayed.error().is_none() && forwarded.error().is_none());
     better_remote.close();
+    let mut rejected_better = false;
+    for _ in 0..64 {
+        let (left, right) = tokio::io::duplex(131_080);
+        let mut snapshot = roster.snapshot().unwrap();
+        let mut admission = connection::RosterAdmission {
+            roster: &mut snapshot,
+            now_ms: now(),
+        };
+        let (dialed, accepted) = tokio::join!(
+            member.dial_path(FramedStream::new(left), owner_key),
+            connection::accept(
+                FramedStream::new(right),
+                &owner_config,
+                &mut admission,
+                mux::Config::default()
+            )
+        );
+        let (Ok(dialed), Ok(accepted)) = (dialed, accepted) else {
+            continue;
+        };
+        if dialed.handshake_hash() > direct.handshake_hash() {
+            tokio::time::timeout(Duration::from_secs(3), dialed.closed())
+                .await
+                .unwrap();
+            assert!(!direct.session().going_away());
+            assert!(relayed.error().is_none() && forwarded.error().is_none());
+            accepted.close();
+            rejected_better = true;
+            break;
+        }
+        dialed.close();
+        accepted.close();
+    }
+    assert!(
+        rejected_better,
+        "no higher-ranked outgoing connection was observed"
+    );
     held_forward.reset(mux::CODE_CANCEL).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while forwarded.error().is_none() {
@@ -4100,7 +4203,63 @@ async fn repeated_network_change_probes_new_connections_without_waiting() {
 }
 
 #[tokio::test]
-async fn passive_network_watches_silent_owner_paths_and_recovery() {
+async fn active_network_notifies_watchers_when_owner_silence_changes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let limits = Limits {
+        node_watch_interval: Duration::from_millis(20),
+        suspect_after: Duration::from_millis(100),
+        ..Limits::default()
+    };
+    let (owner, network, _, _, _, owner_key, member_key) =
+        fixtures_with_limits(vec![], vec![], true, false, limits);
+    let (left, right) = tokio::io::duplex(131_080);
+    let drop_sends = Arc::new(AtomicBool::new(false));
+    let (dialed, accepted) = tokio::join!(
+        owner.dial_path(
+            DroppablePath {
+                inner: FramedStream::new(left),
+                drop_sends: drop_sends.clone(),
+            },
+            member_key,
+        ),
+        network.accept_path(FramedStream::new(right)),
+    );
+    let owner_conn = dialed.unwrap();
+    let _member_conn = accepted.unwrap();
+    let mut watch = network.watch();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    watch.borrow_and_update();
+    drop_sends.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            watch.changed().await.unwrap();
+            if network.path(owner_key).is_none() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    watch.borrow_and_update();
+    drop_sends.store(false, Ordering::Release);
+    let stream = owner_conn.open_stream().await.unwrap();
+    stream.write(b"recovered").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            watch.changed().await.unwrap();
+            if network.path(owner_key).is_some() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    network.close();
+    owner.close();
+}
+
+#[tokio::test]
+async fn passive_network_selects_silent_owner_paths_without_periodic_notifications() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let (owner, existing, _, _, network_id, owner_key, member_key) = fixtures();
@@ -4141,23 +4300,25 @@ async fn passive_network_watches_silent_owner_paths_and_recovery() {
     let owner_conn = dialed.unwrap();
     let member_conn = accepted.unwrap();
     let mut watch = network.watch();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    watch.borrow_and_update();
     drop_sends.store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(2), async {
         while network.path(owner_key).is_some() {
-            watch.changed().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
     assert!(network.connected(owner_key));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    watch.borrow_and_update();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!watch.has_changed().unwrap());
     drop_sends.store(false, Ordering::Release);
     let stream = owner_conn.open_stream().await.unwrap();
     stream.write(b"recovered").await.unwrap();
     let recovered = tokio::time::timeout(Duration::from_secs(2), async {
         while network.path(owner_key).is_none() {
-            watch.changed().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
@@ -4167,13 +4328,15 @@ async fn passive_network_watches_silent_owner_paths_and_recovery() {
         member_conn.silence(),
         member_conn.session().error()
     );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!watch.has_changed().unwrap());
 
     // A newly available relay path must replace a silent direct path; the
     // probe of the older path closes it when it still does not answer.
     drop_sends.store(true, Ordering::Release);
     tokio::time::timeout(Duration::from_secs(2), async {
         while network.path(owner_key).is_some() {
-            watch.changed().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -4573,6 +4736,56 @@ async fn node_races_direct_endpoints_and_reports_conflict() {
     owner.close();
     member.close();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn node_conflict_uses_the_last_matching_owner_before_self_check() {
+    for other_last in [false, true] {
+        let (owner, member, roster, signer, network, owner_key, _) = fixtures();
+        let other_signer = (10..=u8::MAX)
+            .map(|seed| Signer::from_seed(&[seed; 32]))
+            .find(|other| (other.public() > signer.public()) == other_last)
+            .unwrap();
+        let other_key = Keypair::from_private([92; 32]).public;
+        let grant = record::sign(
+            &signer,
+            &network,
+            &RecordPayload {
+                kind: 3,
+                seq: (now() + 3) as u64,
+                name: "other owner".into(),
+                subject_noise_key: other_key.to_vec().into(),
+                subject_signing_key: other_signer.public().to_vec().into(),
+                node_id: vec![1; 16].into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        roster.apply(&[grant], now() + 3).unwrap();
+        let snapshot = roster.snapshot().unwrap();
+        let matching: Vec<_> = snapshot
+            .owners()
+            .iter()
+            .filter(|entry| entry.node_id == [1; 16])
+            .collect();
+        assert_eq!(matching.len(), 2);
+        assert_eq!(matching[usize::from(other_last)].noise_key, other_key);
+        assert_eq!(matching[usize::from(!other_last)].noise_key, owner_key);
+        assert!(matching.iter().all(|entry| entry.conflict));
+        let node = owner.node([1; 16]);
+        let expected = |error| {
+            matches!(
+                (other_last, error),
+                (true, Error::ConflictedNode) | (false, Error::SelfPeer)
+            )
+        };
+        assert!(expected(node.key().unwrap_err()));
+        assert!(expected(node.connect().await.unwrap_err()));
+        assert!(expected(node.open_stream(false).await.unwrap_err()));
+        owner.close();
+        member.close();
+    }
 }
 
 #[tokio::test]
@@ -5626,6 +5839,164 @@ async fn owner_reaches_member_through_another_owner_and_reuses_connection() {
 }
 
 #[tokio::test]
+async fn node_uses_forwarded_connection_then_direct_then_forwarded_again() {
+    use keywire::network::PathKind;
+
+    let (carrier, unused_member, roster, signer, network, carrier_key, _) = fixtures();
+    let keys = [
+        Keypair::from_private([71; 32]),
+        Keypair::from_private([72; 32]),
+    ];
+    let mut nodes = Vec::new();
+    for (index, keypair) in keys.iter().enumerate() {
+        let owner_signer = Signer::from_seed(&[80 + index as u8; 32]);
+        let grant = record::sign(
+            &signer,
+            &network,
+            &RecordPayload {
+                kind: 3,
+                seq: (now() + index as i64 + 2) as u64,
+                subject_noise_key: keypair.public.to_vec().into(),
+                subject_signing_key: owner_signer.public().to_vec().into(),
+                node_id: vec![7 + index as u8; 16].into(),
+                name: format!("owner {index}"),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        roster.apply(&[grant], now() + index as i64 + 2).unwrap();
+        nodes.push(
+            Network::new(Config {
+                stun: Vec::new(),
+                handshake: HandshakeConfig {
+                    app: "example.test".into(),
+                    network,
+                    keypair: keypair.clone(),
+                    features: 0,
+                    timeout: Duration::from_secs(10),
+                    loopback: None,
+                },
+                roster: roster.clone(),
+                domain: Default::default(),
+                host_secret: None,
+                limits: Limits::default(),
+                compression: Mode::Auto,
+                passive: true,
+                extensions: vec![],
+            })
+            .unwrap(),
+        );
+    }
+    for node in &nodes {
+        let (left, right) = tokio::io::duplex(131_080);
+        let (dialed, accepted) = tokio::join!(
+            node.dial_path(FramedStream::new(left), carrier_key),
+            carrier.accept_path(FramedStream::new(right))
+        );
+        dialed.unwrap();
+        accepted.unwrap();
+    }
+    let target = nodes[0].node([8; 16]);
+    let forwarded = tokio::time::timeout(Duration::from_secs(3), target.connect())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(forwarded.peer().unwrap().forwarded);
+    assert_eq!(
+        target.connect().await.unwrap().handshake_hash(),
+        forwarded.handshake_hash()
+    );
+    let stream = target.open_stream(false).await.unwrap();
+    let (peer, incoming) = nodes[1].accept_stream().await.unwrap();
+    assert!(peer.forwarded);
+    stream.write(b"forwarded").await.unwrap();
+    let mut bytes = [0; 9];
+    assert_eq!(incoming.read(&mut bytes).await.unwrap(), 9);
+    assert_eq!(&bytes, b"forwarded");
+    drop(stream);
+    drop(incoming);
+    let (left, right) = tokio::io::duplex(131_080);
+    let (direct, incoming_direct) = tokio::join!(
+        nodes[0].dial_path(FramedStream::new(left), keys[1].public),
+        nodes[1].accept_path(FramedStream::new(right))
+    );
+    let direct = direct.unwrap();
+    let incoming_direct = incoming_direct.unwrap();
+    assert_eq!(
+        nodes[0].path(keys[1].public).unwrap().kind,
+        PathKind::Direct
+    );
+    assert_eq!(
+        target.connect().await.unwrap().handshake_hash(),
+        direct.handshake_hash()
+    );
+    direct.close();
+    incoming_direct.close();
+    tokio::time::timeout(Duration::from_secs(2), direct.closed())
+        .await
+        .unwrap();
+    let fallback = tokio::time::timeout(Duration::from_secs(3), target.connect())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fallback.peer().unwrap().forwarded);
+    assert_ne!(fallback.handshake_hash(), direct.handshake_hash());
+    assert_ne!(fallback.handshake_hash(), forwarded.handshake_hash());
+    for node in nodes {
+        node.close();
+    }
+    carrier.close();
+    unused_member.close();
+}
+
+#[tokio::test]
+async fn forwarding_refuses_requester_and_forwarder_as_targets() {
+    let (owner, member, roster, signer, network, owner_key, member_key) = fixtures();
+    let offline = Keypair::from_private([85; 32]).public;
+    let grant = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: (now() + 2) as u64,
+            subject_noise_key: offline.to_vec().into(),
+            subject_signing_key: Signer::from_seed(&[86; 32]).public().to_vec().into(),
+            node_id: vec![8; 16].into(),
+            name: "offline owner".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    roster.apply(&[grant], now() + 2).unwrap();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (carrier, accepted) = tokio::join!(
+        member.dial_path(FramedStream::new(left), owner_key),
+        owner.accept_path(FramedStream::new(right)),
+    );
+    let carrier = carrier.unwrap();
+    let _accepted = accepted.unwrap();
+    for target in [member_key, owner_key] {
+        let error = member.dial_via_node(&carrier, target).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Forward { source, .. } if matches!(*source, Error::NotAdmitted)),
+            "forwarding target should be refused as not admitted"
+        );
+    }
+    assert!(matches!(
+        member.dial_via_node(&carrier, offline).await,
+        Err(Error::Forward { source, .. }) if matches!(*source, Error::Unreachable)
+    ));
+    assert!(matches!(
+        member.open_stream(member_key, false).await,
+        Err(Error::SelfPeer)
+    ));
+    member.close();
+    owner.close();
+}
+
+#[tokio::test]
 async fn forwarding_service_reports_refusals_and_bounds_concurrent_requests() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (owner, member, owner_roster, signer, network, owner_key, member_key) = fixtures();
@@ -6480,6 +6851,104 @@ async fn unknown_dialed_peer_stays_connected_until_revoked() {
     .unwrap();
     roster.apply(&[unrelated], now() + 2).unwrap();
     assert!(client.connected(server_key));
+    let other_pair = Keypair::from_private([55; 32]);
+    let other_key = other_pair.public;
+    let other = Network::new(Config {
+        stun: Vec::new(),
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network,
+            keypair: other_pair,
+            features: 0,
+            timeout: Duration::from_secs(10),
+            loopback: None,
+        },
+        roster: roster.clone(),
+        domain: Default::default(),
+        host_secret: None,
+        limits: Limits::default(),
+        compression: Mode::Auto,
+        passive: true,
+        extensions: vec![],
+    })
+    .unwrap();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (known, known_remote) = tokio::join!(
+        client.dial_path(FramedStream::new(left), other_key),
+        other.accept_path(FramedStream::new(right))
+    );
+    let known = known.unwrap();
+    let known_remote = known_remote.unwrap();
+    let kept_pair = Keypair::from_private([56; 32]);
+    let kept_key = kept_pair.public;
+    let kept_grant = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 1,
+            seq: (now() + 3) as u64,
+            subject_noise_key: kept_key.to_vec().into(),
+            expires_ms: (now() + 3_600_000) as u64,
+            name: "kept".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    roster.apply(&[kept_grant], now() + 3).unwrap();
+    let kept = Network::new(Config {
+        stun: Vec::new(),
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network,
+            keypair: kept_pair,
+            features: 0,
+            timeout: Duration::from_secs(10),
+            loopback: None,
+        },
+        roster: roster.clone(),
+        domain: Default::default(),
+        host_secret: None,
+        limits: Limits::default(),
+        compression: Mode::Auto,
+        passive: true,
+        extensions: vec![],
+    })
+    .unwrap();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (kept_conn, kept_remote) = tokio::join!(
+        client.dial_path(FramedStream::new(left), kept_key),
+        kept.accept_path(FramedStream::new(right))
+    );
+    let kept_conn = kept_conn.unwrap();
+    let kept_remote = kept_remote.unwrap();
+    let unrelated_revoke = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 2,
+            seq: (now() + 3) as u64,
+            subject_noise_key: other_key.to_vec().into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    roster.apply(&[unrelated_revoke], now() + 3).unwrap();
+    assert!(!client.connected(other_key));
+    assert!(client.connected(server_key));
+    assert!(client.connected(kept_key));
+    assert!(kept_conn.error().is_none() && kept_remote.error().is_none());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(known.closed(), known_remote.closed());
+    })
+    .await
+    .unwrap();
+    other.close();
+    kept.close();
+    tokio::time::timeout(Duration::from_secs(2), kept_conn.closed())
+        .await
+        .unwrap();
     let grant = record::sign(
         &signer,
         &network,
@@ -6882,6 +7351,113 @@ async fn extension_callbacks_start_after_unknown_peer_is_admitted() {
 }
 
 #[tokio::test]
+async fn quiet_unknown_carrier_remains_usable_after_owner_admission() {
+    let limits = Limits {
+        suspect_after: Duration::from_millis(1),
+        ..Limits::default()
+    };
+    let (requester, unused, requester_roster, signer, network, requester_key, _) =
+        fixtures_with_limits(vec![], vec![], true, true, limits);
+    let owner_keypair = Keypair::from_private([81; 32]);
+    let owner_key = owner_keypair.public;
+    let owner_signer = Signer::from_seed(&[82; 32]);
+    let genesis = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: 1,
+            subject_noise_key: requester_key.to_vec().into(),
+            subject_signing_key: signer.public().to_vec().into(),
+            name: "requester".into(),
+            node_id: vec![1; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let grant = record::sign(
+        &signer,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: (now() + 2) as u64,
+            subject_noise_key: owner_key.to_vec().into(),
+            subject_signing_key: owner_signer.public().to_vec().into(),
+            name: "forwarder".into(),
+            node_id: vec![2; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let (roster, _) =
+        Roster::open(network, "keywire", Arc::new(MemoryStore::default()), now()).unwrap();
+    roster.apply(&[genesis, grant.clone()], now() + 2).unwrap();
+    let owner = Network::new(Config {
+        stun: Vec::new(),
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network,
+            keypair: owner_keypair,
+            features: 0,
+            timeout: Duration::from_secs(10),
+            loopback: None,
+        },
+        roster: Arc::new(roster),
+        domain: Default::default(),
+        host_secret: None,
+        limits: Limits::default(),
+        compression: Mode::Auto,
+        passive: true,
+        extensions: vec![],
+    })
+    .unwrap();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (carrier, accepted) = tokio::join!(
+        requester.dial_path(FramedStream::new(left), owner_key),
+        owner.accept_path(FramedStream::new(right)),
+    );
+    let carrier = carrier.unwrap();
+    let accepted = accepted.unwrap();
+    assert!(carrier.peer().is_none());
+    requester_roster.apply(&[grant], now() + 2).unwrap();
+    assert!(carrier.admitted().is_some());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(carrier.silence() > Duration::from_millis(1));
+    assert!(requester.path(owner_key).is_some());
+    let error = requester
+        .dial_via_node(&carrier, [99; 32])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Forward { .. }), "{error:?}");
+    carrier.close();
+    accepted.close();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (known, accepted) = tokio::join!(
+        requester.dial_path(FramedStream::new(left), owner_key),
+        owner.accept_path(FramedStream::new(right)),
+    );
+    let known = known.unwrap();
+    let accepted = accepted.unwrap();
+    assert_eq!(
+        known.peer().unwrap().role,
+        keywire::roster::state::Role::Owner
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(known.silence() > Duration::from_millis(1));
+    assert!(known.error().is_none());
+    assert!(matches!(
+        requester.dial_via_node(&known, [99; 32]).await,
+        Err(Error::Unreachable)
+    ));
+    accepted.close();
+    requester.close();
+    owner.close();
+    unused.close();
+}
+
+#[tokio::test]
 async fn forwarding_uses_a_direct_carrier_admitted_after_dialing() {
     let (owner, requester, owner_roster, signer, network, owner_key, requester_key) = fixtures();
     let target_pair = Keypair::from_private([59; 32]);
@@ -7109,6 +7685,54 @@ async fn peer_watch_reports_connection_and_disconnection() {
     .unwrap();
     assert!(!local.connected(remote_key));
     assert!(local.path(remote_key).is_none());
+    local.close();
+    remote.close();
+}
+
+#[tokio::test]
+async fn peer_watch_coalesces_changes_and_reports_the_latest_connection() {
+    let (local, remote, _, _, _, _, remote_key) = fixtures();
+    let mut changes = local.watch();
+    assert!(local.peers().is_empty());
+    changes.borrow_and_update();
+
+    let (left, right) = tokio::io::duplex(131_080);
+    let (first, accepted) = tokio::join!(
+        local.dial_path(FramedStream::new(left), remote_key),
+        remote.accept_path(FramedStream::new(right)),
+    );
+    let first = first.unwrap();
+    let accepted = accepted.unwrap();
+    assert!(local.connected(remote_key));
+    first.close();
+    accepted.close();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while local.connected(remote_key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (left, right) = tokio::io::duplex(131_080);
+    let (second, accepted) = tokio::join!(
+        local.dial_path(FramedStream::new(left), remote_key),
+        remote.accept_path(FramedStream::new(right)),
+    );
+    let second = second.unwrap();
+    let accepted = accepted.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let peers = local.peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].peer.key, remote_key);
+    assert!(local.connected(remote_key));
+    assert!(!changes.has_changed().unwrap());
+
+    second.close();
+    accepted.close();
     local.close();
     remote.close();
 }

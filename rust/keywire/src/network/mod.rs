@@ -1183,7 +1183,7 @@ impl Node {
         let owners = roster.owners();
         let owner = owners
             .iter()
-            .find(|owner| owner.node_id == self.id)
+            .rfind(|owner| owner.node_id == self.id)
             .ok_or(Error::NotAdmitted)?;
         if owner.noise_key == self.network.0.cfg.handshake.keypair.public {
             return Err(Error::SelfPeer);
@@ -1701,7 +1701,9 @@ impl Network {
         if tokio::runtime::Handle::try_current().is_ok() {
             self.start_admission_checks();
         }
-        self.start_path_watch();
+        if !self.0.cfg.passive {
+            self.start_path_watch();
+        }
         if self.0.cfg.passive
             || tokio::runtime::Handle::try_current().is_err()
             || self.0.scheduling.swap(true, Ordering::AcqRel)
@@ -2890,7 +2892,8 @@ impl Network {
         }
         if carrier.error().is_some()
             || carrier.session().going_away()
-            || carrier.silence() > self.0.cfg.limits.suspect_after
+            || (carrier.peer().is_some_and(|peer| peer.role == Role::Owner)
+                && carrier.silence() > self.0.cfg.limits.suspect_after)
         {
             return Err(Error::Unreachable);
         }
@@ -2927,10 +2930,9 @@ impl Network {
     ///
     /// The forwarding request and end-to-end handshake share the configured
     /// handshake timeout. A refused or cancelled request resets its stream.
+    /// The node reports whether the target is admitted and reachable, including
+    /// when the target is the requester or the forwarding node itself.
     pub async fn dial_via_node(&self, carrier: &Conn, target: Key) -> Result<Conn, Error> {
-        if target == self.0.cfg.handshake.keypair.public {
-            return Err(Error::SelfPeer);
-        }
         if self.is_closed() {
             return Err(Error::Closed);
         }
@@ -3749,6 +3751,8 @@ impl Network {
                 Some(conn) => conn,
                 None => self.connect(key).await?,
             };
+            #[cfg(test)]
+            extension_open_tests::selected(self, &conn);
             match conn.open_extension_stream(service, compressed).await {
                 Ok(stream) => return Ok(stream),
                 Err(Error::Session(
@@ -4107,6 +4111,9 @@ mod inbox_tests {
         assert_eq!(inbox.pop(), None);
     }
 }
+
+#[cfg(test)]
+mod extension_open_tests;
 
 #[cfg(test)]
 mod closed_owner_tests {
