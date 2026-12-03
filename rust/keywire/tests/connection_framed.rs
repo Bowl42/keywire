@@ -148,6 +148,7 @@ async fn framed_pooled_receive_reuses_or_grows_after_validating_length() {
         sender.send(b"hello").await.unwrap();
         sender.send(b"longer message").await.unwrap();
         sender.send(&[]).await.unwrap();
+        sender.send(&vec![7; MAX_WIRE_MESSAGE]).await.unwrap();
     };
     let reader = async {
         let reusable = Vec::with_capacity(32);
@@ -158,6 +159,12 @@ async fn framed_pooled_receive_reuses_or_grows_after_validating_length() {
         let received = receiver.receive_pooled(Vec::new).await.unwrap();
         assert_eq!(received, b"longer message");
         assert!(receiver.receive_pooled(Vec::new).await.unwrap().is_empty());
+        let largest = Vec::with_capacity(MAX_WIRE_MESSAGE);
+        let original = largest.as_ptr();
+        let received = receiver.receive_pooled(|| largest).await.unwrap();
+        assert_eq!(received.len(), MAX_WIRE_MESSAGE);
+        assert!(received.iter().all(|byte| *byte == 7));
+        assert_eq!(received.as_ptr(), original);
     };
     tokio::join!(writer, reader);
 }
@@ -181,4 +188,85 @@ async fn framed_pooled_receive_does_not_request_buffer_for_oversized_frame() {
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(called.load(Ordering::Relaxed), 0);
     assert!(path.receive_pooled(Vec::new).await.is_err());
+}
+
+#[tokio::test]
+async fn framed_pooled_receive_waits_for_the_complete_header_before_borrowing() {
+    let (local, mut remote) = tokio::io::duplex(16);
+    let read_bytes = Arc::new(AtomicUsize::new(0));
+    let path = Arc::new(FramedStream::new(CountReads {
+        io: local,
+        bytes: Arc::clone(&read_bytes),
+    }));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let receiving = {
+        let path = Arc::clone(&path);
+        let calls = Arc::clone(&calls);
+        tokio::spawn(async move {
+            path.receive_pooled(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            })
+            .await
+        })
+    };
+    remote.write_all(&[0, 0]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while read_bytes.load(Ordering::Relaxed) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    remote.write_all(&[0, 3]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    remote.write_all(b"abc").await.unwrap();
+    assert_eq!(receiving.await.unwrap().unwrap(), b"abc");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn framed_concurrent_writers_preserve_complete_messages() {
+    const WRITERS: usize = 16;
+    const MESSAGE_LEN: usize = 1024;
+    let (local, remote) = tokio::io::duplex(16);
+    let sender = Arc::new(FramedStream::new(local));
+    let receiver = FramedStream::new(remote);
+    let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS));
+    let mut writers = Vec::with_capacity(WRITERS);
+    for id in 0..WRITERS {
+        let sender = Arc::clone(&sender);
+        let barrier = Arc::clone(&barrier);
+        writers.push(tokio::spawn(async move {
+            let message = vec![id as u8; MESSAGE_LEN];
+            barrier.wait().await;
+            sender.send(&message).await
+        }));
+    }
+    let mut seen = [false; WRITERS];
+    for _ in 0..WRITERS {
+        let mut message = [0; MESSAGE_LEN];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), receiver.receive(&mut message))
+                .await
+                .unwrap()
+                .unwrap(),
+            MESSAGE_LEN
+        );
+        let id = usize::from(message[0]);
+        assert!(id < WRITERS && !seen[id]);
+        assert!(message.iter().all(|byte| usize::from(*byte) == id));
+        seen[id] = true;
+    }
+    for writer in writers {
+        writer.await.unwrap().unwrap();
+    }
+    assert!(seen.into_iter().all(|received| received));
 }

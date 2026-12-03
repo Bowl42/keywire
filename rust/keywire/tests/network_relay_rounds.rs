@@ -71,6 +71,7 @@ async fn relay_test(passive: bool) {
             kind: 5,
             seq: now as u64 + 1,
             name: "owner".into(),
+            endpoints: vec![dead_url.clone()],
             relays: vec![dead_url.clone(), base.clone()],
             ..Default::default()
         },
@@ -165,6 +166,9 @@ async fn relay_test(passive: bool) {
     let path = member.path(owner_key.public()).unwrap();
     assert_eq!(path.kind, PathKind::Relayed);
     assert_eq!(path.via, base);
+    let first = member.node([8; 16]).connect().await.unwrap();
+    let again = member.node([8; 16]).connect().await.unwrap();
+    assert_eq!(first.handshake_hash(), again.handshake_hash());
     member_client.close();
     member.close();
     if passive {

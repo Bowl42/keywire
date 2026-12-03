@@ -372,10 +372,31 @@ async fn anonymous_admission_binds_the_static_key_and_hides_ended_shares() {
 #[tokio::test]
 async fn guest_limit_and_share_ended_are_enforced() {
     let (server, cfg, hello, _) = fixtures(true, 1);
-    let (_client, first) = connect(&server, &cfg, &hello).await;
-    assert!(first.is_ok());
+    let (client, first) = connect(&server, &cfg, &hello).await;
+    let client = client.unwrap();
+    let (_, first) = first.unwrap();
     let (_, second) = connect(&server, &cfg, &hello).await;
     assert!(matches!(second, Err(guest_server::Error::Busy)));
+    let other = HandshakeConfig {
+        keypair: Keypair::from_private([3; 32]),
+        ..cfg.clone()
+    };
+    let (_, different_guest) = connect(&server, &other, &GuestHello::default()).await;
+    assert!(matches!(different_guest, Err(guest_server::Error::Busy)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), first.closed())
+            .await
+            .is_err()
+    );
+    first.close();
+    tokio::time::timeout(Duration::from_secs(2), client.connection().closed())
+        .await
+        .unwrap();
+    let (replacement, accepted) = connect(&server, &cfg, &hello).await;
+    let replacement = replacement.unwrap();
+    let (_, accepted) = accepted.unwrap();
+    replacement.connection().close();
+    accepted.close();
     server.close();
     let (server, cfg, hello, _) = fixtures(false, 1);
     let (client, result) = connect(&server, &cfg, &hello).await;
@@ -837,6 +858,135 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
             observed.lock().unwrap().push((network, code));
         })),
     };
+    // Total and per-network limits treat a different guest network differently,
+    // and closing a connection releases its slot.
+    let other_owner = Signer::from_seed(&[31; 32]);
+    let other_network = network_id(&other_owner.public(), "keywire").unwrap();
+    let other_key = Keypair::from_private([32; 32]);
+    let other_genesis = record::sign(
+        &other_owner,
+        &other_network,
+        &RecordPayload {
+            kind: 3,
+            seq: (stamp - 10) as u64,
+            subject_noise_key: Keypair::from_private([33; 32]).public.to_vec().into(),
+            subject_signing_key: other_owner.public().to_vec().into(),
+            name: "other owner".into(),
+            node_id: vec![4; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let other_member = record::sign(
+        &other_owner,
+        &other_network,
+        &RecordPayload {
+            kind: 1,
+            seq: (stamp - 9) as u64,
+            subject_noise_key: other_key.public.to_vec().into(),
+            name: "other member".into(),
+            expires_ms: (stamp + 3_600_000) as u64,
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let other_token = guest::sign_token(
+        &TokenPayload {
+            grantee: other_network.to_vec().into(),
+            ..payload.clone()
+        },
+        serving,
+        stamp,
+        &Domain::default(),
+        &owner,
+        std::slice::from_ref(&genesis),
+        server_config.handshake.keypair.public,
+    )
+    .unwrap();
+    let other_hello = GuestHello {
+        network: other_network.to_vec().into(),
+        records: vec![other_member.into(), other_genesis.into()],
+        share: Some(proto::decode(&other_token).unwrap()),
+        features: 0,
+    };
+    let other_cfg = HandshakeConfig {
+        keypair: other_key,
+        ..cfg.clone()
+    };
+    for total_limit in [false, true] {
+        let mut bounded = server_config.clone();
+        bounded.guest_rosters = Some(Arc::new(MemoryGuestRosterStore::new(4).unwrap()));
+        bounded.on_roster_error = None;
+        bounded.limits.max_guest_networks = 4;
+        bounded.limits.guest_conns = if total_limit { 1 } else { 4 };
+        bounded.limits.guest_conns_per_network = 1;
+        let bounded = GuestServer::new(bounded).unwrap();
+        let (first_client, first_server) = connect(&bounded, &cfg, &hello).await;
+        let first_client = first_client.unwrap();
+        let (_, first_server) = first_server.unwrap();
+        let (_, duplicate) = connect(&bounded, &cfg, &hello).await;
+        assert!(matches!(duplicate, Err(guest_server::Error::Busy)));
+        let (other_client, other_server) = connect(&bounded, &other_cfg, &other_hello).await;
+        if total_limit {
+            assert!(
+                matches!(other_server, Err(guest_server::Error::Busy)),
+                "{other_server:?}"
+            );
+        } else {
+            let (_, other_server) = other_server.unwrap();
+            let other_client = other_client.unwrap();
+            other_client.connection().close();
+            other_server.close();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), first_server.closed())
+                .await
+                .is_err()
+        );
+        first_server.close();
+        tokio::time::timeout(Duration::from_secs(2), first_client.connection().closed())
+            .await
+            .unwrap();
+        let (replacement, accepted) = connect(&bounded, &cfg, &hello).await;
+        replacement.unwrap().connection().close();
+        accepted.unwrap().1.close();
+        bounded.close();
+    }
+    // A guest network member's expiry independently bounds its connection.
+    let expires = now() + 1_000;
+    let short_member = record::sign(
+        &guest_owner,
+        &guest_network,
+        &RecordPayload {
+            kind: 1,
+            seq: (stamp - 9) as u64,
+            subject_noise_key: cfg.keypair.public.to_vec().into(),
+            subject_signing_key: guest_signer.public().to_vec().into(),
+            name: "short lived".into(),
+            expires_ms: expires as u64,
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let mut short_hello = hello.clone();
+    short_hello.records = vec![short_member.into(), guest_genesis.clone().into()];
+    let mut expiry_config = server_config.clone();
+    expiry_config.guest_rosters = Some(Arc::new(MemoryGuestRosterStore::new(4).unwrap()));
+    expiry_config.on_roster_error = None;
+    let expiry_server = GuestServer::new(expiry_config).unwrap();
+    let (short_client, short_server) = connect(&expiry_server, &cfg, &short_hello).await;
+    let short_client = short_client.unwrap();
+    let (short_peer, short_server) = short_server.unwrap();
+    assert_eq!(short_peer.expires_ms, expires);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(short_client.connection().closed(), short_server.closed());
+    })
+    .await
+    .unwrap();
+    expiry_server.close();
     let server = GuestServer::new(server_config.clone()).unwrap();
     *server_slot.lock().unwrap() = Some(server.clone());
     let mut invite_only = hello.clone();
@@ -1567,6 +1717,55 @@ async fn guest_extension_limit_rejects_unsupported_semaphore_capacity() {
 #[derive(Debug)]
 struct RedeemAuthority {
     share: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct RelayRedeemer {
+    roster: Arc<Roster>,
+    network: [u8; 32],
+    node: [u8; 32],
+}
+impl Authority for RelayRedeemer {
+    fn admit(&self, _: &Token, _: Grantee) -> ShareDecision {
+        ShareDecision {
+            honored: true,
+            value: ShareGrant {
+                grant: b"grant".to_vec(),
+                expires_ms: 0,
+            },
+        }
+    }
+    fn accept(
+        &self,
+        request: AcceptRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, AcceptError>> + Send + '_>> {
+        Box::pin(async move {
+            let stamp = now();
+            let chain = self
+                .roster
+                .snapshot()
+                .map_err(|_| AcceptError::Refused)?
+                .credentials(&self.node, stamp);
+            guest::sign_token(
+                &TokenPayload {
+                    kind: 2,
+                    node_id: vec![1; 16].into(),
+                    share_id: request.share.to_vec().into(),
+                    grantee: request.grantee.id.to_vec().into(),
+                    anonymous: request.grantee.anonymous,
+                    grant: request.grant.into(),
+                    ..Default::default()
+                },
+                self.network,
+                stamp,
+                &Domain::default(),
+                &Signer::from_seed(&[9; 32]),
+                &chain,
+                self.node,
+            )
+            .map_err(|_| AcceptError::Refused)
+        })
+    }
 }
 impl Authority for RedeemAuthority {
     fn admit(&self, _: &Token, _: Grantee) -> ShareDecision {
@@ -3159,12 +3358,13 @@ async fn guest_authentication_does_not_inherit_local_membership() {
     roster
         .grant(&Signer::from_seed(&[9; 32]), &member, now())
         .unwrap();
+    let before = roster.snapshot().unwrap().records();
     let (client, accepted) = connect(&server, &cfg, &hello).await;
     let client = client.unwrap();
     let (mut peer, conn) = accepted.unwrap();
     assert_eq!(peer.grantee.id, cfg.keypair.public);
     assert!(peer.grantee.anonymous);
-    for service in [1, 2, 3, 4] {
+    for service in [1, 2, 3, 4, 16, 255] {
         let mut stream = client
             .connection()
             .session()
@@ -3182,6 +3382,17 @@ async fn guest_authentication_does_not_inherit_local_membership() {
     let current = conn.guest_peer().unwrap();
     assert_eq!(current.grantee.id, cfg.keypair.public);
     assert_eq!(current.grant.as_deref(), Some(b"grant".as_slice()));
+    assert!(matches!(
+        conn.open_extension_stream(16, false).await,
+        Err(keywire::network::Error::NotExtension)
+    ));
+    assert_eq!(roster.snapshot().unwrap().records(), before);
+    let mut rename = Grant::new(GrantKind::Network);
+    rename.name = "renamed".into();
+    roster
+        .grant(&Signer::from_seed(&[9; 32]), &rename, now() + 1)
+        .unwrap();
+    assert!(conn.error().is_none());
     conn.close();
 }
 
@@ -3942,9 +4153,29 @@ async fn guest_through_rust_relay_reaches_attached_node() {
             server::{Config as RelayConfig, Relay},
         },
     };
-    use prost::Message;
-    let (server, guest_cfg, hello, roster) = fixtures(true, 8);
+    let (_unused_server, guest_cfg, _hello, roster) = fixtures(true, 8);
     let owner_key = Keypair::from_private([1; 32]);
+    let server = GuestServer::new(guest_server::Config {
+        handshake: HandshakeConfig {
+            keypair: owner_key.clone(),
+            ..guest_cfg.clone()
+        },
+        roster: roster.clone(),
+        domain: Domain::default(),
+        authority: Arc::new(RelayRedeemer {
+            roster: roster.clone(),
+            network: guest_cfg.network,
+            node: owner_key.public,
+        }),
+        guest_rosters: Some(Arc::new(guest::MemoryGuestRosterStore::new(8).unwrap())),
+        anonymous_only: false,
+        limits: Limits::default(),
+        compression: keywire::compress::negotiation::Mode::Auto,
+        invite_timeout: Duration::ZERO,
+        revocation_timeout: Duration::ZERO,
+        on_roster_error: None,
+    })
+    .unwrap();
     let owner = keywire::network::Network::new(keywire::network::Config {
         stun: Vec::new(),
         handshake: HandshakeConfig {
@@ -3953,7 +4184,7 @@ async fn guest_through_rust_relay_reaches_attached_node() {
         },
         host_secret: None,
         domain: Domain::default(),
-        roster,
+        roster: roster.clone(),
         limits: Limits::default(),
         compression: keywire::compress::negotiation::Mode::Auto,
         passive: true,
@@ -3985,34 +4216,134 @@ async fn guest_through_rust_relay_reaches_attached_node() {
     })
     .await
     .unwrap();
-    let token = hello.share.unwrap().encode_to_vec();
-    let guest = guest_relay::dial_endpoint(
-        &url,
-        guest_relay::Dial {
-            handshake: &guest_cfg,
-            node: owner_key.public,
-            hello: &GuestHello::default(),
-            token: &token,
-            invite_key: None,
-            domain: &Domain::default(),
-            now_ms: now(),
-            mux: mux::Config::default(),
+    let stamp = now();
+    let guest_owner = Signer::from_seed(&[21; 32]);
+    let guest_network = network_id(&guest_owner.public(), "keywire").unwrap();
+    let guest_genesis = record::sign(
+        &guest_owner,
+        &guest_network,
+        &RecordPayload {
+            kind: 3,
+            seq: (stamp - 10) as u64,
+            subject_noise_key: Keypair::from_private([22; 32]).public.to_vec().into(),
+            subject_signing_key: guest_owner.public().to_vec().into(),
+            name: "guest owner".into(),
+            node_id: vec![2; 16].into(),
+            ..Default::default()
         },
+        "keywire",
     )
-    .await
     .unwrap();
-    let outgoing = guest.connection().open_stream().await.unwrap();
-    let (peer, incoming) =
-        tokio::time::timeout(Duration::from_secs(3), owner.accept_guest_stream())
-            .await
-            .unwrap()
+    let guest_member = record::sign(
+        &guest_owner,
+        &guest_network,
+        &RecordPayload {
+            kind: 1,
+            seq: (stamp - 9) as u64,
+            subject_noise_key: guest_cfg.keypair.public.to_vec().into(),
+            expires_ms: (stamp + 3_600_000) as u64,
+            name: "guest member".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let invite_key = Signer::from_seed(&[42; 32]);
+    let chain = roster
+        .snapshot()
+        .unwrap()
+        .credentials(&owner_key.public, stamp);
+    for anonymous in [false, true] {
+        for invite in [false, true] {
+            let grantee = if anonymous {
+                guest_cfg.keypair.public
+            } else {
+                guest_network
+            };
+            let token = guest::sign_token(
+                &TokenPayload {
+                    kind: if invite { 1 } else { 2 },
+                    node_id: vec![1; 16].into(),
+                    share_id: vec![3; 16].into(),
+                    grantee: if invite { vec![] } else { grantee.to_vec() }.into(),
+                    anonymous: !invite && anonymous,
+                    expires_ms: if invite { stamp + 60_000 } else { 0 },
+                    invite_key: if invite {
+                        invite_key.public().to_vec()
+                    } else {
+                        vec![]
+                    }
+                    .into(),
+                    grant: b"grant".to_vec().into(),
+                },
+                guest_cfg.network,
+                stamp,
+                &Domain::default(),
+                &Signer::from_seed(&[9; 32]),
+                &chain,
+                owner_key.public,
+            )
             .unwrap();
-    assert!(peer.relayed);
-    outgoing.write(b"guest").await.unwrap();
-    let mut payload = [0; 5];
-    assert_eq!(incoming.read(&mut payload).await.unwrap(), 5);
-    assert_eq!(&payload, b"guest");
-    guest.connection().close();
+            let hello = if anonymous {
+                GuestHello::default()
+            } else {
+                GuestHello {
+                    network: guest_network.to_vec().into(),
+                    records: vec![guest_member.clone().into(), guest_genesis.clone().into()],
+                    ..Default::default()
+                }
+            };
+            let guest = guest_relay::dial_endpoint(
+                &url,
+                guest_relay::Dial {
+                    handshake: &guest_cfg,
+                    node: owner_key.public,
+                    hello: &hello,
+                    token: &token,
+                    invite_key: invite.then_some(&invite_key),
+                    domain: &Domain::default(),
+                    now_ms: now(),
+                    mux: mux::Config::default(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(guest.relayed());
+            if invite {
+                let share = guest
+                    .accept_invite(
+                        &token,
+                        &invite_key,
+                        b"data",
+                        &[],
+                        now(),
+                        Duration::from_secs(3),
+                    )
+                    .await
+                    .unwrap();
+                let verified =
+                    guest::verify_token(&share, guest_cfg.network, now(), &Domain::default())
+                        .unwrap();
+                assert_eq!(verified.payload.grantee.as_ref(), &grantee);
+                assert_eq!(verified.payload.anonymous, anonymous);
+            } else {
+                let outgoing = guest.connection().open_stream().await.unwrap();
+                let (peer, incoming) =
+                    tokio::time::timeout(Duration::from_secs(3), owner.accept_guest_stream())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(peer.relayed && peer.forwarded);
+                assert_eq!(peer.grantee.id, grantee);
+                assert_eq!(peer.grantee.anonymous, anonymous);
+                outgoing.write(b"guest").await.unwrap();
+                let mut payload = [0; 5];
+                assert_eq!(incoming.read(&mut payload).await.unwrap(), 5);
+                assert_eq!(&payload, b"guest");
+            }
+            guest.connection().close();
+        }
+    }
     registration.close();
     owner.close();
     relay.close();

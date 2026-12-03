@@ -112,6 +112,114 @@ async fn valid_invite_is_redeemed_and_bound_to_guest() {
 }
 
 #[tokio::test]
+async fn invite_service_reports_authentication_and_application_refusals() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("../../../testdata/vectors/guest/tokens.json")).unwrap();
+    let case = cases.iter().find(|case| case.name == "invite").unwrap();
+    let network = hex::decode(&case.network).unwrap().try_into().unwrap();
+    let invite = hex::decode(&case.token).unwrap();
+    let domain = Domain::default();
+    let token = guest::verify_token(&invite, network, case.now_ms, &domain).unwrap();
+    let grantee = Grantee {
+        id: [7; 32],
+        anonymous: true,
+    };
+    let binding = [3; 32];
+    let (request, _) = guest::prepare_invite(&guest::PrepareInvite {
+        invite: &invite,
+        signer: &Signer::from_seed(&[0; 32]),
+        serving: network,
+        node_key: token.node_key,
+        grantee,
+        binding: &binding,
+        name_records: &[],
+        data: b"data",
+        now: case.now_ms,
+        domain: &domain,
+    })
+    .unwrap();
+    let node: [u8; 16] = token.payload.node_id.as_ref().try_into().unwrap();
+    for scenario in [
+        "replay",
+        "wrong-key",
+        "expired",
+        "wrong-node",
+        "app-refused",
+        "app-busy",
+        "bad-app-share",
+    ] {
+        let mut wire = request.clone();
+        if scenario == "wrong-key" {
+            wire.signature = vec![0; 64].into();
+        }
+        let other_binding = [4; 32];
+        let context = Context {
+            serving: network,
+            node: if scenario == "wrong-node" {
+                [0; 16]
+            } else {
+                node
+            },
+            grantee,
+            device: grantee.id,
+            credentials: &[],
+            binding: if scenario == "replay" {
+                &other_binding
+            } else {
+                &binding
+            },
+            now_ms: if scenario == "expired" {
+                token.payload.expires_ms + 1
+            } else {
+                case.now_ms
+            },
+            domain: &domain,
+        };
+        let called = AtomicBool::new(false);
+        let gate = InviteGate::new(1).unwrap();
+        let (mut client, server) = tokio::io::duplex(65536);
+        let frame = guest::encode_frame(&wire).unwrap();
+        let (reply, served) = tokio::join!(
+            async {
+                client.write_all(&frame).await.unwrap();
+                let mut header = [0; 4];
+                client.read_exact(&mut header).await.unwrap();
+                let len = u32::from_be_bytes(header) as usize;
+                let mut frame = header.to_vec();
+                frame.resize(4 + len, 0);
+                client.read_exact(&mut frame[4..]).await.unwrap();
+                guest::decode_invite_frame::<v1::InviteAccepted>(&frame)
+                    .unwrap()
+                    .0
+            },
+            runtime::serve(server, &gate, &context, Duration::from_secs(2), |_| {
+                called.store(true, Ordering::SeqCst);
+                async move {
+                    match scenario {
+                        "app-busy" => Err(runtime::AcceptError::Busy),
+                        "bad-app-share" => Ok(vec![1]),
+                        _ => Err(runtime::AcceptError::Refused),
+                    }
+                }
+            })
+        );
+        served.unwrap();
+        assert_eq!(
+            reply.status,
+            if scenario == "app-busy" { 3 } else { 2 },
+            "{scenario}"
+        );
+        assert_eq!(
+            called.load(Ordering::SeqCst),
+            scenario.starts_with("app-") || scenario == "bad-app-share",
+            "{scenario}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn oversized_frame_is_rejected_without_reading_body() {
     let (mut client, server) = tokio::io::duplex(16);
     let gate = InviteGate::new(1).unwrap();

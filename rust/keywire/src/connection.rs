@@ -390,6 +390,10 @@ impl Conn {
     pub(crate) fn revoke_forwards(&self) {
         self.forward_links.revoke();
     }
+    #[cfg(test)]
+    pub(crate) fn revoke_forwards_with(&self, after_begin: impl FnOnce()) {
+        self.forward_links.revoke_with(after_begin);
+    }
     /// The underlying multiplexing session.
     pub fn session(&self) -> &Session {
         &self.session

@@ -1381,7 +1381,7 @@ async fn knocks_can_be_enabled_only_on_a_designated_endpoint() {
     let server = Network::new(cfg(owner.clone(), owner_roster)).unwrap();
     let client_network = Network::new(cfg(client, Arc::new(client_roster))).unwrap();
     server.set_pairing(Some(Service {
-        signer,
+        signer: signer.clone(),
         invites: Arc::new(Vec::new),
         approve: Arc::new(|_| {
             Box::pin(async {
@@ -1417,6 +1417,55 @@ async fn knocks_can_be_enabled_only_on_a_designated_endpoint() {
         let (dial, accept) = tokio::join!(dial, accept);
         assert_eq!(dial.is_ok(), designated);
         assert_eq!(accept.is_ok(), designated);
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let approvals = Arc::new(AtomicUsize::new(0));
+    for case in 0..4 {
+        let calls = approvals.clone();
+        server.set_pairing(if case == 0 {
+            None
+        } else {
+            Some(Service {
+                signer: signer.clone(),
+                invites: Arc::new(Vec::new),
+                approve: Arc::new(move |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Approval::default() })
+                }),
+                knocks: true,
+            })
+        });
+        let (a, b) = tokio::io::duplex(131_080);
+        let path = FramedStream::new(b);
+        let secret = if case >= 2 { Some([7; 32]) } else { None };
+        let designated = case != 3;
+        let request = PairRequest {
+            kind: 1,
+            name: "device".into(),
+            ..Default::default()
+        };
+        let accept = async {
+            if designated {
+                let permit = server.try_accept().unwrap();
+                let first = connection::read_first(&path, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                permit.accept_pair_first(path, &first, false, true).await
+            } else {
+                server.accept_path(path).await
+            }
+        };
+        let dial = client_network.pair_path(
+            FramedStream::new(a),
+            owner.public,
+            secret,
+            request,
+            None,
+            |_| {},
+        );
+        let (dial, accept) = tokio::join!(dial, accept);
+        assert!(dial.is_err() && accept.is_err(), "case {case}");
+        assert_eq!(approvals.load(Ordering::SeqCst), usize::from(case >= 1));
     }
     server.close();
     client_network.close();

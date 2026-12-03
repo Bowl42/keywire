@@ -88,6 +88,9 @@ fn invite_exchange_and_anonymous_share() {
     )
     .unwrap();
     let share: v1::Token = proto::decode(&encoded).unwrap();
+    let mut wrong_kind = request.clone();
+    wrong_kind.invite = Some(share.clone());
+    assert!(guest::validate_invite(&wrong_kind, &context).is_err());
     let reply = v1::InviteAccepted {
         status: 1,
         share: Some(share.clone()),
