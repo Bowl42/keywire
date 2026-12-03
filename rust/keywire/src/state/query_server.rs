@@ -77,6 +77,7 @@ struct RefusalScope {
     rejection: Option<Rejection>,
     admission: Option<Arc<dyn std::error::Error + Send + Sync>>,
     command_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    command_indeterminate: Arc<std::sync::atomic::AtomicBool>,
     work: Option<crate::state::owned::WorkGuard>,
 }
 tokio::task_local! {
@@ -87,6 +88,11 @@ fn track_work() -> Option<crate::state::owned::WorkGuard> {
         .try_with(|scope| scope.borrow().work.as_ref().map(|work| work.child()))
         .ok()
         .flatten()
+}
+fn command_indeterminate() -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    REFUSAL_SCOPE
+        .try_with(|scope| scope.borrow().command_indeterminate.clone())
+        .ok()
 }
 async fn optional_change(receiver: &mut Option<tokio::sync::watch::Receiver<u64>>) {
     match receiver {
@@ -816,12 +822,25 @@ impl QueryServer {
     pub async fn reauthorize(&self) -> Result<(), Error> {
         self.guards.reauthorize().await.map_err(|_| Error::Revision)
     }
+    fn view_signal(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        let collections = self.collections.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(routes) = &collections.routes {
+            return Some(routes.view_signal());
+        }
+        drop(collections);
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|commands| commands.view_signal())
+    }
     async fn serve(&self, conn: Conn, stream: Stream) {
-        let (observer, stop, work, attached) = {
+        let (observer, stop, closed, work, attached) = {
             let config = self.collections.lock().unwrap_or_else(|e| e.into_inner());
             (
                 config.on_refused.clone(),
                 config.routes.as_ref().map(|routes| routes.stop_signal()),
+                config.routes.as_ref().map(|routes| routes.closed_signal()),
                 config
                     .routes
                     .as_ref()
@@ -829,12 +848,13 @@ impl QueryServer {
                 config.routes.is_some(),
             )
         };
-        let (stop, work, attached) = if attached {
-            (stop, work, true)
+        let (stop, closed, work, attached) = if attached {
+            (stop, closed, work, true)
         } else {
             let commands = self.commands.lock().unwrap_or_else(|e| e.into_inner());
             (
                 commands.as_ref().map(|commands| commands.stop_signal()),
+                commands.as_ref().map(|commands| commands.closed_signal()),
                 commands.as_ref().and_then(|commands| commands.begin_work()),
                 commands.is_some(),
             )
@@ -845,6 +865,7 @@ impl QueryServer {
         }
         let peer = conn.state_peer();
         let command_cancel = Arc::new(Mutex::new(None));
+        let command_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stream = Arc::new(stream);
         let reset = {
             let request = REFUSAL_SCOPE.scope(
@@ -857,6 +878,7 @@ impl QueryServer {
                     rejection: None,
                     admission: None,
                     command_cancel: command_cancel.clone(),
+                    command_indeterminate: command_indeterminate.clone(),
                     work: work.as_ref().map(|work| work.child()),
                 }),
                 self.serve_inner(conn, stream.clone()),
@@ -869,10 +891,28 @@ impl QueryServer {
                     tokio::select! {
                         _ = &mut request => false,
                         _ = stop.changed() => {
-                            if let Some(cancel) = command_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                cancel.send_replace(true);
+                            // Let the command that stopped State report its uncertain
+                            // outcome; an explicit close still interrupts its reply.
+                            if command_indeterminate.load(std::sync::atomic::Ordering::Acquire) {
+                                if let Some(mut closed) = closed {
+                                    if *closed.borrow() {
+                                        true
+                                    } else {
+                                        tokio::select! {
+                                            _ = &mut request => false,
+                                            _ = closed.changed() => true,
+                                        }
+                                    }
+                                } else {
+                                    request.await;
+                                    false
+                                }
+                            } else {
+                                if let Some(cancel) = command_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                    cancel.send_replace(true);
+                                }
+                                true
                             }
-                            true
                         }
                     }
                 }

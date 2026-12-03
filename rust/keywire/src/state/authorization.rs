@@ -317,6 +317,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_caller_signals_callback_and_retains_its_slot() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let auth = Arc::new(
+            Authorizer::new(
+                Limits {
+                    authorizing: 1,
+                    authorize_queue: 1,
+                    ..Default::default()
+                },
+                Duration::from_secs(2),
+                {
+                    let entered = entered.clone();
+                    let cancelled = cancelled.clone();
+                    let release = release.clone();
+                    move |mut ctx, _| {
+                        let entered = entered.clone();
+                        let cancelled = cancelled.clone();
+                        let release = release.clone();
+                        async move {
+                            entered.notify_one();
+                            ctx.cancelled().await;
+                            cancelled.notify_one();
+                            release.notified().await;
+                            true
+                        }
+                    }
+                },
+            )
+            .unwrap(),
+        );
+        let first = tokio::spawn({
+            let auth = auth.clone();
+            async move { auth.ask(request()).await }
+        });
+        entered.notified().await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), cancelled.notified())
+            .await
+            .unwrap();
+        assert_eq!(auth.slots.available_permits(), 0);
+        let waiting = tokio::spawn({
+            let auth = auth.clone();
+            async move { auth.ask(request()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while auth.waiting.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(auth.ask(request()).await, Err(Error::QueueFull));
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        assert_eq!(auth.waiting.available_permits(), 1);
+        assert_eq!(auth.slots.available_permits(), 0);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while auth.slots.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn fallible_authorizer_preserves_the_original_reason() {
         #[derive(Debug, thiserror::Error)]
         #[error("application policy refused the request")]
