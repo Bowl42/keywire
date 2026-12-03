@@ -38,6 +38,14 @@ fn networks_with_extensions(
     client_ext: Extension,
     server: Extension,
 ) -> (Network, Network, [u8; 32]) {
+    networks_with_compression(client_ext, server, Mode::Auto, 1)
+}
+fn networks_with_compression(
+    client_ext: Extension,
+    server: Extension,
+    compression: Mode,
+    features: u64,
+) -> (Network, Network, [u8; 32]) {
     let signer = Signer::from_seed(&[9; 32]);
     let id = network_id(&signer.public(), "keywire").unwrap();
     let owner = Keypair::from_private([1; 32]);
@@ -89,7 +97,7 @@ fn networks_with_extensions(
             app: "example.test".into(),
             network: id,
             keypair,
-            features: 1,
+            features,
             timeout: Duration::from_secs(10),
             loopback: None,
         },
@@ -97,7 +105,7 @@ fn networks_with_extensions(
         domain: Default::default(),
         host_secret: Some(host_secret.clone()),
         limits: NetworkLimits::default(),
-        compression: Mode::Auto,
+        compression,
         passive: true,
         extensions,
     };
@@ -952,10 +960,10 @@ async fn command_server_replays_rejects_and_admits_before_payload() {
         limits::Limits,
         owned::{
             OwnedState,
-            commands::{Commands, HandlerError},
+            commands::{Command, Commands, HandlerError},
         },
         query_server::{Admission, CommandRoutes, QueryServer, RefusalReason},
-        store::{MemLimits, MemStore},
+        store::{CommandKey, MemLimits, MemStore},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     let limits = Limits::default();
@@ -964,7 +972,21 @@ async fn command_server_replays_rejects_and_admits_before_payload() {
         Declarations::new(vec![Collection::owned("items", Access::MEMBERS)], limits, 1).unwrap();
     let state = Arc::new(OwnedState::open(store, declarations, limits).unwrap());
     let commands = Arc::new(Commands::open(state.clone()).unwrap());
-    let routes = CommandRoutes::new(commands, Duration::ZERO, 3).unwrap();
+    commands
+        .execute(
+            Command {
+                key: CommandKey {
+                    peer: [42; 32],
+                    id: [8; 16],
+                },
+                name: "put",
+                payload: b"one",
+                deadline: None,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    let routes = CommandRoutes::new(commands, Duration::ZERO, 4).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let admits = Arc::new(AtomicUsize::new(0));
     let releases = Arc::new(AtomicUsize::new(0));
@@ -978,7 +1000,10 @@ async fn command_server_replays_rejects_and_admits_before_payload() {
             },
             {
                 let calls = calls.clone();
-                move |_, _, _, payload, tx| {
+                move |_, peer, id, payload, tx| {
+                    assert_eq!(peer.key, Keypair::from_private([2; 32]).public);
+                    assert_eq!(id, [1; 16]);
+                    assert_eq!(payload, b"one");
                     calls.fetch_add(1, Ordering::SeqCst);
                     tx.put("items", "a", payload)?;
                     Ok(())
@@ -1022,6 +1047,21 @@ async fn command_server_replays_rejects_and_admits_before_payload() {
             |_, _, _, _, _| Ok(()),
         )
         .unwrap();
+    let flaky_calls = Arc::new(AtomicUsize::new(0));
+    routes
+        .handle("flaky", Access::MEMBERS, RequestOptions::default(), {
+            let flaky_calls = flaky_calls.clone();
+            move |_, _, _, _, _| {
+                if flaky_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(HandlerError::Failed(keywire::state::owned::Error::Store(
+                        keywire::state::store::StoreError::Backend("private disk failure".into()),
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
     let server =
         QueryServer::new_with_commands(16, limits, Timeouts::default(), 1, routes, None).unwrap();
     server
@@ -1060,8 +1100,11 @@ async fn command_server_replays_rejects_and_admits_before_payload() {
         assert_eq!(info.limits.max_payload, Limits::defaults().max_payload);
         assert_eq!(info.outcome_epoch, client.outcome([1;16]).await.unwrap().epoch);
         assert!(matches!(client.outcome([1;16]).await.unwrap().outcome, Outcome::Unknown));
+        assert!(matches!(client.outcome([8;16]).await.unwrap().outcome, Outcome::Unknown));
         client.command([1; 16], "put", b"one").await.unwrap();
-        assert!(matches!(client.outcome([1;16]).await.unwrap().outcome, Outcome::Accepted(_)));
+        let accepted = client.outcome([1; 16]).await.unwrap();
+        assert_eq!(accepted.epoch, info.outcome_epoch);
+        assert_eq!(accepted.outcome, Outcome::Accepted(wire::command_digest("put", b"one").unwrap()));
         client.command([1; 16], "put", b"one").await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(admits.load(Ordering::SeqCst), 2);
@@ -1078,10 +1121,23 @@ async fn command_server_replays_rejects_and_admits_before_payload() {
         assert_eq!(admits.load(Ordering::SeqCst), 3);
         assert!(matches!(client.command([2;16], "owner", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
         assert!(matches!(client.command([2;16], "missing", b"").await, Err(Error::Rejected(f)) if f.code == "unknown_command"));
+        assert_eq!(client.outcome([2;16]).await.unwrap().outcome, Outcome::Unknown);
+        assert!(matches!(client.command([1;16], "refuse", b"").await, Err(Error::Failure(f)) if f.code == "conflict"));
         assert!(matches!(client.command([3;16], "refuse", b"").await, Err(Error::Rejected(f)) if f.code == "no"));
         assert!(matches!(client.command([3;16], "refuse", b"").await, Err(Error::Rejected(f)) if f.code == "no"));
-        assert!(matches!(client.outcome([3;16]).await.unwrap().outcome, Outcome::Rejected(_, f) if f.code == "no"));
+        assert!(matches!(client.command([3;16], "put", b"one").await, Err(Error::Failure(f)) if f.code == "conflict"));
+        assert!(matches!(client.outcome([3;16]).await.unwrap().outcome, Outcome::Rejected(digest, f)
+            if digest == wire::command_digest("refuse", b"").unwrap() && f.code == "no" && f.message == "refused"));
         assert_eq!(state.get("items", "a").unwrap().unwrap().data, b"one");
+        assert!(matches!(client.command([4;16], "flaky", b"").await, Err(Error::Failure(f)) if f.code == "internal" && !f.message.contains("private disk failure")));
+        assert_eq!(client.outcome([4;16]).await.unwrap().outcome, Outcome::Unknown);
+        client.command([4;16], "flaky", b"").await.unwrap();
+        assert_eq!(flaky_calls.load(Ordering::SeqCst), 2);
+        let invalid = conn.open_extension_stream(16, false).await.unwrap();
+        async_wire::write(&invalid, &state::Envelope { version: 1, body: Some(Body::ReadOutcome(state::ReadOutcome { id: vec![1].into() })) }, 4096).await.unwrap();
+        let error = invalid.read(&mut [0; 1]).await.unwrap_err();
+        let keywire::connection_stream::StreamError::Io(error) = error else { panic!("unexpected stream failure") };
+        assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<keywire::mux::ResetError>()), Some(&keywire::mux::ResetError { code: 0, remote: true }));
         let observations = refused.lock().unwrap();
         assert_eq!(observations.iter().filter(|(name, code, reason)| name == "refuse" && code == "no" && matches!(reason, RefusalReason::Application(rejection) if rejection.message == "refused")).count(), 2);
         assert!(observations.iter().any(|(name, code, _)| name == "put" && code == "conflict"));
@@ -1120,7 +1176,7 @@ async fn command_deadline_distinguishes_committed_and_uncommitted() {
     let routes = CommandRoutes::new(
         Arc::new(Commands::open(state.clone()).unwrap()),
         Duration::ZERO,
-        2,
+        3,
     )
     .unwrap();
     let options = RequestOptions {
@@ -1135,9 +1191,17 @@ async fn command_deadline_distinguishes_committed_and_uncommitted() {
         })
         .unwrap();
     routes
-        .handle("fail", Access::MEMBERS, options, |_, _, _, _, _| {
+        .handle("fail", Access::MEMBERS, options, |_, _, _, _, tx| {
+            tx.put("items", "late", b"discard")?;
             std::thread::sleep(Duration::from_millis(1100));
             Err(HandlerError::Failed(keywire::state::owned::Error::Invalid))
+        })
+        .unwrap();
+    routes
+        .handle("quick", Access::MEMBERS, options, |_, _, _, _, tx| {
+            std::thread::sleep(Duration::from_millis(700));
+            tx.put("items", "soon", b"committed")?;
+            Ok(())
         })
         .unwrap();
     let server =
@@ -1155,6 +1219,10 @@ async fn command_deadline_distinguishes_committed_and_uncommitted() {
         assert!(matches!(client.command([1;16], "commit", b"").await, Err(Error::OutcomeUnknown(_))));
         assert_eq!(state.get("items", "a").unwrap().unwrap().data, b"committed");
         assert!(matches!(client.command([2;16], "fail", b"").await, Err(Error::Failure(f)) if f.code == "timeout"));
+        assert!(state.get("items", "late").unwrap().is_none());
+        assert_eq!(client.outcome([2;16]).await.unwrap().outcome, Outcome::Unknown);
+        client.command([4;16], "quick", b"").await.unwrap();
+        assert_eq!(state.get("items", "soon").unwrap().unwrap().data, b"committed");
         let stream = conn.open_extension_stream(16, false).await.unwrap();
         let request = state::Envelope { version: 1, body: Some(Body::Command(state::Command { id: vec![3;16].into(), name: "commit".into(), payload: Vec::new().into() })) };
         async_wire::write(&stream, &request, 4096).await.unwrap();
@@ -1299,6 +1367,10 @@ async fn command_outcome_reauthorization_case(keep_authorized: bool) {
         }
         assert_eq!(state.get("items", "a").unwrap().unwrap().data, b"committed");
         assert!(matches!(client.outcome([1;16]).await.unwrap().outcome, Outcome::Accepted(_)));
+        if !keep_authorized {
+            assert!(matches!(client.command([1;16], "pending", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+        }
         allow.store(true, Ordering::SeqCst);
         client.command([1;16], "pending", b"").await.unwrap();
         assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -1368,6 +1440,8 @@ async fn duplicate_command_waits_with_one_command_slot() {
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         let first = client.command([1;16], "run", b""); tokio::pin!(first);
         tokio::select! { _ = entered.notified() => {}, result = &mut first => panic!("first command ended early: {result:?}") }
+        assert!(matches!(client.command([2;16], "run", b"").await, Err(Error::Failure(f)) if f.code == "busy"));
+        assert!(matches!(client.command([1;16], "run", b"other").await, Err(Error::Failure(f)) if f.code == "conflict"));
         let second = client.command([1;16], "run", b""); tokio::pin!(second);
         assert!(tokio::time::timeout(Duration::from_millis(30), &mut second).await.is_err());
         release_tx.send(()).unwrap();
@@ -1386,7 +1460,7 @@ async fn duplicate_deadline_resets_when_original_may_commit() {
         config::{Access, RequestOptions, Timeouts},
         limits::Limits,
         owned::{OwnedState, commands::Commands},
-        query_server::{CommandRoutes, QueryServer},
+        query_server::{Admission, CommandRoutes, QueryServer},
         store::{MemLimits, MemStore},
     };
     let limits = Limits {
@@ -1410,8 +1484,10 @@ async fn duplicate_deadline_resets_when_original_may_commit() {
     )
     .unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     routes
-        .handle(
+        .handle_with_admission(
             "slow",
             Access::MEMBERS,
             RequestOptions {
@@ -1420,11 +1496,24 @@ async fn duplicate_deadline_resets_when_original_may_commit() {
             },
             {
                 let entered = entered.clone();
+                let runs = runs.clone();
                 move |_, _, _, _, tx| {
+                    runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     entered.notify_one();
                     std::thread::sleep(Duration::from_millis(1250));
                     tx.put("items", "a", b"committed")?;
                     Ok(())
+                }
+            },
+            {
+                let releases = releases.clone();
+                move |_, _, _, _| {
+                    let releases = releases.clone();
+                    async move {
+                        Admission::accepted(Some(Box::new(move || {
+                            releases.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        })))
+                    }
                 }
             },
         )
@@ -1454,10 +1543,17 @@ async fn duplicate_deadline_resets_when_original_may_commit() {
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         let first = client.command([1;16], "slow", b""); tokio::pin!(first);
         tokio::select! { _ = entered.notified() => {}, result = &mut first => panic!("command ended early: {result:?}") }
+        let started = std::time::Instant::now();
         assert!(matches!(client.command([1;16], "slow", b"").await, Err(Error::OutcomeUnknown(_))));
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(matches!(first.await, Err(Error::OutcomeUnknown(_))));
         assert_eq!(state.get("items", "a").unwrap().unwrap().data, b"committed");
         assert!(matches!(client.outcome([1;16]).await.unwrap().outcome, Outcome::Accepted(_)));
+        while releases.load(std::sync::atomic::Ordering::SeqCst) < 2 { tokio::task::yield_now().await; }
+        assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 2);
+        client.command([1;16], "slow", b"").await.unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         let observed = observed.lock().unwrap();
         assert_eq!(observed.iter().filter(|(name, code)| name == "slow" && code == "timeout").count(), 2);
     }).await;
@@ -1658,14 +1754,22 @@ async fn log_server_tail_resume_trim_and_history() {
         let back = client.read_log("events", first.epoch, 4, 2, 1024).await.unwrap();
         assert_eq!(back.offset, 2); assert_eq!(back.entries, vec![b"c".to_vec(), b"d".to_vec()]);
         assert!(matches!(client.read_log("events", [0;16], 4, 2, 1024).await, Err(Error::Failure(f)) if f.code == "stale"));
-        assert_eq!(refused.lock().unwrap().as_slice(), &[("events".to_owned(), "stale".to_owned())]);
         let mut resumed = client.subscribe_log("events", LogFrom { epoch: Some(first.epoch), offset: 0, tail: 0 }).await.unwrap();
         let reset = resumed.next().await.unwrap();
         assert!(reset.reset); assert_eq!(reset.offset, 1); assert_eq!(reset.entries, vec![b"b".to_vec(), b"c".to_vec()]);
         let last = resumed.next().await.unwrap(); assert!(last.synced); assert_eq!(last.entries, vec![b"d".to_vec()]);
         sub.close().await.unwrap(); resumed.close().await.unwrap();
+        logs.append("events", &[b"e"]).unwrap();
+        assert!(matches!(client.read_log("events", first.epoch, 1, 1, 1024).await, Err(Error::Failure(f)) if f.code == "stale"));
+        assert!(matches!(client.read_log("events", first.epoch, 6, 1, 1024).await, Err(Error::Failure(f)) if f.code == "stale"));
+        { let refused = refused.lock().unwrap(); assert_eq!(refused.len(), 3); assert!(refused.iter().all(|(name, code)| name == "events" && code == "stale")); }
+        let mut from_head = client.subscribe_log("events", LogFrom { epoch: Some(first.epoch), offset: 4, tail: 0 }).await.unwrap();
+        let batch = from_head.next().await.unwrap();
+        assert!(!batch.reset && batch.synced);
+        assert_eq!(batch.offset, 4); assert_eq!(batch.entries, vec![b"e".to_vec()]);
+        from_head.close().await.unwrap();
         let observations = observed.lock().unwrap();
-        assert_eq!(observations.len(), 2);
+        assert_eq!(observations.len(), 3);
         assert!(observations.iter().all(|(key, name)| *key == Keypair::from_private([2; 32]).public && name == "events"));
     }).await;
     client_net.close();
@@ -1804,8 +1908,9 @@ async fn log_history_pages_latest_first_and_rejects_bad_sources() {
         client_net.dial_path(FramedStream::new(left), owner_key),
         server_net.accept_path(FramedStream::new(right))
     );
+    let conn = dial.unwrap();
     let client = Client::new(
-        dial.unwrap(),
+        conn.clone(),
         Options {
             limits,
             ..Default::default()
@@ -1819,6 +1924,17 @@ async fn log_history_pages_latest_first_and_rejects_bad_sources() {
         let epoch = first.epoch;
         let second = sub.next().await.unwrap(); assert!(!second.synced); assert_eq!(second.entries, vec![b.clone()]);
         let third = sub.next().await.unwrap(); assert!(third.synced); assert_eq!(third.entries, vec![c.clone()]);
+        let stream = conn.open_extension_stream(16, false).await.unwrap();
+        let req = state::Envelope { version: 1, body: Some(Body::ReadLog(state::ReadLog { log: "ok".into(), epoch: epoch.to_vec().into(), before: 3, limit: 3 })) };
+        async_wire::write(&stream, &req, 4096).await.unwrap();
+        for expected in [2, 1, 0] {
+            let (reply, _) = async_wire::read(&stream, 4096, wire::Counts { page_entries: 3, max_collections: 64 }).await.unwrap();
+            let Some(Body::Log(page)) = reply.body else { panic!("expected log page") };
+            assert_eq!(page.offset, expected);
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0][0], expected as u8 + 1);
+        }
+        assert!(matches!(async_wire::read(&stream, 4096, wire::Counts { page_entries: 3, max_collections: 64 }).await, Err(wire::Error::Eof)));
         let page = client.read_log("ok", epoch, 3, 3, 2000).await.unwrap();
         assert_eq!(page.offset, 0); assert_eq!(page.entries, vec![a,b,c]);
         let mut bad = client.subscribe_log("bad", LogFrom::default()).await.unwrap();
@@ -2530,9 +2646,14 @@ async fn channel_server_round_trip_half_close_and_refusal() {
     accept.unwrap();
     let result=tokio::time::timeout(Duration::from_secs(5),async {
         let ch=client.open_channel("echo",b"one").await.unwrap(); assert_eq!(ch.recv().await.unwrap(),Some(b"one".to_vec()));
-        ch.send(b"two").await.unwrap();assert_eq!(ch.recv().await.unwrap(),Some(b"two".to_vec()));
+        for message in [b"two".as_slice(), b"", b"one"] {
+            ch.send(message).await.unwrap();
+            assert_eq!(ch.recv().await.unwrap(), Some(message.to_vec()));
+        }
         assert!(matches!(ch.send(b"long").await,Err(Error::TooLarge)));
-        ch.close().await.unwrap();assert_eq!(ch.recv().await.unwrap(),None);
+        ch.close().await.unwrap(); ch.close().await.unwrap();
+        assert_eq!(ch.recv().await.unwrap(),None);
+        assert!(ch.send(b"late").await.is_err());
         let refused=client.open_channel("refuse",b"").await.unwrap();
         assert!(matches!(refused.recv().await,Err(Error::Failure(f)) if f.code == "no"));
         assert!(matches!(client.open_channel("missing",b"").await,Err(Error::Failure(f)) if f.code == "not_found"));
@@ -2602,8 +2723,16 @@ async fn channel_server_enforces_per_connection_limit_and_reauthorization() {
     let result=tokio::time::timeout(Duration::from_secs(5),async {
         let ch=client.open_channel("wait",b"").await.unwrap();entered.notified().await;
         assert!(matches!(client.open_channel("wait",b"").await,Err(Error::Failure(f)) if f.code == "busy"));
+        ch.close().await.unwrap();
+        let replacement = loop {
+            match client.open_channel("wait", b"").await {
+                Ok(channel) => break channel,
+                Err(Error::Failure(f)) if f.code == "busy" => tokio::task::yield_now().await,
+                Err(error) => panic!("unexpected channel refusal: {error}"),
+            }
+        };
         allow.store(false,Ordering::SeqCst);server.reauthorize().await.unwrap();
-        assert!(matches!(ch.recv().await,Err(Error::Failure(f)) if f.code == "forbidden"));
+        assert!(matches!(replacement.recv().await,Err(Error::Failure(f)) if f.code == "forbidden"));
     }).await;
     client_net.close();
     server_net.close();
@@ -2615,21 +2744,52 @@ async fn channel_deadline_ends_handler_with_timeout() {
     use keywire::state::{
         config::{Access, RequestOptions, Timeouts},
         limits::Limits,
-        query_server::{ChannelRoutes, QueryServer},
+        query_server::{Admission, ChannelHandlerError, ChannelRoutes, QueryServer},
     };
     let limits = Limits::default();
     let routes = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
+    let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let early = Arc::new(std::sync::atomic::AtomicBool::new(false));
     routes
-        .handle(
+        .handle_with_admission(
             "deadline",
             Access::MEMBERS,
             RequestOptions {
                 deadline: Some(Duration::from_secs(1)),
                 ..Default::default()
             },
-            |mut ctx, _, _, _| async move {
-                ctx.cancelled().await;
-                Ok(())
+            {
+                let returned = returned.clone();
+                move |mut ctx, _, _, channel| {
+                    let returned = returned.clone();
+                    async move {
+                        channel
+                            .send(b"hello")
+                            .await
+                            .map_err(|_| ChannelHandlerError::Internal)?;
+                        ctx.cancelled().await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        returned.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }
+                }
+            },
+            {
+                let (returned, released, early) =
+                    (returned.clone(), released.clone(), early.clone());
+                move |_, _, _, _| {
+                    let (returned, released, early) =
+                        (returned.clone(), released.clone(), early.clone());
+                    async move {
+                        Admission::accepted(Some(Box::new(move || {
+                            if !returned.load(std::sync::atomic::Ordering::SeqCst) {
+                                early.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        })))
+                    }
+                }
             },
         )
         .unwrap();
@@ -2644,8 +2804,16 @@ async fn channel_deadline_ends_handler_with_timeout() {
     let client = Client::new(dial.unwrap(), Options::default()).unwrap();
     accept.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let started = std::time::Instant::now();
         let ch = client.open_channel("deadline", b"").await.unwrap();
+        assert_eq!(ch.recv().await.unwrap(), Some(b"hello".to_vec()));
         assert!(matches!(ch.recv().await,Err(Error::Failure(f)) if f.code == "timeout"));
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        while released.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(released.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!early.load(std::sync::atomic::Ordering::SeqCst));
     })
     .await;
     client_net.close();
@@ -2830,6 +2998,35 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
         },
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Recording {
+        bytes: Vec<u8>,
+        writes: Vec<usize>,
+    }
+    impl tokio::io::AsyncWrite for Recording {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            assert!(self.writes.len() < 2);
+            assert!(data.len() <= self.bytes.capacity() - self.bytes.len());
+            self.writes.push(data.len());
+            self.bytes.extend_from_slice(data);
+            std::task::Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
     struct Source {
         bytes: Arc<Vec<u8>>,
         closed: Arc<AtomicUsize>,
@@ -2892,8 +3089,16 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
                     message: "unknown variant".into(),
                 });
             }
+            let bytes = if variant.is_empty() {
+                self.bytes.clone()
+            } else {
+                let mut bytes = Vec::with_capacity(self.bytes.len() + variant.len());
+                bytes.extend_from_slice(&self.bytes);
+                bytes.extend_from_slice(variant);
+                Arc::new(bytes)
+            };
             Ok(Some(Box::new(Reader {
-                bytes: self.bytes.clone(),
+                bytes,
                 closed: self.closed.clone(),
                 hashes_called: self.hashes_called.clone(),
                 oversized: self.oversized,
@@ -2901,13 +3106,16 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
         }
     }
     struct Sink {
+        begins: Arc<AtomicUsize>,
         bytes: Arc<std::sync::Mutex<Vec<u8>>>,
         aborts: Arc<AtomicUsize>,
+        commits: Arc<AtomicUsize>,
         held: usize,
     }
     struct Upload {
         bytes: Arc<std::sync::Mutex<Vec<u8>>>,
         aborts: Arc<AtomicUsize>,
+        commits: Arc<AtomicUsize>,
         held: usize,
     }
     impl BlobUpload for Upload {
@@ -2928,6 +3136,7 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
             Ok(())
         }
         fn commit(&mut self, _: QueryContext, _: &[[u8; 32]]) -> Result<String, BlobError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
             Ok("stored".into())
         }
         fn abort(&mut self, _: QueryContext) {
@@ -2938,14 +3147,20 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
         fn begin_blob(
             &self,
             _: QueryContext,
-            _: Peer,
+            peer: Peer,
             _: &str,
             _: u64,
             _: [u8; 32],
         ) -> Result<Box<dyn BlobUpload>, BlobError> {
+            assert_eq!(peer.key, Keypair::from_private([2; 32]).public);
+            self.begins.fetch_add(1, Ordering::SeqCst);
+            if self.held == 0 {
+                self.bytes.lock().unwrap().clear();
+            }
             Ok(Box::new(Upload {
                 bytes: self.bytes.clone(),
                 aborts: self.aborts.clone(),
+                commits: self.commits.clone(),
                 held: self.held,
             }))
         }
@@ -2994,14 +3209,18 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
         )
         .unwrap();
     let uploaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let begins = Arc::new(AtomicUsize::new(0));
     let aborts = Arc::new(AtomicUsize::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
     routes
         .sink(
             "upload/",
             Access::MEMBERS,
             Arc::new(Sink {
+                begins: begins.clone(),
                 bytes: uploaded.clone(),
                 aborts: aborts.clone(),
+                commits: commits.clone(),
                 held: 0,
             }),
         )
@@ -3012,8 +3231,10 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
             "resume/",
             Access::MEMBERS,
             Arc::new(Sink {
+                begins: begins.clone(),
                 bytes: resumed_upload.clone(),
                 aborts: aborts.clone(),
+                commits: commits.clone(),
                 held: 65_536,
             }),
         )
@@ -3023,9 +3244,25 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
             "invalid/",
             Access::MEMBERS,
             Arc::new(Sink {
+                begins: begins.clone(),
                 bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
                 aborts: aborts.clone(),
+                commits: commits.clone(),
                 held: 1,
+            }),
+        )
+        .unwrap();
+    let empty_uploaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    routes
+        .sink(
+            "empty-upload/",
+            Access::MEMBERS,
+            Arc::new(Sink {
+                begins: begins.clone(),
+                bytes: empty_uploaded.clone(),
+                aborts: aborts.clone(),
+                commits: commits.clone(),
+                held: 0,
             }),
         )
         .unwrap();
@@ -3062,20 +3299,60 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
     .unwrap();
     accept.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let wrong_limits = Limits { chunk_size: 131_072, ..limits };
+        let wrong = Client::new(conn.clone(), Options { limits: wrong_limits, ..Default::default() }).unwrap();
+        let before_begins = begins.load(Ordering::SeqCst);
+        let mut mismatch = Vec::new();
+        let error = wrong.read_blob("blob/x", &mut mismatch, BlobRead::default()).await.unwrap_err();
+        assert!(matches!(*error.error, Error::Failure(ref failure) if failure.code == "chunk_size"));
+        assert!(mismatch.is_empty());
+        assert!(matches!(wrong.write_blob("upload/", &mut std::io::Cursor::new(b"abc"), 3).await, Err(Error::Failure(f)) if f.code == "chunk_size"));
+        assert_eq!(begins.load(Ordering::SeqCst), before_begins);
         let mut out = Vec::new();
         let info = client
             .read_blob(
                 "blob/x",
                 &mut out,
-                BlobRead {
-                    variant: b"raw".to_vec(),
-                    ..Default::default()
-                },
+                BlobRead::default(),
             )
             .await
             .unwrap();
         assert_eq!(out, bytes.as_slice());
         assert_eq!(info.next, bytes.len() as u64);
+        let mut recorded = Recording { bytes: Vec::with_capacity(bytes.len()), writes: Vec::with_capacity(2) };
+        let recorded_info = client.read_blob("blob/x", &mut recorded, BlobRead::default()).await.unwrap();
+        assert_eq!(recorded.bytes, *bytes);
+        assert_eq!(recorded.writes, [65_536, bytes.len() - 65_536]);
+        assert_eq!(recorded_info.digest, info.digest);
+        let stream = conn.open_extension_stream(16, false).await.unwrap();
+        let read = state::Envelope { version: 1, body: Some(Body::ReadBlob(state::ReadBlob { name: "blob/x".into(), chunk_size: 65_536, ..Default::default() })) };
+        async_wire::write(&stream, &read, 4096).await.unwrap();
+        let counts = wire::Counts { page_entries: 1024, max_collections: 64 };
+        let (head, _) = async_wire::read(&stream, 4096, counts).await.unwrap();
+        assert!(matches!(head.body, Some(Body::BlobHead(ref head)) if head.size == bytes.len() as u64 && head.digest.as_ref() == info.digest));
+        let (hashes, _) = async_wire::read(&stream, 4096, counts).await.unwrap();
+        let expected_hashes = blobtree::hash_blob(bytes.as_slice(), bytes.len() as u64, 65_536).unwrap().1;
+        assert!(matches!(hashes.body, Some(Body::BlobHashes(ref page)) if page.hashes.as_ref() == expected_hashes.concat()));
+        let mut received = Vec::with_capacity(bytes.len());
+        loop {
+            match async_wire::read(&stream, 4096, counts).await {
+                Ok((envelope, _)) => {
+                    let Some(Body::Blob(page)) = envelope.body else { panic!("expected blob page") };
+                    assert!(!page.data.is_empty() && page.data.len() <= 1024);
+                    assert_eq!(received.len() / 65_536, (received.len() + page.data.len() - 1) / 65_536);
+                    assert!(page.data.len() <= bytes.len() - received.len());
+                    received.extend_from_slice(&page.data);
+                }
+                Err(wire::Error::Eof) => break,
+                Err(error) => panic!("blob page: {error}"),
+            }
+        }
+        assert_eq!(received, *bytes);
+        let mut refused = Vec::new();
+        let too_large = client.read_blob("blob/x", &mut refused, BlobRead { max_size: 100, ..Default::default() }).await.unwrap_err();
+        assert!(matches!(*too_large.error, Error::Failure(f) if f.code == "too_large"));
+        assert!(refused.is_empty());
+        assert!(client.read_blob("blob/x", &mut refused, BlobRead { max_size: limits.max_blob + 1, ..Default::default() }).await.is_err());
         let mut resumed = Vec::new();
         let start = BlobInfo {
             next: 65_536,
@@ -3094,6 +3371,14 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
             .unwrap();
         assert_eq!(end.next, info.size);
         assert_eq!(resumed, &bytes[65_536..]);
+        let mut beyond_end = Vec::new();
+        let complete = client.read_blob("blob/x", &mut beyond_end, BlobRead { from: end, ..Default::default() }).await.unwrap();
+        assert_eq!(complete.next, complete.size);
+        assert!(beyond_end.is_empty());
+        let mut changed = Vec::new();
+        let err = client.read_blob("blob/x", &mut changed, BlobRead { from: BlobInfo { digest: [9; 32], ..start }, ..Default::default() }).await.unwrap_err();
+        assert!(matches!(*err.error, Error::Failure(f) if f.code == "changed"));
+        assert!(changed.is_empty());
         let mut out = Vec::new();
         let err = client
             .read_blob(
@@ -3127,17 +3412,54 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
             "stored"
         );
         assert_eq!(*uploaded.lock().unwrap(), *bytes);
+        let mut repeat = std::io::Cursor::new(bytes.as_ref().clone());
+        assert_eq!(client.write_blob("upload/", &mut repeat, bytes.len() as u64).await.unwrap(), "stored");
+        assert_eq!(*uploaded.lock().unwrap(), *bytes);
         let mut input = std::io::Cursor::new(bytes.as_ref().clone());
         assert_eq!(client.write_blob("resume/", &mut input, bytes.len() as u64).await.unwrap(), "stored");
         assert_eq!(*resumed_upload.lock().unwrap(), *bytes);
         let mut input = std::io::Cursor::new(Vec::new());
-        assert_eq!(client.write_blob("upload/", &mut input, 0).await.unwrap(), "stored");
+        let before_commits = commits.load(Ordering::SeqCst);
+        let before_aborts = aborts.load(Ordering::SeqCst);
+        assert_eq!(client.write_blob("empty-upload/", &mut input, 0).await.unwrap(), "stored");
+        assert_eq!(commits.load(Ordering::SeqCst), before_commits + 1);
+        assert_eq!(aborts.load(Ordering::SeqCst), before_aborts);
+        assert!(empty_uploaded.lock().unwrap().is_empty());
         let mut input = std::io::Cursor::new(bytes.as_ref().clone());
         assert!(matches!(client.write_blob("invalid/", &mut input, bytes.len() as u64).await, Err(Error::Failure(f)) if f.code == "internal"));
         let mut empty = Vec::new();
         let empty_info = client.read_blob("empty/x", &mut empty, BlobRead::default()).await.unwrap();
         assert_eq!(empty_info.size, 0);
+        assert_eq!(empty_info.digest, keywire::state::blobtree::digest(&[]));
         assert!(empty.is_empty());
+        let empty_stream = conn.open_extension_stream(16, false).await.unwrap();
+        let read = state::Envelope { version: 1, body: Some(Body::ReadBlob(state::ReadBlob { name: "empty/x".into(), chunk_size: 65_536, ..Default::default() })) };
+        async_wire::write(&empty_stream, &read, 4096).await.unwrap();
+        let counts = wire::Counts { page_entries: 1024, max_collections: 64 };
+        let (head, _) = async_wire::read(&empty_stream, 4096, counts).await.unwrap();
+        assert!(matches!(head.body, Some(Body::BlobHead(ref head)) if head.size == 0 && head.digest.as_ref() == keywire::state::blobtree::digest(&[])));
+        assert!(matches!(async_wire::read(&empty_stream, 4096, counts).await, Err(wire::Error::Eof)));
+        let mut out = Vec::new();
+        let missing_route = client.read_blob("missing/x", &mut out, BlobRead::default()).await.unwrap_err();
+        assert!(matches!(*missing_route.error, Error::Failure(ref f) if f.code == "not_found"));
+        let valid_digest = info.digest.to_vec();
+        let invalid_reads = [
+            state::ReadBlob { name: "".into(), chunk_size: 65_536, ..Default::default() },
+            state::ReadBlob { name: "blob/x".into(), chunk_size: 0, ..Default::default() },
+            state::ReadBlob { name: "blob/x".into(), chunk_size: 98_304, ..Default::default() },
+            state::ReadBlob { name: "blob/x".into(), chunk_size: keywire::state::blobtree::MAX_CHUNK_SIZE * 2, ..Default::default() },
+            state::ReadBlob { name: "blob/x".into(), chunk_size: 65_536, from: 65_536, ..Default::default() },
+            state::ReadBlob { name: "blob/x".into(), chunk_size: 65_536, digest: vec![0;31].into(), ..Default::default() },
+            state::ReadBlob { name: "blob/x".into(), chunk_size: 65_536, digest: valid_digest.clone().into(), from: 131_072, ..Default::default() },
+            state::ReadBlob { name: "blob/x".into(), chunk_size: 65_536, digest: valid_digest.into(), from: 1, ..Default::default() },
+        ];
+        for read in invalid_reads {
+            let stream = conn.open_extension_stream(16, false).await.unwrap();
+            async_wire::write(&stream, &state::Envelope { version: 1, body: Some(Body::ReadBlob(read)) }, 4096).await.unwrap();
+            let error = stream.read(&mut [0;1]).await.unwrap_err();
+            let keywire::connection_stream::StreamError::Io(error) = error else { panic!("unexpected stream error") };
+            assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<keywire::mux::ResetError>()), Some(&keywire::mux::ResetError { code: 0, remote: true }));
+        }
         let mut out = Vec::new();
         let err = client.read_blob("blob/missing", &mut out, BlobRead::default()).await.unwrap_err();
         assert!(matches!(*err.error, Error::Failure(f) if f.code == "not_found"));
@@ -3145,8 +3467,13 @@ async fn blob_server_reads_resumes_writes_and_aborts_invalid_uploads() {
         let err = client.read_blob("blob/x", &mut out, BlobRead { variant: b"bad".to_vec(), ..Default::default() }).await.unwrap_err();
         assert!(matches!(*err.error, Error::Failure(f) if f.code == "variant"));
         let mut out = Vec::new();
+        client.read_blob("blob/x", &mut out, BlobRead { variant: b"raw".to_vec(), ..Default::default() }).await.unwrap();
+        assert_eq!(&out[..bytes.len()], bytes.as_slice());
+        assert_eq!(&out[bytes.len()..], b"raw");
+        let mut out = Vec::new();
         client.read_blob("blob/x", &mut out, BlobRead { variant: vec![0xff; 64], ..Default::default() }).await.unwrap();
-        assert_eq!(out, bytes.as_slice());
+        assert_eq!(&out[..bytes.len()], bytes.as_slice());
+        assert_eq!(&out[bytes.len()..], &[0xff; 64]);
         let before_hash = hashes_called.load(Ordering::SeqCst);
         let before_open = opened.load(Ordering::SeqCst);
         let mut out = Vec::new();
@@ -4174,7 +4501,13 @@ async fn query_read_timeout_releases_admission_and_resets_incomplete_payload() {
         }
         admitted.notified().await;
         let started = std::time::Instant::now();
-        released.notified().await;
+        for byte in &framed[split..split + 6] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(stream.write(std::slice::from_ref(byte)).await.unwrap(), 1);
+        }
+        tokio::time::timeout(Duration::from_millis(800), released.notified())
+            .await
+            .unwrap();
         assert!(started.elapsed() >= Duration::from_millis(850));
         assert!(
             async_wire::read(
@@ -4271,52 +4604,59 @@ async fn query_reauthorization_interrupts_payload_read_and_releases_admission() 
     let conn = dial.unwrap();
     accept.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
-        let stream = conn.open_extension_stream(16, false).await.unwrap();
-        let request = state::Envelope {
-            version: 1,
-            body: Some(Body::Query(state::Query {
-                name: "read_cancel".into(),
-                args: b"payload".to_vec().into(),
-            })),
-        };
-        let mut framed = Vec::new();
-        wire::write(&mut framed, &request, 4096).unwrap();
-        let split = framed.len() - 7;
-        let mut at = 0;
-        while at < split {
-            at += stream.write(&framed[at..split]).await.unwrap();
-        }
-        admitted.notified().await;
-        allowed.store(false, Ordering::SeqCst);
-        server.reauthorize().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), released.notified())
+        for late in [false, true] {
+            allowed.store(true, Ordering::SeqCst);
+            server.reauthorize().await.unwrap();
+            let stream = conn.open_extension_stream(16, false).await.unwrap();
+            let request = state::Envelope {
+                version: 1,
+                body: Some(Body::Query(state::Query {
+                    name: "read_cancel".into(),
+                    args: b"payload".to_vec().into(),
+                })),
+            };
+            let mut framed = Vec::new();
+            wire::write(&mut framed, &request, 4096).unwrap();
+            let split = framed.len() - 4;
+            let mut at = 0;
+            while at < split {
+                at += stream.write(&framed[at..split]).await.unwrap();
+            }
+            admitted.notified().await;
+            allowed.store(false, Ordering::SeqCst);
+            server.reauthorize().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), released.notified())
+                .await
+                .unwrap();
+            if late {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = stream.write(&framed[split..]).await;
+            }
+            let (answer, _) = async_wire::read(
+                &stream,
+                4096,
+                wire::Counts {
+                    page_entries: 1024,
+                    max_collections: 64,
+                },
+            )
             .await
             .unwrap();
-        let (answer, _) = async_wire::read(
-            &stream,
-            4096,
-            wire::Counts {
-                page_entries: 1024,
-                max_collections: 64,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(answer.body, Some(Body::Failure(f)) if f.code == "forbidden"));
+            assert!(matches!(answer.body, Some(Body::Failure(f)) if f.code == "forbidden"));
+        }
         let observations = observed.lock().unwrap();
-        assert_eq!(observations.len(), 1);
-        assert_eq!(
-            (&*observations[0].0, &*observations[0].1),
-            ("read_cancel", "forbidden")
-        );
-        let RefusalReason::Authorization(reason) = &observations[0].2 else {
-            panic!("missing authorization reason")
-        };
-        assert!(
-            reason
-                .reason()
-                .is_some_and(|reason| reason.is::<PolicyChanged>())
-        );
+        assert_eq!(observations.len(), 2);
+        for (name, code, reason) in observations.iter() {
+            assert_eq!((name.as_str(), code.as_str()), ("read_cancel", "forbidden"));
+            let RefusalReason::Authorization(reason) = reason else {
+                panic!("missing authorization reason")
+            };
+            assert!(
+                reason
+                    .reason()
+                    .is_some_and(|reason| reason.is::<PolicyChanged>())
+            );
+        }
     })
     .await;
     client_net.close();
@@ -4423,7 +4763,7 @@ async fn shared_replicas_exchange_and_follow_changes() {
     let member_state = state();
     let owner_state = state();
     let server = |state: &Arc<OwnedState>| {
-        let server = QueryServer::new(16, limits, Timeouts::default(), 1).unwrap();
+        let server = QueryServer::new(20, limits, Timeouts::default(), 1).unwrap();
         server.serve_collections(state.clone()).unwrap();
         server.extension().unwrap()
     };
@@ -4435,6 +4775,12 @@ async fn shared_replicas_exchange_and_follow_changes() {
     owner_state
         .update(|tx| tx.put("shared", "owner", b"from owner"))
         .unwrap();
+    let owner_watch = owner_state.watch("shared", None).unwrap();
+    loop {
+        if owner_watch.next().await.unwrap().synced {
+            break;
+        }
+    }
     let watch = member_state.watch("shared", None).unwrap();
     let initial = watch.next().await.unwrap();
     assert!(!initial.synced);
@@ -4454,6 +4800,15 @@ async fn shared_replicas_exchange_and_follow_changes() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(
+            owner_state
+                .get("shared", "member")
+                .unwrap()
+                .unwrap()
+                .stamp
+                .writer,
+            Keypair::from_private([2; 32]).public
+        );
         loop {
             if watch.next().await.unwrap().synced {
                 break;
@@ -4499,7 +4854,8 @@ async fn shared_sync_member_cannot_relay_another_writer() {
     let limits = Limits::default();
     let mut shared = Collection::shared("shared");
     shared.participants = Participants::Admitted;
-    let declarations = Declarations::new(vec![shared], limits, 1).unwrap();
+    let declarations =
+        Declarations::new(vec![Collection::shared("owners"), shared], limits, 2).unwrap();
     let local = Arc::new(
         OwnedState::open(
             Arc::new(MemStore::new(MemLimits::default()).unwrap()),
@@ -4529,10 +4885,13 @@ async fn shared_sync_member_cannot_relay_another_writer() {
     let _other = accept.unwrap();
     let stream = conn.open_extension_stream(16, false).await.unwrap();
     let summary = state::SyncSummary {
-        collections: vec![state::CollectionDigests {
-            collection: "shared".into(),
-            buckets: vec![vec![0; 32].into(); 16],
-        }],
+        collections: ["owners", "shared"]
+            .into_iter()
+            .map(|name| state::CollectionDigests {
+                collection: name.into(),
+                buckets: vec![vec![0; 32].into(); 16],
+            })
+            .collect(),
     };
     let frame = keywire::state::limits::frame_bound(limits, &[]).unwrap();
     let counts = wire::Counts {
@@ -4550,7 +4909,9 @@ async fn shared_sync_member_cannot_relay_another_writer() {
     .await
     .unwrap();
     let (answer, _) = async_wire::read(&stream, frame, counts).await.unwrap();
-    assert!(matches!(answer.body, Some(Body::SyncSummary(_))));
+    assert!(
+        matches!(answer.body, Some(Body::SyncSummary(ref summary)) if summary.collections.len() == 1 && summary.collections[0].collection == "shared")
+    );
     let member_key = Keypair::from_private([2; 32]).public;
     let stamp = now() as u64;
     let entries = vec![
@@ -4599,6 +4960,65 @@ async fn shared_sync_member_cannot_relay_another_writer() {
     .await
     .unwrap();
     assert!(local.get("shared", "forged").unwrap().is_none());
+    let forbidden = conn.open_extension_stream(16, false).await.unwrap();
+    let offer = state::SyncSummary {
+        collections: ["owners", "shared"]
+            .into_iter()
+            .map(|name| state::CollectionDigests {
+                collection: name.into(),
+                buckets: vec![vec![0; 32].into(); 16],
+            })
+            .collect(),
+    };
+    async_wire::write(
+        &forbidden,
+        &state::Envelope {
+            version: 1,
+            body: Some(Body::SyncOpen(offer)),
+        },
+        frame,
+    )
+    .await
+    .unwrap();
+    let (answer, _) = async_wire::read(&forbidden, frame, counts).await.unwrap();
+    assert!(
+        matches!(answer.body, Some(Body::SyncSummary(ref summary)) if summary.collections.len() == 1 && summary.collections[0].collection == "shared")
+    );
+    async_wire::write(
+        &forbidden,
+        &state::Envelope {
+            version: 0,
+            body: Some(Body::SyncBatch(state::SyncBatch {
+                collection: "owners".into(),
+                entries: vec![state::SharedEntry {
+                    id: "secret".into(),
+                    value: b"bad".to_vec().into(),
+                    time_ms: stamp,
+                    writer: member_key.to_vec().into(),
+                    ..Default::default()
+                }],
+            })),
+        },
+        frame,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), forbidden.ended())
+        .await
+        .unwrap();
+    let err = forbidden.read(&mut [0; 1]).await.unwrap_err();
+    let keywire::connection_stream::StreamError::Io(err) = err else {
+        panic!("unexpected stream failure")
+    };
+    assert_eq!(
+        err.get_ref()
+            .and_then(|e| e.downcast_ref::<keywire::mux::ResetError>()),
+        Some(&keywire::mux::ResetError {
+            code: 0,
+            remote: true
+        })
+    );
+    assert!(local.get("owners", "secret").unwrap().is_none());
     let malformed = conn.open_extension_stream(16, false).await.unwrap();
     let digest = state::CollectionDigests {
         collection: "shared".into(),
@@ -5369,7 +5789,12 @@ async fn command_and_channel_read_timeout_cases(default_timeout: bool) {
             .await
             .unwrap();
         let started = std::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(3), released.notified())
+        for byte in &framed[split..split + 6] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(stream.write(std::slice::from_ref(byte)).await.unwrap(), 1);
+        }
+        let remaining = if default_timeout { 1_800 } else { 800 };
+        tokio::time::timeout(Duration::from_millis(remaining), released.notified())
             .await
             .unwrap();
         assert!(started.elapsed() >= Duration::from_millis(850));
@@ -5394,6 +5819,15 @@ async fn command_and_channel_read_timeout_cases(default_timeout: bool) {
     for (index, body) in [
         Body::Command(state::Command {
             id: vec![2; 16].into(),
+            name: "slow".into(),
+            payload: b"payload".to_vec().into(),
+        }),
+        Body::OpenChannel(state::OpenChannel {
+            name: "slow".into(),
+            payload: b"payload".to_vec().into(),
+        }),
+        Body::Command(state::Command {
+            id: vec![4; 16].into(),
             name: "slow".into(),
             payload: b"payload".to_vec().into(),
         }),
@@ -5434,6 +5868,10 @@ async fn command_and_channel_read_timeout_cases(default_timeout: bool) {
         tokio::time::timeout(Duration::from_secs(1), released.notified())
             .await
             .unwrap();
+        if index >= 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = stream.write(&framed[split..]).await;
+        }
         let (answer, _) = tokio::time::timeout(
             Duration::from_secs(1),
             async_wire::read(
@@ -5452,6 +5890,18 @@ async fn command_and_channel_read_timeout_cases(default_timeout: bool) {
         assert_eq!(releases.load(Ordering::SeqCst), index + 3);
         assert_eq!(handled.load(Ordering::SeqCst), 0);
     }
+    allowed.store(true, Ordering::SeqCst);
+    server.reauthorize().await.unwrap();
+    let outcomes = Client::new(conn.clone(), Options::default()).unwrap();
+    assert_eq!(
+        outcomes.outcome([2; 16]).await.unwrap().outcome,
+        Outcome::Unknown
+    );
+    assert_eq!(
+        outcomes.outcome([4; 16]).await.unwrap().outcome,
+        Outcome::Unknown
+    );
+    assert!(state.get("items", "committed").unwrap().is_none());
     if default_timeout {
         allowed.store(true, Ordering::SeqCst);
         server.reauthorize().await.unwrap();
@@ -5515,7 +5965,7 @@ async fn command_and_channel_read_timeout_cases(default_timeout: bool) {
                 .await
                 .unwrap();
             assert_eq!(handled.load(Ordering::SeqCst), index + 1);
-            assert_eq!(releases.load(Ordering::SeqCst), index + 5);
+            assert_eq!(releases.load(Ordering::SeqCst), index + 7);
         }
     }
     client.close();
@@ -5651,26 +6101,28 @@ async fn refusal_observer_reports_version_but_not_invalid_frames() {
     );
     let conn = dial.unwrap();
     let _accepted = accept.unwrap();
-    let stream = conn.open_extension_stream(16, false).await.unwrap();
-    let request = state::Envelope {
-        version: 2,
-        body: Some(Body::Query(state::Query {
-            name: "ignored".into(),
-            args: Vec::new().into(),
-        })),
-    };
-    async_wire::write(&stream, &request, 4096).await.unwrap();
-    let (answer, _) = async_wire::read(
-        &stream,
-        4096,
-        wire::Counts {
-            page_entries: 1024,
-            max_collections: 64,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(matches!(answer.body, Some(Body::Failure(f)) if f.code == "version"));
+    for version in [2, 3] {
+        let stream = conn.open_extension_stream(16, false).await.unwrap();
+        let request = state::Envelope {
+            version,
+            body: Some(Body::Info(state::InfoRequest {})),
+        };
+        async_wire::write(&stream, &request, 4096).await.unwrap();
+        let (answer, _) = async_wire::read(
+            &stream,
+            4096,
+            wire::Counts {
+                page_entries: 1024,
+                max_collections: 64,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer.version, 1);
+        assert!(
+            matches!(answer.body, Some(Body::Failure(f)) if f.code == "version" && f.supported.as_ref() == [1])
+        );
+    }
     let stream = conn.open_extension_stream(16, false).await.unwrap();
     let request = state::Envelope {
         version: 0,
@@ -5683,13 +6135,30 @@ async fn refusal_observer_reports_version_but_not_invalid_frames() {
     tokio::time::timeout(Duration::from_secs(2), stream.ended())
         .await
         .unwrap();
+    let error = stream.read(&mut [0; 1]).await.unwrap_err();
+    let keywire::connection_stream::StreamError::Io(error) = error else {
+        panic!("unexpected stream failure");
+    };
+    assert_eq!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<keywire::mux::ResetError>()),
+        Some(&keywire::mux::ResetError {
+            code: 0,
+            remote: true
+        })
+    );
     let observations = observed.lock().unwrap();
-    assert_eq!(observations.len(), 1);
+    assert_eq!(observations.len(), 2);
     assert_eq!(observations[0].0, Keypair::from_private([2; 32]).public);
     assert_eq!((&*observations[0].1, &*observations[0].2), ("", "version"));
     assert!(matches!(
         observations[0].3,
         RefusalReason::Version { version: 2 }
+    ));
+    assert!(matches!(
+        observations[1].3,
+        RefusalReason::Version { version: 3 }
     ));
     drop(observations);
     client.close();
@@ -6546,6 +7015,23 @@ async fn blob_resume_at_zero_refuses_a_changed_source() {
             &mut bytes,
             BlobRead {
                 from: first.info,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(*resumed.error, Error::Failure(ref failure) if failure.code == "changed"));
+    assert!(bytes.is_empty());
+    let mut bytes = Vec::new();
+    let resumed = client
+        .read_blob(
+            "blob/x",
+            &mut bytes,
+            BlobRead {
+                from: keywire::state::blob_client::BlobInfo {
+                    next: 65_536,
+                    ..first.info
+                },
                 ..Default::default()
             },
         )
@@ -8041,8 +8527,9 @@ async fn log_subscription_marks_only_head_synced_and_applies_tail_to_resume() {
         client_net.dial_path(FramedStream::new(left), owner_key),
         server_net.accept_path(FramedStream::new(right))
     );
+    let conn = dial.unwrap();
     let client = Client::new(
-        dial.unwrap(),
+        conn.clone(),
         Options {
             limits,
             ..Default::default()
@@ -8072,6 +8559,48 @@ async fn log_subscription_marks_only_head_synced_and_applies_tail_to_resume() {
                 (offset, size, synced)
             );
             epoch = batch.epoch;
+        }
+        for (before, limit, offset, expected) in [
+            (7, 3, 4, vec![vec![4], vec![5], vec![6]]),
+            (2, 4, 0, vec![vec![0], vec![1]]),
+            (0, 4, 0, Vec::new()),
+        ] {
+            let page = client
+                .read_log("events", epoch, before, limit, 1024)
+                .await
+                .unwrap();
+            assert!(!page.reset);
+            assert_eq!(page.offset, offset);
+            assert_eq!(page.entries, expected);
+        }
+        let page = client.read_log("events", epoch, 10, 4, 1024).await.unwrap();
+        assert_eq!(page.offset, 6);
+        assert_eq!(page.entries, vec![vec![6], vec![7], vec![8], vec![9]]);
+        for limit in [0, 5] {
+            let stream = conn.open_extension_stream(16, false).await.unwrap();
+            let req = state::Envelope {
+                version: 1,
+                body: Some(Body::ReadLog(state::ReadLog {
+                    log: "events".into(),
+                    epoch: epoch.to_vec().into(),
+                    before: 10,
+                    limit,
+                })),
+            };
+            async_wire::write(&stream, &req, 4096).await.unwrap();
+            let error = stream.read(&mut [0; 1]).await.unwrap_err();
+            let keywire::connection_stream::StreamError::Io(error) = error else {
+                panic!("unexpected stream error")
+            };
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<keywire::mux::ResetError>()),
+                Some(&keywire::mux::ResetError {
+                    code: 0,
+                    remote: true
+                })
+            );
         }
         let mut at_head = client
             .subscribe_log(
@@ -10487,10 +11016,16 @@ async fn query_authorizer_and_handler_observe_current_peer_role() {
     use keywire::{
         roster::state::Role,
         state::{
-            authorization::Authorizer,
+            authorization::{Authorizer, Kind},
+            collections::Declarations,
             config::{Access, RequestOptions, Timeouts},
             limits::Limits,
-            query_server::QueryServer,
+            owned::{
+                OwnedState,
+                commands::{Commands, HandlerError},
+            },
+            query_server::{CommandRoutes, QueryServer},
+            store::{MemLimits, MemStore},
         },
     };
     let limits = Limits::default();
@@ -10502,15 +11037,53 @@ async fn query_authorizer_and_handler_observe_current_peer_role() {
             move |_, request| {
                 let authorized = authorized.clone();
                 async move {
-                    authorized.lock().unwrap().push(request.peer.role);
+                    assert_eq!(request.peer.key, Keypair::from_private([2; 32]).public);
+                    if request.kind == Kind::Query {
+                        assert_eq!(request.name, "who");
+                        authorized.lock().unwrap().push(request.peer.role);
+                    }
                     true
                 }
             }
         })
         .unwrap(),
     );
-    let server =
-        QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer).unwrap();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap();
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    commands
+        .handle("members", Access::MEMBERS, RequestOptions::default(), {
+            let runs = runs.clone();
+            move |_, _, _, _, _| {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(HandlerError::Rejected {
+                    code: "no".into(),
+                    message: "refused".into(),
+                })
+            }
+        })
+        .unwrap();
+    let server = QueryServer::new_with_commands(
+        16,
+        limits,
+        Timeouts::default(),
+        1,
+        commands,
+        Some(authorizer),
+    )
+    .unwrap();
     server
         .handle(
             "who",
@@ -10538,6 +11111,7 @@ async fn query_authorizer_and_handler_observe_current_peer_role() {
     let server_conn = accept.unwrap();
     let test = tokio::time::timeout(Duration::from_secs(5), async {
         assert_eq!(client.query("who", b"").await.unwrap(), b"ok");
+        assert!(matches!(client.command([1;16], "members", b"").await, Err(Error::Rejected(r)) if r.code == "no"));
         let root = Signer::from_seed(&[9; 32]);
         let promoted = Signer::from_seed(&[77; 32]);
         let network = network_id(&root.public(), "keywire").unwrap();
@@ -10562,6 +11136,8 @@ async fn query_authorizer_and_handler_observe_current_peer_role() {
             tokio::task::yield_now().await;
         }
         assert_eq!(client.query("who", b"").await.unwrap(), b"ok");
+        assert!(matches!(client.command([1;16], "members", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(*authorized.lock().unwrap(), [Role::Member, Role::Owner]);
         assert_eq!(*handled.lock().unwrap(), [Role::Member, Role::Owner]);
     })
@@ -10569,6 +11145,7 @@ async fn query_authorizer_and_handler_observe_current_peer_role() {
     client_net.close();
     server_net.close();
     test.unwrap();
+    state.close_async().await.unwrap();
 }
 
 #[tokio::test]
@@ -10766,4 +11343,4007 @@ async fn concurrent_query_and_command_authorization_is_bounded_and_can_read_stat
     client_net.close();
     server_net.close();
     test.unwrap();
+}
+
+#[test]
+fn payload_read_timeout_registration_checks_each_request_route() {
+    use keywire::state::{
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{ChannelRoutes, CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    let limits = Limits::default();
+    let timeout = Duration::from_secs(20);
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands =
+        CommandRoutes::new(Arc::new(Commands::open(state).unwrap()), timeout, 8).unwrap();
+    let channels = ChannelRoutes::new(limits, timeout, 8).unwrap();
+    let server = QueryServer::new(
+        16,
+        limits,
+        Timeouts {
+            request: timeout,
+            ..Default::default()
+        },
+        8,
+    )
+    .unwrap();
+    for read_timeout in [
+        Duration::ZERO,
+        Duration::from_millis(999),
+        timeout + Duration::from_nanos(1),
+    ] {
+        let options = RequestOptions {
+            read_timeout: Some(read_timeout),
+            ..Default::default()
+        };
+        assert!(
+            server
+                .handle("query", Access::MEMBERS, options, |_, _| async {
+                    Ok(vec![])
+                })
+                .is_err()
+        );
+        assert!(
+            commands
+                .handle("command", Access::MEMBERS, options, |_, _, _, _, _| Ok(()))
+                .is_err()
+        );
+        assert!(
+            channels
+                .handle("channel", Access::MEMBERS, options, |_, _, _, _| async {
+                    Ok(())
+                })
+                .is_err()
+        );
+    }
+    for (i, read_timeout) in [Duration::from_secs(1), timeout].into_iter().enumerate() {
+        let options = RequestOptions {
+            read_timeout: Some(read_timeout),
+            ..Default::default()
+        };
+        server
+            .handle(
+                &format!("query{i}"),
+                Access::MEMBERS,
+                options,
+                |_, _| async { Ok(vec![]) },
+            )
+            .unwrap();
+        commands
+            .handle(
+                &format!("command{i}"),
+                Access::MEMBERS,
+                options,
+                |_, _, _, _, _| Ok(()),
+            )
+            .unwrap();
+        channels
+            .handle(
+                &format!("channel{i}"),
+                Access::MEMBERS,
+                options,
+                |_, _, _, _| async { Ok(()) },
+            )
+            .unwrap();
+    }
+    for deadline in [
+        Duration::ZERO,
+        Duration::from_millis(999),
+        Duration::from_secs(86_401),
+    ] {
+        let options = RequestOptions {
+            deadline: Some(deadline),
+            ..Default::default()
+        };
+        assert!(
+            server
+                .handle("deadline-query", Access::MEMBERS, options, |_, _| async {
+                    Ok(vec![])
+                })
+                .is_err()
+        );
+        assert!(
+            commands
+                .handle(
+                    "deadline-command",
+                    Access::MEMBERS,
+                    options,
+                    |_, _, _, _, _| Ok(())
+                )
+                .is_err()
+        );
+        assert!(
+            channels
+                .handle(
+                    "deadline-channel",
+                    Access::MEMBERS,
+                    options,
+                    |_, _, _, _| async { Ok(()) }
+                )
+                .is_err()
+        );
+    }
+    for (i, deadline) in [Duration::from_secs(1), Duration::from_secs(86_400)]
+        .into_iter()
+        .enumerate()
+    {
+        let options = RequestOptions {
+            deadline: Some(deadline),
+            ..Default::default()
+        };
+        server
+            .handle(
+                &format!("deadline-query{i}"),
+                Access::MEMBERS,
+                options,
+                |_, _| async { Ok(vec![]) },
+            )
+            .unwrap();
+        commands
+            .handle(
+                &format!("deadline-command{i}"),
+                Access::MEMBERS,
+                options,
+                |_, _, _, _, _| Ok(()),
+            )
+            .unwrap();
+        channels
+            .handle(
+                &format!("deadline-channel{i}"),
+                Access::MEMBERS,
+                options,
+                |_, _, _, _| async { Ok(()) },
+            )
+            .unwrap();
+    }
+    let effective = limits.with_defaults().unwrap();
+    for size in [0, effective.max_query_args as usize + 1] {
+        let options = RequestOptions {
+            max_payload: Some(size),
+            ..Default::default()
+        };
+        assert!(
+            server
+                .handle("too-large-query", Access::MEMBERS, options, |_, _| async {
+                    Ok(vec![])
+                })
+                .is_err()
+        );
+    }
+    for size in [0, effective.max_payload as usize + 1] {
+        let options = RequestOptions {
+            max_payload: Some(size),
+            ..Default::default()
+        };
+        assert!(
+            commands
+                .handle(
+                    "too-large-command",
+                    Access::MEMBERS,
+                    options,
+                    |_, _, _, _, _| Ok(())
+                )
+                .is_err()
+        );
+        assert!(
+            channels
+                .handle(
+                    "too-large-channel",
+                    Access::MEMBERS,
+                    options,
+                    |_, _, _, _| async { Ok(()) }
+                )
+                .is_err()
+        );
+    }
+    for (index, size) in [1, effective.max_query_args as usize]
+        .into_iter()
+        .enumerate()
+    {
+        let options = RequestOptions {
+            max_payload: Some(size),
+            compressed: true,
+            ..Default::default()
+        };
+        server
+            .handle(
+                &format!("payload-query{index}"),
+                Access::MEMBERS,
+                options,
+                |_, _| async { Ok(vec![]) },
+            )
+            .unwrap();
+    }
+    for (index, size) in [1, effective.max_payload as usize].into_iter().enumerate() {
+        let options = RequestOptions {
+            max_payload: Some(size),
+            ..Default::default()
+        };
+        commands
+            .handle(
+                &format!("payload-command{index}"),
+                Access::MEMBERS,
+                options,
+                |_, _, _, _, _| Ok(()),
+            )
+            .unwrap();
+        channels
+            .handle(
+                &format!("payload-channel{index}"),
+                Access::MEMBERS,
+                options,
+                |_, _, _, _| async { Ok(()) },
+            )
+            .unwrap();
+    }
+    assert!(
+        commands
+            .handle(
+                "compressed-command",
+                Access::MEMBERS,
+                RequestOptions {
+                    compressed: true,
+                    ..Default::default()
+                },
+                |_, _, _, _, _| Ok(())
+            )
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn authorization_error_and_timeout_refuse_and_report_local_causes() {
+    use keywire::state::{
+        authorization::{Authorizer, Error as AuthorizationError},
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        query_server::{QueryServer, RefusalReason},
+    };
+    #[derive(Debug, thiserror::Error)]
+    #[error("private authorization reason")]
+    struct Denied;
+    let limits = Limits::default();
+    let authorizer = Arc::new(
+        Authorizer::new_with_reason(limits, Duration::from_millis(50), |_, request| async move {
+            if request.name == "slow" {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(())
+            } else {
+                Err(Denied)
+            }
+        })
+        .unwrap(),
+    );
+    let server =
+        QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 2, authorizer).unwrap();
+    for name in ["denied", "slow"] {
+        server
+            .handle(
+                name,
+                Access::MEMBERS,
+                RequestOptions::default(),
+                |_, _| async { panic!("refused query reached its handler") },
+            )
+            .unwrap();
+    }
+    let reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
+    server
+        .on_refused({
+            let reasons = reasons.clone();
+            move |_, _, _, reason| reasons.lock().unwrap().push(reason.clone())
+        })
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    let test = tokio::time::timeout(Duration::from_secs(5), async {
+        for name in ["denied", "slow"] {
+            let Err(Error::Failure(failure)) = client.query(name, b"").await else {
+                panic!("expected forbidden response");
+            };
+            assert_eq!(failure.code, "forbidden");
+            assert!(!failure.message.contains("private authorization reason"));
+        }
+        let reasons = reasons.lock().unwrap();
+        assert_eq!(reasons.len(), 2);
+        assert!(matches!(&reasons[0], RefusalReason::Authorization(error) if error.reason().is_some_and(|cause| cause.is::<Denied>())));
+        assert!(matches!(&reasons[1], RefusalReason::Authorization(AuthorizationError::Timeout)));
+    })
+    .await;
+    client_net.close();
+    server_net.close();
+    test.unwrap();
+}
+
+#[tokio::test]
+async fn stalled_authorizers_bound_running_and_queued_peer_requests() {
+    use keywire::state::{
+        authorization::{Authorizer, Error as AuthorizationError},
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        query_server::{QueryServer, RefusalReason},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let limits = Limits {
+        authorizing: 2,
+        authorize_queue: 2,
+        querying: 64,
+        ..Default::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_millis(200), {
+            let calls = calls.clone();
+            let release = release.clone();
+            move |_, _| {
+                let calls = calls.clone();
+                let release = release.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _permit = release.acquire().await.unwrap();
+                    true
+                }
+            }
+        })
+        .unwrap(),
+    );
+    let server =
+        QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer).unwrap();
+    server
+        .handle(
+            "query",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _| async { panic!("unauthorized request reached the handler") },
+        )
+        .unwrap();
+    let reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
+    server
+        .on_refused({
+            let reasons = reasons.clone();
+            move |_, _, _, reason| reasons.lock().unwrap().push(reason.clone())
+        })
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Arc::new(Client::new(dial.unwrap(), Options::default()).unwrap());
+    accept.unwrap();
+    let test = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let client = client.clone();
+            tasks.spawn(async move {
+                assert!(matches!(client.query("query", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        {
+            let reasons = reasons.lock().unwrap();
+            let full = reasons.iter().filter(|r| matches!(r, RefusalReason::Authorization(AuthorizationError::QueueFull))).count();
+            let timed_out = reasons.iter().filter(|r| matches!(r, RefusalReason::Authorization(AuthorizationError::Timeout))).count();
+            assert_eq!(full + timed_out, 8);
+            assert!(timed_out >= 4);
+        }
+        assert!(matches!(client.query("query", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    })
+    .await;
+    release.add_permits(2);
+    client_net.close();
+    server_net.close();
+    test.unwrap();
+}
+
+#[tokio::test]
+async fn info_reports_configured_limits_and_rejects_a_smaller_client_bound() {
+    use keywire::state::{
+        collections::{Collection, Declarations},
+        config::{Access, Timeouts},
+        limits::{Limits, frame_bound},
+        owned::{OwnedState, commands::Commands},
+        query_server::{CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    let limits = Limits {
+        page_entries: 100,
+        outcome_age: Duration::from_secs(2 * 60 * 60),
+        ..Default::default()
+    };
+    let declarations =
+        Declarations::new(vec![Collection::owned("items", Access::MEMBERS)], limits, 1).unwrap();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            declarations,
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = Arc::new(Commands::open(state).unwrap());
+    let epoch = commands.epoch();
+    let routes = CommandRoutes::new(commands, Duration::ZERO, 1).unwrap();
+    let server =
+        QueryServer::new_with_commands(16, limits, Timeouts::default(), 1, routes, None).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let conn = dial.unwrap();
+    let client = Client::new(conn.clone(), Options::default()).unwrap();
+    let smaller = Client::new(
+        conn,
+        Options {
+            limits: Limits {
+                max_value: 1,
+                max_payload: 1,
+                max_query_result: 1,
+                max_channel_message: 1,
+                page_bytes: 1024,
+                max_query_args: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    accept.unwrap();
+    let test = tokio::time::timeout(Duration::from_secs(5), async {
+        let info = client.info().await.unwrap();
+        assert_eq!(info.version, 1);
+        assert_eq!(info.limits.chunk_size, 1 << 20);
+        assert_eq!(info.limits.max_blob, 4 << 30);
+        assert_eq!(info.frame_bound, frame_bound(limits, &[]).unwrap() as u64);
+        assert_eq!(info.outcome_epoch, epoch);
+        assert_eq!(info.limits.page_entries, 100);
+        assert_eq!(info.limits.outcome_age, Duration::from_secs(2 * 60 * 60));
+        assert!(matches!(smaller.info().await, Err(Error::InvalidExchange)));
+    })
+    .await;
+    client_net.close();
+    server_net.close();
+    test.unwrap();
+}
+
+#[tokio::test]
+async fn local_only_collection_can_be_watched_but_refuses_remote_members() {
+    use keywire::state::{
+        collections::{Collection, Declarations},
+        config::{Access, Timeouts},
+        limits::Limits,
+        owned::OwnedState,
+        query_server::QueryServer,
+        store::{MemLimits, MemStore},
+    };
+    let limits = Limits::default();
+    let declarations = Declarations::new(
+        vec![Collection::owned("local", Access::NO_PEERS)],
+        limits,
+        1,
+    )
+    .unwrap();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            declarations,
+            limits,
+        )
+        .unwrap(),
+    );
+    state.update(|tx| tx.put("local", "a", b"one")).unwrap();
+    let local = state.watch("local", None).unwrap();
+    let server = QueryServer::new(16, limits, Timeouts::default(), 1).unwrap();
+    server.serve_collections(state.clone()).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut remote = client.subscribe("local", None).await.unwrap();
+        assert!(matches!(remote.next().await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        let batch = local.next().await.unwrap();
+        assert_eq!(batch.rows.len(), 1);
+        assert_eq!(batch.rows[0].id, "a");
+        assert_eq!(batch.rows[0].data, b"one");
+    })
+    .await;
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn owner_peer_only_accesses_routes_shared_with_nodes() {
+    use keywire::{
+        network::Peer,
+        roster::state::Role,
+        state::{
+            blob_client::BlobRead,
+            client::LogFrom,
+            collections::{Collection, Declarations},
+            config::{Access, RequestOptions, Timeouts},
+            limits::Limits,
+            logs::{MemLogs, MemLogsLimits},
+            owned::{
+                OwnedState,
+                commands::{Commands, HandlerError},
+            },
+            query_server::{
+                BlobError, BlobReader, BlobRoutes, BlobSource, CommandRoutes, LogRoutes,
+                QueryContext, QueryServer,
+            },
+            store::{MemLimits, MemStore},
+        },
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct PrivateBlob;
+    impl BlobSource for PrivateBlob {
+        fn open_blob(
+            &self,
+            _: QueryContext,
+            _: Peer,
+            _: &str,
+            _: &[u8],
+        ) -> Result<Option<Box<dyn BlobReader>>, BlobError> {
+            panic!("private blob reached its source")
+        }
+    }
+    let limits = Limits::default();
+    let declarations =
+        Declarations::new(vec![Collection::owned("rows", Access::MEMBERS)], limits, 1).unwrap();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            declarations,
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        4,
+    )
+    .unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    commands
+        .handle("deliver", Access::NODES, RequestOptions::default(), {
+            let runs = runs.clone();
+            move |_, peer, _, payload, _| {
+                assert_eq!(peer.role, Role::Owner);
+                runs.fetch_add(1, Ordering::SeqCst);
+                if payload == b"no" {
+                    Err(HandlerError::Rejected {
+                        code: "invalid".into(),
+                        message: "refused".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    commands
+        .handle(
+            "approve",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _, _, _, _| panic!("private command ran"),
+        )
+        .unwrap();
+    commands
+        .handle(
+            "guest-only",
+            Access::GUESTS,
+            RequestOptions::default(),
+            |_, _, _, _, _| panic!("guest-only command ran for an owner"),
+        )
+        .unwrap();
+    commands
+        .handle(
+            "members-and-nodes",
+            Access::MEMBERS | Access::NODES,
+            RequestOptions::default(),
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap();
+    let logs = LogRoutes::new(limits, 2).unwrap();
+    let memory = Arc::new(
+        MemLogs::new(
+            MemLogsLimits {
+                logs: 4,
+                entries: 10,
+                bytes: 100,
+                name_bytes: 64,
+            },
+            |_| {},
+        )
+        .unwrap(),
+    );
+    memory.append("shared/a", &[b"1", b"2", b"3"]).unwrap();
+    memory.append("private/a", &[b"x"]).unwrap();
+    logs.register("shared/", Access::NODES, false, memory.clone())
+        .unwrap();
+    logs.register("private/", Access::MEMBERS, false, memory)
+        .unwrap();
+    let server = QueryServer::new_with_commands_and_logs(
+        16,
+        limits,
+        Timeouts::default(),
+        2,
+        commands,
+        logs,
+        None,
+    )
+    .unwrap();
+    server.serve_collections(state.clone()).unwrap();
+    server
+        .handle(
+            "shared",
+            Access::NODES,
+            RequestOptions::default(),
+            |peer, args| async move {
+                assert_eq!(peer.role, Role::Owner);
+                assert_eq!(peer.key, Keypair::from_private([2; 32]).public);
+                Ok(args)
+            },
+        )
+        .unwrap();
+    server
+        .handle(
+            "private",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _| async { panic!("private query ran") },
+        )
+        .unwrap();
+    let blobs = BlobRoutes::new(limits, Timeouts::default(), 1).unwrap();
+    blobs
+        .source("private/", Access::MEMBERS, false, Arc::new(PrivateBlob))
+        .unwrap();
+    server.serve_blobs(blobs).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let root = Signer::from_seed(&[9; 32]);
+    let promoted = Signer::from_seed(&[77; 32]);
+    let network = network_id(&root.public(), "keywire").unwrap();
+    let time = now() + 1;
+    let grant = record::sign(
+        &root,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: time as u64,
+            subject_noise_key: Keypair::from_private([2; 32]).public.to_vec().into(),
+            subject_signing_key: promoted.public().to_vec().into(),
+            name: "second owner".into(),
+            node_id: vec![77; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    client_net
+        .roster()
+        .apply(std::slice::from_ref(&grant), time)
+        .unwrap();
+    server_net.roster().apply(&[grant], time).unwrap();
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(matches!(client.command([11; 16], "guest-only", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        client.command([12; 16], "members-and-nodes", b"").await.unwrap();
+        assert_eq!(client.query("shared", b"hi").await.unwrap(), b"hi");
+        for _ in 0..2 { client.command([1; 16], "deliver", b"ok").await.unwrap(); }
+        assert!(matches!(client.command([2; 16], "deliver", b"no").await, Err(Error::Rejected(r)) if r.code == "invalid"));
+        let mut log = client.subscribe_log("shared/a", LogFrom { tail: 2, ..Default::default() }).await.unwrap();
+        let tail = log.next().await.unwrap();
+        assert_eq!(tail.offset, 1);
+        assert_eq!(tail.entries, [b"2".to_vec(), b"3".to_vec()]);
+        let previous = client.read_log("shared/a", tail.epoch, tail.offset, 5, 1024).await.unwrap();
+        assert_eq!(previous.offset, 0);
+        assert_eq!(previous.entries, [b"1".to_vec()]);
+        assert!(matches!(client.query("private", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        assert!(matches!(client.command([3; 16], "approve", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        let mut private_log = client.subscribe_log("private/a", LogFrom::default()).await.unwrap();
+        assert!(matches!(private_log.next().await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        assert!(matches!(client.read_log("private/a", tail.epoch, 1, 1, 1024).await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        let mut rows = client.subscribe("rows", None).await.unwrap();
+        assert!(matches!(rows.next().await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        let error = client.read_blob("private/x", &mut Vec::new(), BlobRead::default()).await.unwrap_err();
+        assert!(matches!(*error.error, Error::Failure(f) if f.code == "forbidden"));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }).await;
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn open_row_and_log_subscriptions_read_for_the_current_peer_role() {
+    use keywire::{
+        network::Peer,
+        roster::state::Role,
+        state::{
+            authorization::Authorizer,
+            client::LogFrom,
+            collections::{Collection, Declarations, RowView, ViewError},
+            config::{Access, Timeouts},
+            limits::Limits,
+            logs::LogPage,
+            owned::OwnedState,
+            query_server::{LogError, LogRoutes, LogSource, QueryContext, QueryServer},
+            store::{MemLimits, MemStore, Page, Row},
+        },
+    };
+    use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+    struct Source {
+        rows: AtomicU8,
+        logs: AtomicU8,
+        reads: AtomicU64,
+    }
+    fn role_code(role: Role) -> u8 {
+        match role {
+            Role::Member => 1,
+            Role::Owner => 2,
+            Role::Guest => 3,
+        }
+    }
+    impl RowView for Source {
+        fn view_rows(
+            &self,
+            peer: &Peer,
+            _: &str,
+            after: u64,
+            _: usize,
+            _: usize,
+        ) -> Result<Page, ViewError> {
+            self.rows.store(role_code(peer.role), Ordering::SeqCst);
+            let head = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Page {
+                epoch: [1; 16],
+                floor: 0,
+                head,
+                rows: if after < head {
+                    vec![Row {
+                        id: "row".into(),
+                        version: head,
+                        data: b"x".to_vec(),
+                        ..Default::default()
+                    }]
+                } else {
+                    vec![]
+                },
+                more: false,
+            })
+        }
+    }
+    impl LogSource for Source {
+        fn read_log(
+            &self,
+            _: QueryContext,
+            peer: Peer,
+            _: &str,
+            _: u64,
+            _: usize,
+            _: usize,
+        ) -> Result<LogPage, LogError> {
+            self.logs.store(role_code(peer.role), Ordering::SeqCst);
+            Ok(LogPage {
+                epoch: [1; 16],
+                start: 0,
+                head: 0,
+                entries: vec![],
+            })
+        }
+    }
+    let limits = Limits::default();
+    let source = Arc::new(Source {
+        rows: AtomicU8::new(0),
+        logs: AtomicU8::new(0),
+        reads: AtomicU64::new(0),
+    });
+    let mut view = Collection::owned("view", Access::MEMBERS | Access::NODES);
+    view.view = Some(source.clone());
+    let declarations = Declarations::new(vec![view], limits, 1).unwrap();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            declarations,
+            limits,
+        )
+        .unwrap(),
+    );
+    let authorized = Arc::new(AtomicUsize::new(0));
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_secs(2), {
+            let authorized = authorized.clone();
+            move |_, request| {
+                let authorized = authorized.clone();
+                async move {
+                    if request.peer.role == Role::Owner {
+                        authorized.fetch_add(1, Ordering::SeqCst);
+                    }
+                    true
+                }
+            }
+        })
+        .unwrap(),
+    );
+    let logs = LogRoutes::new(limits, 1).unwrap();
+    logs.register(
+        "events",
+        Access::MEMBERS | Access::NODES,
+        false,
+        source.clone(),
+    )
+    .unwrap();
+    let server =
+        QueryServer::new_with_logs(16, limits, Timeouts::default(), 1, logs, Some(authorizer))
+            .unwrap();
+    server.serve_collections(state.clone()).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    let server_conn = accept.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut rows = client.subscribe("view", None).await.unwrap();
+        rows.next().await.unwrap();
+        let mut log = client
+            .subscribe_log("events", LogFrom::default())
+            .await
+            .unwrap();
+        log.next().await.unwrap();
+        assert_eq!(source.rows.load(Ordering::SeqCst), role_code(Role::Member));
+        assert_eq!(source.logs.load(Ordering::SeqCst), role_code(Role::Member));
+        let root = Signer::from_seed(&[9; 32]);
+        let promoted = Signer::from_seed(&[78; 32]);
+        let network = network_id(&root.public(), "keywire").unwrap();
+        let time = now() + 1;
+        let grant = record::sign(
+            &root,
+            &network,
+            &RecordPayload {
+                kind: 3,
+                seq: time as u64,
+                subject_noise_key: Keypair::from_private([2; 32]).public.to_vec().into(),
+                subject_signing_key: promoted.public().to_vec().into(),
+                name: "promoted".into(),
+                node_id: vec![78; 16].into(),
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        server_net.roster().apply(&[grant], time).unwrap();
+        while !matches!(server_conn.admitted(), Some((Role::Owner, Role::Owner)))
+            || authorized.load(Ordering::SeqCst) < 2
+        {
+            tokio::task::yield_now().await;
+        }
+        loop {
+            state.views_changed();
+            let row_role = source.rows.load(Ordering::SeqCst);
+            let log_role = source.logs.load(Ordering::SeqCst);
+            if row_role == role_code(Role::Owner) && log_role == role_code(Role::Owner) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        rows.close().await.unwrap();
+        log.close().await.unwrap();
+    })
+    .await;
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn full_channel_window_bounds_the_forbidden_response() {
+    use keywire::state::{
+        authorization::Authorizer,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        query_server::{ChannelHandlerError, ChannelRoutes, QueryServer},
+    };
+    use prost::Message;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    fn frame_size(env: &state::Envelope) -> usize {
+        4 + env.encoded_len()
+    }
+    fn message(size: usize) -> state::Envelope {
+        state::Envelope {
+            version: 0,
+            body: Some(Body::ChannelMessage(state::ChannelMessage {
+                data: vec![0; size].into(),
+            })),
+        }
+    }
+    let opened = state::Envelope {
+        version: 1,
+        body: Some(Body::ChannelOpened(state::ChannelOpened {})),
+    };
+    let mut left = keywire::mux::STREAM_WINDOW as usize - frame_size(&opened) - 8;
+    let mut sizes = Vec::with_capacity(4);
+    while left >= 16 {
+        let mut size = (left - 16).min(400 << 10);
+        while frame_size(&message(size)) > left {
+            size -= 1;
+        }
+        while size < 400 << 10 && frame_size(&message(size + 1)) <= left {
+            size += 1;
+        }
+        sizes.push(size);
+        left -= frame_size(&message(size));
+    }
+    assert_eq!(left, 0);
+    let limits = Limits::default();
+    let timeouts = Timeouts {
+        request: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let allowed = Arc::new(AtomicBool::new(true));
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_secs(2), {
+            let allowed = allowed.clone();
+            move |_, _| {
+                let allowed = allowed.clone();
+                async move { allowed.load(Ordering::SeqCst) }
+            }
+        })
+        .unwrap(),
+    );
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let routes = ChannelRoutes::new(limits, timeouts.request, 1).unwrap();
+    routes
+        .handle("fill", Access::MEMBERS, RequestOptions::default(), {
+            let sent = sent.clone();
+            move |_, _, _, channel| {
+                let sent = sent.clone();
+                let sizes = sizes.clone();
+                async move {
+                    for size in sizes {
+                        channel
+                            .send(&vec![0; size])
+                            .await
+                            .map_err(|_| ChannelHandlerError::Internal)?;
+                    }
+                    sent.notify_one();
+                    let _ = channel.recv().await;
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let server = QueryServer::new_with_authorizer(16, limits, timeouts, 1, authorizer).unwrap();
+    server.serve_channels(routes).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let conn = dial.unwrap();
+    accept.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(8), async {
+        let stream = conn.open_extension_stream(16, false).await.unwrap();
+        async_wire::write(
+            &stream,
+            &state::Envelope {
+                version: 1,
+                body: Some(Body::OpenChannel(state::OpenChannel {
+                    name: "fill".into(),
+                    payload: Vec::new().into(),
+                })),
+            },
+            4096,
+        )
+        .await
+        .unwrap();
+        sent.notified().await;
+        let started = std::time::Instant::now();
+        allowed.store(false, Ordering::SeqCst);
+        server.reauthorize().await.unwrap();
+        stream.ended().await;
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        while let Ok((env, _)) = async_wire::read(
+            &stream,
+            1 << 20,
+            wire::Counts {
+                page_entries: 1024,
+                max_collections: 64,
+            },
+        )
+        .await
+        {
+            assert!(!matches!(env.body, Some(Body::Failure(_))));
+        }
+    })
+    .await;
+    client_net.close();
+    server_net.close();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn reauthorization_refuses_only_matching_active_streams() {
+    use keywire::state::{
+        authorization::Authorizer,
+        client::LogFrom,
+        collections::{Collection, Declarations},
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        logs::{MemLogs, MemLogsLimits},
+        owned::OwnedState,
+        query_server::{ChannelHandlerError, ChannelRoutes, LogRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    for denied in ["rows", "events", "echo"] {
+        let limits = Limits::default();
+        let declarations =
+            Declarations::new(vec![Collection::owned("rows", Access::MEMBERS)], limits, 1).unwrap();
+        let state = Arc::new(
+            OwnedState::open(
+                Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+                declarations,
+                limits,
+            )
+            .unwrap(),
+        );
+        let deny = Arc::new(std::sync::Mutex::new(None::<String>));
+        let authorizer = Arc::new(
+            Authorizer::new(limits, Duration::from_secs(2), {
+                let deny = deny.clone();
+                move |_, request| {
+                    let deny = deny.clone();
+                    async move { deny.lock().unwrap().as_deref() != Some(&request.name) }
+                }
+            })
+            .unwrap(),
+        );
+        let logs = LogRoutes::new(limits, 1).unwrap();
+        let memory = Arc::new(
+            MemLogs::new(
+                MemLogsLimits {
+                    logs: 4,
+                    entries: 8,
+                    bytes: 1024,
+                    name_bytes: 64,
+                },
+                {
+                    let logs = logs.clone();
+                    move |name| logs.notify(name)
+                },
+            )
+            .unwrap(),
+        );
+        logs.register("events", Access::MEMBERS, false, memory.clone())
+            .unwrap();
+        let server =
+            QueryServer::new_with_logs(16, limits, Timeouts::default(), 1, logs, Some(authorizer))
+                .unwrap();
+        server.serve_collections(state.clone()).unwrap();
+        let channels = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
+        channels
+            .handle(
+                "echo",
+                Access::MEMBERS,
+                RequestOptions::default(),
+                |_, _, payload, channel| async move {
+                    channel
+                        .send(&payload)
+                        .await
+                        .map_err(|_| ChannelHandlerError::Internal)?;
+                    while let Some(value) = channel
+                        .recv()
+                        .await
+                        .map_err(|_| ChannelHandlerError::Internal)?
+                    {
+                        channel
+                            .send(&value)
+                            .await
+                            .map_err(|_| ChannelHandlerError::Internal)?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        server.serve_channels(channels).unwrap();
+        let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+        let (left, right) = tokio::io::duplex(131_080);
+        let (dial, accept) = tokio::join!(
+            client_net.dial_path(FramedStream::new(left), owner_key),
+            server_net.accept_path(FramedStream::new(right))
+        );
+        let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+        accept.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut rows = client.subscribe("rows", None).await.unwrap();
+            assert!(rows.next().await.unwrap().synced);
+            let mut log = client
+                .subscribe_log("events", LogFrom::default())
+                .await
+                .unwrap();
+            assert!(log.next().await.unwrap().synced);
+            let channel = client.open_channel("echo", b"hi").await.unwrap();
+            assert_eq!(channel.recv().await.unwrap(), Some(b"hi".to_vec()));
+            *deny.lock().unwrap() = Some(denied.to_owned());
+            server.reauthorize().await.unwrap();
+            state.update(|tx| tx.put("rows", "a", b"one")).unwrap();
+            memory.append("events", &[b"event"]).unwrap();
+            let row_result = rows.next().await;
+            if denied == "rows" {
+                assert!(matches!(row_result, Err(Error::Failure(f)) if f.code == "forbidden"));
+            } else {
+                assert_eq!(row_result.unwrap().rows[0].data, b"one");
+            }
+            let log_result = log.next().await;
+            if denied == "events" {
+                assert!(matches!(log_result, Err(Error::Failure(f)) if f.code == "forbidden"));
+            } else {
+                assert_eq!(log_result.unwrap().entries, [b"event".to_vec()]);
+            }
+            let _ = channel.send(b"ping").await;
+            let channel_result = channel.recv().await;
+            if denied == "echo" {
+                assert!(matches!(channel_result, Err(Error::Failure(f)) if f.code == "forbidden"));
+            } else {
+                assert_eq!(channel_result.unwrap(), Some(b"ping".to_vec()));
+            }
+        })
+        .await;
+        client_net.close();
+        server_net.close();
+        state.close_async().await.unwrap();
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn authorization_refuses_before_command_query_blob_and_subscription_sources() {
+    use keywire::{
+        network::Peer,
+        state::{
+            authorization::Authorizer,
+            blob_client::BlobRead,
+            collections::{Collection, Declarations},
+            config::{Access, RequestOptions, Timeouts},
+            limits::Limits,
+            owned::{OwnedState, commands::Commands},
+            query_server::{
+                BlobError, BlobReader, BlobRoutes, BlobSource, CommandRoutes, QueryContext,
+                QueryServer,
+            },
+            store::{MemLimits, MemStore},
+        },
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Source(Arc<AtomicUsize>);
+    impl BlobSource for Source {
+        fn open_blob(
+            &self,
+            _: QueryContext,
+            _: Peer,
+            _: &str,
+            _: &[u8],
+        ) -> Result<Option<Box<dyn BlobReader>>, BlobError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+    let limits = Limits::default();
+    let declarations =
+        Declarations::new(vec![Collection::owned("rows", Access::MEMBERS)], limits, 1).unwrap();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            declarations,
+            limits,
+        )
+        .unwrap(),
+    );
+    state.update(|tx| tx.put("rows", "a", b"one")).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let routes = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap();
+    routes
+        .handle("command", Access::MEMBERS, RequestOptions::default(), {
+            let calls = calls.clone();
+            move |_, _, _, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .unwrap();
+    let authorizer =
+        Arc::new(Authorizer::new(limits, Duration::from_secs(1), |_, _| async { false }).unwrap());
+    let server = QueryServer::new_with_commands(
+        16,
+        limits,
+        Timeouts::default(),
+        1,
+        routes,
+        Some(authorizer),
+    )
+    .unwrap();
+    server.serve_collections(state.clone()).unwrap();
+    server
+        .handle("query", Access::MEMBERS, RequestOptions::default(), {
+            let calls = calls.clone();
+            move |_, _| {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![])
+                }
+            }
+        })
+        .unwrap();
+    let blobs = BlobRoutes::new(limits, Timeouts::default(), 1).unwrap();
+    blobs
+        .source(
+            "blob/",
+            Access::MEMBERS,
+            false,
+            Arc::new(Source(calls.clone())),
+        )
+        .unwrap();
+    server.serve_blobs(blobs).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(matches!(client.command([1; 16], "command", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        assert!(matches!(client.query("query", b"").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        let error = client.read_blob("blob/x", &mut Vec::new(), BlobRead::default()).await.unwrap_err();
+        assert!(matches!(*error.error, Error::Failure(f) if f.code == "forbidden"));
+        let mut rows = client.subscribe("rows", None).await.unwrap();
+        assert!(matches!(rows.next().await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }).await;
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn query_reports_application_internal_size_and_missing_errors() {
+    use keywire::state::{
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        query_server::{Admission, QueryHandlerError, QueryServer, RefusalReason, Rejection},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug, thiserror::Error)]
+    #[error("private handler failure")]
+    struct HandlerFailure;
+    let limits = Limits {
+        max_query_args: 4,
+        max_query_result: 4,
+        ..Default::default()
+    };
+    let server = QueryServer::new(16, limits, Timeouts::default(), 3).unwrap();
+    server
+        .handle_fallible(
+            "echo",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, mut args| async move {
+                match args.as_slice() {
+                    b"no" => Err(QueryHandlerError::Rejected(Rejection {
+                        code: "invalid".into(),
+                        message: "not that".into(),
+                    })),
+                    b"fail" => Err(QueryHandlerError::internal(HandlerFailure)),
+                    b"big" => Ok(vec![0; 5]),
+                    _ => {
+                        args.reverse();
+                        Ok(args)
+                    }
+                }
+            },
+        )
+        .unwrap();
+    let releases = Arc::new(AtomicUsize::new(0));
+    server
+        .handle_fallible_with_admission(
+            "admitted",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _| async { Err(QueryHandlerError::internal(HandlerFailure)) },
+            {
+                let releases = releases.clone();
+                move |_, _, _| {
+                    let releases = releases.clone();
+                    async move {
+                        Admission::accepted(Some(Box::new(move || {
+                            releases.fetch_add(1, Ordering::SeqCst);
+                        })))
+                    }
+                }
+            },
+        )
+        .unwrap();
+    server
+        .handle_fallible_with_context(
+            "context",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |ctx, _, _| async move {
+                assert!(ctx.deadline().is_some());
+                Err(QueryHandlerError::internal(HandlerFailure))
+            },
+            {
+                let releases = releases.clone();
+                move |_, _, _, _| {
+                    let releases = releases.clone();
+                    async move {
+                        Admission::accepted(Some(Box::new(move || {
+                            releases.fetch_add(1, Ordering::SeqCst);
+                        })))
+                    }
+                }
+            },
+        )
+        .unwrap();
+    let causes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    server
+        .on_refused({
+            let causes = causes.clone();
+            move |_, _, _, reason| causes.lock().unwrap().push(reason.clone())
+        })
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(client.query("echo", b"abc").await.unwrap(), b"cba");
+        for (name, args, code) in [
+            ("none", b"x".as_slice(), "not_found"),
+            ("echo", b"no".as_slice(), "invalid"),
+            ("echo", b"fail".as_slice(), "internal"),
+            ("echo", b"big".as_slice(), "internal"),
+            ("echo", b"12345".as_slice(), "too_large"),
+        ] {
+            assert!(
+                matches!(client.query(name, args).await, Err(Error::Failure(f)) if f.code == code)
+            );
+        }
+        for name in ["admitted", "context"] {
+            let Err(Error::Failure(failure)) = client.query(name, b"").await else {
+                panic!("expected internal failure")
+            };
+            assert_eq!(failure.code, "internal");
+            assert!(!failure.message.contains("private handler failure"));
+        }
+        while releases.load(Ordering::SeqCst) != 2 {
+            tokio::task::yield_now().await;
+        }
+        let causes = causes.lock().unwrap();
+        assert!(causes.iter().any(
+            |cause| matches!(cause, RefusalReason::Handler(error) if error.is::<HandlerFailure>())
+        ));
+    })
+    .await;
+    client_net.close();
+    server_net.close();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn query_concurrency_returns_busy_until_a_slot_is_released() {
+    use keywire::state::{
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        query_server::QueryServer,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let limits = Limits {
+        querying: 8,
+        ..Default::default()
+    };
+    let server = QueryServer::new(16, limits, Timeouts::default(), 1).unwrap();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    server
+        .handle("echo", Access::MEMBERS, RequestOptions::default(), {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_, mut args| {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    release.acquire().await.unwrap().forget();
+                    args.reverse();
+                    Ok(args)
+                }
+            }
+        })
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Arc::new(Client::new(dial.unwrap(), Options::default()).unwrap());
+    accept.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let client = client.clone();
+            tasks.spawn(async move {
+                assert_eq!(client.query("echo", b"wait").await.unwrap(), b"tiaw");
+            });
+        }
+        while entered.load(Ordering::SeqCst) != 8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            matches!(client.query("echo", b"x").await, Err(Error::Failure(f)) if f.code == "busy")
+        );
+        release.add_permits(8);
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap();
+        }
+    })
+    .await;
+    release.add_permits(8);
+    client_net.close();
+    server_net.close();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn query_deadline_cancels_handler_before_releasing_admission() {
+    use keywire::state::{
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        query_server::{Admission, QueryServer},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let server = QueryServer::new(16, Limits::default(), Timeouts::default(), 1).unwrap();
+    let returned = Arc::new(AtomicBool::new(false));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let early = Arc::new(AtomicBool::new(false));
+    server
+        .handle_with_context(
+            "deadline_cancel",
+            Access::MEMBERS,
+            RequestOptions {
+                deadline: Some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+            {
+                let returned = returned.clone();
+                move |mut context, _, _| {
+                    let returned = returned.clone();
+                    async move {
+                        context.cancelled().await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        returned.store(true, Ordering::SeqCst);
+                        Ok(Vec::new())
+                    }
+                }
+            },
+            {
+                let (returned, releases, early) =
+                    (returned.clone(), releases.clone(), early.clone());
+                move |_, _, _, _| {
+                    let (returned, releases, early) =
+                        (returned.clone(), releases.clone(), early.clone());
+                    async move {
+                        Admission::accepted(Some(Box::new(move || {
+                            if !returned.load(Ordering::SeqCst) {
+                                early.store(true, Ordering::SeqCst);
+                            }
+                            releases.fetch_add(1, Ordering::SeqCst);
+                        })))
+                    }
+                }
+            },
+        )
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    let start = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(5), client.query("deadline_cancel", b""))
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Error::Failure(f)) if f.code == "timeout"));
+    assert!(start.elapsed() >= Duration::from_millis(900));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while releases.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert!(returned.load(Ordering::SeqCst));
+    assert!(!early.load(Ordering::SeqCst));
+    client_net.close();
+    server_net.close();
+}
+
+#[tokio::test]
+async fn payload_caps_apply_before_admission_for_every_request_route() {
+    use keywire::state::{
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{Admission, ChannelHandlerError, ChannelRoutes, CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap();
+    let channels = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
+    let server =
+        QueryServer::new_with_commands(16, limits, Timeouts::default(), 1, commands.clone(), None)
+            .unwrap();
+    server.serve_channels(channels.clone()).unwrap();
+    let options = RequestOptions {
+        max_payload: Some(8),
+        ..Default::default()
+    };
+    let admits = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let empty = Arc::new(AtomicUsize::new(0));
+    let admission = |size: usize,
+                     admits: Arc<AtomicUsize>,
+                     releases: Arc<AtomicUsize>,
+                     empty: Arc<AtomicUsize>| async move {
+        assert!(size == 8 || size == 0);
+        admits.fetch_add(1, Ordering::SeqCst);
+        if size == 0 {
+            empty.fetch_add(1, Ordering::SeqCst);
+        }
+        Admission::accepted(Some(Box::new(move || {
+            releases.fetch_add(1, Ordering::SeqCst);
+        })))
+    };
+    server
+        .handle_with_admission(
+            "cap",
+            Access::MEMBERS,
+            options,
+            |_, payload| async move { Ok(payload) },
+            {
+                let (admits, releases, empty) = (admits.clone(), releases.clone(), empty.clone());
+                move |_, _, size| admission(size, admits.clone(), releases.clone(), empty.clone())
+            },
+        )
+        .unwrap();
+    commands
+        .handle_with_admission("cap", Access::MEMBERS, options, |_, _, _, _, _| Ok(()), {
+            let (admits, releases, empty) = (admits.clone(), releases.clone(), empty.clone());
+            move |_, _, _, size| admission(size, admits.clone(), releases.clone(), empty.clone())
+        })
+        .unwrap();
+    channels
+        .handle_with_admission(
+            "cap",
+            Access::MEMBERS,
+            options,
+            |_, _, payload, channel| async move {
+                channel
+                    .send(&payload)
+                    .await
+                    .map_err(|_| ChannelHandlerError::Internal)
+            },
+            {
+                let (admits, releases, empty) = (admits.clone(), releases.clone(), empty.clone());
+                move |_, _, _, size| {
+                    admission(size, admits.clone(), releases.clone(), empty.clone())
+                }
+            },
+        )
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let conn = dial.unwrap();
+    let client = Client::new(conn.clone(), Options::default()).unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let raw = conn.open_extension_stream(16, false).await.unwrap();
+        async_wire::write(&raw, &state::Envelope { version: 1, body: Some(Body::Query(state::Query { name: "cap".into(), args: vec![0; 9].into() })) }, 4096).await.unwrap();
+        let counts = wire::Counts { page_entries: 16, max_collections: 16 };
+        let (reply, _) = async_wire::read(&raw, 4096, counts).await.unwrap();
+        assert!(matches!(reply.body, Some(Body::Failure(f)) if f.code == "too_large"));
+        assert!(matches!(async_wire::read(&raw, 4096, counts).await, Err(wire::Error::Eof)));
+        const DECLARED: usize = 32 * 1024;
+        let bodies = [
+            Body::Query(state::Query { name: "cap".into(), args: vec![0; DECLARED].into() }),
+            Body::Command(state::Command { id: vec![5;16].into(), name: "cap".into(), payload: vec![0; DECLARED].into() }),
+            Body::OpenChannel(state::OpenChannel { name: "cap".into(), payload: vec![0; DECLARED].into() }),
+        ];
+        for body in bodies {
+            let stream = conn.open_extension_stream(16, false).await.unwrap();
+            let mut frame = Vec::new();
+            wire::write(&mut frame, &state::Envelope { version: 1, body: Some(body) }, 65536).unwrap();
+            let head = &frame[..frame.len() - DECLARED];
+            let mut written = 0;
+            while written < head.len() { written += stream.write(&head[written..]).await.unwrap(); }
+            let (reply, _) = async_wire::read(&stream, 4096, counts).await.unwrap();
+            assert!(matches!(reply.body, Some(Body::Failure(f)) if f.code == "too_large"));
+        }
+        assert_eq!(admits.load(Ordering::SeqCst), 0);
+        let at = b"12345678";
+        let past = b"123456789";
+        assert_eq!(client.query("cap", at).await.unwrap(), at);
+        assert!(matches!(client.query("cap", past).await, Err(Error::Failure(f)) if f.code == "too_large"));
+        let channel = client.open_channel("cap", at).await.unwrap();
+        assert_eq!(channel.recv().await.unwrap(), Some(at.to_vec()));
+        assert!(matches!(client.open_channel("cap", past).await, Err(Error::Failure(f)) if f.code == "too_large"));
+        client.command([1; 16], "cap", at).await.unwrap();
+        assert!(matches!(client.command([2; 16], "cap", past).await, Err(Error::Failure(f)) if f.code == "too_large"));
+        client.command([3; 16], "cap", b"").await.unwrap();
+        while releases.load(Ordering::SeqCst) < 4 { tokio::task::yield_now().await; }
+        assert_eq!(admits.load(Ordering::SeqCst), 4);
+        assert_eq!(releases.load(Ordering::SeqCst), 4);
+        assert_eq!(empty.load(Ordering::SeqCst), 1);
+    }).await.unwrap();
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn outcome_authorization_checks_the_recorded_name_and_hides_status_on_denial() {
+    use keywire::state::{
+        authorization::{Authorizer, Kind},
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let routes = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        3,
+    )
+    .unwrap();
+    routes
+        .handle(
+            "quick",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap();
+    routes
+        .handle(
+            "other",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    routes
+        .handle("slow", Access::MEMBERS, RequestOptions::default(), {
+            let (entered, release_rx) = (entered.clone(), release_rx.clone());
+            move |_, _, _, _, _| {
+                entered.notify_one();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                Ok(())
+            }
+        })
+        .unwrap();
+    let deny_all = Arc::new(AtomicBool::new(false));
+    let deny_quick = Arc::new(AtomicBool::new(false));
+    let names = Arc::new(AtomicU8::new(0));
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_secs(2), {
+            let (deny_all, deny_quick, names) =
+                (deny_all.clone(), deny_quick.clone(), names.clone());
+            move |_, request| {
+                let (deny_all, deny_quick, names) =
+                    (deny_all.clone(), deny_quick.clone(), names.clone());
+                async move {
+                    if request.kind != Kind::ReadOutcome {
+                        return true;
+                    }
+                    let bit = match request.name.as_str() {
+                        "" => 1,
+                        "quick" => 2,
+                        "slow" => 4,
+                        "other" => 8,
+                        _ => 16,
+                    };
+                    names.fetch_or(bit, Ordering::SeqCst);
+                    !deny_all.load(Ordering::SeqCst)
+                        && !(request.name == "quick" && deny_quick.load(Ordering::SeqCst))
+                }
+            }
+        })
+        .unwrap(),
+    );
+    let server = QueryServer::new_with_commands(
+        16,
+        limits,
+        Timeouts::default(),
+        1,
+        routes,
+        Some(authorizer),
+    )
+    .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(8), async {
+        client.command([1; 16], "quick", b"").await.unwrap();
+        client.command([3; 16], "other", b"").await.unwrap();
+        assert_eq!(client.outcome([9; 16]).await.unwrap().outcome, Outcome::Unknown);
+        assert!(names.load(Ordering::SeqCst) & 1 != 0, "unknown outcomes must use an empty name");
+        assert!(matches!(client.outcome([1; 16]).await.unwrap().outcome, Outcome::Accepted(_)));
+        assert!(names.load(Ordering::SeqCst) & 2 != 0);
+        deny_quick.store(true, Ordering::SeqCst);
+        assert!(matches!(client.outcome([1; 16]).await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        assert!(matches!(client.outcome([3; 16]).await.unwrap().outcome, Outcome::Accepted(_)));
+        assert!(names.load(Ordering::SeqCst) & 8 != 0);
+        deny_quick.store(false, Ordering::SeqCst);
+        let slow = client.command([2; 16], "slow", b"");
+        tokio::pin!(slow);
+        tokio::select! { _ = entered.notified() => {}, result = &mut slow => panic!("command ended early: {result:?}") }
+        assert_eq!(client.outcome([2; 16]).await.unwrap().outcome, Outcome::Pending);
+        deny_all.store(true, Ordering::SeqCst);
+        let mut denied = Vec::with_capacity(3);
+        for id in [[1; 16], [2; 16], [9; 16]] {
+            match client.outcome(id).await {
+                Err(Error::Failure(f)) => { assert_eq!(f.code, "forbidden"); denied.push((f.code, f.message)); }
+                result => panic!("outcome authorization failed: {result:?}"),
+            }
+        }
+        assert_eq!(denied[0], denied[1]);
+        assert_eq!(denied[1], denied[2]);
+        release_tx.send(()).unwrap();
+        slow.await.unwrap();
+        deny_all.store(false, Ordering::SeqCst);
+        assert!(matches!(client.outcome([2; 16]).await.unwrap().outcome, Outcome::Accepted(_)));
+        assert_eq!(names.load(Ordering::SeqCst) & 7, 7);
+        assert_eq!(names.load(Ordering::SeqCst) & 16, 0);
+    }).await;
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn outcome_is_forbidden_when_only_owner_commands_are_registered() {
+    use keywire::state::{
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let routes = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap();
+    routes
+        .handle(
+            "owner",
+            Access::NODES,
+            RequestOptions::default(),
+            |_, _, _, _, _| Ok(()),
+        )
+        .unwrap();
+    let server =
+        QueryServer::new_with_commands(16, limits, Timeouts::default(), 1, routes, None).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    assert!(
+        matches!(client.outcome([1; 16]).await, Err(Error::Failure(f)) if f.code == "forbidden")
+    );
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn response_text_bounds_apply_to_failures_rejections_and_outcomes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    fn fields(index: usize) -> (String, String) {
+        match index {
+            0 => ("a".into(), "".into()),
+            1 => ("z".repeat(64), "m".repeat(256)),
+            2 => ("no_room_9".into(), "é".repeat(128)),
+            3 => ("".into(), "m".into()),
+            4 => ("A".into(), "m".into()),
+            5 => ("a-b".into(), "m".into()),
+            6 => ("z".repeat(65), "m".into()),
+            7 => ("no".into(), "m".repeat(257)),
+            8 => ("no".into(), "é".repeat(129)),
+            _ => ("no".into(), "😀".repeat(65)),
+        }
+    }
+    let selected = Arc::new(AtomicUsize::new(0));
+    let extension = Extension::new(16, {
+        let selected = selected.clone();
+        move |_, stream| {
+            let selected = selected.clone();
+            async move {
+                let (request, _) = async_wire::read(
+                    &stream,
+                    4096,
+                    wire::Counts {
+                        page_entries: 16,
+                        max_collections: 16,
+                    },
+                )
+                .await
+                .unwrap();
+                let (code, message) = fields(selected.load(Ordering::SeqCst));
+                let body = match request.body.unwrap() {
+                    Body::Command(command) if command.name == "reject" => {
+                        Body::CommandResult(state::CommandResult {
+                            outcome: Some(state::command_result::Outcome::Rejected(
+                                state::Rejected { code, message },
+                            )),
+                        })
+                    }
+                    Body::ReadOutcome(_) => Body::OutcomeResult(state::OutcomeResult {
+                        outcome_epoch: vec![7; 16].into(),
+                        digest: vec![9; 32].into(),
+                        outcome: Some(state::outcome_result::Outcome::Rejected(state::Rejected {
+                            code,
+                            message,
+                        })),
+                    }),
+                    _ => Body::Failure(state::Failure {
+                        code,
+                        message,
+                        supported: vec![],
+                    }),
+                };
+                async_wire::write(
+                    &stream,
+                    &state::Envelope {
+                        version: 1,
+                        body: Some(body),
+                    },
+                    4096,
+                )
+                .await
+                .unwrap();
+                stream.close_write().await.unwrap();
+            }
+        }
+    })
+    .unwrap();
+    let (client_net, server_net, owner_key) = networks(extension);
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for index in 0..10 {
+            selected.store(index, Ordering::SeqCst);
+            let (code, message) = fields(index);
+            let valid = index < 3;
+            let rejected = client.command([1;16], "reject", b"").await;
+            if valid { assert!(matches!(rejected, Err(Error::Rejected(r)) if r.code == code && r.message == message)); }
+            else { assert!(matches!(rejected, Err(Error::OutcomeUnknown(error)) if matches!(*error, Error::InvalidExchange))); }
+            let failure = client.command([2;16], "failure", b"").await;
+            if valid { assert!(matches!(failure, Err(Error::Failure(f)) if f.code == code && f.message == message)); }
+            else { assert!(matches!(failure, Err(Error::OutcomeUnknown(error)) if matches!(*error, Error::InvalidExchange))); }
+            let query = client.query("q", b"").await;
+            if valid { assert!(matches!(query, Err(Error::Failure(f)) if f.code == code && f.message == message)); }
+            else { assert!(matches!(query, Err(Error::InvalidExchange))); }
+            let outcome = client.outcome([3;16]).await;
+            if valid { assert!(matches!(outcome, Ok(status) if matches!(status.outcome, Outcome::Rejected(digest, ref r) if digest == [9; 32] && r.code == code && r.message == message))); }
+            else { assert!(matches!(outcome, Err(Error::InvalidExchange))); }
+        }
+    }).await.unwrap();
+    client_net.close();
+    server_net.close();
+}
+
+#[tokio::test]
+async fn outcome_read_uses_committed_snapshot_during_another_update() {
+    use keywire::state::{
+        collections::{Collection, Declarations},
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![Collection::owned("items", Access::MEMBERS)], limits, 1)
+                .unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let routes = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap();
+    routes
+        .handle(
+            "quick",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _, _, _, tx| tx.put("items", "q", b"").map_err(Into::into),
+        )
+        .unwrap();
+    let server =
+        QueryServer::new_with_commands(16, limits, Timeouts::default(), 1, routes, None).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    client.command([1; 16], "quick", b"").await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let update = {
+        let (state, entered) = (state.clone(), entered.clone());
+        tokio::task::spawn_blocking(move || {
+            state.update(|tx| {
+                entered.notify_one();
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| keywire::state::owned::Error::Stopped)?;
+                tx.put("items", "u", b"")
+            })
+        })
+    };
+    entered.notified().await;
+    let result = tokio::time::timeout(Duration::from_secs(2), client.outcome([1; 16])).await;
+    release_tx.send(()).unwrap();
+    update.await.unwrap().unwrap();
+    assert!(matches!(
+        result.unwrap().unwrap().outcome,
+        Outcome::Accepted(_)
+    ));
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn admission_refuses_all_routes_before_payload_is_read() {
+    use keywire::state::{
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{Admission, ChannelRoutes, CommandRoutes, QueryServer, Rejection},
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap();
+    let channels = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
+    let server =
+        QueryServer::new_with_commands(16, limits, Timeouts::default(), 1, commands.clone(), None)
+            .unwrap();
+    server.serve_channels(channels.clone()).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let internal = Arc::new(AtomicBool::new(false));
+    let decision = |name: String,
+                    size: usize,
+                    asked: Arc<AtomicUsize>,
+                    internal: Arc<AtomicBool>| async move {
+        assert_eq!(name, "r");
+        assert!(size == 1000 || size == 1);
+        asked.fetch_add(1, Ordering::SeqCst);
+        if internal.load(Ordering::SeqCst) {
+            Admission::internal(None)
+        } else {
+            Admission::rejected(
+                Rejection {
+                    code: "over_quota".into(),
+                    message: "try later".into(),
+                },
+                None,
+            )
+        }
+    };
+    server
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _| async { panic!("query ran") },
+            {
+                let (asked, internal) = (asked.clone(), internal.clone());
+                move |_, name, size| {
+                    decision(name.to_owned(), size, asked.clone(), internal.clone())
+                }
+            },
+        )
+        .unwrap();
+    commands
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _, _, _, _| panic!("command ran"),
+            {
+                let (asked, internal) = (asked.clone(), internal.clone());
+                move |_, _, name, size| {
+                    decision(name.to_owned(), size, asked.clone(), internal.clone())
+                }
+            },
+        )
+        .unwrap();
+    channels
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _, _, _| async { panic!("channel ran") },
+            {
+                let (asked, internal) = (asked.clone(), internal.clone());
+                move |_, _, name, size| {
+                    decision(name.to_owned(), size, asked.clone(), internal.clone())
+                }
+            },
+        )
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let conn = dial.unwrap();
+    let client = Client::new(conn.clone(), Options::default()).unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let bodies = [
+            Body::Query(state::Query { name: "r".into(), args: vec![0; 1000].into() }),
+            Body::Command(state::Command { id: vec![8;16].into(), name: "r".into(), payload: vec![0; 1000].into() }),
+            Body::OpenChannel(state::OpenChannel { name: "r".into(), payload: vec![0; 1000].into() }),
+        ];
+        for body in bodies {
+            let stream = conn.open_extension_stream(16, false).await.unwrap();
+            let mut frame = Vec::new(); wire::write(&mut frame, &state::Envelope { version: 1, body: Some(body) }, 4096).unwrap();
+            let head = &frame[..frame.len() - 1000]; let mut written = 0;
+            while written < head.len() { written += stream.write(&head[written..]).await.unwrap(); }
+            let (reply, _) = async_wire::read(&stream, 4096, wire::Counts { page_entries: 16, max_collections: 16 }).await.unwrap();
+            assert!(matches!(reply.body, Some(Body::Failure(f)) if f.code == "over_quota" && f.message == "try later"));
+        }
+        assert!(matches!(client.query("r", b"x").await, Err(Error::Failure(f)) if f.code == "over_quota" && f.message == "try later"));
+        assert!(matches!(client.command([9;16], "r", b"x").await, Err(Error::Failure(f)) if f.code == "over_quota"));
+        assert!(matches!(client.open_channel("r", b"x").await, Err(Error::Failure(f)) if f.code == "over_quota"));
+        internal.store(true, Ordering::SeqCst);
+        assert!(matches!(client.query("r", b"x").await, Err(Error::Failure(f)) if f.code == "internal"));
+        assert_eq!(asked.load(Ordering::SeqCst), 7);
+    }).await.unwrap();
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn unauthorized_requests_never_reach_admission_or_payload_checks() {
+    use keywire::state::{
+        authorization::Authorizer,
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{Admission, ChannelRoutes, CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        2,
+    )
+    .unwrap();
+    let channels = ChannelRoutes::new(limits, Duration::ZERO, 2).unwrap();
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_secs(2), |_, request| async move {
+            request.name != "r"
+        })
+        .unwrap(),
+    );
+    let server = QueryServer::new_with_commands(
+        16,
+        limits,
+        Timeouts::default(),
+        2,
+        commands.clone(),
+        Some(authorizer),
+    )
+    .unwrap();
+    server.serve_channels(channels.clone()).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let options = RequestOptions {
+        max_payload: Some(8),
+        ..Default::default()
+    };
+    for (name, access) in [("r", Access::MEMBERS), ("nodes", Access::NODES)] {
+        server
+            .handle_with_admission(
+                name,
+                access,
+                options,
+                |_, _| async { panic!("unauthorized query ran") },
+                {
+                    let asked = asked.clone();
+                    move |_, _, _| {
+                        let asked = asked.clone();
+                        async move {
+                            asked.fetch_add(1, Ordering::SeqCst);
+                            Admission::accepted(None)
+                        }
+                    }
+                },
+            )
+            .unwrap();
+        commands
+            .handle_with_admission(
+                name,
+                access,
+                options,
+                |_, _, _, _, _| panic!("unauthorized command ran"),
+                {
+                    let asked = asked.clone();
+                    move |_, _, _, _| {
+                        let asked = asked.clone();
+                        async move {
+                            asked.fetch_add(1, Ordering::SeqCst);
+                            Admission::accepted(None)
+                        }
+                    }
+                },
+            )
+            .unwrap();
+        channels
+            .handle_with_admission(
+                name,
+                access,
+                options,
+                |_, _, _, _| async { panic!("unauthorized channel ran") },
+                {
+                    let asked = asked.clone();
+                    move |_, _, _, _| {
+                        let asked = asked.clone();
+                        async move {
+                            asked.fetch_add(1, Ordering::SeqCst);
+                            Admission::accepted(None)
+                        }
+                    }
+                },
+            )
+            .unwrap();
+    }
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for name in ["r", "nodes"] {
+            assert!(matches!(client.query(name, b"x").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+            assert!(matches!(client.command([1;16], name, b"x").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+            assert!(matches!(client.open_channel(name, b"x").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+            assert!(matches!(client.query(name, b"123456789").await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }).await.unwrap();
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn cut_payloads_and_lost_connections_release_admission_once() {
+    use keywire::state::{
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{Admission, ChannelRoutes, CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap();
+    let channels = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
+    let server =
+        QueryServer::new_with_commands(16, limits, Timeouts::default(), 1, commands.clone(), None)
+            .unwrap();
+    server.serve_channels(channels.clone()).unwrap();
+    let admitted = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(AtomicUsize::new(0));
+    let decision = |size: usize, admitted: Arc<tokio::sync::Notify>, released: Arc<AtomicUsize>| async move {
+        assert_eq!(size, 1000);
+        admitted.notify_one();
+        Admission::accepted(Some(Box::new(move || {
+            released.fetch_add(1, Ordering::SeqCst);
+        })))
+    };
+    server
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _| async { panic!("query ran") },
+            {
+                let (admitted, released) = (admitted.clone(), released.clone());
+                move |_, _, size| decision(size, admitted.clone(), released.clone())
+            },
+        )
+        .unwrap();
+    commands
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _, _, _, _| panic!("command ran"),
+            {
+                let (admitted, released) = (admitted.clone(), released.clone());
+                move |_, _, _, size| decision(size, admitted.clone(), released.clone())
+            },
+        )
+        .unwrap();
+    channels
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            |_, _, _, _| async { panic!("channel ran") },
+            {
+                let (admitted, released) = (admitted.clone(), released.clone());
+                move |_, _, _, size| decision(size, admitted.clone(), released.clone())
+            },
+        )
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let conn = dial.unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let bodies = [
+            Body::Query(state::Query {
+                name: "r".into(),
+                args: vec![0; 1000].into(),
+            }),
+            Body::OpenChannel(state::OpenChannel {
+                name: "r".into(),
+                payload: vec![0; 1000].into(),
+            }),
+            Body::Command(state::Command {
+                id: vec![1; 16].into(),
+                name: "r".into(),
+                payload: vec![0; 1000].into(),
+            }),
+            Body::Command(state::Command {
+                id: vec![2; 16].into(),
+                name: "r".into(),
+                payload: vec![0; 1000].into(),
+            }),
+        ];
+        for (index, body) in bodies.into_iter().enumerate() {
+            let stream = conn.open_extension_stream(16, false).await.unwrap();
+            let mut frame = Vec::new();
+            wire::write(
+                &mut frame,
+                &state::Envelope {
+                    version: 1,
+                    body: Some(body),
+                },
+                4096,
+            )
+            .unwrap();
+            let prefix = &frame[..frame.len() - 500];
+            let mut written = 0;
+            while written < prefix.len() {
+                written += stream.write(&prefix[written..]).await.unwrap();
+            }
+            admitted.notified().await;
+            if index == 3 {
+                client_net.close();
+            } else {
+                stream.close_write().await.unwrap();
+                let error = stream.read(&mut [0; 1]).await.unwrap_err();
+                let keywire::connection_stream::StreamError::Io(error) = error else {
+                    panic!("unexpected stream error")
+                };
+                assert_eq!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<keywire::mux::ResetError>()),
+                    Some(&keywire::mux::ResetError {
+                        code: 0,
+                        remote: true
+                    })
+                );
+            }
+            while released.load(Ordering::SeqCst) < index + 1 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(released.load(Ordering::SeqCst), index + 1);
+        }
+    })
+    .await
+    .unwrap();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn admission_release_waits_for_cancelled_handlers_to_return() {
+    use keywire::state::{
+        authorization::Authorizer,
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{
+            OwnedState,
+            commands::{Commands, HandlerError},
+        },
+        query_server::{Admission, ChannelRoutes, CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap();
+    let channels = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_secs(2), {
+            let allowed = allowed.clone();
+            move |_, _| {
+                let allowed = allowed.clone();
+                async move { allowed.load(Ordering::SeqCst) }
+            }
+        })
+        .unwrap(),
+    );
+    let server = QueryServer::new_with_commands(
+        16,
+        limits,
+        Timeouts::default(),
+        1,
+        commands.clone(),
+        Some(authorizer),
+    )
+    .unwrap();
+    server.serve_channels(channels.clone()).unwrap();
+    let started = Arc::new(AtomicUsize::new(0));
+    let returned = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let early = Arc::new(AtomicBool::new(false));
+    let admit = |returned: Arc<AtomicUsize>, releases: Arc<AtomicUsize>, early: Arc<AtomicBool>| async move {
+        Admission::accepted(Some(Box::new(move || {
+            let count = releases.fetch_add(1, Ordering::SeqCst) + 1;
+            if returned.load(Ordering::SeqCst) < count {
+                early.store(true, Ordering::SeqCst);
+            }
+        })))
+    };
+    server
+        .handle_with_context(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            {
+                let (started, returned) = (started.clone(), returned.clone());
+                move |mut context, _, _| {
+                    let (started, returned) = (started.clone(), returned.clone());
+                    async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        context.cancelled().await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        returned.fetch_add(1, Ordering::SeqCst);
+                        Ok(Vec::new())
+                    }
+                }
+            },
+            {
+                let (returned, releases, early) =
+                    (returned.clone(), releases.clone(), early.clone());
+                move |_, _, _, _| admit(returned.clone(), releases.clone(), early.clone())
+            },
+        )
+        .unwrap();
+    channels
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            {
+                let (started, returned) = (started.clone(), returned.clone());
+                move |mut context, _, _, _| {
+                    let (started, returned) = (started.clone(), returned.clone());
+                    async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        context.cancelled().await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        returned.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                }
+            },
+            {
+                let (returned, releases, early) =
+                    (returned.clone(), releases.clone(), early.clone());
+                move |_, _, _, _| admit(returned.clone(), releases.clone(), early.clone())
+            },
+        )
+        .unwrap();
+    commands
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            {
+                let (started, returned) = (started.clone(), returned.clone());
+                move |context, _, _, _, _| {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    while !context.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    returned.fetch_add(1, Ordering::SeqCst);
+                    Err(HandlerError::Failed(keywire::state::owned::Error::Stopped))
+                }
+            },
+            {
+                let (returned, releases, early) =
+                    (returned.clone(), releases.clone(), early.clone());
+                move |_, _, _, _| admit(returned.clone(), releases.clone(), early.clone())
+            },
+        )
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let conn = dial.unwrap();
+    let client = Client::new(conn.clone(), Options::default()).unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let channel = conn.open_extension_stream(16, false).await.unwrap();
+        async_wire::write(&channel, &state::Envelope { version: 1, body: Some(Body::OpenChannel(state::OpenChannel { name: "r".into(), payload: vec![].into() })) }, 4096).await.unwrap();
+        let (opened, _) = async_wire::read(&channel, 4096, wire::Counts { page_entries: 16, max_collections: 16 }).await.unwrap();
+        assert!(matches!(opened.body, Some(Body::ChannelOpened(_))));
+        while started.load(Ordering::SeqCst) < 1 { tokio::task::yield_now().await; }
+        channel.reset(0).await.unwrap();
+        while releases.load(Ordering::SeqCst) < 1 { tokio::task::yield_now().await; }
+        let query = client.query("r", b""); tokio::pin!(query);
+        loop { tokio::select! { result = &mut query => panic!("query ended early: {result:?}"), _ = tokio::task::yield_now() => {} } if started.load(Ordering::SeqCst) >= 2 { break; } }
+        allowed.store(false, Ordering::SeqCst); server.reauthorize().await.unwrap();
+        assert!(matches!(query.await, Err(Error::Failure(f)) if f.code == "forbidden"));
+        while releases.load(Ordering::SeqCst) < 2 { tokio::task::yield_now().await; }
+        allowed.store(true, Ordering::SeqCst); server.reauthorize().await.unwrap();
+        let query = client.query("r", b""); let command = client.command([1;16], "r", b""); tokio::pin!(query); tokio::pin!(command);
+        loop { tokio::select! { result = &mut query => panic!("query ended early: {result:?}"), result = &mut command => panic!("command ended early: {result:?}"), _ = tokio::task::yield_now() => {} } if started.load(Ordering::SeqCst) >= 4 { break; } }
+        client_net.close();
+        let _ = tokio::join!(query, command);
+        while releases.load(Ordering::SeqCst) < 4 { tokio::task::yield_now().await; }
+        assert_eq!(returned.load(Ordering::SeqCst), 4);
+        assert_eq!(releases.load(Ordering::SeqCst), 4);
+        assert!(!early.load(Ordering::SeqCst));
+    }).await.unwrap();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn log_routes_choose_longest_prefix_and_history_handles_mid_read_trim() {
+    use keywire::{
+        network::Peer,
+        state::{
+            client::LogFrom,
+            config::{Access, Timeouts},
+            limits::Limits,
+            logs::{LogPage, MemLogs, MemLogsLimits},
+            query_server::{LogError, LogRoutes, LogSource, QueryContext, QueryServer},
+        },
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Trimming {
+        logs: Arc<MemLogs>,
+        armed: AtomicBool,
+    }
+    impl LogSource for Trimming {
+        fn read_log(
+            &self,
+            _: QueryContext,
+            _: Peer,
+            name: &str,
+            from: u64,
+            count: usize,
+            bytes: usize,
+        ) -> Result<LogPage, LogError> {
+            if from < 8 && self.armed.swap(false, Ordering::SeqCst) {
+                for _ in 0..6 {
+                    self.logs
+                        .append(name, &[&[255]])
+                        .map_err(|_| LogError::Internal)?;
+                }
+            }
+            self.logs
+                .read(name, from, count, bytes)
+                .map_err(|_| LogError::Internal)
+        }
+    }
+    let limits = Limits {
+        page_bytes: 1024,
+        ..Default::default()
+    };
+    let routes = LogRoutes::new(limits, 3).unwrap();
+    let make = |entries| {
+        Arc::new(
+            MemLogs::new(
+                MemLogsLimits {
+                    logs: 2,
+                    entries,
+                    bytes: 1 << 20,
+                    name_bytes: 64,
+                },
+                |_| {},
+            )
+            .unwrap(),
+        )
+    };
+    let outer = make(10);
+    let inner = make(10);
+    let trim_log = make(10);
+    outer.append("tx/a", &[b"outer"]).unwrap();
+    inner.append("tx/a", &[b"inner"]).unwrap();
+    for n in 0..10u8 {
+        trim_log.append("trim", &[&[n; 400]]).unwrap();
+    }
+    let epoch = trim_log.read("trim", 0, 1, 1024).unwrap().epoch;
+    let trim = Arc::new(Trimming {
+        logs: trim_log,
+        armed: AtomicBool::new(true),
+    });
+    routes.register("", Access::MEMBERS, false, outer).unwrap();
+    routes
+        .register("tx/", Access::MEMBERS, false, inner)
+        .unwrap();
+    routes
+        .register("trim", Access::MEMBERS, false, trim)
+        .unwrap();
+    let server =
+        QueryServer::new_with_logs(16, limits, Timeouts::default(), 1, routes, None).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(
+        dial.unwrap(),
+        Options {
+            limits,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut sub = client
+            .subscribe_log("tx/a", LogFrom::default())
+            .await
+            .unwrap();
+        let batch = sub.next().await.unwrap();
+        assert_eq!(batch.entries, vec![b"inner".to_vec()]);
+        sub.close().await.unwrap();
+        let batch = client.read_log("trim", epoch, 10, 10, 4096).await.unwrap();
+        assert_eq!(batch.offset, 6);
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry[0])
+                .collect::<Vec<_>>(),
+            [6, 7, 8, 9]
+        );
+    })
+    .await
+    .unwrap();
+    client_net.close();
+    server_net.close();
+}
+
+#[tokio::test]
+async fn payload_read_deadline_covers_query_command_and_channel() {
+    use keywire::state::{
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{Admission, ChannelRoutes, CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::from_secs(30),
+        1,
+    )
+    .unwrap();
+    let channels = ChannelRoutes::new(limits, Duration::from_secs(30), 1).unwrap();
+    let timeouts = Timeouts {
+        request: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let server =
+        QueryServer::new_with_commands(16, limits, timeouts, 1, commands.clone(), None).unwrap();
+    server.serve_channels(channels.clone()).unwrap();
+    let options = RequestOptions {
+        read_timeout: Some(Duration::from_secs(10)),
+        deadline: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let admitted = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(AtomicUsize::new(0));
+    let decision = |size: usize, admitted: Arc<tokio::sync::Notify>, released: Arc<AtomicUsize>| async move {
+        assert_eq!(size, 1000);
+        admitted.notify_one();
+        Admission::accepted(Some(Box::new(move || {
+            released.fetch_add(1, Ordering::SeqCst);
+        })))
+    };
+    server
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            options,
+            |_, _| async { panic!("incomplete query ran") },
+            {
+                let (admitted, released) = (admitted.clone(), released.clone());
+                move |_, _, size| decision(size, admitted.clone(), released.clone())
+            },
+        )
+        .unwrap();
+    commands
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            options,
+            |_, _, _, _, _| panic!("incomplete command ran"),
+            {
+                let (admitted, released) = (admitted.clone(), released.clone());
+                move |_, _, _, size| decision(size, admitted.clone(), released.clone())
+            },
+        )
+        .unwrap();
+    channels
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            options,
+            |_, _, _, _| async { panic!("incomplete channel ran") },
+            {
+                let (admitted, released) = (admitted.clone(), released.clone());
+                move |_, _, _, size| decision(size, admitted.clone(), released.clone())
+            },
+        )
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let conn = dial.unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let bodies = [
+            Body::Query(state::Query {
+                name: "r".into(),
+                args: vec![0; 1000].into(),
+            }),
+            Body::Command(state::Command {
+                id: vec![1; 16].into(),
+                name: "r".into(),
+                payload: vec![0; 1000].into(),
+            }),
+            Body::OpenChannel(state::OpenChannel {
+                name: "r".into(),
+                payload: vec![0; 1000].into(),
+            }),
+        ];
+        for (index, body) in bodies.into_iter().enumerate() {
+            let stream = conn.open_extension_stream(16, false).await.unwrap();
+            let mut frame = Vec::new();
+            wire::write(
+                &mut frame,
+                &state::Envelope {
+                    version: 1,
+                    body: Some(body),
+                },
+                4096,
+            )
+            .unwrap();
+            let head = &frame[..frame.len() - 1000];
+            let mut written = 0;
+            while written < head.len() {
+                written += stream.write(&head[written..]).await.unwrap();
+            }
+            admitted.notified().await;
+            let started = std::time::Instant::now();
+            for _ in 0..5 {
+                stream.write(&[0]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if index == 1 {
+                let error = stream.read(&mut [0; 1]).await.unwrap_err();
+                let keywire::connection_stream::StreamError::Io(error) = error else {
+                    panic!("unexpected stream error")
+                };
+                assert_eq!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<keywire::mux::ResetError>()),
+                    Some(&keywire::mux::ResetError {
+                        code: 1,
+                        remote: true
+                    })
+                );
+            } else {
+                let (reply, _) = async_wire::read(
+                    &stream,
+                    4096,
+                    wire::Counts {
+                        page_entries: 16,
+                        max_collections: 16,
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(matches!(reply.body, Some(Body::Failure(f)) if f.code == "timeout"));
+            }
+            assert!(started.elapsed() >= Duration::from_millis(800));
+            while released.load(Ordering::SeqCst) < index + 1 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(released.load(Ordering::SeqCst), index + 1);
+        }
+    })
+    .await
+    .unwrap();
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn blob_client_rejects_forged_hashes_corrupt_chunks_and_short_or_crossing_pages() {
+    use keywire::state::{blob_client::BlobRead, blobtree, limits::Limits};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let selected = Arc::new(AtomicUsize::new(0));
+    let data = Arc::new((0..131_072).map(|n| (n % 251) as u8).collect::<Vec<_>>());
+    let (digest, hashes) = blobtree::hash_blob(data.as_slice(), data.len() as u64, 65_536).unwrap();
+    let extension = Extension::new(16, {
+        let (selected, data) = (selected.clone(), data.clone());
+        move |_, stream| {
+            let (selected, data, hashes) = (selected.clone(), data.clone(), hashes.clone());
+            async move {
+                let _ = async_wire::read(
+                    &stream,
+                    4096,
+                    wire::Counts {
+                        page_entries: 16,
+                        max_collections: 16,
+                    },
+                )
+                .await
+                .unwrap();
+                let versioned = |version, body| state::Envelope {
+                    version,
+                    body: Some(body),
+                };
+                if async_wire::write(
+                    &stream,
+                    &versioned(
+                        1,
+                        Body::BlobHead(state::BlobHead {
+                            size: data.len() as u64,
+                            digest: digest.to_vec().into(),
+                        }),
+                    ),
+                    262_144,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                let mode = selected.load(Ordering::SeqCst);
+                let mut list = hashes.concat();
+                if mode == 0 {
+                    list[32] ^= 1;
+                }
+                if async_wire::write(
+                    &stream,
+                    &versioned(
+                        0,
+                        Body::BlobHashes(state::BlobHashes {
+                            hashes: list.into(),
+                        }),
+                    ),
+                    262_144,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                let mut page = data[..if mode == 2 { 65_537 } else { 65_536 }].to_vec();
+                if mode == 1 {
+                    page[5] ^= 1;
+                }
+                let _ = async_wire::write(
+                    &stream,
+                    &versioned(0, Body::Blob(state::Blob { data: page.into() })),
+                    262_144,
+                )
+                .await;
+                let _ = stream.close_write().await;
+            }
+        }
+    })
+    .unwrap();
+    let (client_net, server_net, owner_key) = networks(extension);
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(
+        dial.unwrap(),
+        Options {
+            limits: Limits {
+                chunk_size: 65_536,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for mode in 0..4 {
+            selected.store(mode, Ordering::SeqCst);
+            let mut output = Vec::with_capacity(data.len());
+            let failure = client
+                .read_blob("blob/x", &mut output, BlobRead::default())
+                .await
+                .unwrap_err();
+            match mode {
+                0 => assert!(matches!(*failure.error, Error::Failure(f) if f.code == "digest")),
+                1 => assert!(matches!(*failure.error, Error::Failure(f) if f.code == "corrupt")),
+                2 => assert!(matches!(*failure.error, Error::InvalidExchange)),
+                _ => assert!(matches!(*failure.error, Error::Failure(f) if f.code == "short")),
+            }
+            if mode == 3 {
+                assert_eq!(output, data[..65_536]);
+            } else {
+                assert!(output.is_empty());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    client_net.close();
+    server_net.close();
+}
+
+#[tokio::test]
+async fn blob_upload_refuses_a_source_changed_after_hashing() {
+    use keywire::{
+        network::Peer,
+        state::{
+            config::{Access, Timeouts},
+            limits::Limits,
+            query_server::{
+                BlobError, BlobRoutes, BlobSink, BlobUpload, QueryContext, QueryServer,
+            },
+        },
+    };
+    use std::{
+        io::{self, Seek, SeekFrom},
+        pin::Pin,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+    struct Changing {
+        inner: std::io::Cursor<Vec<u8>>,
+        hashed: bool,
+    }
+    impl AsyncRead for Changing {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            output: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let position = self.inner.position() as usize;
+            let n = output
+                .remaining()
+                .min(self.inner.get_ref().len().saturating_sub(position));
+            if n != 0 {
+                output.put_slice(&self.inner.get_ref()[position..position + n]);
+                if self.hashed && position >= 2 * 65_536 {
+                    let start = output.filled().len() - n;
+                    output.filled_mut()[start] ^= 1;
+                }
+                self.inner.set_position((position + n) as u64);
+                if position + n == self.inner.get_ref().len() {
+                    self.hashed = true;
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncSeek for Changing {
+        fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+            self.inner.seek(position).map(|_| ())
+        }
+        fn poll_complete(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<u64>> {
+            Poll::Ready(Ok(self.inner.position()))
+        }
+    }
+    struct Sink {
+        written: Arc<AtomicUsize>,
+        aborts: Arc<AtomicUsize>,
+        commits: Arc<AtomicUsize>,
+    }
+    impl BlobSink for Sink {
+        fn begin_blob(
+            &self,
+            _: QueryContext,
+            _: Peer,
+            _: &str,
+            _: u64,
+            _: [u8; 32],
+        ) -> Result<Box<dyn BlobUpload>, BlobError> {
+            Ok(Box::new(Self {
+                written: self.written.clone(),
+                aborts: self.aborts.clone(),
+                commits: self.commits.clone(),
+            }))
+        }
+    }
+    impl BlobUpload for Sink {
+        fn held(&self) -> u64 {
+            0
+        }
+        fn write_chunk(&mut self, _: QueryContext, _: u64, _: &[u8]) -> Result<(), BlobError> {
+            self.written.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn commit(&mut self, _: QueryContext, _: &[[u8; 32]]) -> Result<String, BlobError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            Ok("stored".into())
+        }
+        fn abort(&mut self, _: QueryContext) {
+            self.aborts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let limits = Limits {
+        chunk_size: 65_536,
+        ..Default::default()
+    };
+    let routes = BlobRoutes::new(limits, Timeouts::default(), 1).unwrap();
+    let written = Arc::new(AtomicUsize::new(0));
+    let aborts = Arc::new(AtomicUsize::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
+    routes
+        .sink(
+            "upload/",
+            Access::MEMBERS,
+            Arc::new(Sink {
+                written: written.clone(),
+                aborts: aborts.clone(),
+                commits: commits.clone(),
+            }),
+        )
+        .unwrap();
+    let server = QueryServer::new(16, limits, Timeouts::default(), 1).unwrap();
+    server.serve_blobs(routes).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(
+        dial.unwrap(),
+        Options {
+            limits,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    accept.unwrap();
+    let mut source = Changing {
+        inner: std::io::Cursor::new(vec![7; 3 * 65_536]),
+        hashed: false,
+    };
+    assert!(
+        matches!(client.write_blob("upload/", &mut source, 3 * 65_536).await, Err(Error::Failure(f)) if f.code == "changed")
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while aborts.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(aborts.load(Ordering::SeqCst), 1);
+    assert!(written.load(Ordering::SeqCst) <= 2);
+    assert_eq!(commits.load(Ordering::SeqCst), 0);
+    client_net.close();
+    server_net.close();
+}
+
+#[tokio::test]
+async fn resumed_blob_upload_is_reauthorized_before_sink_reopens() {
+    use keywire::{
+        network::Peer,
+        state::{
+            authorization::{Authorizer, Kind},
+            config::{Access, Timeouts},
+            limits::Limits,
+            query_server::{
+                BlobError, BlobRoutes, BlobSink, BlobUpload, QueryContext, QueryServer,
+            },
+        },
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Sink {
+        begins: Arc<AtomicUsize>,
+    }
+    impl BlobSink for Sink {
+        fn begin_blob(
+            &self,
+            _: QueryContext,
+            _: Peer,
+            _: &str,
+            _: u64,
+            _: [u8; 32],
+        ) -> Result<Box<dyn BlobUpload>, BlobError> {
+            self.begins.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Self {
+                begins: self.begins.clone(),
+            }))
+        }
+    }
+    impl BlobUpload for Sink {
+        fn held(&self) -> u64 {
+            0
+        }
+        fn write_chunk(&mut self, _: QueryContext, index: u64, _: &[u8]) -> Result<(), BlobError> {
+            if index == 1 {
+                Err(BlobError::Internal)
+            } else {
+                Ok(())
+            }
+        }
+        fn commit(&mut self, _: QueryContext, _: &[[u8; 32]]) -> Result<String, BlobError> {
+            panic!("failed upload committed")
+        }
+        fn abort(&mut self, _: QueryContext) {}
+    }
+    let limits = Limits {
+        chunk_size: 65_536,
+        ..Default::default()
+    };
+    let routes = BlobRoutes::new(limits, Timeouts::default(), 1).unwrap();
+    let begins = Arc::new(AtomicUsize::new(0));
+    routes
+        .sink(
+            "upload/",
+            Access::MEMBERS,
+            Arc::new(Sink {
+                begins: begins.clone(),
+            }),
+        )
+        .unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_secs(2), {
+            let (denied, checks) = (denied.clone(), checks.clone());
+            move |_, request| {
+                let (denied, checks) = (denied.clone(), checks.clone());
+                async move {
+                    assert_eq!(request.kind, Kind::WriteBlob);
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    !denied.load(Ordering::SeqCst)
+                }
+            }
+        })
+        .unwrap(),
+    );
+    let server =
+        QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer).unwrap();
+    server.serve_blobs(routes).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(
+        dial.unwrap(),
+        Options {
+            limits,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    accept.unwrap();
+    let data = vec![7; 3 * 65_536];
+    assert!(
+        matches!(client.write_blob("upload/", &mut std::io::Cursor::new(&data), data.len() as u64).await, Err(Error::Failure(f)) if f.code == "internal")
+    );
+    denied.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(client.write_blob("upload/", &mut std::io::Cursor::new(&data), data.len() as u64).await, Err(Error::Failure(f)) if f.code == "forbidden")
+    );
+    assert_eq!(begins.load(Ordering::SeqCst), 1);
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    client_net.close();
+    server_net.close();
+}
+
+#[tokio::test]
+async fn requests_without_deadlines_wait_for_held_reauthorization() {
+    use keywire::state::{
+        authorization::Authorizer,
+        collections::Declarations,
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        owned::{OwnedState, commands::Commands},
+        query_server::{Admission, ChannelRoutes, CommandRoutes, QueryServer},
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let limits = Limits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = CommandRoutes::new(
+        Arc::new(Commands::open(state.clone()).unwrap()),
+        Duration::from_secs(30),
+        1,
+    )
+    .unwrap();
+    let channels = ChannelRoutes::new(limits, Duration::from_secs(30), 1).unwrap();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let checking = Arc::new(tokio::sync::Notify::new());
+    let allow = Arc::new(tokio::sync::Notify::new());
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_secs(30), {
+            let (checks, checking, allow) = (checks.clone(), checking.clone(), allow.clone());
+            move |_, _| {
+                let (checks, checking, allow) = (checks.clone(), checking.clone(), allow.clone());
+                async move {
+                    if checks.fetch_add(1, Ordering::SeqCst) > 0 {
+                        checking.notify_one();
+                        allow.notified().await;
+                    }
+                    true
+                }
+            }
+        })
+        .unwrap(),
+    );
+    let server = QueryServer::new_with_commands(
+        16,
+        limits,
+        Timeouts {
+            request: Duration::from_secs(30),
+            ..Default::default()
+        },
+        1,
+        commands.clone(),
+        Some(authorizer),
+    )
+    .unwrap();
+    server.serve_channels(channels.clone()).unwrap();
+    let admitted = Arc::new(tokio::sync::Notify::new());
+    let releases = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let decision = |size: usize, admitted: Arc<tokio::sync::Notify>, releases: Arc<AtomicUsize>| async move {
+        assert_eq!(size, 10);
+        admitted.notify_one();
+        Admission::accepted(Some(Box::new(move || {
+            releases.fetch_add(1, Ordering::SeqCst);
+        })))
+    };
+    server
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            {
+                let calls = calls.clone();
+                move |_, payload| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(payload)
+                    }
+                }
+            },
+            {
+                let (admitted, releases) = (admitted.clone(), releases.clone());
+                move |_, _, size| decision(size, admitted.clone(), releases.clone())
+            },
+        )
+        .unwrap();
+    commands
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            {
+                let calls = calls.clone();
+                move |_, _, _, _, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            {
+                let (admitted, releases) = (admitted.clone(), releases.clone());
+                move |_, _, _, size| decision(size, admitted.clone(), releases.clone())
+            },
+        )
+        .unwrap();
+    channels
+        .handle_with_admission(
+            "r",
+            Access::MEMBERS,
+            RequestOptions::default(),
+            {
+                let calls = calls.clone();
+                move |_, _, _, _| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                }
+            },
+            {
+                let (admitted, releases) = (admitted.clone(), releases.clone());
+                move |_, _, _, size| decision(size, admitted.clone(), releases.clone())
+            },
+        )
+        .unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let conn = dial.unwrap();
+    accept.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let bodies = [
+            Body::Query(state::Query { name: "r".into(), args: vec![1;10].into() }),
+            Body::Command(state::Command { id: vec![1;16].into(), name: "r".into(), payload: vec![1;10].into() }),
+            Body::OpenChannel(state::OpenChannel { name: "r".into(), payload: vec![1;10].into() }),
+        ];
+        for (index, body) in bodies.into_iter().enumerate() {
+            checks.store(0, Ordering::SeqCst);
+            let stream = conn.open_extension_stream(16, false).await.unwrap(); let mut frame = Vec::new();
+            wire::write(&mut frame, &state::Envelope { version: 1, body: Some(body) }, 4096).unwrap();
+            let split = frame.len() - 10; let mut sent = 0; while sent < split { sent += stream.write(&frame[sent..split]).await.unwrap(); }
+            admitted.notified().await;
+            let recheck = server.reauthorize(); tokio::pin!(recheck);
+            tokio::select! { _ = checking.notified() => {}, result = &mut recheck => panic!("reauthorization ended early: {result:?}") }
+            let mut sent = split; while sent < frame.len() { sent += stream.write(&frame[sent..]).await.unwrap(); }
+            assert!(tokio::time::timeout(Duration::from_millis(1500), async { while releases.load(Ordering::SeqCst) == index { tokio::task::yield_now().await; } }).await.is_err());
+            allow.notify_one(); recheck.await.unwrap();
+            let (answer, _) = async_wire::read(&stream, 4096, wire::Counts { page_entries: 16, max_collections: 16 }).await.unwrap();
+            assert!(!matches!(answer.body, Some(Body::Failure(_))));
+            if index == 2 { let _ = stream.reset(0).await; }
+            while releases.load(Ordering::SeqCst) < index + 1 { tokio::task::yield_now().await; }
+            assert_eq!(calls.load(Ordering::SeqCst), index + 1);
+        }
+    }).await.unwrap();
+    client_net.close();
+    server_net.close();
+    state.close_async().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_command_cancellation_distinguishes_unsent_and_unknown_outcomes() {
+    use keywire::state::{client::CancellationReason, limits::Limits};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mode = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let ended = Arc::new(tokio::sync::Notify::new());
+    let extension = Extension::new(16, {
+        let (mode, entered, ended) = (mode.clone(), entered.clone(), ended.clone());
+        move |_, stream| {
+            let (mode, entered, ended) = (mode.clone(), entered.clone(), ended.clone());
+            async move {
+                let current = mode.load(Ordering::SeqCst);
+                if current == 0 || current == 2 {
+                    let (request, _) = async_wire::read(
+                        &stream,
+                        4 << 20,
+                        wire::Counts {
+                            page_entries: 16,
+                            max_collections: 16,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let Some(Body::Command(command)) = request.body else {
+                        panic!("expected command")
+                    };
+                    if current == 2 {
+                        let outcome = if command.name == "reject" {
+                            state::command_result::Outcome::Rejected(state::Rejected {
+                                code: "no".into(),
+                                message: "refused".into(),
+                            })
+                        } else {
+                            state::command_result::Outcome::Accepted(state::Accepted {})
+                        };
+                        async_wire::write(
+                            &stream,
+                            &state::Envelope {
+                                version: 1,
+                                body: Some(Body::CommandResult(state::CommandResult {
+                                    outcome: Some(outcome),
+                                })),
+                            },
+                            4096,
+                        )
+                        .await
+                        .unwrap();
+                        let _ = stream.close_write().await;
+                        return;
+                    }
+                }
+                entered.notify_one();
+                stream.ended().await;
+                ended.notify_one();
+            }
+        }
+    })
+    .unwrap();
+    let (client_net, server_net, owner_key) = networks(extension);
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(
+        dial.unwrap(),
+        Options {
+            limits: Limits {
+                max_payload: 4 << 20,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    accept.unwrap();
+    assert!(matches!(
+        client
+            .command_with_cancellation(
+                [1; 16],
+                "run",
+                b"",
+                std::future::ready(CancellationReason::Cancelled)
+            )
+            .await,
+        Err(Error::Cancelled)
+    ));
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let request =
+        client.command_with_cancellation([2; 16], "run", b"", async { cancel_rx.await.unwrap() });
+    tokio::pin!(request);
+    tokio::select! { _ = entered.notified() => {}, result = &mut request => panic!("command ended early: {result:?}") }
+    cancel_tx.send(CancellationReason::Cancelled).unwrap();
+    assert!(
+        matches!(request.await, Err(Error::OutcomeUnknown(reason)) if matches!(*reason, Error::Cancelled))
+    );
+    tokio::time::timeout(Duration::from_secs(2), ended.notified())
+        .await
+        .unwrap();
+    mode.store(1, Ordering::SeqCst);
+    let payload = vec![7; 3 << 20];
+    let request = client.command_with_cancellation([3; 16], "run", &payload, async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        CancellationReason::DeadlineExceeded
+    });
+    tokio::pin!(request);
+    let result = tokio::time::timeout(Duration::from_secs(5), &mut request)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Err(Error::OutcomeUnknown(reason)) if matches!(*reason, Error::DeadlineExceeded))
+    );
+    mode.store(2, Ordering::SeqCst);
+    client
+        .command_with_cancellation([4; 16], "accept", b"", std::future::pending())
+        .await
+        .unwrap();
+    assert!(
+        matches!(client.command_with_cancellation([5;16], "reject", b"", std::future::pending()).await, Err(Error::Rejected(r)) if r.code == "no" && r.message == "refused")
+    );
+    client_net.close();
+    server_net.close();
+}
+
+#[tokio::test]
+async fn reauthorization_finishes_while_a_blob_response_is_flow_controlled() {
+    use keywire::{
+        network::Peer,
+        state::{
+            authorization::Authorizer,
+            blob_client::BlobRead,
+            blobtree,
+            config::{Access, Timeouts},
+            limits::Limits,
+            query_server::{
+                BlobError, BlobReader, BlobRoutes, BlobSource, QueryContext, QueryServer,
+            },
+        },
+    };
+    use std::{
+        pin::Pin,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll},
+    };
+    struct Source {
+        data: Arc<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+    }
+    struct Reader {
+        data: Arc<Vec<u8>>,
+        reads: Arc<AtomicUsize>,
+    }
+    impl BlobSource for Source {
+        fn open_blob(
+            &self,
+            _: QueryContext,
+            _: Peer,
+            _: &str,
+            _: &[u8],
+        ) -> Result<Option<Box<dyn BlobReader>>, BlobError> {
+            Ok(Some(Box::new(Reader {
+                data: self.data.clone(),
+                reads: self.reads.clone(),
+            })))
+        }
+    }
+    impl BlobReader for Reader {
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn digest(&self) -> [u8; 32] {
+            blobtree::hash_blob(self.data.as_slice(), self.size(), 65_536)
+                .unwrap()
+                .0
+        }
+        fn hashes(&mut self) -> Result<Vec<[u8; 32]>, BlobError> {
+            Ok(
+                blobtree::hash_blob(self.data.as_slice(), self.size(), 65_536)
+                    .unwrap()
+                    .1,
+            )
+        }
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let offset = offset as usize;
+            let n = out.len().min(self.data.len().saturating_sub(offset));
+            out[..n].copy_from_slice(&self.data[offset..offset + n]);
+            Ok(n)
+        }
+        fn close(&mut self) {}
+    }
+    struct Blocked(Arc<tokio::sync::Notify>);
+    impl tokio::io::AsyncWrite for Blocked {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.notify_one();
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    let limits = Limits {
+        chunk_size: 65_536,
+        ..Default::default()
+    };
+    let checks = Arc::new(AtomicUsize::new(0));
+    let authorizer = Arc::new(
+        Authorizer::new(limits, Duration::from_secs(5), {
+            let checks = checks.clone();
+            move |_, _| {
+                let checks = checks.clone();
+                async move {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    true
+                }
+            }
+        })
+        .unwrap(),
+    );
+    let server =
+        QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer).unwrap();
+    let routes = BlobRoutes::new(limits, Timeouts::default(), 1).unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    routes
+        .source(
+            "blob/",
+            Access::MEMBERS,
+            false,
+            Arc::new(Source {
+                data: Arc::new(vec![42; 4 << 20]),
+                reads: reads.clone(),
+            }),
+        )
+        .unwrap();
+    server.serve_blobs(routes).unwrap();
+    let (client_net, server_net, owner_key) = networks(server.extension().unwrap());
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dial, accept) = tokio::join!(
+        client_net.dial_path(FramedStream::new(left), owner_key),
+        server_net.accept_path(FramedStream::new(right))
+    );
+    let client = Client::new(
+        dial.unwrap(),
+        Options {
+            limits,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    accept.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mut writer = Blocked(entered.clone());
+    let read = client.read_blob("blob/x", &mut writer, BlobRead::default());
+    tokio::pin!(read);
+    tokio::select! { _ = entered.notified() => {}, result = &mut read => panic!("read ended before flow control: {result:?}") }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let count = reads.load(Ordering::SeqCst);
+    assert!(
+        count > 0 && count < 64,
+        "server did not block before the end of the blob: {count}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), server.reauthorize())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(checks.load(Ordering::SeqCst) >= 2);
+    client_net.close();
+    server_net.close();
+}
+
+#[tokio::test]
+async fn query_compression_depends_on_declaration_and_negotiated_feature() {
+    use keywire::state::{
+        config::{Access, RequestOptions, Timeouts},
+        limits::Limits,
+        query_server::QueryServer,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for features in [0, 1] {
+        let server = QueryServer::new(16, Limits::default(), Timeouts::default(), 2).unwrap();
+        for (name, compressed) in [("plain", false), ("zipped", true)] {
+            server
+                .handle(
+                    name,
+                    Access::MEMBERS,
+                    RequestOptions {
+                        compressed,
+                        ..Default::default()
+                    },
+                    |_, _| async { Ok(vec![b'x'; 48_000]) },
+                )
+                .unwrap();
+        }
+        let ext = Extension::new(16, |_, _| async {}).unwrap();
+        let (client_net, server_net, owner_key) =
+            networks_with_compression(ext, server.extension().unwrap(), Mode::Force, features);
+        let (left, right) = tokio::io::duplex(131_080);
+        let written = Arc::new(AtomicUsize::new(0));
+        let (dial, accept) = tokio::join!(
+            client_net.dial_path(FramedStream::new(left), owner_key),
+            server_net.accept_path(FramedStream::new(Counted {
+                inner: right,
+                written: written.clone()
+            }))
+        );
+        let client = Client::new(dial.unwrap(), Options::default()).unwrap();
+        accept.unwrap();
+        let mut sizes = [0; 2];
+        for (i, name) in ["plain", "zipped"].iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let before = written.load(Ordering::SeqCst);
+            assert_eq!(client.query(name, b"").await.unwrap(), vec![b'x'; 48_000]);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            sizes[i] = written.load(Ordering::SeqCst) - before;
+        }
+        if features == 1 {
+            assert!(sizes[1] * 3 < sizes[0], "{sizes:?}");
+        } else {
+            assert!(sizes[1] * 10 >= sizes[0] * 9, "{sizes:?}");
+        }
+        client_net.close();
+        server_net.close();
+    }
+}
+
+struct Counted {
+    inner: tokio::io::DuplexStream,
+    written: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl tokio::io::AsyncRead for Counted {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl tokio::io::AsyncWrite for Counted {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(n)) => {
+                self.written.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn shared_sync_compresses_only_declared_collections() {
+    use keywire::state::{
+        collections::{Collection, Declarations, Participants}, config::Timeouts,
+        limits::Limits, owned::OwnedState, query_server::QueryServer,
+        store::{MemLimits, MemStore},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn exchange(compressed: bool) -> usize {
+        let limits = Limits::default();
+        let state = || {
+            let mut plain = Collection::shared("plain");
+            plain.participants = Participants::Admitted;
+            let mut selected = Collection::shared("selected");
+            selected.participants = Participants::Admitted;
+            selected.compress = compressed;
+            Arc::new(OwnedState::open(Arc::new(MemStore::new(MemLimits::default()).unwrap()), Declarations::new(vec![plain, selected], limits, 2).unwrap(), limits).unwrap())
+        };
+        let receiver = state();
+        let sender = state();
+        let extension = |state: &Arc<OwnedState>| {
+            let server = QueryServer::new(20, limits, Timeouts::default(), 1).unwrap();
+            server.serve_collections(state.clone()).unwrap();
+            server.extension().unwrap()
+        };
+        let (member, owner, owner_key) = networks_with_compression(extension(&receiver), extension(&sender), Mode::Force, 1);
+        for i in 0..400 {
+            let name = format!("{i:04}");
+            let data = format!("record {i:04}: {}", "repeated ordinary content ".repeat(8));
+            sender.update(|tx| { tx.put("plain", &name, data.as_bytes())?; tx.put("selected", &name, data.as_bytes()) }).unwrap();
+        }
+        let (left, right) = tokio::io::duplex(131_080);
+        let written = Arc::new(AtomicUsize::new(0));
+        let (dial, accept) = tokio::join!(member.dial_path(FramedStream::new(left), owner_key), owner.accept_path(FramedStream::new(Counted { inner: right, written: written.clone() })));
+        let _dial = dial.unwrap();
+        let _accept = accept.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if receiver.get("plain", "0399").unwrap().is_some() && receiver.get("selected", "0399").unwrap().is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let count = written.load(Ordering::SeqCst);
+        member.close(); owner.close();
+        receiver.close_async().await.unwrap(); sender.close_async().await.unwrap();
+        count
+    }
+    let plain = exchange(false).await;
+    let compressed = exchange(true).await;
+    assert!(compressed * 10 >= plain * 4, "plain={plain}, compressed={compressed}");
+    assert!(compressed * 10 <= plain * 7, "plain={plain}, compressed={compressed}");
+}
+
+#[tokio::test]
+async fn revocation_ends_compressed_channel_drain_before_or_after_handler_returns() {
+    use keywire::state::{authorization::Authorizer, config::{Access, RequestOptions, Timeouts}, limits::Limits, query_server::{Admission, ChannelHandlerError, ChannelRoutes, QueryServer}};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    for revoke_before_return in [true, false] {
+        let limits = Limits::default();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let authorizer = Arc::new(Authorizer::new(limits, Duration::from_secs(5), {
+            let allowed = allowed.clone(); move |_, _| { let allowed = allowed.clone(); async move { allowed.load(Ordering::SeqCst) } }
+        }).unwrap());
+        let server = QueryServer::new_with_authorizer(16, limits, Timeouts::default(), 1, authorizer).unwrap();
+        let routes = ChannelRoutes::new(limits, Duration::ZERO, 1).unwrap();
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::new(tokio::sync::Notify::new());
+        let releases = Arc::new(AtomicUsize::new(0));
+        routes.handle_with_admission("burst", Access::MEMBERS, RequestOptions { compressed: true, deadline: Some(Duration::from_secs(20)), ..Default::default() }, {
+            let sent = sent.clone(); let finish = finish.clone();
+            move |_, _, _, channel| { let sent = sent.clone(); let finish = finish.clone(); async move {
+                let mut seed = 1u64;
+                for _ in 0..240 {
+                    let mut bytes = vec![0; 4096];
+                    for byte in &mut bytes { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; *byte = seed as u8; }
+                    channel.send(&bytes).await.map_err(|_| ChannelHandlerError::Internal)?;
+                }
+                sent.notify_one();
+                finish.notified().await;
+                Ok(())
+            }}
+        }, {
+            let released = released.clone(); let releases = releases.clone();
+            move |_, _, _, _| { let released = released.clone(); let releases = releases.clone(); async move { Admission::accepted(Some(Box::new(move || { releases.fetch_add(1, Ordering::SeqCst); released.notify_one(); }))) } }
+        }).unwrap();
+        server.serve_channels(routes).unwrap();
+        let ext = Extension::new(16, |_, _| async {}).unwrap();
+        let (client, owner, owner_key) = networks_with_compression(ext, server.extension().unwrap(), Mode::Force, 1);
+        let (left, right) = tokio::io::duplex(131_080);
+        let (dial, accept) = tokio::join!(client.dial_path(FramedStream::new(left), owner_key), owner.accept_path(FramedStream::new(right)));
+        let conn = dial.unwrap(); let _accepted = accept.unwrap();
+        let stream = conn.open_extension_stream(16, true).await.unwrap();
+        let request = state::Envelope { version: 1, body: Some(Body::OpenChannel(state::OpenChannel { name: "burst".into(), payload: Vec::new().into() })) };
+        async_wire::write(&stream, &request, 4096).await.unwrap();
+        let (opened, _) = async_wire::read(&stream, 4096, wire::Counts { page_entries: 1024, max_collections: 64 }).await.unwrap();
+        assert!(matches!(opened.body, Some(Body::ChannelOpened(_))));
+        tokio::time::timeout(Duration::from_secs(5), sent.notified()).await.unwrap();
+        if !revoke_before_return { finish.notify_one(); tokio::time::sleep(Duration::from_millis(300)).await; assert_eq!(releases.load(Ordering::SeqCst), 0); }
+        allowed.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(3), server.reauthorize()).await.unwrap().unwrap();
+        if revoke_before_return { finish.notify_one(); }
+        tokio::time::timeout(Duration::from_secs(3), released.notified()).await.unwrap();
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(3), stream.ended()).await.unwrap();
+        client.close(); owner.close();
+    }
 }

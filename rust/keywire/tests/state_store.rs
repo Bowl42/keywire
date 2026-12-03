@@ -25,6 +25,13 @@ fn bounded_updates_roll_back() {
     });
     assert!(matches!(err, Err(StoreError::Full)));
     assert_eq!(s.read_rows("a", 0, 10, 100).unwrap().head, 0);
+    assert!(matches!(
+        s.update(&mut |tx| {
+            tx.put("a", row("1", b"0123456789", false))?;
+            Ok(())
+        }),
+        Err(StoreError::Full)
+    ));
     s.update(&mut |tx| {
         tx.put("a", row("1", b"x", false))?;
         tx.put("b", row("1", b"", false))?;
@@ -38,6 +45,9 @@ fn bounded_updates_roll_back() {
         }),
         Err(StoreError::Full)
     ));
+    let page = s.read_rows("a", 0, 10, 100).unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.head, 2);
 }
 
 #[test]

@@ -75,6 +75,15 @@ pub struct Refusal {
     /// Versions offered in a version refusal.
     pub supported: Vec<u32>,
 }
+/// Why a caller cancelled a command request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancellationReason {
+    /// The caller requested cancellation.
+    Cancelled,
+    /// The caller's deadline elapsed.
+    DeadlineExceeded,
+}
+
 /// A client request failure.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -87,6 +96,12 @@ pub enum Error {
     /// Opening the request stream timed out.
     #[error("state stream open timed out")]
     OpenTimeout,
+    /// The caller cancelled the request.
+    #[error("state request cancelled")]
+    Cancelled,
+    /// The caller's request deadline elapsed.
+    #[error("state request deadline exceeded")]
+    DeadlineExceeded,
     /// Opening the stream failed before any request was sent.
     #[error("state stream open: {0}")]
     Open(#[from] network::Error),
@@ -165,6 +180,29 @@ impl Drop for Reset {
         }
     }
 }
+fn cancellation_error(reason: CancellationReason) -> Error {
+    match reason {
+        CancellationReason::Cancelled => Error::Cancelled,
+        CancellationReason::DeadlineExceeded => Error::DeadlineExceeded,
+    }
+}
+
+fn command_result(body: Body) -> Result<(), Error> {
+    match body {
+        Body::CommandResult(r) => match r.outcome {
+            Some(state::command_result::Outcome::Accepted(_)) => Ok(()),
+            Some(state::command_result::Outcome::Rejected(r)) => {
+                match refusal(r.code, r.message, vec![]) {
+                    Ok(r) => Err(Error::Rejected(r)),
+                    Err(e) => Err(Error::OutcomeUnknown(Box::new(e))),
+                }
+            }
+            None => Err(Error::OutcomeUnknown(Box::new(Error::InvalidExchange))),
+        },
+        _ => Err(Error::OutcomeUnknown(Box::new(Error::InvalidExchange))),
+    }
+}
+
 impl<O: Opener> Client<O> {
     /// Create a client and validate its frame and timeout limits.
     pub fn new(opener: O, options: Options) -> Result<Self, Error> {
@@ -417,20 +455,75 @@ impl<O: Opener> Client<O> {
             payload: payload.to_vec().into(),
         });
         let body = self.ask(body, false, true).await?;
-        match body {
-            Body::CommandResult(r) => match r.outcome {
-                Some(state::command_result::Outcome::Accepted(_)) => Ok(()),
-                Some(state::command_result::Outcome::Rejected(r)) => {
-                    match refusal(r.code, r.message, vec![]) {
-                        Ok(r) => Err(Error::Rejected(r)),
-                        Err(e) => Err(Error::OutcomeUnknown(Box::new(e))),
-                    }
-                }
-                None => Err(Error::OutcomeUnknown(Box::new(Error::InvalidExchange))),
-            },
-            _ => Err(Error::OutcomeUnknown(Box::new(Error::InvalidExchange))),
-        }
+        command_result(body)
     }
+
+    /// Submit a command while observing explicit caller cancellation.
+    ///
+    /// Cancellation before a stream opens is returned directly. Once sending
+    /// begins, cancellation returns [`Error::OutcomeUnknown`], because the
+    /// peer may have received and committed the command. The caller can read
+    /// back or resend the same identifier.
+    pub async fn command_with_cancellation<F>(
+        &self,
+        id: [u8; 16],
+        name: &str,
+        payload: &[u8],
+        cancellation: F,
+    ) -> Result<(), Error>
+    where
+        F: Future<Output = CancellationReason>,
+    {
+        self.check_input(name, payload)?;
+        tokio::pin!(cancellation);
+        let stream = tokio::select! {
+            biased;
+            reason = &mut cancellation => return Err(cancellation_error(reason)),
+            result = tokio::time::timeout(self.timeout, self.opener.open(self.service, false)) => {
+                result.map_err(|_| Error::OpenTimeout)??
+            }
+        };
+        stream.set_write_compression(false);
+        let guard = Reset(Arc::new(stream));
+        let body = Body::Command(state::Command {
+            id: id.to_vec().into(),
+            name: name.to_owned(),
+            payload: payload.to_vec().into(),
+        });
+        let env = state::Envelope {
+            version: wire::VERSION,
+            body: Some(body),
+        };
+        tokio::select! {
+            biased;
+            reason = &mut cancellation => return Err(cancellation_error(reason)),
+            () = std::future::ready(()) => {}
+        }
+        tokio::select! {
+            biased;
+            reason = &mut cancellation => return Err(Error::OutcomeUnknown(Box::new(cancellation_error(reason)))),
+            result = async_wire::write(guard.0.as_ref(), &env, self.frame) => {
+                result.map_err(|error| Error::OutcomeUnknown(Box::new(Error::Exchange(error))))?;
+            }
+        }
+        let result = tokio::select! {
+            biased;
+            reason = &mut cancellation => return Err(Error::OutcomeUnknown(Box::new(cancellation_error(reason)))),
+            result = async_wire::read(guard.0.as_ref(), self.frame, wire::Counts {
+                page_entries: self.limits.page_entries as usize,
+                max_collections: self.limits.max_collections as usize,
+            }) => result.map_err(Error::Exchange).and_then(|(env, _)| first(env)),
+        };
+        let body = match result {
+            Err(Error::Failure(ref failure)) if failure.code != "indeterminate" => {
+                return result.map(|_| ());
+            }
+            Err(error) => return Err(Error::OutcomeUnknown(Box::new(error))),
+            Ok(body) => body,
+        };
+        command_result(body)
+    }
+
     pub(super) fn check_input(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
         if name.len() > self.frame || bytes.len() > self.frame - name.len() {
             return Err(wire::Error::Frame.into());
