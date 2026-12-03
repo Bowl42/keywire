@@ -181,7 +181,7 @@ impl<O: Opener> Client<O> {
         if count > blobtree::MAX_BLOB_CHUNKS {
             return Err(Error::InvalidExchange);
         }
-        let mut hashes = vec![[0; 32]; count as usize];
+        let mut hashes = blobtree::hash_list(count).map_err(|_| Error::InvalidExchange)?;
         let mut got = 0;
         while got < hashes.len() {
             let body = next(stream.0.as_ref(), self.frame, self.limits)

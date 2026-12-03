@@ -539,6 +539,9 @@ impl Store {
             self.broken.store(true, Ordering::Release);
             return Err(StoreError::Indeterminate(e.to_string()));
         }
+        // SQLite refuses an explicit close if any statements remain open.
+        #[cfg(test)]
+        tx.native.conn.close().map_err(|(_, error)| db(error))?;
         result
     }
     fn read_inner(
@@ -1580,12 +1583,14 @@ mod tests {
         let path = dir.path().join("state.db");
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute("CREATE TABLE audit(id TEXT)", []).unwrap();
         drop(conn);
         let store = Store::new(&path, Options::default()).unwrap();
         store.update(&mut |t| {
             for i in 0..50 {
                 let id = i.to_string();
                 t.put("c", Row { id: id.clone(), ..Row::default() })?;
+                t.native().unwrap().downcast_mut::<Tx>().unwrap().execute("INSERT INTO audit VALUES (?1)", [id.as_str()])?;
                 assert!(t.get("c", &id)?.is_some());
             }
             let native = t.native().unwrap().downcast_mut::<Tx>().unwrap();
@@ -1593,7 +1598,57 @@ mod tests {
             assert_eq!(native.conn.prepare_cached(&query).map_err(db)?.get_status(StatementStatus::Run), 50);
             Ok(())
         }).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM audit", [], |r| r.get::<_, u64>(0))
+                .unwrap(),
+            50
+        );
     }
+    #[test]
+    fn concurrent_commits_and_rollbacks_close_all_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(conn);
+        let store = Arc::new(Store::new(path, Options::default()).unwrap());
+        let threads = (0..8)
+            .map(|worker| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for index in 0..10 {
+                        let id = format!("{worker}-{index}");
+                        let result = store.update(&mut |tx| {
+                            tx.put(
+                                "c",
+                                Row {
+                                    id: id.clone(),
+                                    ..Row::default()
+                                },
+                            )?;
+                            assert!(tx.get("c", &id)?.is_some());
+                            if index % 3 == 0 {
+                                Err(StoreError::Invalid)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        if index % 3 == 0 {
+                            assert!(matches!(result, Err(StoreError::Invalid)));
+                        } else {
+                            result.unwrap();
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(store.usage().unwrap().used.rows, 48);
+    }
+
     #[test]
     fn statement_cache_is_new_after_every_update_outcome() {
         use rusqlite::StatementStatus;
@@ -1644,6 +1699,40 @@ mod tests {
                 })
                 .unwrap();
         }
+        store.fail_end.store(1, Ordering::Relaxed);
+        let result = store.update(&mut |tx| {
+            for _ in 0..5 {
+                assert!(tx.get("c", "missing")?.is_none());
+            }
+            let native = tx.native().unwrap().downcast_mut::<Tx>().unwrap();
+            assert_eq!(
+                native
+                    .conn
+                    .prepare_cached(&native.sql(query))
+                    .map_err(db)?
+                    .get_status(StatementStatus::Run),
+                5
+            );
+            Ok(())
+        });
+        assert!(matches!(result, Err(StoreError::Indeterminate(_))));
+        drop(store);
+        let reopened = Store::new(&path, Options::default()).unwrap();
+        reopened
+            .update(&mut |tx| {
+                assert!(tx.get("c", "missing")?.is_none());
+                let native = tx.native().unwrap().downcast_mut::<Tx>().unwrap();
+                assert_eq!(
+                    native
+                        .conn
+                        .prepare_cached(&native.sql(query))
+                        .map_err(db)?
+                        .get_status(StatementStatus::Run),
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
     }
     #[test]
     fn failed_commit_or_rollback_refuses_further_updates() {

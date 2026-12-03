@@ -824,6 +824,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn role_discard_at_version_ceiling_stops_state() {
+        use crate::state::store::StoreError;
+        let limits = Limits::default();
+        let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+        let declarations =
+            Declarations::new(vec![Collection::shared("shared")], limits, 1).unwrap();
+        let state = Arc::new(OwnedState::open(store.clone(), declarations, limits).unwrap());
+        let feed = RoleFeed::new(Some(Role::Owner));
+        state
+            .attach(Attachment {
+                local_key: [7; 32],
+                role: feed.clone(),
+            })
+            .unwrap();
+        state
+            .update(|tx| tx.put("shared", "held", b"value"))
+            .unwrap();
+        store.set_head_for_test(i64::MAX as u64);
+        assert!(matches!(
+            store.update(&mut |tx| tx.discard("shared")),
+            Err(StoreError::Full)
+        ));
+        feed.set(Some(Role::Member), false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !state.is_stopped() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(state.get("shared", "held"), Err(Error::Stopped)));
+        assert_eq!(store.read_rows("shared", 0, 10, 100).unwrap().rows.len(), 1);
+        state.close_async().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn failed_role_discard_stops_state_and_keeps_store_rows() {
         use crate::state::store::{CommandKey, Outcome, Page, StoreError, StoreTx};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1049,6 +1085,11 @@ mod tests {
             state.read("owners", 0, 1, 1),
             Err(Error::Forbidden)
         ));
+        assert!(matches!(state.get("owners", "key"), Err(Error::Forbidden)));
+        assert!(matches!(
+            state.update(|tx| tx.put("owners", "key", b"secret")),
+            Err(Error::Forbidden)
+        ));
         let watch = state.watch("admitted", None).unwrap();
         let batch = watch.next().await.unwrap();
         assert!(batch.reset);
@@ -1227,6 +1268,15 @@ mod tests {
             )
             .unwrap(),
         );
+        let server = crate::state::query_server::QueryServer::new(
+            16,
+            limits,
+            crate::state::config::Timeouts::default(),
+            1,
+        )
+        .unwrap();
+        server.serve_collections(state.clone()).unwrap();
+        server.reauthorize().await.unwrap();
         let feed = RoleFeed::new(Some(Role::Owner));
         state
             .attach(Attachment {
@@ -1250,6 +1300,10 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(matches!(
+            server.reauthorize().await,
+            Err(crate::state::query_server::Error::Stopped)
+        ));
         state.close_async().await.unwrap();
     }
 

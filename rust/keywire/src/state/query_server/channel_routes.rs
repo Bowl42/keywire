@@ -550,7 +550,24 @@ impl ChannelRoutes {
                 }
                 return;
             },
-            _ = guard.denied() => { cancel.send_replace(true); match task.await { Ok(_) | Err(_) => {} } raw_failure(server, stream.as_ref(), "forbidden", "this peer may not make this request").await; return; },
+            _ = guard.denied() => {
+                cancel.send_replace(true);
+                match task.await { Ok(_) | Err(_) => {} }
+                if due.is_some() {
+                    let drained = tokio::select! {
+                        biased;
+                        result = stream.drain() => result.is_ok(),
+                        _ = guard.denied() => false,
+                    };
+                    if !drained {
+                        observe_refusal("forbidden", "this peer may not make this request");
+                        let _ = stream.reset(1).await;
+                        return;
+                    }
+                }
+                raw_failure(server, stream.as_ref(), "forbidden", "this peer may not make this request").await;
+                return;
+            },
         };
         let peer_cancelled = *cancel.borrow();
         cancel.send_replace(true);
