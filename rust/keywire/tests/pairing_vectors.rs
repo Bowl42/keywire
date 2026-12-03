@@ -199,6 +199,7 @@ fn request_validation_and_proofs() {
         decode_request, encode_request, sign_request_proof, verify_request_proof,
     };
     use keywire::proto::v1::PairRequest;
+    assert!(encode_request(&PairRequest::default()).is_err());
     let signing = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
     let mut req = PairRequest {
         kind: 1,

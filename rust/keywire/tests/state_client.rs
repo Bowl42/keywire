@@ -15380,7 +15380,8 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
                         let finish = finish.clone();
                         async move {
                             let mut seed = 1u64;
-                            for _ in 0..240 {
+                            let mut blocks = Vec::with_capacity(258);
+                            for _ in 0..258 {
                                 let mut bytes = vec![0; 4096];
                                 for byte in &mut bytes {
                                     seed ^= seed << 13;
@@ -15388,6 +15389,9 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
                                     seed ^= seed << 17;
                                     *byte = seed as u8;
                                 }
+                                blocks.push(bytes);
+                            }
+                            for bytes in blocks {
                                 channel
                                     .send(&bytes)
                                     .await
@@ -15452,8 +15456,12 @@ async fn revocation_ends_compressed_channel_drain_before_or_after_handler_return
         if !revoke_before_return {
             finish.notify_one();
             tokio::time::sleep(Duration::from_millis(300)).await;
-            assert_eq!(releases.load(Ordering::SeqCst), 0);
         }
+        assert_eq!(
+            releases.load(Ordering::SeqCst),
+            0,
+            "the drain finished before revocation"
+        );
         allowed.store(false, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(3), server.reauthorize())
             .await

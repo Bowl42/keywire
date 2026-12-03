@@ -274,6 +274,17 @@ async fn cancelling_pair_responder_releases_pending_and_pairing_slots() {
         .await
     });
     tokio::task::yield_now().await;
+    let mut excess = relay.open_service_stream(4).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), excess.read_u8())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<keywire::mux::ResetError>())
+            .is_some_and(|reset| reset.remote)
+    );
     worker.abort();
     let _ = worker.await;
     drop(first_sender);

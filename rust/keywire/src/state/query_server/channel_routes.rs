@@ -550,7 +550,19 @@ impl ChannelRoutes {
                 }
                 return;
             },
-            _ = guard.denied() => { cancel.send_replace(true); match task.await { Ok(_) | Err(_) => {} } raw_failure(server, stream.as_ref(), "forbidden", "this peer may not make this request").await; return; },
+            _ = guard.denied() => {
+                cancel.send_replace(true);
+                let _ = task.await;
+                observe_refusal("forbidden", "this peer may not make this request");
+                if due.is_some() {
+                    // Go resets a deadline-bound drain as soon as authorization
+                    // ends, even if the handler returns after the refusal.
+                    let _ = stream.reset(1).await;
+                } else {
+                    raw_failure(server, stream.as_ref(), "forbidden", "this peer may not make this request").await;
+                }
+                return;
+            },
         };
         let peer_cancelled = *cancel.borrow();
         cancel.send_replace(true);

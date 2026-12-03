@@ -131,3 +131,25 @@ async fn watch_reports_changes_and_service_is_bound_to_current_manager() {
     b.close();
     other_b.close();
 }
+
+#[tokio::test]
+async fn registration_watch_coalesces_changes_and_reports_latest_state() {
+    let (client, peer) = sessions();
+    let registrations = Registrations::new(vec!["ws://host".into()]).unwrap();
+    let mut watch = registrations.watch().unwrap();
+    registrations.register("ws://host", client).unwrap();
+    registrations.set_urls(Vec::new()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), watch.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(watch.registrations().is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), watch.changed())
+            .await
+            .is_err()
+    );
+    registrations.close();
+    assert!(watch.changed().await.is_err());
+    peer.close();
+}

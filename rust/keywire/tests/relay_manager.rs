@@ -12,9 +12,19 @@ use std::{
 async fn failed_attempts_retry_and_invalid_reconfiguration_is_atomic() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = attempts.clone();
+    let cancellations = Arc::new(AtomicUsize::new(0));
+    let stopped = cancellations.clone();
     let dial: Dialer = Arc::new(move |_| -> DialFuture {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Err(io::Error::other("unreachable").into()) })
+        let attempt = counter.fetch_add(1, Ordering::SeqCst);
+        if attempt < 2 {
+            Box::pin(async { Err(io::Error::other("unreachable").into()) })
+        } else {
+            let guard = Cancelled(stopped.clone());
+            Box::pin(async move {
+                let _guard = guard;
+                std::future::pending().await
+            })
+        }
     });
     let manager = Manager::new(vec!["ws://relay.test".into()], Config::default(), dial).unwrap();
     let mut changed = manager.subscribe();
@@ -37,7 +47,17 @@ async fn failed_attempts_retry_and_invalid_reconfiguration_is_atomic() {
     while attempts.load(Ordering::SeqCst) < 2 {
         changed.changed().await.unwrap();
     }
+    while manager.status()[0].next_attempt.is_none() {
+        changed.changed().await.unwrap();
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+    while attempts.load(Ordering::SeqCst) < 3 {
+        changed.changed().await.unwrap();
+    }
     manager.close();
+    tokio::task::yield_now().await;
+    assert_eq!(cancellations.load(Ordering::SeqCst), 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert!(manager.status().is_empty());
     assert!(matches!(manager.set_urls(Vec::new()), Err(Error::Closed)));
 }
@@ -196,6 +216,142 @@ impl keywire::mux::RecordTransport for Records {
     async fn close(&self) -> io::Result<()> {
         Ok(())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_session_reconnects_after_peer_closes() {
+    let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let peer_sessions = peers.clone();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counter = starts.clone();
+    let dial: Dialer = Arc::new(move |_| -> DialFuture {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let (a_tx, b_rx) = tokio::sync::mpsc::channel(8);
+        let (b_tx, a_rx) = tokio::sync::mpsc::channel(8);
+        let a = keywire::mux::Session::new(
+            Arc::new(Records {
+                tx: a_tx,
+                rx: tokio::sync::Mutex::new(a_rx),
+            }),
+            keywire::mux::Config {
+                dialer: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b = keywire::mux::Session::new(
+            Arc::new(Records {
+                tx: b_tx,
+                rx: tokio::sync::Mutex::new(b_rx),
+            }),
+            keywire::mux::Config::default(),
+        )
+        .unwrap();
+        peer_sessions.lock().unwrap().push(b);
+        Box::pin(async move { Ok(a) })
+    });
+    let manager = Manager::new(vec!["ws://relay.test".into()], Config::default(), dial).unwrap();
+    let mut changed = manager.subscribe();
+    while !manager.status()[0].connected {
+        changed.changed().await.unwrap();
+    }
+    let first = manager
+        .acquire("ws://relay.test", Duration::from_secs(2))
+        .await
+        .unwrap();
+    let old_session = first.session().clone();
+    drop(first);
+    peers.lock().unwrap()[0].close();
+    old_session.closed().await;
+    while manager.status()[0].connected {
+        changed.changed().await.unwrap();
+    }
+    tokio::time::advance(Duration::from_secs(3)).await;
+    while !manager.status()[0].connected {
+        changed.changed().await.unwrap();
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert!(manager.status()[0].since.is_some());
+    assert_eq!(
+        manager
+            .registrations()
+            .watch()
+            .unwrap()
+            .registrations()
+            .len(),
+        1
+    );
+    manager.close();
+}
+
+#[tokio::test]
+async fn configured_sessions_are_reused_and_replaced_with_settings() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counter = starts.clone();
+    let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let peer_sessions = peers.clone();
+    let dial: Dialer = Arc::new(move |_| -> DialFuture {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let (a_tx, b_rx) = tokio::sync::mpsc::channel(8);
+        let (b_tx, a_rx) = tokio::sync::mpsc::channel(8);
+        let a = keywire::mux::Session::new(
+            Arc::new(Records {
+                tx: a_tx,
+                rx: tokio::sync::Mutex::new(a_rx),
+            }),
+            keywire::mux::Config {
+                dialer: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let b = keywire::mux::Session::new(
+            Arc::new(Records {
+                tx: b_tx,
+                rx: tokio::sync::Mutex::new(b_rx),
+            }),
+            keywire::mux::Config::default(),
+        )
+        .unwrap();
+        peer_sessions.lock().unwrap().push(b);
+        Box::pin(async move { Ok(a) })
+    });
+    let manager = Manager::new(vec!["ws://first.test".into()], Config::default(), dial).unwrap();
+    let mut changed = manager.subscribe();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !manager.status()[0].connected {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(manager.status()[0].since.is_some());
+    let first = manager
+        .acquire("ws://first.test", Duration::from_secs(1))
+        .await
+        .unwrap();
+    let session = first.session().clone();
+    drop(first);
+    let second = manager
+        .acquire("ws://first.test", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    drop(second);
+    manager.set_urls(vec!["ws://second.test".into()]).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), session.closed())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !manager.status()[0].connected {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(manager.status()[0].url, "ws://second.test");
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    manager.close();
 }
 
 #[tokio::test(start_paused = true)]

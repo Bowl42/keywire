@@ -132,6 +132,28 @@ async fn exchange(secret: Option<[u8; 32]>, signed: bool, node: bool) {
     assert_eq!(a.features, 1);
     assert_eq!(b.features, 1);
     assert_eq!(a.credentials, b.credentials);
+    let mut fresh = keywire::roster::state::State::new(network, "keywire").unwrap();
+    let credentials: Vec<Vec<u8>> = a.credentials.iter().map(|record| record.to_vec()).collect();
+    let applied = fresh.apply(&credentials, NOW).unwrap();
+    assert!(
+        applied.results.iter().all(|record| record.accepted),
+        "{applied:?}"
+    );
+    let expected_role = if node {
+        keywire::roster::state::Role::Owner
+    } else {
+        keywire::roster::state::Role::Member
+    };
+    assert_eq!(
+        fresh.admit(&client.public, NOW),
+        Some((expected_role, "device"))
+    );
+    if node {
+        assert!(fresh.owners().iter().any(|owner| owner.signing_key
+            == identity::signing_public_key(&seed)
+            && owner.noise_key == client.public
+            && owner.node_id != [0; 16]));
+    }
     let codes = codes.lock().unwrap();
     assert_eq!(codes[0], codes[1]);
     assert!(
@@ -159,6 +181,93 @@ async fn invite_and_knock_pairing() {
     exchange(None, false, false).await;
     exchange(None, true, true).await;
     exchange(Some([7; 32]), true, true).await;
+}
+
+#[tokio::test]
+async fn approval_terms_are_preserved_in_member_records() {
+    let signer = Signer::from_seed(&[9; 32]);
+    let owner = Keypair::from_private([1; 32]);
+    let client = Keypair::from_private([2; 32]);
+    let network = Domain::new("keywire").unwrap().network_id(&signer.public());
+    for (expiry, temporary) in [
+        (0, false),
+        (0, true),
+        (NOW + 3_600_000, false),
+        (NOW + 60_000, true),
+    ] {
+        let roster = roster(&owner, &signer, network);
+        let owner_options = options(owner.clone(), network, 0);
+        let client_options = options(client.clone(), network, 0);
+        let invite = [Invite {
+            id: [4; 16],
+            secret: [7; 32],
+        }];
+        let request = PairRequest {
+            kind: 1,
+            name: "device".into(),
+            ..Default::default()
+        };
+        let (left, right) = tokio::io::duplex(65536);
+        let dial_path = FramedStream::new(left);
+        let accept_path = FramedStream::new(right);
+        let accepting = async {
+            let first = connection::read_first(&accept_path, Duration::from_secs(2))
+                .await
+                .unwrap();
+            pair_connection::accept(
+                &accept_path,
+                &owner_options,
+                &first,
+                &invite,
+                false,
+                false,
+                &roster,
+                &signer,
+                NOW,
+                |_| {
+                    std::future::ready(Approval {
+                        allow: true,
+                        expires_ms: expiry,
+                        temporary,
+                        meta: vec![7; 256],
+                    })
+                },
+            )
+            .await
+        };
+        let dialing = pair_connection::dial(
+            &dial_path,
+            &client_options,
+            owner.public,
+            Some([7; 32]),
+            request,
+            None,
+            NOW,
+            |_| {},
+        );
+        let (dialed, accepted) = tokio::join!(dialing, accepting);
+        dialed.unwrap();
+        accepted.unwrap();
+        let snapshot = roster.snapshot().unwrap();
+        let member = snapshot
+            .members(NOW)
+            .into_iter()
+            .find(|member| member.noise_key == client.public)
+            .unwrap();
+        assert_eq!(member.temporary, temporary);
+        assert_eq!(member.meta, vec![7; 256]);
+        let expected = if expiry == 0 {
+            NOW + 30 * 24 * 60 * 60 * 1000
+        } else {
+            expiry
+        };
+        if expiry == 0 {
+            assert!(member.expires_ms >= expected as u64);
+            assert!(member.expires_ms <= (expected + 2_000) as u64);
+        } else {
+            assert_eq!(member.expires_ms, expected as u64);
+        }
+    }
 }
 
 #[tokio::test]
@@ -374,6 +483,12 @@ async fn network_dispatch_pairing_tracks_the_connection() {
         }),
         knocks: false,
     }));
+    let (left, right) = tokio::io::duplex(131_080);
+    let (before_pair, refused) = tokio::join!(
+        client_network.dial_path(FramedStream::new(left), owner.public),
+        server.accept_path(FramedStream::new(right))
+    );
+    assert!(before_pair.is_err() && refused.is_err());
     let (a, b) = tokio::io::duplex(131_080);
     let req = PairRequest {
         kind: 1,
@@ -391,7 +506,23 @@ async fn network_dispatch_pairing_tracks_the_connection() {
         ),
         server.accept_path(FramedStream::new(b))
     );
-    assert!(!dial.unwrap().is_empty());
+    let credentials = dial.unwrap();
+    assert!(!credentials.is_empty());
+    let mut fresh = keywire::roster::state::State::new(network, "keywire").unwrap();
+    let credentials: Vec<Vec<u8>> = credentials.iter().map(|record| record.to_vec()).collect();
+    let current = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let applied = fresh.apply(&credentials, current).unwrap();
+    assert!(
+        applied.results.iter().all(|record| record.accepted),
+        "{applied:?}"
+    );
+    assert_eq!(
+        fresh.admit(&client.public, current),
+        Some((keywire::roster::state::Role::Member, "device"))
+    );
     assert_eq!(invite_reads.load(Ordering::SeqCst), 1);
     let accepted = accept.unwrap();
     assert_eq!(accepted.peer_key(), client.public);
@@ -409,12 +540,21 @@ async fn network_dispatch_pairing_tracks_the_connection() {
     .unwrap()
     .unwrap();
     assert_eq!(forwarded.peer_key(), client.public);
-    assert!(
-        client_network
-            .open_stream(owner.public, false)
-            .await
-            .is_ok()
-    );
+    let outgoing = client_network
+        .open_stream(owner.public, false)
+        .await
+        .unwrap();
+    outgoing.write(b"echo").await.unwrap();
+    let (peer, incoming) = tokio::time::timeout(Duration::from_secs(2), server.accept_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(peer.key, client.public);
+    let mut data = [0; 4];
+    assert_eq!(incoming.read(&mut data).await.unwrap(), 4);
+    incoming.write(&data).await.unwrap();
+    assert_eq!(outgoing.read(&mut data).await.unwrap(), 4);
+    assert_eq!(&data, b"echo");
     let (a, b) = tokio::io::duplex(131_080);
     let (dialled, accepted_again) = tokio::join!(
         client_network.dial_path(FramedStream::new(a), owner.public),
@@ -446,7 +586,7 @@ async fn refuses_wrong_invite_remote_and_approval() {
     let owner = Keypair::from_private([1; 32]);
     let client = Keypair::from_private([2; 32]);
     let network = Domain::new("keywire").unwrap().network_id(&signer.public());
-    for case in 0..10 {
+    for case in 0..13 {
         let roster = roster(&owner, &signer, network);
         if case == 9 {
             use keywire::roster::store::{Grant, GrantKind};
@@ -477,7 +617,7 @@ async fn refuses_wrong_invite_remote_and_approval() {
         let dial_path = FramedStream::new(a);
         let accept_path = FramedStream::new(b);
         let seed = [12; 32];
-        let is_node = (5..=7).contains(&case);
+        let is_node = (5..=7).contains(&case) || case == 11;
         let req = PairRequest {
             kind: if is_node { 2 } else { 1 },
             name: "device".into(),
@@ -504,15 +644,17 @@ async fn refuses_wrong_invite_remote_and_approval() {
                 NOW,
                 |_| {
                     std::future::ready(Approval {
-                        allow: case != 3,
+                        allow: !matches!(case, 3 | 11 | 12),
                         expires_ms: if case == 4 {
                             NOW - 1
-                        } else if case == 5 {
+                        } else if case == 10 {
+                            NOW
+                        } else if matches!(case, 5 | 12) {
                             NOW + 60_000
                         } else {
                             0
                         },
-                        temporary: case == 6,
+                        temporary: matches!(case, 6 | 12),
                         meta: if case == 7 {
                             vec![1]
                         } else if case == 8 {
@@ -545,6 +687,7 @@ async fn refuses_wrong_invite_remote_and_approval() {
                 .admit(&client.public, NOW)
                 .is_none()
         );
+        assert_eq!(roster.snapshot().unwrap().owners().len(), 1);
     }
 }
 

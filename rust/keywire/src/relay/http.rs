@@ -146,6 +146,33 @@ impl Host {
         while tasks.join_next().await.is_some() {}
         Ok(())
     }
+    /// Serve one HTTP connection supplied by the caller.
+    ///
+    /// The host's connection limit applies to these connections as well as
+    /// listener-managed connections. A closed relay answers requests with a
+    /// service-unavailable response.
+    pub async fn serve_connection<S>(&self, mut stream: S, peer: IpAddr)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Ok(_permit) = self.connections.clone().try_acquire_owned() else {
+            let _ = tokio::time::timeout(
+                self.config.header_timeout,
+                response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "busy\n",
+                    "text/plain; charset=utf-8",
+                    false,
+                ),
+            )
+            .await;
+            return;
+        };
+        self.connection(stream, peer).await;
+    }
+
     /// Serve TLS connections on a bound listener until the relay closes.
     pub async fn serve_tls(
         &self,
@@ -206,6 +233,18 @@ impl Host {
         let (Some(method), Some(target)) = (request.method, request.path) else {
             return;
         };
+        if *self.relay.shutdown().borrow() {
+            let _ = response(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                "closed\n",
+                "text/plain; charset=utf-8",
+                false,
+            )
+            .await;
+            return;
+        }
         let raw_path = target.split('?').next().unwrap_or("");
         let path = match percent_encoding::percent_decode_str(raw_path).decode_utf8() {
             Ok(path) => path,
