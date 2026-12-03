@@ -18,7 +18,7 @@ func TestRTCLoopbackCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pc.Close()
+	defer func() { _ = pc.Close() }()
 	if _, _, err := rtcChannel(pc); err != nil {
 		t.Fatal(err)
 	}

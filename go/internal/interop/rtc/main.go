@@ -118,7 +118,7 @@ func run(ctx context.Context, role string) error {
 	if err != nil {
 		return err
 	}
-	defer pc.Close()
+	defer func() { _ = pc.Close() }()
 	negotiated, id := true, uint16(0)
 	dc, err := pc.CreateDataChannel("keywire", &webrtc.DataChannelInit{Negotiated: &negotiated, ID: &id})
 	if err != nil {
@@ -191,7 +191,7 @@ func run(ctx context.Context, role string) error {
 	if err != nil {
 		return err
 	}
-	defer raw.Close()
+	defer func() { _ = raw.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = pc.Close() })
 	defer stop()
 	if _, err := fmt.Fprintln(os.Stdout, "READY"); err != nil {
