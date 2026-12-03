@@ -632,17 +632,14 @@ mod exchange_tests {
     async fn refuses_malformed_batches_and_transfer_overflow() {
         use crate::proto::v1::RosterRecords;
         let (_, backend) = fixture();
-        let limits = roster::FrameLimits {
-            records: 1,
-            ..Default::default()
-        };
+        let limits = roster::FrameLimits::default();
         for batch in [
             RosterRecords {
                 records: vec![],
                 more: true,
             },
             RosterRecords {
-                records: vec![vec![1].into(), vec![2].into()],
+                records: vec![vec![1].into(); 61],
                 more: false,
             },
         ] {

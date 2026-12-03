@@ -1662,6 +1662,8 @@ impl Network {
             .clone();
         if let Some(server) = server {
             server.close_guests(share);
+        } else {
+            self.0.guest_changed();
         }
     }
     /// Verifies a statement against a tracked guest network's revocations.

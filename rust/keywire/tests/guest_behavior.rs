@@ -182,3 +182,23 @@ fn configuration_services_and_limits() {
     assert_eq!(guest::guest_reply(3, 1, false).features, 3);
     assert!(guest::guest_reply(3, 1, true).share_ended);
 }
+
+#[test]
+fn revocation_batches_preserve_records_and_respect_count_and_frame_limits() {
+    for (count, size) in [(600, 142), (100, 1536)] {
+        let records = vec![vec![1; size]; count];
+        let frames = guest::revocation_frames(&records).unwrap();
+        if size == 142 {
+            assert_eq!(frames.len(), 2);
+        }
+        let mut actual = Vec::new();
+        for frame in frames {
+            assert!(frame.len() - 4 <= 65_536);
+            let (batch, used) = guest::decode_revocations(&frame).unwrap();
+            assert_eq!(used, frame.len());
+            assert!(batch.len() <= 512);
+            actual.extend(batch);
+        }
+        assert_eq!(actual, records);
+    }
+}

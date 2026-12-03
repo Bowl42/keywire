@@ -200,6 +200,15 @@ impl Roster {
             .state
             .clone())
     }
+    /// Returns the stable node ID for an owner whose node ID is not in conflict.
+    pub fn node_of(&self, noise: &[u8; 32]) -> Result<Option<[u8; 16]>, Error> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .state
+            .node_of(noise))
+    }
     /// Merges and persists a batch. A failed save leaves the visible state unchanged.
     pub fn apply(&self, records: &[Vec<u8>], now: i64) -> Result<ApplyResult, Error> {
         let (result, watchers) = {

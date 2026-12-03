@@ -1,6 +1,28 @@
 use keywire::compress::{Decoder, Encoder, MAX_BLOCK, Reader, WINDOW, Writer, encode_plain};
 use tokio::io::AsyncWriteExt;
 
+#[test]
+fn deflater_fuzz_seed_round_trips_both_block_modes() {
+    let input = b"hello hello hello";
+    for fast_first in [false, true] {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new();
+        let mut decoded = Vec::with_capacity(input.len());
+        for (block, fast) in [(&input[..3], fast_first), (&input[3..], !fast_first)] {
+            let wire = if fast {
+                encoder.encode_block_fast(block)
+            } else {
+                encoder.encode_block(block)
+            }
+            .unwrap();
+            let (result, consumed) = decoder.decode_block(&wire).unwrap();
+            assert_eq!(consumed, wire.len());
+            decoded.extend(result);
+        }
+        assert_eq!(decoded, input);
+    }
+}
+
 #[tokio::test]
 async fn stream_round_trip_and_plain_context() {
     let (sink, source) = tokio::io::duplex(1024);
@@ -197,6 +219,7 @@ async fn budget_refuses_decoder_and_writer_falls_back_to_plain() {
     sink.shutdown().await.unwrap();
     let mut reader = Reader::new_bounded(source, budget.clone());
     assert!(matches!(reader.read_block().await, Err(ReadError::Memory)));
+    assert!(matches!(reader.read_block().await, Err(ReadError::Memory)));
     assert_eq!(budget.used(), 0);
 
     let budget = Budget::new(CONTEXT_BYTES + DECODE_BLOCK_BYTES);
@@ -305,6 +328,7 @@ async fn idle_encoder_returns_to_context_and_is_reused() {
         .write_block(b"repeated string repeated string")
         .await
         .unwrap();
+    assert_eq!(budget.used(), ENCODER_BYTES);
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(budget.used(), CONTEXT_BYTES);
     writer
@@ -313,6 +337,7 @@ async fn idle_encoder_returns_to_context_and_is_reused() {
         .unwrap();
     assert_eq!(budget.used(), ENCODER_BYTES);
     let wire = writer.into_inner();
+    assert_eq!(budget.used(), 0);
     let mut reader = Reader::new(wire.as_slice());
     assert_eq!(
         reader.read_block().await.unwrap().unwrap(),
@@ -439,10 +464,12 @@ async fn handing_off_encoders_preserves_compression_ratio() {
     let mut kept = Writer::new(Vec::new());
     let mut swapped = Writer::new_bounded(Vec::new(), budget.clone());
     let mut other = Writer::new_bounded(Vec::new(), budget);
+    let mut expected = Vec::new();
     for seq in 0..350 {
         let msg = format!(
             "{{\"sequence\":{seq},\"kind\":\"record\",\"payload\":\"repeated common data repeated common data\"}}"
         );
+        expected.extend_from_slice(msg.as_bytes());
         kept.write_block(msg.as_bytes()).await.unwrap();
         swapped.write_block(msg.as_bytes()).await.unwrap();
         other.write_block(msg.as_bytes()).await.unwrap();
@@ -455,6 +482,12 @@ async fn handing_off_encoders_preserves_compression_ratio() {
         swapped.len(),
         kept.len()
     );
+    let mut reader = Reader::new(swapped.as_slice());
+    let mut actual = Vec::new();
+    while let Some(block) = reader.read_block().await.unwrap() {
+        actual.extend_from_slice(&block);
+    }
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -652,7 +685,10 @@ async fn closing_reader_mid_body_releases_every_reservation() {
     assert_eq!(budget.used(), CONTEXT_BYTES + DECODE_BLOCK_BYTES);
     reader.close();
     assert_eq!(budget.used(), 0);
-    assert!(matches!(reader.read_block().await, Err(ReadError::Closed)));
+    sink.write_all(&block[offset + 1..]).await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(reader.read_block().await, Err(ReadError::Closed)));
+    }
 }
 
 #[tokio::test]
@@ -868,4 +904,159 @@ async fn graceful_queue_shutdown_does_not_abort_stream() {
     let mut reader = Reader::new(source);
     assert_eq!(reader.read_block().await.unwrap().unwrap(), b"complete");
     assert!(reader.read_block().await.unwrap().is_none());
+}
+
+#[test]
+fn mixed_deflater_blocks_round_trip_with_independent_inflater() {
+    use flate2::{Decompress, FlushDecompress};
+    fn varint(bytes: &[u8], at: &mut usize) -> usize {
+        let mut value = 0;
+        let mut shift = 0;
+        loop {
+            let byte = bytes[*at];
+            *at += 1;
+            value |= usize::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+    let mut random = 0x12345678u32;
+    let mut next = || {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random
+    };
+    for round in 0..30 {
+        let mut encoder = Encoder::new();
+        let mut decoder = Decoder::new();
+        let mut reference = Decompress::new(false);
+        let count = 1 + next() as usize % 40;
+        for block in 0..count {
+            let size = match next() % 5 {
+                0 => 1 + next() as usize % 20,
+                1 => 1 + next() as usize % 3000,
+                _ => 1 + next() as usize % MAX_BLOCK,
+            };
+            let kind = next() % 3;
+            let fill = next() as u8;
+            let data: Vec<u8> = (0..size)
+                .map(|i| match kind {
+                    0 => fill,
+                    1 => b"shared repeated words "[i % 22],
+                    _ => next() as u8,
+                })
+                .collect();
+            let wire = if next() & 1 == 0 {
+                encoder.encode_block(&data)
+            } else {
+                encoder.encode_block_fast(&data)
+            }
+            .unwrap();
+            let (decoded, consumed) = decoder.decode_block(&wire).unwrap();
+            assert_eq!(consumed, wire.len());
+            assert_eq!(decoded, data, "round {round}, block {block}");
+            let mut at = 0;
+            assert_eq!(varint(&wire, &mut at), size * 2);
+            let body_len = varint(&wire, &mut at);
+            assert_eq!(wire.len() - at, body_len);
+            let mut body = Vec::with_capacity(body_len + 4);
+            body.extend_from_slice(&wire[at..]);
+            body.extend_from_slice(&[0, 0, 0xff, 0xff]);
+            let mut out = vec![0; size + 1];
+            let before_in = reference.total_in();
+            let before_out = reference.total_out();
+            reference
+                .decompress(&body, &mut out, FlushDecompress::Sync)
+                .unwrap();
+            assert_eq!(reference.total_in() - before_in, body.len() as u64);
+            assert_eq!(reference.total_out() - before_out, size as u64);
+            assert_eq!(
+                &out[..size],
+                data,
+                "reference: round {round}, block {block}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_plain_and_compressed_streams_round_trip_with_small_reads() {
+    let mut random = 0x91e10da5u32;
+    let mut next = || {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random
+    };
+    for round in 0..20 {
+        let count = if round == 0 {
+            3
+        } else {
+            1 + next() as usize % 30
+        };
+        let mut expected = Vec::new();
+        let mut writer = Writer::new(Vec::new());
+        for _ in 0..count {
+            let size = if round == 0 {
+                1 + next() as usize % 2000
+            } else {
+                match next() % 4 {
+                    0 => 1 + next() as usize % 20,
+                    1 => 1 + next() as usize % 2000,
+                    _ => 1 + next() as usize % (2 * MAX_BLOCK),
+                }
+            };
+            let random_data = next() & 1 != 0;
+            let data: Vec<u8> = (0..size)
+                .map(|i| {
+                    if random_data {
+                        next() as u8
+                    } else {
+                        b"repeated words "[i % 15]
+                    }
+                })
+                .collect();
+            writer.set_compression(next() % 4 != 0);
+            assert_eq!(writer.write(&data).await.unwrap(), data.len());
+            expected.extend_from_slice(&data);
+        }
+        let wire = writer.into_inner();
+        let mut reader = Reader::new(wire.as_slice());
+        let mut actual = Vec::with_capacity(expected.len());
+        let mut chunk = vec![
+            0;
+            if round == 0 {
+                1
+            } else {
+                1 + next() as usize % 5000
+            }
+        ];
+        loop {
+            let len = reader.read(&mut chunk).await.unwrap();
+            if len == 0 {
+                break;
+            }
+            actual.extend_from_slice(&chunk[..len]);
+        }
+        assert_eq!(actual, expected, "round {round}");
+    }
+}
+
+#[test]
+fn ik_reply_feature_negotiation_refuses_unstated_and_malformed_payloads() {
+    use keywire::noise::decode_ik_reply;
+    assert!(decode_ik_reply(&[0x08, 0x01], 0, false).is_err());
+    assert_eq!(
+        decode_ik_reply(&[0x08, 0x03], 1, false).unwrap().features,
+        3
+    );
+    assert!(decode_ik_reply(&[0x08, 0x00], 1, false).is_err());
+    assert!(decode_ik_reply(&[0x08], 1, false).is_err());
+    assert_eq!(
+        decode_ik_reply(&[0x20, 0x01], 1, false).unwrap().features,
+        0
+    );
 }

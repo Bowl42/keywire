@@ -83,6 +83,7 @@ fn signed_credential_fixtures_admit_the_expected_pairing_identity() {
             "{}",
             case.name
         );
+        assert!(verify_confirmation(&wire(&[vec![1]]), 0, &expected, &verifier).is_err());
         let mut malformed = records.clone();
         malformed.push(vec![1]);
         assert!(
@@ -149,6 +150,81 @@ fn signed_credential_fixtures_admit_the_expected_pairing_identity() {
                 .is_err(),
                 "{}",
                 case.name
+            );
+        }
+    }
+}
+
+#[test]
+fn member_credentials_must_carry_exactly_the_stated_signing_key() {
+    use keywire::{
+        identity::{Domain, Keypair, Signer},
+        roster::record,
+    };
+    let owner = Signer::from_seed(&[9; 32]);
+    let subject_signer = Signer::from_seed(&[46; 32]);
+    let other_signer = Signer::from_seed(&[45; 32]);
+    let owner_noise = Keypair::from_private([1; 32]);
+    let device = Keypair::from_private([2; 32]);
+    let network = Domain::default().network_id(&owner.public());
+    let now = 1_800_000_000_000;
+    let genesis = record::sign(
+        &owner,
+        &network,
+        &RecordPayload {
+            kind: 3,
+            seq: 1,
+            subject_noise_key: owner_noise.public.to_vec().into(),
+            subject_signing_key: owner.public().to_vec().into(),
+            name: "owner".into(),
+            node_id: vec![1; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let verifier = RosterVerifier {
+        network,
+        domain: "keywire",
+        now_ms: now,
+    };
+    for carries_key in [false, true] {
+        let member = record::sign(
+            &owner,
+            &network,
+            &RecordPayload {
+                kind: 1,
+                seq: now as u64,
+                subject_noise_key: device.public.to_vec().into(),
+                subject_signing_key: if carries_key {
+                    subject_signer.public().to_vec().into()
+                } else {
+                    Default::default()
+                },
+                name: "Phone".into(),
+                expires_ms: (now + 3_600_000) as u64,
+                ..Default::default()
+            },
+            "keywire",
+        )
+        .unwrap();
+        let records = vec![member, genesis.clone()];
+        for expected_key in [
+            None,
+            Some(subject_signer.public()),
+            Some(other_signer.public()),
+            Some([0; 32]),
+        ] {
+            let expected = ExpectedGrant {
+                noise_key: device.public,
+                kind: PairKind::Device,
+                signing_key: expected_key,
+            };
+            let accepted = verify_confirmation(&wire(&records), 0, &expected, &verifier).is_ok();
+            assert_eq!(
+                accepted,
+                expected_key == carries_key.then(|| subject_signer.public()),
+                "carried {carries_key}, expected {expected_key:?}"
             );
         }
     }

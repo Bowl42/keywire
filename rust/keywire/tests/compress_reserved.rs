@@ -63,23 +63,28 @@ fn mock() -> (Mock, Arc<Mutex<Log>>) {
 #[tokio::test]
 async fn reserves_before_writing_and_reports_completed_prefix() {
     let (sink, log) = mock();
-    log.lock().unwrap().fail_at = Some(2);
+    log.lock().unwrap().fail_at = Some(3);
     let mut writer = ReservedWriter::new(sink);
     let failure = writer
-        .write(&vec![7; MAX_BLOCK + 5], false)
+        .write(&vec![7; 3 * MAX_BLOCK], false)
         .await
         .unwrap_err();
-    assert_eq!(failure.written, MAX_BLOCK);
+    assert_eq!(failure.written, 2 * MAX_BLOCK);
     let log = log.lock().unwrap();
     assert_eq!(
         log.reservations,
         vec![
             (max_encoded(MAX_BLOCK).unwrap(), false),
-            (max_encoded(5).unwrap(), false)
+            (max_encoded(MAX_BLOCK).unwrap(), false),
+            (max_encoded(MAX_BLOCK).unwrap(), false)
         ]
     );
-    assert_eq!(log.blocks.len(), 1);
-    assert_eq!(log.releases, 1);
+    assert_eq!(log.blocks.len(), 2);
+    assert_eq!(log.releases, 2);
+    let mut decoder = keywire::compress::Decoder::new();
+    for block in &log.blocks {
+        assert_eq!(decoder.decode_block(block).unwrap().0, vec![7; MAX_BLOCK]);
+    }
 }
 
 #[tokio::test]
@@ -366,6 +371,12 @@ async fn tight_budget_writes_in_caller_without_queue_reservation() {
     }
     assert_eq!(budget.used(), ENCODER_BYTES);
     assert!(log.lock().unwrap().reservations.iter().all(|r| !r.1));
+    let mut decoded = Vec::new();
+    let mut decoder = keywire::compress::Decoder::new();
+    for block in &log.lock().unwrap().blocks {
+        decoded.extend(decoder.decode_block(block).unwrap().0);
+    }
+    assert_eq!(decoded, b"hello".repeat(30));
     q.close_write().await.unwrap();
     q.flush().await.unwrap();
     assert_eq!(budget.used(), 0);
@@ -701,7 +712,7 @@ async fn queued_write_deadline_keeps_its_accepted_prefix() {
 
 #[tokio::test(start_paused = true)]
 async fn empty_and_expired_writes_do_not_reserve_queue_memory() {
-    use keywire::compress::{QueueError, ReservedQueue};
+    use keywire::compress::{ENCODER_BYTES, HELPER_BYTES, QUEUE_BYTES, QueueError, ReservedQueue};
     use tokio::time::{Duration, Instant};
     let (sink, _) = mock();
     let budget = Budget::new(4 * 1024 * 1024);
@@ -713,6 +724,25 @@ async fn empty_and_expired_writes_do_not_reserve_queue_memory() {
         q.write(b"late").await,
         Err(QueueError::Deadline { written: 0 })
     ));
+    assert_eq!(budget.used(), 0);
+    // A different queue can acquire the connection helper while this one is idle.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let other = ReservedQueue::new(ReservedWriter::new_bounded(
+        GateSink {
+            log: Arc::new(Mutex::new(Log::default())),
+            gate: gate.clone(),
+            count: 0,
+        },
+        budget.clone(),
+    ));
+    other.write(b"first").await.unwrap();
+    other.write(b"second").await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(budget.used(), ENCODER_BYTES + QUEUE_BYTES + HELPER_BYTES);
+    gate.add_permits(1);
+    other.flush().await.unwrap();
+    other.close_write().await.unwrap();
+    other.flush().await.unwrap();
     assert_eq!(budget.used(), 0);
     q.set_deadline(None);
     q.close_write().await.unwrap();
@@ -732,6 +762,23 @@ async fn idle_encoder_with_no_history_leaves_no_context_charge() {
     assert_eq!(budget.used(), ENCODER_BYTES);
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(budget.used(), 0);
+    log.lock().unwrap().fail_at = None;
+    writer.write_block(&vec![b'a'; 400], false).await.unwrap();
+    assert_eq!(log.lock().unwrap().blocks[0][0] & 1, 0);
+    assert_eq!(budget.used(), ENCODER_BYTES);
+    drop(writer);
+    assert_eq!(budget.used(), 0);
+
+    let budget = Budget::with_idle(ENCODER_BYTES, Duration::ZERO);
+    let (sink1, log1) = mock();
+    log1.lock().unwrap().fail_at = Some(1);
+    let (sink2, log2) = mock();
+    let mut first = ReservedWriter::new_bounded(sink1, budget.clone());
+    let mut second = ReservedWriter::new_bounded(sink2, budget.clone());
+    assert!(first.write_block(b"never sent", false).await.is_err());
+    second.write_block(&vec![b'a'; 400], false).await.unwrap();
+    assert_eq!(log2.lock().unwrap().blocks[0][0] & 1, 0);
+    assert_eq!(budget.used(), ENCODER_BYTES);
 }
 
 #[derive(Debug)]
@@ -760,4 +807,259 @@ async fn idle_close_write_returns_shutdown_error_and_releases_encoder() {
         Err(QueueError::Write { .. })
     ));
     assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn queued_compression_mode_changes_keep_plain_data_in_its_own_block() {
+    use keywire::compress::{Decoder, ReservedQueue};
+    let log = Arc::new(Mutex::new(Log::default()));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let q = ReservedQueue::new(ReservedWriter::new(GateSink {
+        log: log.clone(),
+        gate: gate.clone(),
+        count: 0,
+    }));
+    q.write(b"seed").await.unwrap();
+    let before = b"compressed data ".repeat(40);
+    let blocked_queue = q.clone();
+    let blocked_before = before.clone();
+    let blocked = tokio::spawn(async move { blocked_queue.write(&blocked_before).await.unwrap() });
+    for _ in 0..32 {
+        if log.lock().unwrap().reservations.len() >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(log.lock().unwrap().reservations.len(), 2);
+    let task_queue = q.clone();
+    let expected_before = before.clone();
+    let task = tokio::spawn(async move {
+        task_queue.set_compression(false);
+        task_queue.write(b"secret").await.unwrap();
+        task_queue.set_compression(true);
+        task_queue.write(&expected_before).await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    gate.add_permits(10);
+    blocked.await.unwrap();
+    task.await.unwrap();
+    q.flush().await.unwrap();
+    let mut decoder = Decoder::new();
+    let log = log.lock().unwrap();
+    let mut decoded = Vec::new();
+    let mut found_plain = false;
+    for block in &log.blocks {
+        let data = decoder.decode_block(block).unwrap().0;
+        if data == b"secret" {
+            assert_eq!(block[0] & 1, 1);
+            found_plain = true;
+        }
+        decoded.extend(data);
+    }
+    assert!(found_plain);
+    assert_eq!(
+        decoded,
+        [
+            b"seed".as_slice(),
+            before.as_slice(),
+            b"secret",
+            before.as_slice()
+        ]
+        .concat()
+    );
+}
+
+#[tokio::test]
+async fn burst_writes_coalesce_bounded_blocks_behind_a_stalled_write() {
+    use keywire::compress::{Decoder, ReservedQueue};
+    use tokio::time::{Duration, timeout};
+    let log = Arc::new(Mutex::new(Log::default()));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let q = ReservedQueue::new(ReservedWriter::new(GateSink {
+        log: log.clone(),
+        gate: gate.clone(),
+        count: 0,
+    }));
+    q.write(b"first").await.unwrap();
+    q.flush().await.unwrap();
+    assert_eq!(log.lock().unwrap().blocks.len(), 1);
+    let blocked_queue = q.clone();
+    let blocked = tokio::spawn(async move { blocked_queue.write(b"blocked").await.unwrap() });
+    for _ in 0..32 {
+        if log.lock().unwrap().reservations.len() >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(log.lock().unwrap().reservations.len(), 2);
+    let chunk = b"a record in a burst ".repeat(50);
+    let count = 3 * MAX_BLOCK / chunk.len();
+    let writer = q.clone();
+    let expected_chunk = chunk.clone();
+    let burst = tokio::spawn(async move {
+        for _ in 0..count {
+            writer.write(&chunk).await.unwrap();
+        }
+    });
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(32);
+    timeout(Duration::from_secs(5), async {
+        blocked.await.unwrap();
+        burst.await.unwrap();
+        q.flush().await.unwrap();
+    })
+    .await
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert!(
+        log.blocks.len() <= 3 + (count * expected_chunk.len()) / MAX_BLOCK + 1,
+        "{} blocks for {} bytes",
+        log.blocks.len(),
+        count * expected_chunk.len()
+    );
+    let mut decoder = Decoder::new();
+    let mut decoded = Vec::new();
+    for block in &log.blocks {
+        let payload = decoder.decode_block(block).unwrap().0;
+        assert!(payload.len() <= MAX_BLOCK);
+        decoded.extend(payload);
+    }
+    let mut expected = b"firstblocked".to_vec();
+    for _ in 0..count {
+        expected.extend_from_slice(&expected_chunk);
+    }
+    assert_eq!(decoded, expected);
+}
+
+#[tokio::test]
+async fn writer_blocks_match_encoder_across_a_shared_context() {
+    let (sink, log) = mock();
+    let mut writer = ReservedWriter::new(sink);
+    let mut encoder = Encoder::new();
+    let mut expected = Vec::new();
+    for index in 0..80 {
+        let data =
+            format!("{{\"sequence\":{index},\"message\":\"repeated content repeated content\"}}");
+        writer.write_block(data.as_bytes(), true).await.unwrap();
+        expected.push(encoder.encode_block(data.as_bytes()).unwrap());
+    }
+    assert_eq!(log.lock().unwrap().blocks, expected);
+}
+
+#[tokio::test]
+async fn incompressible_workloads_skip_deflate_and_compressible_workloads_recover() {
+    use flate2::{Compression, write::DeflateEncoder};
+    use keywire::compress::Decoder;
+    use std::io::Write;
+    fn random_bytes(seed: &mut u32, size: usize) -> Vec<u8> {
+        (0..size)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 17;
+                *seed ^= *seed << 5;
+                *seed as u8
+            })
+            .collect()
+    }
+    async fn share(messages: &[Vec<u8>]) -> f64 {
+        let (sink, log) = mock();
+        let mut writer = ReservedWriter::new(sink);
+        let mut raw = 0usize;
+        let mut deflated = 0usize;
+        let mut expected = Vec::new();
+        for message in messages {
+            let before = log.lock().unwrap().blocks.len();
+            writer.write(message, false).await.unwrap();
+            let log = log.lock().unwrap();
+            if log.blocks[before][0] & 1 == 0 {
+                deflated += message.len();
+            }
+            raw += message.len();
+            expected.extend_from_slice(message);
+        }
+        let mut decoder = Decoder::new();
+        let mut actual = Vec::new();
+        for block in &log.lock().unwrap().blocks {
+            actual.extend(decoder.decode_block(block).unwrap().0);
+        }
+        assert_eq!(actual, expected);
+        deflated as f64 / raw as f64
+    }
+    let mut random = 0xa934_9876;
+    let noise: Vec<_> = (0..64)
+        .map(|_| random_bytes(&mut random, 16 * 1024))
+        .collect();
+    let video: Vec<_> = (0..240)
+        .map(|index| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let size = if index % 30 == 0 {
+                40_000
+            } else {
+                2000 + random as usize % 6000
+            };
+            let mut frame = vec![0x82, 0x49, 0x83, 0x42, 0, index as u8, 0, 1];
+            frame.extend(random_bytes(&mut random, size));
+            frame
+        })
+        .collect();
+    let mut compressed = DeflateEncoder::new(Vec::new(), Compression::best());
+    for index in 0..20_000 {
+        let random_data = random_bytes(&mut random, 128);
+        writeln!(
+            compressed,
+            "{{\"sequence\":{index},\"payload\":\"{}\"}}",
+            hex::encode(random_data)
+        )
+        .unwrap();
+    }
+    let compressed = compressed.finish().unwrap();
+    let compressed: Vec<_> = compressed.chunks(8192).map(<[u8]>::to_vec).collect();
+    for (name, messages) in [
+        ("noise", &noise),
+        ("video", &video),
+        ("compressed", &compressed),
+    ] {
+        let ratio = share(messages).await;
+        assert!(ratio <= 0.15, "{name}: {ratio}");
+    }
+    let small: Vec<_> = (0..4000)
+        .map(|index| {
+            format!("{{\"sequence\":{index},\"message\":\"a repeated record\"}}\n").into_bytes()
+        })
+        .collect();
+    let mut grouped = Vec::new();
+    let joined = small.concat();
+    for chunk in joined.chunks(4096) {
+        grouped.push(chunk.to_vec());
+    }
+    let tiny: Vec<_> = (0..8000)
+        .map(|index| {
+            let mut record = vec![10, 16];
+            record.extend((0..16).map(|byte| byte * 7));
+            record.extend([16, (index % 127) as u8, 26, 18]);
+            record.extend_from_slice(b"repeated data text");
+            record
+        })
+        .collect();
+    for (name, messages) in [("small", &small), ("grouped", &grouped), ("tiny", &tiny)] {
+        assert_eq!(share(messages).await, 1.0, "{name}");
+    }
+    let (sink, log) = mock();
+    let mut writer = ReservedWriter::new(sink);
+    for data in &noise[..8] {
+        writer.write(data, false).await.unwrap();
+    }
+    let mut last_plain = None;
+    for (index, data) in small.iter().enumerate() {
+        let before = log.lock().unwrap().blocks.len();
+        writer.write(data, false).await.unwrap();
+        if log.lock().unwrap().blocks[before][0] & 1 == 1 {
+            last_plain = Some(index);
+        }
+    }
+    assert!(last_plain.is_none_or(|index| index < 3000));
 }
