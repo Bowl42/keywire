@@ -379,3 +379,44 @@ async fn close_interrupts_a_blocked_write_without_waiting_for_the_peer() {
     );
     assert!(path.send(&[]).await.is_err());
 }
+
+#[tokio::test]
+async fn incompatible_selection_uses_first_valid_version_and_refuses_invalid_versions() {
+    for offered in [
+        "other.v1, keywire.v2, keywire.v3",
+        "other.v1",
+        "keywire.v",
+        "keywire.vx",
+        "keywire.v1234567890",
+    ] {
+        let (server_io, client_io) = duplex(8192);
+        let server =
+            tokio::spawn(async move { WebSocketPath::accept(server_io, MAX_WIRE_MESSAGE).await });
+        let mut request = "ws://localhost/".into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", offered.parse().unwrap());
+        let result = tokio_tungstenite::client_async(request, client_io).await;
+        if offered.starts_with("other.v1,") {
+            let (mut socket, response) = result.unwrap();
+            assert_eq!(
+                response.headers().get("sec-websocket-protocol").unwrap(),
+                "keywire.v2"
+            );
+            let message = socket.next().await.unwrap().unwrap();
+            assert!(
+                matches!(message, Message::Close(Some(frame)) if frame.code == CloseCode::Library(4002))
+            );
+            assert!(matches!(
+                server.await.unwrap(),
+                Err(WebSocketError::IncompatibleVersion)
+            ));
+        } else {
+            assert!(result.is_err());
+            assert!(matches!(
+                server.await.unwrap(),
+                Err(WebSocketError::Subprotocol)
+            ));
+        }
+    }
+}

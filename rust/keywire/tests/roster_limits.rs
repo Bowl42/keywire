@@ -416,6 +416,12 @@ fn member_grace_and_retention_boundaries() {
             .admit(&noise, expires as i64 + 5 * 60 * 1000)
             .is_none()
     );
+    assert_eq!(
+        state
+            .admit(&[1; 32], expires as i64 + 5 * 60 * 1000)
+            .map(|(role, _)| role),
+        Some(keywire::roster::state::Role::Owner)
+    );
     for delta in [-1, 0, 1] {
         let now = expires as i64 + 5 * 60 * 1000 + delta;
         assert_eq!(state.admit(&noise, now).is_some(), delta < 0);
@@ -443,6 +449,37 @@ fn watcher_capacity_and_removal() {
     roster.unwatch(ids[0]).unwrap();
     roster.unwatch(ids[0]).unwrap();
     assert!(roster.watch(Arc::new(|| {})).is_ok());
+}
+
+#[test]
+fn watcher_can_read_roster_and_stops_after_removal() {
+    use keywire::roster::store::{MemoryStore, Roster};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (_, root, network, genesis) = genesis();
+    let (roster, _) =
+        Roster::open(network, "keywire", Arc::new(MemoryStore::default()), NOW).unwrap();
+    roster.apply(&[genesis], NOW).unwrap();
+    let roster = Arc::new(roster);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let read_roster = roster.clone();
+    let watch = roster
+        .watch(Arc::new(move || {
+            assert!(!read_roster.snapshot().unwrap().records().is_empty());
+            observed.fetch_add(1, Ordering::SeqCst);
+        }))
+        .unwrap();
+    roster
+        .apply(&[member(&root, &network, 3, NOW as u64 + 10_000)], NOW)
+        .unwrap();
+    roster.unwatch(watch).unwrap();
+    roster
+        .apply(&[member(&root, &network, 4, NOW as u64 + 10_000)], NOW)
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -2537,4 +2574,112 @@ fn removing_an_owner_publishes_and_saves_the_complete_regrant_once() {
     let restored = restored.snapshot().unwrap();
     assert_eq!(restored.owners().len(), 2);
     assert_eq!(restored.members(NOW).len(), 2);
+}
+
+#[test]
+fn issued_owner_member_and_revocation_control_admission() {
+    use keywire::{
+        identity::Signer,
+        roster::{
+            state::Role,
+            store::{Grant, GrantKind, MemoryStore, Roster},
+        },
+    };
+    use std::sync::Arc;
+    let signer = Signer::from_seed(&[1; 32]);
+    assert_eq!(signer.public(), Signer::from_seed(&[1; 32]).public());
+    let network = network_id(&signer.public(), "keywire").unwrap();
+    let (roster, _) =
+        Roster::open(network, "keywire", Arc::new(MemoryStore::default()), NOW).unwrap();
+    let mut owner = Grant::new(GrantKind::OwnerAdd);
+    owner.noise = Some([1; 32].into());
+    owner.signing = Some(ed25519_dalek::VerifyingKey::from_bytes(&signer.public()).unwrap());
+    owner.name = "node".into();
+    roster.grant(&signer, &owner, NOW).unwrap();
+    assert_eq!(
+        roster.snapshot().unwrap().admit(&[1; 32], NOW),
+        Some((Role::Owner, "node"))
+    );
+    let mut member = Grant::new(GrantKind::Member);
+    member.noise = Some([2; 32].into());
+    member.name = "device".into();
+    member.expires_ms = (NOW + 3_600_000) as u64;
+    roster.grant(&signer, &member, NOW).unwrap();
+    let snapshot = roster.snapshot().unwrap();
+    assert_eq!(
+        snapshot.admit(&[2; 32], NOW),
+        Some((Role::Member, "device"))
+    );
+    let members = snapshot.members(NOW);
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].seq, NOW as u64 + 1);
+    assert_eq!(members[0].signer, signer.public());
+    let credentials = snapshot.credentials(&[2; 32], NOW);
+    for target in [network, [99; 32]] {
+        let (fresh, _) =
+            Roster::open(target, "keywire", Arc::new(MemoryStore::default()), NOW).unwrap();
+        fresh.apply(&credentials, NOW).unwrap();
+        assert_eq!(
+            fresh.snapshot().unwrap().admit(&[2; 32], NOW).is_some(),
+            target == network
+        );
+    }
+    let mut revoke = Grant::new(GrantKind::Revoke);
+    revoke.noise = Some([2; 32].into());
+    roster.grant(&signer, &revoke, NOW).unwrap();
+    assert!(roster.snapshot().unwrap().admit(&[2; 32], NOW).is_none());
+}
+
+#[test]
+fn persistence_failure_never_publishes_or_notifies_and_duplicates_skip_save() {
+    use keywire::{
+        identity::Signer,
+        roster::store::{Grant, GrantKind, Roster, RosterStore, StoreError},
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    #[derive(Debug, Default)]
+    struct FailingStore {
+        fail: AtomicBool,
+        records: Mutex<Vec<Vec<u8>>>,
+    }
+    impl RosterStore for FailingStore {
+        fn load(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+            Ok(self.records.lock().unwrap().clone())
+        }
+        fn save(&self, records: &[Vec<u8>]) -> Result<(), StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Failure("save failed".into()));
+            }
+            *self.records.lock().unwrap() = records.to_vec();
+            Ok(())
+        }
+    }
+    let (_, key, network, genesis) = genesis();
+    let signer = Signer::from_seed(&key.to_bytes());
+    let store = Arc::new(FailingStore::default());
+    store.fail.store(true, Ordering::SeqCst);
+    let (roster, changed) = Roster::open(network, "keywire", store.clone(), NOW).unwrap();
+    assert!(roster.apply(std::slice::from_ref(&genesis), NOW).is_err());
+    assert!(roster.snapshot().unwrap().records().is_empty());
+    let mut owner = Grant::new(GrantKind::OwnerAdd);
+    owner.noise = Some([1; 32].into());
+    owner.signing = Some(key.verifying_key());
+    owner.name = "owner".into();
+    assert!(roster.grant(&signer, &owner, NOW).is_err());
+    assert!(roster.snapshot().unwrap().admit(&[1; 32], NOW).is_none());
+    assert!(changed.try_recv().is_err());
+    store.fail.store(false, Ordering::SeqCst);
+    assert!(
+        roster
+            .apply(std::slice::from_ref(&genesis), NOW)
+            .unwrap()
+            .changed
+    );
+    let before = store.load().unwrap();
+    store.fail.store(true, Ordering::SeqCst);
+    assert!(!roster.apply(&[genesis], NOW).unwrap().changed);
+    assert_eq!(store.load().unwrap(), before);
 }

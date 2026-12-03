@@ -32,4 +32,14 @@ fn excessive_invite_name_records_are_refused_before_allocation() {
     let stats = region.change();
     assert_eq!(stats.allocations, 0);
     assert_eq!(stats.reallocations, 0);
+
+    let header = ((guest::MAX_FRAME + 1) as u32).to_be_bytes();
+    assert!(guest::decode_invite_accept_frame(&header).is_err());
+    let region = Region::new(ALLOCATOR);
+    for _ in 0..10 {
+        assert!(guest::decode_invite_accept_frame(&header).is_err());
+    }
+    let stats = region.change();
+    assert_eq!(stats.allocations, 0);
+    assert_eq!(stats.reallocations, 0);
 }

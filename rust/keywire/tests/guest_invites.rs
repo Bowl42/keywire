@@ -159,6 +159,87 @@ fn invite_exchange_and_anonymous_share() {
         .is_err()
     );
 }
+
+#[test]
+fn invite_data_and_binding_are_checked_for_anonymous_and_network_guests() {
+    #[derive(Deserialize)]
+    struct Hello {
+        name: String,
+        guest_hello: String,
+    }
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("../../../testdata/vectors/guest/tokens.json")).unwrap();
+    let case = cases.iter().find(|case| case.name == "invite").unwrap();
+    let serving = bytes(&case.network).try_into().unwrap();
+    let invite = bytes(&case.token);
+    let domain = Domain::default();
+    let token = guest::verify_token(&invite, serving, case.now_ms, &domain).unwrap();
+    let hellos: Vec<Hello> =
+        serde_json::from_str(include_str!("../../../testdata/vectors/guest/hello.json")).unwrap();
+    let hello = guest::decode_hello(&bytes(
+        &hellos
+            .iter()
+            .find(|hello| hello.name == "valid-share")
+            .unwrap()
+            .guest_hello,
+    ))
+    .unwrap();
+    let credentials: Vec<Vec<u8>> = hello.records.iter().map(|record| record.to_vec()).collect();
+    let binding = [3; 32];
+    let signer = Signer::from_seed(&[0; 32]);
+    for anonymous in [false, true] {
+        let grantee = Grantee {
+            id: if anonymous {
+                [7; 32]
+            } else {
+                hello.network.as_ref().try_into().unwrap()
+            },
+            anonymous,
+        };
+        let context = InviteContext {
+            serving,
+            node: token.payload.node_id.as_ref().try_into().unwrap(),
+            grantee,
+            credentials: if anonymous { &[] } else { &credentials },
+            binding: &binding,
+            now: case.now_ms,
+            domain: &domain,
+        };
+        for size in [0, 4, guest::MAX_INVITE_DATA, guest::MAX_INVITE_DATA + 1] {
+            let data = vec![7; size];
+            let prepared = guest::prepare_invite(&PrepareInvite {
+                invite: &invite,
+                signer: &signer,
+                serving,
+                node_key: token.node_key,
+                grantee,
+                binding: &binding,
+                name_records: &[],
+                data: &data,
+                now: case.now_ms,
+                domain: &domain,
+            });
+            if size > guest::MAX_INVITE_DATA {
+                assert!(prepared.is_err());
+                continue;
+            }
+            let (request, _) = prepared.unwrap();
+            assert_eq!(request.data.as_ref(), data);
+            assert!(guest::validate_invite(&request, &context).is_ok());
+            let wrong = [4; 32];
+            assert!(
+                guest::validate_invite(
+                    &request,
+                    &InviteContext {
+                        binding: &wrong,
+                        ..context
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+}
 #[test]
 fn invite_closed_frames_refuse_unknown_and_excess_repeated_fields() {
     let request = v1::InviteAccept {

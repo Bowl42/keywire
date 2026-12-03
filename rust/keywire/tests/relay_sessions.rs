@@ -56,6 +56,10 @@ fn replacement_is_atomic_and_obeys_owner_rank() {
         .attach([1; 32], [1; 32], owner(1, 1), now)
         .unwrap()
         .id;
+    let restarted = sessions.attach([1; 32], [1; 32], owner(1, 1), now).unwrap();
+    assert_eq!(restarted.replaced, Some(a));
+    assert_eq!(sessions.node([1; 32], [1; 16]), Some(restarted.id));
+    let a = restarted.id;
     assert!(matches!(
         sessions.attach([1; 32], [2; 32], owner(2, 5), now),
         Err(Error::Conflict)
@@ -67,6 +71,11 @@ fn replacement_is_atomic_and_obeys_owner_rank() {
     let b = sessions.attach([1; 32], [2; 32], owner(1, 2), now).unwrap();
     assert_eq!(b.replaced, Some(a));
     assert!(!sessions.remove(a));
+    assert_eq!(sessions.node([1; 32], [1; 16]), Some(b.id));
+    assert!(matches!(
+        sessions.attach([1; 32], [1; 32], owner(1, 1), now),
+        Err(Error::Conflict)
+    ));
     assert_eq!(sessions.node([1; 32], [1; 16]), Some(b.id));
     assert!(matches!(
         sessions.attach([1; 32], [3; 32], member(), now),
@@ -90,11 +99,35 @@ fn pairing_requires_target_and_enforces_limits_and_rate() {
         Err(Error::Unreachable)
     ));
     sessions.attach([1; 32], [1; 32], owner(1, 1), now).unwrap();
+    assert!(matches!(
+        sessions.attach([2; 32], [3; 32], pair(), now),
+        Err(Error::Unreachable)
+    ));
+    let mut second_owner = owner(2, 1);
+    let Admission::Device {
+        claim: Some(claim), ..
+    } = &mut second_owner
+    else {
+        unreachable!()
+    };
+    claim.node = [2; 16];
+    sessions
+        .attach([1; 32], [2; 32], second_owner, now)
+        .unwrap();
     let a = sessions.attach([1; 32], [3; 32], pair(), now).unwrap().id;
     assert!(matches!(
         sessions.attach([1; 32], [4; 32], pair(), now),
         Err(Error::Full)
     ));
+    let second_pair = Admission::Pairing {
+        node: [2; 16],
+        knock: false,
+    };
+    let other = sessions
+        .attach([1; 32], [4; 32], second_pair.clone(), now)
+        .unwrap()
+        .id;
+    sessions.remove(other);
     sessions.remove(a);
     let b = sessions.attach([1; 32], [4; 32], pair(), now).unwrap().id;
     sessions.remove(b);
@@ -138,4 +171,50 @@ fn anonymous_guests_share_the_grantee_quota() {
             .attach([2; 32], [5; 32], guest(2, true), now)
             .is_ok()
     );
+}
+
+#[test]
+fn member_sessions_do_not_register_a_node() {
+    let mut sessions = Sessions::new(Limits::default()).unwrap();
+    let network = [9; 32];
+    let attached = sessions
+        .attach(network, [2; 32], member(), Instant::now())
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions.node(network, [0; 16]), None);
+    assert_eq!(sessions.node(network, [1; 16]), None);
+    assert!(sessions.remove(attached.id));
+}
+
+#[test]
+fn total_pairing_limit_applies_across_nodes() {
+    let mut sessions = Sessions::new(Limits {
+        pairings: 1,
+        ..Limits::default()
+    })
+    .unwrap();
+    let now = Instant::now();
+    sessions.attach([1; 32], [1; 32], owner(1, 1), now).unwrap();
+    let mut second_owner = owner(2, 1);
+    let Admission::Device {
+        claim: Some(claim), ..
+    } = &mut second_owner
+    else {
+        unreachable!()
+    };
+    claim.node = [2; 16];
+    sessions
+        .attach([1; 32], [2; 32], second_owner, now)
+        .unwrap();
+    let held = sessions.attach([1; 32], [3; 32], pair(), now).unwrap().id;
+    let other = Admission::Pairing {
+        node: [2; 16],
+        knock: false,
+    };
+    assert!(matches!(
+        sessions.attach([1; 32], [4; 32], other.clone(), now),
+        Err(Error::Full)
+    ));
+    assert!(sessions.remove(held));
+    assert!(sessions.attach([1; 32], [4; 32], other, now).is_ok());
 }

@@ -39,7 +39,7 @@ async fn valid_invite_is_redeemed_and_bound_to_guest() {
         grantee,
         binding: &binding,
         name_records: &[],
-        data: b"data",
+        data: &vec![7; guest::MAX_INVITE_DATA],
         now: case.now_ms,
         domain: &domain,
     })
@@ -99,7 +99,7 @@ async fn valid_invite_is_redeemed_and_bound_to_guest() {
             Duration::from_secs(2),
             move |request| async move {
                 assert_eq!(request.grantee, grantee);
-                assert_eq!(request.data, b"data");
+                assert_eq!(request.data, vec![7; guest::MAX_INVITE_DATA]);
                 Ok(share)
             }
         )
@@ -136,6 +136,8 @@ async fn oversized_frame_is_rejected_without_reading_body() {
     })
     .await;
     assert!(matches!(result, Err(runtime::Error::Decode)));
+    let mut byte = [0];
+    assert_eq!(client.read(&mut byte).await.unwrap(), 0);
 }
 
 #[tokio::test]
