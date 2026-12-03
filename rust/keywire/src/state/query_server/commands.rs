@@ -51,8 +51,14 @@ impl CommandRoutes {
     pub(super) fn stop_signal(&self) -> tokio::sync::watch::Receiver<bool> {
         self.commands.stop_signal()
     }
+    pub(super) fn closed_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.commands.closed_signal()
+    }
     pub(super) fn begin_work(&self) -> Option<crate::state::owned::WorkGuard> {
         self.commands.begin_work()
+    }
+    pub(super) fn view_signal(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.commands.view_signal()
     }
     /// Create a bounded command registration table.
     pub fn new(
@@ -626,11 +632,12 @@ impl CommandRoutes {
         let key = CommandKey { peer: peer.key, id };
         let handler_admission = admission.clone();
         let tracked_work = track_work();
+        let indeterminate = command_indeterminate();
         let mut task = tokio::task::spawn_blocking(move || {
             let _tracked_work = tracked_work;
             let _permit = permit;
             let _admission = handler_admission;
-            commands.execute(
+            commands.execute_marked(
                 Command {
                     key,
                     name: &name,
@@ -645,6 +652,7 @@ impl CommandRoutes {
                     }
                     handler(context, peer, id, &payload, tx)
                 },
+                indeterminate.as_deref(),
             )
         });
         let result = tokio::select! {

@@ -99,7 +99,10 @@ impl Replicas {
                     // Wake readers before waiting for a transaction: a role
                     // loss immediately makes a replica inaccessible.
                     state.wakes.notify_all();
-                    if replicas.refresh(&state).is_err() {
+                    let refresh_state = state.clone();
+                    let refreshed =
+                        tokio::task::spawn_blocking(move || replicas.refresh(&refresh_state)).await;
+                    if !matches!(refreshed, Ok(Ok(()))) {
                         state.stop();
                         break;
                     }
@@ -157,21 +160,25 @@ impl Replicas {
             for name in &discard {
                 state.notify_rows(name);
             }
-            let mut held = Vec::new();
-            for name in &discard {
-                if !state.store.read_rows(name, 0, 1, 1)?.rows.is_empty() {
-                    held.push(name);
-                }
-            }
-            if !held.is_empty() {
+            if !discard.is_empty() {
+                // Select held rows after prior updates have committed. A store
+                // can expose the previous committed snapshot during an update.
                 let _update = state.update.lock().map_err(|_| Error::Poisoned)?;
                 state.check()?;
-                state.store.update(&mut |tx| {
-                    for name in &held {
-                        tx.discard(name)?;
+                let mut held = Vec::new();
+                for name in &discard {
+                    if !state.store.read_rows(name, 0, 1, 1)?.rows.is_empty() {
+                        held.push(name);
                     }
-                    Ok(())
-                })?;
+                }
+                if !held.is_empty() {
+                    state.store.update(&mut |tx| {
+                        for name in &held {
+                            tx.discard(name)?;
+                        }
+                        Ok(())
+                    })?;
+                }
             }
             let mut loaded = BTreeMap::new();
             for name in &load {
@@ -219,6 +226,41 @@ impl Replicas {
         }
         let index = replica.index.as_ref().ok_or(Error::NotReady)?;
         Ok((attached.key, index.clone()))
+    }
+
+    pub(super) fn lapsed(
+        &self,
+        names: &[String],
+        now_ms: i64,
+    ) -> Result<BTreeMap<String, Vec<String>>, Error> {
+        let attached = self.inner.lock().map_err(|_| Error::Poisoned)?;
+        Ok(names
+            .iter()
+            .filter_map(|name| {
+                let index = attached.replicas.get(name)?.index.as_ref()?;
+                let ids: Vec<_> = index.lapsed(now_ms).map(str::to_owned).collect();
+                (!ids.is_empty()).then(|| (name.clone(), ids))
+            })
+            .collect())
+    }
+
+    pub(super) fn remove_purged(
+        &self,
+        lapsed: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), Error> {
+        let mut attached = self.inner.lock().map_err(|_| Error::Poisoned)?;
+        for (name, ids) in lapsed {
+            if let Some(index) = attached
+                .replicas
+                .get_mut(name)
+                .and_then(|replica| replica.index.as_mut())
+            {
+                for id in ids {
+                    index.remove(id);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn check(&self, state: &OwnedState, name: &str) -> Result<(), Error> {
@@ -325,12 +367,305 @@ mod tests {
         network::extension::RoleFeed,
         roster::state::Role,
         state::{
-            collections::{Collection, Declarations},
+            collections::{Collection, Declarations, Participants},
             limits::Limits,
             store::{MemLimits, MemStore, Store},
         },
     };
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn demotion_during_merge_discards_the_committed_row() {
+        use crate::state::store::{CommandKey, Outcome, Page, StoreError, StoreTx};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        struct HeldCommit {
+            inner: MemStore,
+            armed: AtomicBool,
+            watch_read: AtomicBool,
+            read_started: tokio::sync::Notify,
+            entered: mpsc::SyncSender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Store for HeldCommit {
+            fn open(&self) -> Result<[u8; 16], StoreError> {
+                self.inner.open()
+            }
+            fn update(
+                &self,
+                f: &mut dyn FnMut(&mut dyn StoreTx) -> Result<(), StoreError>,
+            ) -> Result<(), StoreError> {
+                self.inner.update(&mut |tx| {
+                    f(tx)?;
+                    if self.armed.swap(false, Ordering::SeqCst) {
+                        self.entered
+                            .send(())
+                            .map_err(|_| StoreError::Backend("test gate closed".into()))?;
+                        self.release
+                            .lock()
+                            .map_err(|_| StoreError::Poisoned)?
+                            .recv()
+                            .map_err(|_| StoreError::Backend("test gate closed".into()))?;
+                    }
+                    Ok(())
+                })
+            }
+            fn read_rows(
+                &self,
+                name: &str,
+                after: u64,
+                limit: usize,
+                max_bytes: usize,
+            ) -> Result<Page, StoreError> {
+                if self.watch_read.load(Ordering::SeqCst) {
+                    self.read_started.notify_one();
+                }
+                self.inner.read_rows(name, after, limit, max_bytes)
+            }
+            fn outcome(&self, key: CommandKey) -> Result<Option<Outcome>, StoreError> {
+                self.inner.outcome(key)
+            }
+            fn close(&self) -> Result<(), StoreError> {
+                self.inner.close()
+            }
+        }
+        let (entered, waiting) = mpsc::sync_channel(1);
+        let (release, blocked) = mpsc::channel();
+        let store = Arc::new(HeldCommit {
+            inner: MemStore::new(MemLimits::default()).unwrap(),
+            armed: AtomicBool::new(false),
+            watch_read: AtomicBool::new(false),
+            read_started: tokio::sync::Notify::new(),
+            entered,
+            release: Mutex::new(blocked),
+        });
+        let limits = Limits::default();
+        let state = Arc::new(
+            OwnedState::open_with_clock(
+                store.clone(),
+                Declarations::new(vec![Collection::shared("owners")], limits, 1).unwrap(),
+                limits,
+                || 1_000,
+            )
+            .unwrap(),
+        );
+        let feed = RoleFeed::new(Some(Role::Owner));
+        state
+            .attach(Attachment {
+                local_key: [1; 32],
+                role: feed.clone(),
+            })
+            .unwrap();
+        store.armed.store(true, Ordering::SeqCst);
+        let merge_state = state.clone();
+        let merge = tokio::task::spawn_blocking(move || {
+            merge_state.shared_merge_with(
+                "owners",
+                &[shared::Entry {
+                    id: "inflight".into(),
+                    value: b"value".to_vec(),
+                    deleted: false,
+                    time_ms: 1_000,
+                    counter: 0,
+                    writer: [2; 32],
+                }],
+                [2; 32],
+                || Some((Role::Owner, Role::Owner)),
+            )
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        store.watch_read.store(true, Ordering::SeqCst);
+        feed.set(Some(Role::Member), false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let closed = state
+                    .replicas
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .replicas
+                    .get("owners")
+                    .unwrap()
+                    .index
+                    .is_none();
+                if closed {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), store.read_started.notified())
+                .await
+                .is_err()
+        );
+        store.watch_read.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            state.get("owners", "inflight"),
+            Err(Error::Forbidden)
+        ));
+        release.send(()).unwrap();
+        merge.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .read_rows("owners", 0, 10, 1024)
+                    .unwrap()
+                    .rows
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        feed.set(Some(Role::Owner), false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(state.get("owners", "inflight"), Ok(None)) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        state.close_async().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn role_loss_refuses_the_next_shared_batch_and_discards_the_first() {
+        let limits = Limits::default();
+        let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+        let state = Arc::new(
+            OwnedState::open_with_clock(
+                store.clone(),
+                Declarations::new(vec![Collection::shared("owners")], limits, 1).unwrap(),
+                limits,
+                || 1_000,
+            )
+            .unwrap(),
+        );
+        let feed = RoleFeed::new(Some(Role::Owner));
+        state
+            .attach(Attachment {
+                local_key: [1; 32],
+                role: feed.clone(),
+            })
+            .unwrap();
+        let entry = |id: &str| shared::Entry {
+            id: id.into(),
+            value: b"value".to_vec(),
+            deleted: false,
+            time_ms: 1_000,
+            counter: 0,
+            writer: [2; 32],
+        };
+        state
+            .shared_merge_with("owners", &[entry("first")], [2; 32], || {
+                Some((Role::Owner, Role::Owner))
+            })
+            .unwrap();
+        assert_eq!(
+            state.get("owners", "first").unwrap().unwrap().data,
+            b"value"
+        );
+        feed.set(Some(Role::Member), false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .read_rows("owners", 0, 10, 1024)
+                    .unwrap()
+                    .rows
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.shared_merge_with("owners", &[entry("second")], [2; 32], || Some((
+                Role::Owner,
+                Role::Owner
+            ))),
+            Err(Error::Forbidden)
+        ));
+        assert!(
+            store
+                .read_rows("owners", 0, 10, 1024)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        state.close_async().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn demoted_owner_keeps_admitted_collections_and_discards_owner_collections() {
+        let limits = Limits::default();
+        let mut admitted = Collection::shared("admitted");
+        admitted.participants = Participants::Admitted;
+        let declarations =
+            Declarations::new(vec![Collection::shared("owners"), admitted], limits, 2).unwrap();
+        let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+        let state = Arc::new(OwnedState::open(store.clone(), declarations, limits).unwrap());
+        let feed = RoleFeed::new(Some(Role::Owner));
+        state
+            .attach(Attachment {
+                local_key: [7; 32],
+                role: feed.clone(),
+            })
+            .unwrap();
+        state
+            .update(|tx| {
+                tx.put("owners", "secret", b"value")?;
+                tx.put("admitted", "shared", b"value")
+            })
+            .unwrap();
+        feed.set(Some(Role::Member), false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .read_rows("owners", 0, 10, 1024)
+                    .unwrap()
+                    .rows
+                    .is_empty()
+                    && state.get("admitted", "shared").is_ok()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            state.get("owners", "secret"),
+            Err(Error::Forbidden)
+        ));
+        assert_eq!(
+            state.get("admitted", "shared").unwrap().unwrap().data,
+            b"value"
+        );
+        assert!(matches!(
+            state.update(|tx| tx.put("owners", "new", b"value")),
+            Err(Error::Forbidden)
+        ));
+        state
+            .update(|tx| tx.put("admitted", "new", b"value"))
+            .unwrap();
+        state.close_async().await.unwrap();
+    }
 
     #[tokio::test]
     async fn failed_initial_load_stops_state_without_discarding_rows() {
@@ -696,6 +1031,70 @@ mod tests {
             .unwrap();
         assert!(batch.reset && batch.rows.is_empty() && !batch.synced);
         assert!(matches!(watch.next().await, Err(Error::Forbidden)));
+        state.close_async().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn role_discard_resets_subscriber_and_cursor_at_old_head() {
+        let limits = Limits::default();
+        let declarations =
+            Declarations::new(vec![Collection::shared("shared")], limits, 1).unwrap();
+        let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+        let state = Arc::new(OwnedState::open(store.clone(), declarations, limits).unwrap());
+        let feed = RoleFeed::new(Some(Role::Owner));
+        state
+            .attach(Attachment {
+                local_key: [7; 32],
+                role: feed.clone(),
+            })
+            .unwrap();
+        state
+            .update(|tx| tx.put("shared", "secret", b"value"))
+            .unwrap();
+        let watch = state.watch("shared", None).unwrap();
+        let old_cursor = loop {
+            let batch = tokio::time::timeout(Duration::from_secs(2), watch.next())
+                .await
+                .unwrap()
+                .unwrap();
+            if batch.synced {
+                break batch.cursor;
+            }
+        };
+        assert!(old_cursor.seq > 0);
+        feed.set(Some(Role::Member), false);
+        let batch = tokio::time::timeout(Duration::from_secs(2), watch.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(batch.reset && batch.rows.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let page = store.read_rows("shared", 0, 10, 1024).unwrap();
+                if page.rows.is_empty() && page.floor > old_cursor.seq {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        feed.set(Some(Role::Owner), false);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(state.get("shared", "secret"), Ok(None)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let resumed = state.watch("shared", Some(old_cursor)).unwrap();
+        let batch = tokio::time::timeout(Duration::from_secs(2), resumed.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(batch.reset && batch.rows.is_empty());
+        watch.close();
+        resumed.close();
         state.close_async().await.unwrap();
     }
 

@@ -89,6 +89,7 @@ pub struct OwnedState {
     update: Mutex<()>,
     stopped: AtomicBool,
     closed: AtomicBool,
+    closed_signal: tokio::sync::watch::Sender<bool>,
     commands_open: AtomicBool,
     wakes: Arc<Wakes>,
     replicas: Arc<replicas::Replicas>,
@@ -134,6 +135,7 @@ impl OwnedState {
         let live = live::Live::new(limits.live_rows, limits.live_bytes)?;
         let (push, _) = tokio::sync::watch::channel(0);
         let (view_changes, _) = tokio::sync::watch::channel(0);
+        let (closed_signal, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             store,
             live: std::sync::RwLock::new(live),
@@ -143,6 +145,7 @@ impl OwnedState {
             update: Mutex::new(()),
             stopped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            closed_signal,
             commands_open: AtomicBool::new(false),
             wakes: Wakes::new(
                 (limits.commanding + limits.querying + limits.reading + limits.authorize_queue)
@@ -282,6 +285,13 @@ impl OwnedState {
     }
     /// Run one transaction; an error rolls back all of its writes.
     pub fn update<T>(&self, f: impl FnOnce(&mut Tx<'_>) -> Result<T, Error>) -> Result<T, Error> {
+        self.update_marked(f, None)
+    }
+    pub(super) fn update_marked<T>(
+        &self,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T, Error>,
+        indeterminate: Option<&AtomicBool>,
+    ) -> Result<T, Error> {
         let _guard = self.update.lock().map_err(|_| Error::Poisoned)?;
         self.check()?;
         let mut callback = Some(f);
@@ -325,11 +335,17 @@ impl OwnedState {
             }
         });
         if let Err(e @ StoreError::Indeterminate(_)) = result {
+            if let Some(marker) = indeterminate {
+                marker.store(true, Ordering::Release);
+            }
             self.stop();
             return Err(Error::Store(e));
         }
         if let Some(error) = callback_error {
             if matches!(error, Error::Store(StoreError::Indeterminate(_))) {
+                if let Some(marker) = indeterminate {
+                    marker.store(true, Ordering::Release);
+                }
                 self.stop();
             }
             return Err(error);
@@ -387,6 +403,7 @@ impl OwnedState {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        self.closed_signal.send_replace(true);
         self.work.stop();
         self.stop();
         self.work.wait();
@@ -404,6 +421,9 @@ impl OwnedState {
     }
     pub(crate) fn begin_work(&self) -> Option<WorkGuard> {
         self.work.begin()
+    }
+    pub(crate) fn closed_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.closed_signal.subscribe()
     }
 }
 
