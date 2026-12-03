@@ -38,6 +38,7 @@ All Nodes use the application identifier `interop`.
 |---|---|---|
 | `-allow` | 64 hex | X25519 public key of a client the echo Node admits as a member |
 | `-invite` | 64 hex | Pairing secret the echo Node and the forward target accept, any number of times |
+| `-rtc-loopback` | boolean | Include loopback candidates in the echo Node’s WebRTC ICE gathering; use host candidates only, without external STUN |
 | `-relay` | URL | Another relay the forward target registers at, besides its own |
 | `-guest` | 64 hex | X25519 key of an anonymous guest for which the forward target signs a share |
 
@@ -52,7 +53,9 @@ All Nodes use the application identifier `interop`.
   most 16 bytes, admitted by one Admit that refuses a declared length of
   13 with `over_quota` and the message `declared 13`; the query
   `admissions` answers that Admit's admissions, releases and declared
-  bytes held, as `admitted released held` in decimal.
+  bytes held, as `admitted released held` in decimal. It answers WebRTC
+  service-7 upgrades from admitted clients; `-rtc-loopback` also enables
+  loopback ICE candidates for same-host interoperability tests.
 - **Fresh echo Node**: the same key, served at another URL, with a roster
   holding only the records that existed before the forward target was
   added.

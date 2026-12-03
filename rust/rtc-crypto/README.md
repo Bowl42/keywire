@@ -14,7 +14,8 @@ Changes from the published 0.7.0 source:
 - DTLS certificate generation uses RustCrypto P-256 and `x509-cert` instead
   of dimpl's rcgen generator, avoiding its native-backed dependency. It makes
   a random P-256 key and serial, a self-signed certificate valid for one day,
-  and a PKCS#8 private key. A test checks uniqueness and the signature.
+  and a PKCS#8 private key. Its key usage includes digital signatures, which
+  DTLS peers require. A test checks the usage, uniqueness, and signature.
 - The crate forbids unsafe code. SHA-1 HMAC initialization returns a zero
   tag if initialization fails. AES-128 and AES-256 SRTP block encryption
   clear the output and return on invalid key, input, or output lengths rather

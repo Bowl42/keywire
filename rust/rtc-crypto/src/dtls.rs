@@ -142,7 +142,8 @@ fn generate_certificate() -> Option<DtlsCert> {
     let serial = SerialNumber::new(&serial).ok()?;
     let validity = Validity::from_now(std::time::Duration::from_secs(86400)).ok()?;
     let subject: Name = "CN=keywire,O=keywire,C=US".parse().ok()?;
-    let profile = profile::cabf::Root::new(false, subject).ok()?;
+    // DTLS signs its handshake with this key; the certificate must permit it.
+    let profile = profile::cabf::Root::new(true, subject).ok()?;
     let public = key.verifying_key().to_public_key_der().ok()?;
     let public = SubjectPublicKeyInfo::try_from(public.as_bytes()).ok()?;
     let builder = CertificateBuilder::new(profile, serial, validity, public).ok()?;
@@ -168,6 +169,12 @@ mod tests {
         assert_ne!(one.certificate, two.certificate);
         let certificate = x509_cert::Certificate::from_der(&one.certificate).unwrap();
         let key = SigningKey::from_pkcs8_der(&one.private_key).unwrap();
+        let (_, usage) = certificate
+            .tbs_certificate()
+            .get_extension::<x509_cert::ext::pkix::KeyUsage>()
+            .unwrap()
+            .unwrap();
+        assert!(usage.digital_signature());
         let signed = certificate.tbs_certificate().to_der().unwrap();
         let signature =
             DerSignature::from_bytes(certificate.signature().as_bytes().unwrap()).unwrap();

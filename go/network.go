@@ -324,6 +324,9 @@ type Config struct {
 	// MapPorts asks the home router, by UPnP, NAT-PMP or PCP, to forward a
 	// public port to each peer-to-peer path. Off by default.
 	MapPorts bool
+	// RTCIncludeLoopback includes loopback interfaces in WebRTC ICE candidates.
+	// It is useful when peers on the same host have no other reachable interface.
+	RTCIncludeLoopback bool
 	// STUN are the host:port addresses of STUN servers asked, besides each
 	// relay's, where this device's packets come from beyond its NAT: at
 	// most 8 distinct ones. None by default.

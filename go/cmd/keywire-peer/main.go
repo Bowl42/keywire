@@ -30,6 +30,7 @@ import (
 const Greeting = "hello from node"
 
 func main() {
+	rtcLoopback := flag.Bool("rtc-loopback", false, "include loopback candidates in the echo Node WebRTC path")
 	allow := flag.String("allow", "", "hex X25519 public key of the admitted client")
 	invite := flag.String("invite", "", "hex pairing secret")
 	extraRelay := flag.String("relay", "", "another relay the forward target registers at")
@@ -142,7 +143,7 @@ func main() {
 			codes[p.Key] = p.Code
 			return keywire.Approval{Allow: true}
 		},
-		Limits: widest,
+		Limits: widest, RTCIncludeLoopback: *rtcLoopback,
 	}, func(key keywire.Key) string {
 		mu.Lock()
 		defer mu.Unlock()

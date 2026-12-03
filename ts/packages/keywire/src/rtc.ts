@@ -74,7 +74,12 @@ async function offerRtc(
   const signaling = new FramedStream(openServiceStream(conn, RTC_SERVICE));
   let cancel = () => {};
   const cancelled = new Promise<never>((_, reject) => {
-    cancel = () => reject(new Error("keywire: peer-to-peer path cancelled"));
+    cancel = () =>
+      reject(
+        new Error(
+          `keywire: peer-to-peer path cancelled (ICE ${pc.iceConnectionState}, connection ${pc.connectionState}, gathering ${pc.iceGatheringState})`,
+        ),
+      );
   });
   const timer = setTimeout(cancel, SETUP_TIMEOUT_MS);
   opts.signal?.addEventListener("abort", cancel, { once: true });
@@ -230,6 +235,7 @@ function opened(dc: RTCDataChannel): Promise<void> {
 // RtcPath carries one message per data channel message. Incoming bytes
 // beyond maxBuffered fail the path instead of growing without bound.
 class RtcPath implements MsgPath {
+  readonly webrtc = true;
   #inbox: Bytes[] = [];
   #buffered = 0;
   #waiter: (() => void) | undefined;

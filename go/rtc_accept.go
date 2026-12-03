@@ -64,7 +64,7 @@ func (n *Network) serveRTC(signaling *Conn, st *mux.Stream) {
 		_ = signal.Close()
 		return
 	}
-	path, err := answerRTC(ctx, signal, string(offer), n.stunServers(), n.portmap)
+	path, err := answerRTC(ctx, signal, string(offer), n.stunServers(), n.portmap, n.rtcAPI())
 	_ = signal.Close()
 	if err != nil {
 		return
@@ -101,8 +101,8 @@ func (n *Network) stunServers() []webrtc.ICEServer {
 	return stunServers(stunAddrs(n.relayURLs(), n.cfg.STUN))
 }
 
-func answerRTC(ctx context.Context, signal msgPath, offer string, ice []webrtc.ICEServer, ports *portMapper) (*rtcPath, error) {
-	pc, err := rtcAPI().NewPeerConnection(webrtc.Configuration{ICEServers: ice})
+func answerRTC(ctx context.Context, signal msgPath, offer string, ice []webrtc.ICEServer, ports *portMapper, api *webrtc.API) (*rtcPath, error) {
+	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: ice})
 	if err != nil {
 		return nil, err
 	}
