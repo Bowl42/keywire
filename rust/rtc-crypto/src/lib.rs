@@ -1,6 +1,7 @@
 //! RustCrypto implementation of cryptographic functions.
 //! DTLS via dimpl with RustCrypto as crypto backend.
 
+#![forbid(unsafe_code)]
 // Avoid rewriting existing code: nested conditions are often more readable than long if-chains.
 #![allow(clippy::collapsible_if)]
 

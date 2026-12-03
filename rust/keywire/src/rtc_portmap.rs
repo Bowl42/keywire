@@ -17,6 +17,8 @@ pub struct Config {
     pub retry: Duration,
     /// Requested mapping lifetime.
     pub lifetime: Duration,
+    /// Stop retrying a failed renewal when less than this lifetime remains.
+    pub renewal_cutoff: Duration,
     /// Maximum input description size in bytes.
     pub max_description: usize,
     /// Limits for the router protocols.
@@ -28,6 +30,7 @@ impl Default for Config {
             wait: Duration::from_secs(3),
             retry: Duration::from_secs(600),
             lifetime: Duration::from_secs(7200),
+            renewal_cutoff: Duration::from_secs(60),
             max_description: 16 << 10,
             portmap: portmap::Config::default(),
         }
@@ -47,7 +50,72 @@ pub struct Mapper {
 #[derive(Debug)]
 struct Inner {
     config: Config,
-    skip_until: Mutex<Option<tokio::time::Instant>>,
+    skip_until: Mutex<Option<(tokio::time::Instant, u64)>>,
+    generation: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    router: Option<Arc<TestRouter>>,
+}
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct TestRouter {
+    maps: std::sync::atomic::AtomicUsize,
+    unmaps: std::sync::atomic::AtomicUsize,
+    refuse: std::sync::atomic::AtomicBool,
+    mapped: std::sync::Mutex<Option<SocketAddr>>,
+}
+impl Inner {
+    fn gateway(&self) -> Result<std::net::Ipv4Addr, portmap::Error> {
+        #[cfg(test)]
+        if self.router.is_some() {
+            return Ok(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        }
+        portmap::gateway()
+    }
+    async fn source(
+        &self,
+        gateway: std::net::Ipv4Addr,
+    ) -> Result<std::net::Ipv4Addr, portmap::Error> {
+        #[cfg(test)]
+        if self.router.is_some() {
+            return Ok(std::net::Ipv4Addr::new(192, 0, 2, 10));
+        }
+        portmap::source(gateway, &self.config.portmap).await
+    }
+    async fn map(
+        &self,
+        gateway: IpAddr,
+        local: SocketAddr,
+    ) -> Result<portmap::Mapping, portmap::Error> {
+        #[cfg(test)]
+        if let Some(router) = &self.router {
+            use std::sync::atomic::Ordering;
+            router.maps.fetch_add(1, Ordering::SeqCst);
+            *router.mapped.lock().unwrap_or_else(|e| e.into_inner()) = Some(local);
+            if router.refuse.load(Ordering::SeqCst) {
+                return Err(portmap::Error::NoAnswer);
+            }
+            return Ok(portmap::test_mapping(
+                SocketAddr::from(([203, 0, 113, 1], 61000)),
+                self.config.lifetime,
+            ));
+        }
+        portmap::map(gateway, local, self.config.lifetime, &self.config.portmap).await
+    }
+    async fn unmap(
+        &self,
+        gateway: IpAddr,
+        mapping: &portmap::Mapping,
+        local: SocketAddr,
+    ) -> Result<(), portmap::Error> {
+        #[cfg(test)]
+        if let Some(router) = &self.router {
+            router
+                .unmaps
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
+        portmap::unmap(gateway, mapping, local, &self.config.portmap).await
+    }
 }
 /// An active mapping, removed asynchronously when this value is dropped.
 #[derive(Debug)]
@@ -68,12 +136,20 @@ impl Mapper {
             inner: Arc::new(Inner {
                 config,
                 skip_until: Mutex::new(None),
+                generation: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                router: None,
             }),
         }
     }
     /// Forget a router failure after a network change.
     pub async fn reset(&self) {
-        *self.inner.skip_until.lock().await = None;
+        self.reset_now();
+    }
+    pub(crate) fn reset_now(&self) {
+        self.inner
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     /// Add a mapped candidate to a local SDP, when a router mapping succeeds.
     ///
@@ -88,33 +164,38 @@ impl Mapper {
         {
             return Err(DescriptionTooLarge);
         }
+        let generation = self
+            .inner
+            .generation
+            .load(std::sync::atomic::Ordering::Relaxed);
         let operation = async {
             let mut skip = self.inner.skip_until.lock().await;
-            if skip.is_some_and(|until| tokio::time::Instant::now() < until) {
+            let generation = self
+                .inner
+                .generation
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if skip.is_some_and(|(until, epoch)| {
+                epoch == generation && tokio::time::Instant::now() < until
+            }) {
                 return None;
             }
-            let gateway = match portmap::gateway() {
+            let gateway = match self.inner.gateway() {
                 Ok(gateway) => gateway,
                 Err(_) => {
-                    *skip = tokio::time::Instant::now().checked_add(self.inner.config.retry);
+                    *skip = tokio::time::Instant::now()
+                        .checked_add(self.inner.config.retry)
+                        .map(|until| (until, generation));
                     return None;
                 }
             };
-            let source = portmap::source(gateway, &self.inner.config.portmap)
-                .await
-                .ok()?;
+            let source = self.inner.source(gateway).await.ok()?;
             let (line, local) = host_candidate(sdp, IpAddr::V4(source))?;
-            let mapping = match portmap::map(
-                gateway.into(),
-                local,
-                self.inner.config.lifetime,
-                &self.inner.config.portmap,
-            )
-            .await
-            {
+            let mapping = match self.inner.map(gateway.into(), local).await {
                 Ok(mapping) => mapping,
                 Err(_) => {
-                    *skip = tokio::time::Instant::now().checked_add(self.inner.config.retry);
+                    *skip = tokio::time::Instant::now()
+                        .checked_add(self.inner.config.retry)
+                        .map(|until| (until, generation));
                     return None;
                 }
             };
@@ -133,7 +214,9 @@ impl Mapper {
             Ok(None) => Ok((sdp.to_owned(), None)),
             Err(_) => {
                 if let Ok(mut skip) = self.inner.skip_until.try_lock() {
-                    *skip = tokio::time::Instant::now().checked_add(self.inner.config.retry);
+                    *skip = tokio::time::Instant::now()
+                        .checked_add(self.inner.config.retry)
+                        .map(|until| (until, generation));
                 }
                 Ok((sdp.to_owned(), None))
             }
@@ -161,7 +244,7 @@ async fn keep(
             _ = &mut release => {
                 let _ = tokio::time::timeout(inner.config.wait, async {
                     let _lock = inner.skip_until.lock().await;
-                    portmap::unmap(gateway, &mapping, local, &inner.config.portmap).await
+                    inner.unmap(gateway, &mapping, local).await
                 }).await;
                 return;
             }
@@ -169,7 +252,7 @@ async fn keep(
         }
         let result = tokio::time::timeout(inner.config.wait, async {
             let _lock = inner.skip_until.lock().await;
-            portmap::map(gateway, local, inner.config.lifetime, &inner.config.portmap).await
+            inner.map(gateway, local).await
         })
         .await;
         if let Ok(Ok(next)) = result {
@@ -178,7 +261,7 @@ async fn keep(
             .expires
             .and_then(|expires| expires.duration_since(SystemTime::now()).ok())
             .unwrap_or_default()
-            < Duration::from_secs(60)
+            < inner.config.renewal_cutoff
         {
             let _ = release.await;
             return;
@@ -249,6 +332,61 @@ fn host_candidate(sdp: &str, address: IpAddr) -> Option<(&str, SocketAddr)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fake_mapper(router: Arc<TestRouter>) -> Mapper {
+        Mapper {
+            inner: Arc::new(Inner {
+                config: Config::default(),
+                skip_until: Mutex::new(None),
+                generation: std::sync::atomic::AtomicU64::new(0),
+                router: Some(router),
+            }),
+        }
+    }
+    const SDP: &str = "v=0\r\na=candidate:1 1 udp 2130706431 198.51.100.7 40001 typ host\r\na=candidate:2 1 udp 2130706431 192.0.2.10 40002 typ host\r\na=end-of-candidates\r\n";
+
+    #[tokio::test]
+    async fn mapping_is_advertised_and_released_once() {
+        use std::sync::atomic::Ordering;
+        let router = Arc::new(TestRouter::default());
+        let mapper = fake_mapper(router.clone());
+        let (sdp, lease) = mapper.map_path(SDP).await.unwrap();
+        assert_eq!(
+            *router.mapped.lock().unwrap(),
+            Some("192.0.2.10:40002".parse().unwrap())
+        );
+        assert!(sdp.contains("a=candidate:keywiremap 1 udp 1694498815 203.0.113.1 61000 typ srflx raddr 192.0.2.10 rport 40002"));
+        drop(lease);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while router.unmaps.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(router.maps.load(Ordering::SeqCst), 1);
+        assert_eq!(router.unmaps.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn refuses_router_again_only_after_network_reset() {
+        use std::sync::atomic::Ordering;
+        let router = Arc::new(TestRouter::default());
+        router.refuse.store(true, Ordering::SeqCst);
+        let mapper = fake_mapper(router.clone());
+        for _ in 0..3 {
+            let (sdp, lease) = mapper.map_path(SDP).await.unwrap();
+            assert_eq!(sdp, SDP);
+            assert!(lease.is_none());
+        }
+        assert_eq!(router.maps.load(Ordering::SeqCst), 1);
+        router.refuse.store(false, Ordering::SeqCst);
+        mapper.reset().await;
+        let (sdp, lease) = mapper.map_path(SDP).await.unwrap();
+        assert_ne!(sdp, SDP);
+        assert!(lease.is_some());
+        assert_eq!(router.maps.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn mapped_candidate_follows_the_selected_host() {
         let sdp = "v=0\r\na=candidate:1 1 udp 2130706431 198.51.100.7 40001 typ host\r\na=candidate:2 1 udp 2130706431 192.0.2.10 40002 typ host\r\na=end-of-candidates\r\n";

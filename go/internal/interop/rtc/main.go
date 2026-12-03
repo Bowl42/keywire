@@ -18,6 +18,8 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+var prepareStream func(string) (func(context.Context, *webrtc.PeerConnection, *webrtc.DataChannel) error, error)
+
 const maxSDP = 16 << 10
 const maxWireMessage = 65537
 const maxSignalLine = 6*maxSDP + 3
@@ -101,12 +103,25 @@ func gather(ctx context.Context, pc *webrtc.PeerConnection, description webrtc.S
 }
 
 func run(ctx context.Context, role string) error {
+	var stream func(context.Context, *webrtc.PeerConnection, *webrtc.DataChannel) error
+	if role == "stream-offer" || role == "stream-answer" {
+		if prepareStream == nil {
+			return errors.New("stream support requires the interop build tag")
+		}
+		var err error
+		stream, err = prepareStream(role)
+		if err != nil {
+			return err
+		}
+		role = role[len("stream-"):]
+	}
 	if role != "offer" && role != "answer" {
 		return errors.New("usage: rtc offer|answer")
 	}
 	setup, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var settings webrtc.SettingEngine
+	settings.SetIncludeLoopbackCandidate(true)
 	settings.DetachDataChannels()
 	settings.EnableDataChannelBlockWrite(true)
 	settings.SetSCTPMaxMessageSize(maxWireMessage)
@@ -185,6 +200,9 @@ func run(ctx context.Context, role string) error {
 		}
 		return err
 	case <-opened:
+	}
+	if stream != nil {
+		return stream(ctx, pc, dc)
 	}
 	raw, err := dc.Detach()
 	if err != nil {

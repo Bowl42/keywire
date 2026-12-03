@@ -22,8 +22,40 @@ pub struct Config {
     pub gather_wait: Duration,
     /// Maximum further gathering time after a server-reflexive candidate appears.
     pub gather_after_reflexive: Duration,
+    /// Resolved STUN server addresses used when gathering candidates.
+    pub stun_servers: Vec<std::net::SocketAddr>,
+    /// Maximum number of resolved STUN server addresses, up to 256.
+    pub max_stun_servers: usize,
+    /// STUN host and port names resolved while ICE candidates are gathered.
+    pub stun_hostnames: Vec<String>,
+    /// Maximum number of STUN host names, up to 256.
+    pub max_stun_hostnames: usize,
+    /// Local address for UDP ICE; `None` selects a usable interface.
+    pub local_address: Option<std::net::IpAddr>,
+    /// Additional local interface addresses to gather as ICE candidates.
+    pub local_candidates: Vec<std::net::IpAddr>,
+    /// Maximum number of local interface candidates, including the primary.
+    pub max_local_candidates: usize,
+    /// Optional router mapping for local host candidates.
+    pub port_mapper: Option<crate::rtc_portmap::Mapper>,
+    /// Delay before the first automatic offer to a member on an indirect path.
+    pub upgrade_first_delay: Duration,
+    /// Delay before the owner scheduler first upgrades an indirect path.
+    pub owner_upgrade_first_delay: Duration,
+    /// Interval between owner scheduler upgrade rounds.
+    pub owner_upgrade_interval: Duration,
+    /// Initial delay between unsuccessful automatic offers.
+    pub upgrade_retry_min: Duration,
+    /// Maximum delay between unsuccessful automatic offers.
+    pub upgrade_retry_max: Duration,
     /// Maximum ICE binding requests for each candidate pair.
     pub binding_requests: u16,
+    /// Interval between ICE connectivity checks.
+    pub binding_interval: Duration,
+    /// Interval between STUN gathering retries.
+    pub stun_retry_interval: Duration,
+    /// Capacity of each data-channel message queue.
+    pub channel_queue: usize,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -33,7 +65,23 @@ impl Default for Config {
             setup_timeout: Duration::from_secs(15),
             gather_wait: Duration::from_secs(2),
             gather_after_reflexive: Duration::from_millis(250),
+            stun_servers: Vec::new(),
+            max_stun_servers: 32,
+            stun_hostnames: Vec::new(),
+            max_stun_hostnames: 10,
+            local_address: None,
+            local_candidates: Vec::new(),
+            max_local_candidates: 512,
+            port_mapper: Some(crate::rtc_portmap::Mapper::default()),
+            upgrade_first_delay: Duration::from_secs(2),
+            owner_upgrade_first_delay: Duration::from_secs(2),
+            owner_upgrade_interval: Duration::from_secs(30),
+            upgrade_retry_min: Duration::from_secs(30),
+            upgrade_retry_max: Duration::from_secs(300),
             binding_requests: 50,
+            binding_interval: Duration::from_millis(200),
+            stun_retry_interval: Duration::from_millis(500),
+            channel_queue: 1,
         }
     }
 }
@@ -50,11 +98,36 @@ impl Config {
             || self.max_description > crate::path::MAX_WIRE_MESSAGE
             || self.setup_timeout.is_zero()
             || self.gather_wait.is_zero()
+            || self.max_stun_servers > 256
+            || self.stun_servers.len() > self.max_stun_servers
+            || self.max_stun_hostnames > 256
+            || self.stun_hostnames.len() > self.max_stun_hostnames
+            || self
+                .stun_hostnames
+                .iter()
+                .any(|name| name.len() > 255 || name.is_empty())
+            || self.owner_upgrade_interval.is_zero()
+            || self.upgrade_retry_min.is_zero()
+            || self.upgrade_retry_min > self.upgrade_retry_max
+            || self.max_local_candidates == 0
+            || self.max_local_candidates > 512
+            || self.local_candidates.len() >= self.max_local_candidates
             || self.binding_requests == 0
+            || self.binding_interval.is_zero()
+            || self.stun_retry_interval.is_zero()
+            || self.channel_queue == 0
+            || self.channel_queue > 64
             || [
                 self.setup_timeout,
                 self.gather_wait,
                 self.gather_after_reflexive,
+                self.upgrade_first_delay,
+                self.owner_upgrade_first_delay,
+                self.owner_upgrade_interval,
+                self.upgrade_retry_min,
+                self.upgrade_retry_max,
+                self.binding_interval,
+                self.stun_retry_interval,
             ]
             .into_iter()
             .any(|duration| std::time::Instant::now().checked_add(duration).is_none())
@@ -176,6 +249,18 @@ mod tests {
             },
             Config {
                 setup_timeout: Duration::MAX,
+                ..Config::default()
+            },
+            Config {
+                owner_upgrade_interval: Duration::ZERO,
+                ..Config::default()
+            },
+            Config {
+                stun_hostnames: vec!["x".repeat(256)],
+                ..Config::default()
+            },
+            Config {
+                stun_hostnames: vec!["127.0.0.1:3478".into(); 11],
                 ..Config::default()
             },
         ] {
