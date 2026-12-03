@@ -218,8 +218,14 @@ impl Commands {
     pub(crate) fn stop_signal(&self) -> tokio::sync::watch::Receiver<bool> {
         self.state.stop_signal()
     }
+    pub(crate) fn closed_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.state.closed_signal()
+    }
     pub(crate) fn begin_work(&self) -> Option<super::WorkGuard> {
         self.state.begin_work()
+    }
+    pub(crate) fn view_signal(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.state.view_signal()
     }
     fn clock(&self) -> u64 {
         self.base
@@ -260,6 +266,18 @@ impl Commands {
     /// this method, including for replays. A successful handler is committed
     /// even when its deadline passed during execution.
     pub fn execute<F>(&self, command: Command<'_>, handler: F) -> Result<Outcome, Error>
+    where
+        F: FnOnce(&mut Tx<'_>) -> Result<(), HandlerError>,
+    {
+        self.execute_marked(command, handler, None)
+    }
+
+    pub(crate) fn execute_marked<F>(
+        &self,
+        command: Command<'_>,
+        handler: F,
+        indeterminate: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Outcome, Error>
     where
         F: FnOnce(&mut Tx<'_>) -> Result<(), HandlerError>,
     {
@@ -317,7 +335,7 @@ impl Commands {
                 flight,
                 result: None,
             };
-            let result = self.run(&command, digest, &mut handler);
+            let result = self.run(&command, digest, &mut handler, indeterminate);
             if let Ok(outcome) = &result {
                 lease.result = Some(outcome.clone());
             }
@@ -329,6 +347,7 @@ impl Commands {
         command: &Command<'_>,
         digest: [u8; 32],
         handler: &mut Option<F>,
+        indeterminate: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Outcome, Error>
     where
         F: FnOnce(&mut Tx<'_>) -> Result<(), HandlerError>,
@@ -345,52 +364,55 @@ impl Commands {
             let mut rejected = None;
             let mut failed = None;
             let mut made = None;
-            let result = self.state.update(|tx| {
-                if let Some(outcome) = tx.store.outcome(command.key)? {
-                    existing = Some(outcome);
-                    return Err(StateError::Invalid);
-                }
-                if command.deadline.is_some_and(|d| Instant::now() >= d) {
-                    timed_out = true;
-                    return Err(StateError::Invalid);
-                }
-                let mut book = self.book.lock().map_err(|_| StateError::Poisoned)?;
-                if tx.store.outcomes()?.saturating_add(book.reserved)
-                    >= self.state.limits.max_outcomes as usize
-                {
-                    no_room = true;
-                    return Err(StateError::Full);
-                }
-                book.reserved += 1;
-                reservation.held = true;
-                drop(book);
-                let Some(callback) = handler.take() else {
-                    return Err(StateError::Invalid);
-                };
-                match callback(tx) {
-                    Ok(()) => {}
-                    Err(HandlerError::Rejected { code, message }) => {
-                        rejected = Some((code, message));
+            let result = self.state.update_marked(
+                |tx| {
+                    if let Some(outcome) = tx.store.outcome(command.key)? {
+                        existing = Some(outcome);
                         return Err(StateError::Invalid);
                     }
-                    Err(HandlerError::Failed(err)) => {
-                        failed = Some(err);
+                    if command.deadline.is_some_and(|d| Instant::now() >= d) {
+                        timed_out = true;
                         return Err(StateError::Invalid);
                     }
-                }
-                tx.store.seal_native();
-                let outcome = Outcome {
-                    name: command.name.to_owned(),
-                    digest,
-                    at: self.clock(),
-                    ..Default::default()
-                };
-                tx.store.put_outcome(command.key, outcome.clone())?;
-                tx.store.set_outcome_meta(self.meta())?;
-                made = Some(outcome);
-                reservation.release();
-                Ok(())
-            });
+                    let mut book = self.book.lock().map_err(|_| StateError::Poisoned)?;
+                    if tx.store.outcomes()?.saturating_add(book.reserved)
+                        >= self.state.limits.max_outcomes as usize
+                    {
+                        no_room = true;
+                        return Err(StateError::Full);
+                    }
+                    book.reserved += 1;
+                    reservation.held = true;
+                    drop(book);
+                    let Some(callback) = handler.take() else {
+                        return Err(StateError::Invalid);
+                    };
+                    match callback(tx) {
+                        Ok(()) => {}
+                        Err(HandlerError::Rejected { code, message }) => {
+                            rejected = Some((code, message));
+                            return Err(StateError::Invalid);
+                        }
+                        Err(HandlerError::Failed(err)) => {
+                            failed = Some(err);
+                            return Err(StateError::Invalid);
+                        }
+                    }
+                    tx.store.seal_native();
+                    let outcome = Outcome {
+                        name: command.name.to_owned(),
+                        digest,
+                        at: self.clock(),
+                        ..Default::default()
+                    };
+                    tx.store.put_outcome(command.key, outcome.clone())?;
+                    tx.store.set_outcome_meta(self.meta())?;
+                    made = Some(outcome);
+                    reservation.release();
+                    Ok(())
+                },
+                indeterminate,
+            );
             if matches!(result, Err(StateError::Store(StoreError::Indeterminate(_)))) {
                 return Err(Error::State(result.err().unwrap_or(StateError::Stopped)));
             }
@@ -408,7 +430,7 @@ impl Commands {
                 if expired {
                     return Err(Error::Busy);
                 }
-                self.expire()?;
+                self.expire_marked(indeterminate)?;
                 expired = true;
                 continue;
             }
@@ -431,14 +453,17 @@ impl Commands {
                     message,
                     at: self.clock(),
                 };
-                self.state.update(|tx| {
-                    tx.store.seal_native();
-                    outcome.at = self.clock();
-                    tx.store.put_outcome(command.key, outcome.clone())?;
-                    tx.store.set_outcome_meta(self.meta())?;
-                    reservation.release();
-                    Ok(())
-                })?;
+                self.state.update_marked(
+                    |tx| {
+                        tx.store.seal_native();
+                        outcome.at = self.clock();
+                        tx.store.put_outcome(command.key, outcome.clone())?;
+                        tx.store.set_outcome_meta(self.meta())?;
+                        reservation.release();
+                        Ok(())
+                    },
+                    indeterminate,
+                )?;
                 return Ok(outcome);
             }
             result?;
@@ -447,14 +472,23 @@ impl Commands {
     }
     /// Drop at most 64 outcomes older than the configured retention age.
     pub fn expire(&self) -> Result<usize, Error> {
+        self.expire_marked(None)
+    }
+    fn expire_marked(
+        &self,
+        indeterminate: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<usize, Error> {
         let mut dropped = 0;
-        self.state.update(|tx| {
-            dropped = tx
-                .store
-                .drop_outcomes(self.clock().saturating_sub(self.age_ms), 64)?;
-            tx.store.set_outcome_meta(self.meta())?;
-            Ok(())
-        })?;
+        self.state.update_marked(
+            |tx| {
+                dropped = tx
+                    .store
+                    .drop_outcomes(self.clock().saturating_sub(self.age_ms), 64)?;
+                tx.store.set_outcome_meta(self.meta())?;
+                Ok(())
+            },
+            indeterminate,
+        )?;
         Ok(dropped)
     }
 }

@@ -655,10 +655,18 @@ mod tests {
             .await
             .is_ok()
         {}
-        assert_eq!(
-            state.query("shared-get", b"test-row").await.unwrap(),
-            b"live:shared value"
-        );
+        // The remote half-close marks the end of its batches; it does not
+        // acknowledge that our independently sent batch has been applied.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if state.query("shared-get", b"test-row").await.unwrap() == b"live:shared value" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(
             state.query("shared-get", b"forged").await.unwrap(),
             b"absent"

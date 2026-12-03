@@ -1101,3 +1101,43 @@ impl Drop for UploadLease {
         }
     }
 }
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_chunks_renew_idle_but_never_extend_the_attempt() {
+        let mut timer = BlobTimer::new(Timeouts {
+            blob: Duration::from_secs(5),
+            blob_idle: Duration::from_secs(2),
+            ..Default::default()
+        });
+        let start = Instant::now();
+        assert_eq!(timer.next(), start + Duration::from_secs(2));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(timer.done());
+        assert_eq!(timer.next(), start + Duration::from_secs(4));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(timer.done());
+        assert_eq!(timer.next(), start + Duration::from_secs(5));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(timer.done());
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        assert!(timer.expired());
+        assert!(!timer.done());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_idle_cannot_be_renewed() {
+        let mut timer = BlobTimer::new(Timeouts {
+            blob: Duration::from_secs(5),
+            blob_idle: Duration::from_secs(2),
+            ..Default::default()
+        });
+        tokio::time::advance(Duration::from_secs(2) + Duration::from_nanos(1)).await;
+        assert!(timer.expired());
+        assert!(!timer.done());
+    }
+}

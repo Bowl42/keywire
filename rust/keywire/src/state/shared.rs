@@ -483,9 +483,30 @@ pub fn merge_batch(
     entries: &[Entry],
     source: MergeSource,
     now_ms: i64,
-    mut still_shares: impl FnMut() -> bool,
+    still_shares: impl FnMut() -> bool,
     allow: Option<&super::collections::Allow>,
 ) -> Result<usize, MergeError> {
+    merge_batch_with_source(
+        store,
+        index,
+        entries,
+        (|| Some(source), || now_ms),
+        still_shares,
+        allow,
+        None,
+    )
+}
+
+pub(super) fn merge_batch_with_source(
+    store: &dyn super::store::Store,
+    index: &mut Index,
+    entries: &[Entry],
+    source_and_clock: (impl FnMut() -> Option<MergeSource>, impl FnMut() -> i64),
+    mut still_shares: impl FnMut() -> bool,
+    allow: Option<&super::collections::Allow>,
+    cancellation: Option<&super::store::Cancellation>,
+) -> Result<usize, MergeError> {
+    let (mut source, mut clock) = source_and_clock;
     if entries.is_empty() {
         return Ok(0);
     }
@@ -498,19 +519,26 @@ pub fn merge_batch(
     let mut count = 0;
     let mut invoked = false;
     let mut forbidden = false;
-    let result = store.update(&mut |tx| {
+    let mut transaction = |tx: &mut dyn super::store::StoreTx| {
         if invoked {
             return Err(super::store::StoreError::Backend(
                 "shared transaction callback repeated".into(),
             ));
         }
         invoked = true;
+        let now_ms = clock();
         if !still_shares() {
             forbidden = true;
             return Err(super::store::StoreError::Backend(
                 "shared synchronization forbidden".into(),
             ));
         }
+        let Some(source) = source() else {
+            forbidden = true;
+            return Err(super::store::StoreError::Backend(
+                "shared synchronization forbidden".into(),
+            ));
+        };
         for entry in entries {
             if let MergeSource::Member(peer) = source
                 && (entry.writer != peer || allow.is_some_and(|check| !check(peer, &entry.id)))
@@ -547,7 +575,12 @@ pub fn merge_batch(
             ));
         }
         Ok(())
-    });
+    };
+    let result = if let Some(cancellation) = cancellation {
+        store.update_cancellable(cancellation, &mut transaction)
+    } else {
+        store.update(&mut transaction)
+    };
     if let Err(e @ super::store::StoreError::Indeterminate(_)) = result {
         return Err(MergeError::Store(e));
     }

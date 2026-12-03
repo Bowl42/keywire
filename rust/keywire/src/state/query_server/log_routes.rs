@@ -401,14 +401,7 @@ impl Exchange<'_> {
             return;
         };
         let mut changed = wake.sender.subscribe();
-        let mut views_changed = self
-            .server
-            .collections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .routes
-            .as_ref()
-            .map(|routes| routes.view_signal());
+        let mut views_changed = self.server.view_signal();
         let input = self.stream.clone();
         let frame = self.server.frame();
         let counts = wire::Counts {

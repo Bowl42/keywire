@@ -339,4 +339,35 @@ mod tests {
             Err(Error::Full)
         ));
     }
+
+    #[test]
+    fn a_view_requires_peer_access() {
+        struct View;
+        impl RowView for View {
+            fn view_rows(
+                &self,
+                _: &Peer,
+                _: &str,
+                _: u64,
+                _: usize,
+                _: usize,
+            ) -> Result<Page, ViewError> {
+                Ok(Page {
+                    epoch: [0; 16],
+                    floor: 0,
+                    head: 0,
+                    rows: vec![],
+                    more: false,
+                })
+            }
+        }
+        let mut declaration = Collection::owned("items", Access::NO_PEERS);
+        declaration.view = Some(Arc::new(View));
+        assert!(matches!(
+            build(vec![declaration.clone()]),
+            Err(Error::Options)
+        ));
+        declaration.access = Access::MEMBERS;
+        assert!(build(vec![declaration]).is_ok());
+    }
 }
