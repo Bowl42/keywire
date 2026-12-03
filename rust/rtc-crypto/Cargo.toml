@@ -1,0 +1,21 @@
+[package]
+name = "keywire-rtc-crypto"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[dependencies]
+aes = "0.9"
+aes-gcm = "0.11"
+ctr = "0.10"
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
+getrandom = "0.3"
+hmac = "0.13"
+p256 = { version = "0.14", features = ["ecdh", "pkcs8"] }
+sha1 = "0.11"
+sha2 = "0.11"
+str0m-proto = { version = "0.8", default-features = false, features = ["dtls"] }
+x509-cert = { version = "0.3", features = ["builder"] }
+zeroize = "1"
