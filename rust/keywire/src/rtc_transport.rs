@@ -248,8 +248,10 @@ async fn run(
             item = writes.recv(), if pending.is_none() => match item { Some(item) => pending = Some(item), None => return },
             received = socket.recv_from(&mut buffer) => {
                 let Ok((size, source)) = received else { return };
-                if let Ok(packet) = Receive::new(Protocol::Udp, source, destination, &buffer[..size]) {
-                    if engine.handle_input(Input::Receive(Instant::now(), packet)).is_err() { return; }
+                if let Ok(packet) = Receive::new(Protocol::Udp, source, destination, &buffer[..size])
+                    && engine.handle_input(Input::Receive(Instant::now(), packet)).is_err()
+                {
+                    return;
                 }
             }
             _ = tokio::time::sleep_until(deadline.into()) => { if engine.handle_input(Input::Timeout(Instant::now())).is_err() { return; } }
