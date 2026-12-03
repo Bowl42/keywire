@@ -69,6 +69,14 @@ pub mod roster_revoke;
 pub mod roster_sync;
 /// Automatic roster sync triggers.
 pub mod roster_sync_trigger;
+/// WebRTC setup policy.
+pub mod rtc;
+/// Router-assisted WebRTC candidates.
+pub mod rtc_portmap;
+/// WebRTC signalling exchange.
+pub mod rtc_signal;
+/// WebRTC data-channel transport.
+pub mod rtc_transport;
 /// State wire primitives.
 pub mod state;
 /// Signed statements.

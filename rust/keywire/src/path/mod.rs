@@ -8,7 +8,9 @@ use tokio::{
 
 use crate::{mux, noise};
 
+mod rtc;
 mod websocket;
+pub use rtc::{DataChannel, RtcPath};
 pub use websocket::{SUBPROTOCOL, WebSocketError, WebSocketPath};
 
 /// Maximum size of a device path message, including its handshake header.
