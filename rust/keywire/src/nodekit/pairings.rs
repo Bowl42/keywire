@@ -83,6 +83,16 @@ impl Pairings {
     }
     /// Waits for an answer; dropping this future removes the request.
     pub async fn approve(&self, pairing: Pairing, expires: Option<SystemTime>) -> Approval {
+        self.approve_with_clock(pairing, expires, SystemTime::now)
+            .await
+    }
+    /// Waits for an answer and timestamps the request with the supplied clock.
+    pub async fn approve_with_clock(
+        &self,
+        pairing: Pairing,
+        expires: Option<SystemTime>,
+        clock: impl Fn() -> SystemTime,
+    ) -> Approval {
         if pairing.request.name.len() > 64
             || pairing.request.data.len() > 1024
             || pairing.request.signing_key.len() > 32
@@ -107,7 +117,7 @@ impl Pairings {
                 info: Pending {
                     id,
                     pairing,
-                    started: SystemTime::now(),
+                    started: clock(),
                     expires,
                 },
                 answer: tx,

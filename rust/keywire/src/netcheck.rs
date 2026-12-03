@@ -44,28 +44,42 @@ impl Default for Config {
     }
 }
 /// One STUN server's observations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StunCheck {
     /// Server host and port.
     pub server: String,
     /// Observed IPv4 socket address, if answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ipv4: Option<SocketAddr>,
     /// Observed IPv6 socket address, if answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<SocketAddr>,
     /// Round trip of the first answer, in milliseconds.
+    #[serde(skip_serializing_if = "is_zero")]
     pub rtt_ms: u64,
 }
 /// Results of a network check.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NetReport {
     /// STUN results in input order.
     pub servers: Vec<StunCheck>,
     /// Whether at least two observed IPv4 ports differ, or unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ports_vary: Option<bool>,
     /// Router mapping protocol and external address, if obtained.
+    #[serde(skip_serializing_if = "option_is_empty")]
     pub port_map: Option<String>,
     /// Reason the router probe failed, if attempted.
+    #[serde(skip_serializing_if = "option_is_empty")]
     pub port_map_error: Option<String>,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+fn option_is_empty(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(str::is_empty)
 }
 /// Invalid network check configuration.
 #[derive(Debug, thiserror::Error)]
@@ -77,8 +91,7 @@ pub enum Error {
     #[error("invalid network check configuration")]
     Config,
 }
-/// Runs STUN and router probes concurrently. Dropping the future cancels them.
-pub async fn check(config: &Config) -> Result<NetReport, Error> {
+pub(crate) fn validate_config(config: &Config) -> Result<(), Error> {
     if config.max_servers > stun::DEFAULT_MAX_REQUESTS
         || config.max_address_len > 4096
         || config.stun_timeout.is_zero()
@@ -90,8 +103,14 @@ pub async fn check(config: &Config) -> Result<NetReport, Error> {
             .checked_add(config.portmap_timeout)
             .is_none()
     {
-        return Err(Error::Config);
+        Err(Error::Config)
+    } else {
+        Ok(())
     }
+}
+/// Runs STUN and router probes concurrently. Dropping the future cancels them.
+pub async fn check(config: &Config) -> Result<NetReport, Error> {
+    validate_config(config)?;
     let servers = stun::server_addresses(
         &config.relays,
         &config.stun,

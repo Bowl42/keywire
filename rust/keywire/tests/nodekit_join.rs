@@ -148,9 +148,10 @@ async fn joins_member_and_owner_and_retains_roster() {
     let owner_store = Arc::new(MemoryStore::default());
     let mut owner_opts = options(&host, url, "other");
     owner_opts.info.meta = vec![3];
-    let joined = join::owner(&owner_ids, owner_store, &owner_opts, |_| {})
-        .await
-        .unwrap();
+    let joined =
+        join::owner_with_clock(&owner_ids, owner_store, &owner_opts, Arc::new(now), |_| {})
+            .await
+            .unwrap();
     assert!(joined.is_owner(now()).unwrap());
     assert!(
         joined
@@ -161,6 +162,122 @@ async fn joins_member_and_owner_and_retains_roster() {
             .iter()
             .any(|owner| owner.name == "other" && owner.meta == [3])
     );
+    network.close();
+}
+
+#[tokio::test]
+async fn join_uses_the_current_clock_after_pairing_and_does_not_save_expired_members() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    let (host, network, _coordinator, url) = host().await;
+    let ids = MemoryIdentity::default();
+    let store = Arc::new(MemoryStore::default());
+    let instant = Arc::new(AtomicI64::new(now()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let clock = {
+        let instant = instant.clone();
+        let calls = calls.clone();
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            instant.load(Ordering::SeqCst)
+        })
+    };
+    let later = instant.clone();
+    let result = join::member_with_clock(
+        &ids,
+        store.clone(),
+        &options(&host, url, "future member"),
+        clock,
+        move |_| {
+            later.fetch_add(10 * 365 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(join::Error::NotAdmitted)));
+    assert!(instant.load(Ordering::SeqCst) > now() + 365 * 24 * 60 * 60 * 1000);
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    assert!(ids.load().unwrap().is_none());
+    assert!(store.load().unwrap().is_empty());
+    network.close();
+}
+
+#[tokio::test]
+async fn member_expiring_during_persistence_remains_a_successful_join() {
+    use keywire::nodekit::identity::{Error, Identity};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    #[derive(Debug)]
+    struct AdvanceOnSave {
+        identity: MemoryIdentity,
+        instant: Arc<AtomicI64>,
+    }
+    impl IdentityStore for AdvanceOnSave {
+        fn load(&self) -> Result<Option<Identity>, Error> {
+            self.identity.load()
+        }
+        fn save(&self, identity: &Identity) -> Result<(), Error> {
+            self.identity.save(identity)?;
+            self.instant
+                .fetch_add(10 * 365 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let (host, network, _coordinator, url) = host().await;
+    let instant = Arc::new(AtomicI64::new(now()));
+    let ids = AdvanceOnSave {
+        identity: MemoryIdentity::default(),
+        instant: instant.clone(),
+    };
+    let store = Arc::new(MemoryStore::default());
+    let clock = {
+        let instant = instant.clone();
+        Arc::new(move || instant.load(Ordering::SeqCst))
+    };
+    let member = join::member_with_clock(
+        &ids,
+        store.clone(),
+        &options(&host, url, "saved member"),
+        clock,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        member
+            .status(instant.load(Ordering::SeqCst), std::time::Duration::ZERO)
+            .unwrap()
+            .standing,
+        Standing::Expired
+    );
+    assert!(ids.load().unwrap().is_some());
+    assert!(!store.load().unwrap().is_empty());
+    network.close();
+}
+
+#[tokio::test]
+async fn invalid_join_is_refused_before_consulting_the_clock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (host, network, _coordinator, url) = host().await;
+    let mut opts = options(&host, url, "invalid");
+    opts.info.name.clear();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let clock = {
+        let calls = calls.clone();
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            now()
+        })
+    };
+    assert!(matches!(
+        join::owner_with_clock(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &opts,
+            clock,
+            |_| {}
+        )
+        .await,
+        Err(join::Error::Invalid)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     network.close();
 }
 
@@ -447,9 +564,10 @@ async fn owner_knock_is_refused_during_cooldown_then_accepted() {
 }
 
 #[tokio::test]
-async fn joins_member_through_relay() {
+async fn joins_member_and_owner_through_relay() {
     use keywire::{
         identity::Keypair,
+        pairing::Invite,
         relay::{
             http::{self, Host},
             network::{Client, ClientConfig, PairingService},
@@ -466,6 +584,10 @@ async fn joins_member_through_relay() {
     let server_task = tokio::spawn(async move {
         let _ = server.serve(listener).await;
     });
+    let invite = Invite {
+        id: [45; 16],
+        secret: [46; 32],
+    };
     let service = PairingService {
         responder: responder::Config {
             app: "example.test".into(),
@@ -474,7 +596,7 @@ async fn joins_member_through_relay() {
             signer: host.identity.signer(),
             domain: Domain::default(),
             roster: host.roster.clone(),
-            invites: Arc::new(RwLock::new(Vec::new())),
+            invites: Arc::new(RwLock::new(vec![invite.clone()])),
             knocks: true,
             features: 1,
             handshake_timeout: Duration::from_secs(5),
@@ -518,6 +640,15 @@ async fn joins_member_through_relay() {
         member.status(now(), Duration::ZERO).unwrap().standing,
         Standing::Ok
     );
+    opts.secret = Some(invite.secret);
+    opts.info.name = "relay owner".into();
+    let owner_ids = MemoryIdentity::default();
+    let owner_records = Arc::new(MemoryStore::default());
+    let joined = join::owner(&owner_ids, owner_records, &opts, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(joined.identity.network, host.identity.network);
+    assert!(joined.is_owner(now()).unwrap());
     client.close();
     network.close();
     relay.close();

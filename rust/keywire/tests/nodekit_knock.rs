@@ -105,3 +105,44 @@ async fn unrepresentable_cooldown_stays_closed_after_refusal() {
             .allow
     );
 }
+
+#[tokio::test]
+async fn cooldown_uses_the_supplied_clock() {
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+    let gate = KnockGate::new(Duration::from_secs(10));
+    let start = Instant::now();
+    let elapsed = AtomicU64::new(0);
+    let clock = || start + Duration::from_secs(elapsed.load(Ordering::SeqCst));
+    assert!(
+        !gate
+            .approve_with_clock(pairing(Pattern::Knock), clock, |_| async {
+                Approval::default()
+            })
+            .await
+            .allow
+    );
+    elapsed.store(9, Ordering::SeqCst);
+    assert!(
+        !gate
+            .approve_with_clock(pairing(Pattern::Knock), clock, |_| async {
+                Approval {
+                    allow: true,
+                    ..Default::default()
+                }
+            })
+            .await
+            .allow
+    );
+    elapsed.store(10, Ordering::SeqCst);
+    assert!(
+        gate.approve_with_clock(pairing(Pattern::Knock), clock, |_| async {
+            Approval {
+                allow: true,
+                ..Default::default()
+            }
+        })
+        .await
+        .allow
+    );
+}

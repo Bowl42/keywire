@@ -322,14 +322,13 @@ impl Client {
             },
             setup,
         );
-        let manager = manager::Manager::new(
+        let manager = network.start_relay_manager(
             urls,
             manager::Config {
                 handshake_timeout: config.handshake_timeout,
             },
             dialer,
         )?;
-        network.attach_relay_manager(manager.downgrade());
         let weak = manager.downgrade();
         let mut network_changed = network.watch();
         let mut manager_changed = manager.subscribe();

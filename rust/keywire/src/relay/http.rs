@@ -2,6 +2,10 @@
 //!
 //! Optional discovery endpoints are the host's concern.
 
+mod discovery_handler;
+
+pub use discovery_handler::{DiscoveryHandler, DiscoveryRequest};
+
 use crate::{
     discovery,
     identity::NetworkId,
@@ -64,6 +68,9 @@ pub enum Error {
     /// A configured bound is invalid.
     #[error("invalid relay HTTP configuration")]
     Config,
+    /// A parsed discovery request exceeds a handler bound.
+    #[error("invalid discovery HTTP request")]
+    Request,
     /// The listener failed.
     #[error("relay HTTP listener: {0}")]
     Io(#[from] io::Error),
@@ -75,6 +82,7 @@ pub struct Host {
     relay: Relay,
     config: Arc<Config>,
     connections: Arc<Semaphore>,
+    discovery_prefix: Arc<str>,
 }
 impl Host {
     /// Construct a host with fixed limits and a Network allowlist.
@@ -95,7 +103,19 @@ impl Host {
             relay,
             config: Arc::new(config),
             connections,
+            discovery_prefix: Arc::from(""),
         })
+    }
+    /// Mount discovery beneath a path prefix, such as `/discovery`.
+    ///
+    /// An empty prefix restores the default root endpoints. The prefix must
+    /// start with `/`, have no trailing slash, and be at most 256 bytes.
+    pub fn with_discovery_prefix(mut self, prefix: &str) -> Result<Self, Error> {
+        if !discovery_handler::valid_prefix(prefix) {
+            return Err(Error::Config);
+        }
+        self.discovery_prefix = Arc::from(prefix);
+        Ok(self)
     }
     /// Serve a bound TCP listener until the relay closes or the listener fails.
     ///
@@ -210,15 +230,16 @@ impl Host {
             let _ = response(&mut stream, 200, "OK", &body, "application/json", true).await;
             return;
         }
+        let discovery_path = path.strip_prefix(&*self.discovery_prefix);
         if let Some(directory) = &self.config.discovery
-            && (path == "/reach" || path == "/nearby")
+            && let Some(discovery_path @ ("/reach" | "/nearby")) = discovery_path
         {
             discovery_request(
                 &mut stream,
                 directory,
                 peer,
                 method,
-                &path,
+                discovery_path,
                 request.headers,
                 &data[header_end..],
             )
@@ -681,5 +702,52 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::relay::discovery::Config as DirectoryConfig;
+
+    #[tokio::test]
+    async fn blocked_responses_release_the_request_slot() {
+        let directory = Directory::new(DirectoryConfig {
+            requests: 1,
+            write_timeout: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .unwrap();
+        for (method, path, body) in [
+            ("GET", "/nearby", &b""[..]),
+            ("PUT", "/nearby", &b""[..]),
+            ("POST", "/reach", &b"{\"code\":\"ABCD2345\"}"[..]),
+        ] {
+            let (mut stream, _unread) = tokio::io::duplex(1);
+            let directory_for_task = directory.clone();
+            let task = tokio::spawn(async move {
+                let headers = [httparse::Header {
+                    name: "Content-Length",
+                    value: b"19",
+                }];
+                discovery_request(
+                    &mut stream,
+                    &directory_for_task,
+                    "127.0.0.1".parse().unwrap(),
+                    method,
+                    path,
+                    &headers,
+                    body,
+                )
+                .await;
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(directory.slot().is_none());
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(directory.slot().is_some());
+        }
     }
 }

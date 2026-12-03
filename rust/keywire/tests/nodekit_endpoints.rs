@@ -169,3 +169,135 @@ fn advertisement_validation_and_wire_entries() {
     ad.addrs = vec!["10.0.0.1".parse().unwrap(); 1 << 20];
     assert_eq!(ad.validate(), Err(lan::AdvertError::Addresses));
 }
+
+#[test]
+fn scoped_interface_addresses_follow_go_endpoint_rules() {
+    use lan::InterfaceAddress;
+    let addresses = [
+        InterfaceAddress {
+            address: "fd00::1".parse().unwrap(),
+            zone: Some("en0".into()),
+        },
+        InterfaceAddress {
+            address: "fe80::1".parse().unwrap(),
+            zone: Some("en0".into()),
+        },
+        InterfaceAddress {
+            address: "fd00::2".parse().unwrap(),
+            zone: None,
+        },
+        InterfaceAddress {
+            address: "fd00::3".parse().unwrap(),
+            zone: Some(String::new()),
+        },
+        InterfaceAddress {
+            address: "::ffff:10.0.0.2".parse().unwrap(),
+            zone: Some("en0".into()),
+        },
+        InterfaceAddress {
+            address: "192.168.1.7".parse().unwrap(),
+            zone: None,
+        },
+    ];
+    assert_eq!(
+        lan::endpoints_for_interfaces("ws", "", &addresses, 1, "/").unwrap(),
+        [
+            "ws://10.0.0.2:1/",
+            "ws://192.168.1.7:1/",
+            "ws://[fd00::2]:1/",
+            "ws://[fd00::3]:1/",
+        ]
+    );
+    let zoned = InterfaceAddress {
+        address: "fd00::1".parse().unwrap(),
+        zone: Some("en0".into()),
+    };
+    assert!(
+        lan::endpoints_for_interfaces("ws", "", std::slice::from_ref(&zoned), 1, "/")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        lan::endpoints_for_interfaces("ws", "", &vec![zoned; 65], 1, "/"),
+        Err(lan::Error::Addresses)
+    );
+}
+
+#[test]
+fn lan_endpoints_feed_nodekit_merge_in_priority_order() {
+    let addresses: Vec<IpAddr> = (1..=64)
+        .map(|n| Ipv4Addr::new(10, 0, 0, n).into())
+        .collect();
+    let lan_urls = lan::endpoints("ws", "desk", &addresses, 9000, "/ws").unwrap();
+    let refs: Vec<_> = lan_urls.iter().map(String::as_str).collect();
+    let merged = nodekit::merge_endpoints(&[&refs]).unwrap();
+    assert_eq!(merged.len(), 6);
+    assert_eq!(merged[0], "ws://desk.local:9000/ws");
+    assert_eq!(merged[1], "ws://10.0.0.1:9000/ws");
+}
+
+#[tokio::test]
+async fn every_go_advert_refusal_is_checked_before_advertising() {
+    use lan::{Advert, mdns::Advertiser};
+    let valid = Advert {
+        service: "_example._tcp".into(),
+        network: [1; 32],
+        key: [2; 32],
+        name: "Synthetic Node’s".into(),
+        network_name: "Synthetic home".into(),
+        port: 7878,
+        path: "/knock".into(),
+        addrs: vec!["192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap()],
+    };
+    valid.validate().unwrap();
+    let mut cases = Vec::new();
+    let mut case = valid.clone();
+    case.service = "_KW._tcp".into();
+    cases.push(case);
+    let mut case = valid.clone();
+    case.key = [0; 32];
+    cases.push(case);
+    let mut case = valid.clone();
+    case.network = [0; 32];
+    cases.push(case);
+    let mut case = valid.clone();
+    case.name.clear();
+    cases.push(case);
+    let mut case = valid.clone();
+    case.network_name = " x".into();
+    cases.push(case);
+    let mut case = valid.clone();
+    case.port = 0;
+    cases.push(case);
+    let mut case = valid.clone();
+    case.path = "knock".into();
+    cases.push(case);
+    let mut case = valid.clone();
+    case.path = "/knock?x".into();
+    cases.push(case);
+    let mut case = valid.clone();
+    case.path = format!("/{}", "a".repeat(64));
+    cases.push(case);
+    let mut case = valid.clone();
+    case.addrs.clear();
+    cases.push(case);
+    let mut case = valid.clone();
+    case.addrs = (1..=13)
+        .map(|n| Ipv4Addr::new(10, 0, 0, n).into())
+        .collect();
+    cases.push(case);
+    let mut case = valid.clone();
+    case.addrs.push(case.addrs[0]);
+    cases.push(case);
+    let mut case = valid.clone();
+    case.addrs = vec!["8.8.8.8".parse().unwrap()];
+    cases.push(case);
+    let mut case = valid;
+    case.addrs = vec!["fd00::1".parse().unwrap()];
+    cases.push(case);
+    let mut advertiser = Advertiser::default();
+    for case in cases {
+        assert!(case.validate().is_err());
+        assert!(advertiser.set(case).await.is_err());
+    }
+}

@@ -35,9 +35,9 @@ pub struct Config {
     pub same_network: SameNetwork,
     /// Maximum tracked registrations, fixed before allocation.
     pub max_sessions: usize,
-    /// Maximum accepted listing streams per session per minute.
+    /// Maximum accepted listing streams per session per minute; zero uses the default.
     pub listings_per_minute: usize,
-    /// Time allowed for each listing read and result write.
+    /// Time allowed for each listing read and result write; zero uses the default.
     pub listing_timeout: Duration,
     /// Allowed browser origins, each a validated HTTP origin.
     pub origins: Vec<String>,
@@ -45,17 +45,17 @@ pub struct Config {
     pub client_ip_header: Option<String>,
     /// Proxy address ranges whose client address header is trusted.
     pub trusted_proxies: Vec<ipnet::IpNet>,
-    /// Concurrent discovery HTTP requests.
+    /// Concurrent discovery HTTP requests; zero uses the default.
     pub requests: usize,
-    /// Reach lookups allowed per address per minute.
+    /// Reach lookups allowed per address per minute; zero uses the default.
     pub reach_per_minute: usize,
-    /// Nearby lookups allowed per address per minute.
+    /// Nearby lookups allowed per address per minute; zero uses the default.
     pub nearby_per_minute: usize,
-    /// Maximum distinct client addresses counted per minute.
+    /// Maximum distinct client addresses counted per minute; zero uses the default.
     pub addresses: usize,
-    /// Time allowed to receive a reach request body.
+    /// Time allowed to receive a reach request body; zero uses the default.
     pub body_timeout: Duration,
-    /// Time allowed to send a discovery HTTP answer.
+    /// Time allowed to send a discovery HTTP answer; zero uses the default.
     pub write_timeout: Duration,
 }
 impl Default for Config {
@@ -132,6 +132,31 @@ pub struct Directory(Arc<Inner>);
 impl Directory {
     /// Create a directory with validated limits.
     pub fn new(mut config: Config) -> Result<Self, InvalidConfig> {
+        let defaults = Config::default();
+        if config.requests == 0 {
+            config.requests = defaults.requests;
+        }
+        if config.reach_per_minute == 0 {
+            config.reach_per_minute = defaults.reach_per_minute;
+        }
+        if config.nearby_per_minute == 0 {
+            config.nearby_per_minute = defaults.nearby_per_minute;
+        }
+        if config.addresses == 0 {
+            config.addresses = defaults.addresses;
+        }
+        if config.listings_per_minute == 0 {
+            config.listings_per_minute = defaults.listings_per_minute;
+        }
+        if config.listing_timeout.is_zero() {
+            config.listing_timeout = defaults.listing_timeout;
+        }
+        if config.body_timeout.is_zero() {
+            config.body_timeout = defaults.body_timeout;
+        }
+        if config.write_timeout.is_zero() {
+            config.write_timeout = defaults.write_timeout;
+        }
         if (!config.page.is_empty() && !urls::page(&config.page))
             || !(1..=1 << 20).contains(&config.max_sessions)
             || !(1..=600).contains(&config.listings_per_minute)
@@ -510,5 +535,36 @@ fn node(entry: &Entry, held: &Held) -> Node {
         name: entry.registration.name.clone(),
         network_name: held.network_name.clone(),
         info: held.listing.info.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_limits_and_timeouts_take_go_defaults() {
+        let directory = Directory::new(Config {
+            requests: 0,
+            reach_per_minute: 0,
+            nearby_per_minute: 0,
+            addresses: 0,
+            listings_per_minute: 0,
+            listing_timeout: Duration::ZERO,
+            body_timeout: Duration::ZERO,
+            write_timeout: Duration::ZERO,
+            ..Config::default()
+        })
+        .unwrap();
+        let options = directory.options();
+        let defaults = Config::default();
+        assert_eq!(options.requests, defaults.requests);
+        assert_eq!(options.reach_per_minute, defaults.reach_per_minute);
+        assert_eq!(options.nearby_per_minute, defaults.nearby_per_minute);
+        assert_eq!(options.addresses, defaults.addresses);
+        assert_eq!(options.listings_per_minute, defaults.listings_per_minute);
+        assert_eq!(options.listing_timeout, defaults.listing_timeout);
+        assert_eq!(options.body_timeout, defaults.body_timeout);
+        assert_eq!(options.write_timeout, defaults.write_timeout);
     }
 }
