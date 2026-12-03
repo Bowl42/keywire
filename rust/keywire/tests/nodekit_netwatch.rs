@@ -165,3 +165,54 @@ async fn unavailable_notifications_start_fallback_polling() {
     assert_eq!(events.load(Ordering::SeqCst), 1);
     task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn stopped_source_preserves_pending_change_and_resets_poll_schedule() {
+    use keywire::nodekit::netwatch::{Changes, Watcher};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let events = Arc::new(AtomicUsize::new(0));
+    let failures = Arc::new(AtomicUsize::new(0));
+    let changed = events.clone();
+    let failed = failures.clone();
+    let task = tokio::spawn(async move {
+        Watcher {
+            debounce: Duration::from_secs(2),
+            poll: Duration::from_secs(20),
+            fallback: Duration::from_secs(5),
+        }
+        .run_with(
+            Ok(Changes::from_receiver(receiver).unwrap()),
+            move || {
+                changed.fetch_add(1, Ordering::SeqCst);
+            },
+            move |_| {
+                failed.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    sender.send(()).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(sender);
+    tokio::task::yield_now().await;
+    assert_eq!(failures.load(Ordering::SeqCst), 1);
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(events.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(events.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(events.load(Ordering::SeqCst), 2);
+    task.abort();
+}

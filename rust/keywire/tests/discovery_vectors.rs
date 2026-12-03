@@ -16,6 +16,8 @@ fn shared_reach() {
     for s in v["invalid"].as_array().unwrap() {
         assert_eq!(normalize_reach(s.as_str().unwrap()), None);
     }
+    assert!(valid_reach("ABCD2345"));
+    assert!(!valid_reach("abcd2345"));
 }
 #[test]
 fn shared_bodies() {
@@ -39,6 +41,10 @@ fn largest_answer() {
     ))
     .unwrap();
     let answer = v["answer"].as_str().unwrap();
+    assert_eq!(v["maxAnswer"].as_u64().unwrap() as usize, MAX_ANSWER);
+    assert!(answer.len() <= MAX_ANSWER);
+    assert!(answer.contains("<<<"));
+    assert!(!answer.contains("\\u003c"));
     let nodes = decode_nearby(answer.as_bytes()).unwrap();
     assert_eq!(nodes.len(), MAX_NEARBY);
     assert_eq!(encode_nearby(&nodes).unwrap(), answer.as_bytes());
@@ -68,6 +74,7 @@ fn shared_info() {
 }
 #[test]
 fn listing_limits_and_closed_messages() {
+    assert_eq!(std::hint::black_box(MAX_LISTING), 6284);
     let mut l = Listing {
         nearby: true,
         reach: "ABCD2345".into(),

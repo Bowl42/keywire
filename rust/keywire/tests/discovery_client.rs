@@ -178,6 +178,35 @@ async fn largest_shared_answer_is_accepted() {
 }
 
 #[tokio::test]
+async fn client_reach_checks_every_shared_info_vector() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/vectors/discovery/info.json"
+    ))
+    .unwrap();
+    let template: serde_json::Value =
+        serde_json::from_slice(&discovery::encode_node(&node()).unwrap()).unwrap();
+    let client = Client::with_defaults().unwrap();
+    for case in vectors["valid"].as_array().unwrap() {
+        let mut body = template.clone();
+        body["info"] = case["info"].clone();
+        let (url, task) = server(200, serde_json::to_vec(&body).unwrap()).await;
+        let found = client.reach(&url, "23456789").await.unwrap().unwrap();
+        assert_eq!(hex::encode(found.info), case["hex"].as_str().unwrap());
+        task.await.unwrap();
+    }
+    for case in vectors["invalid"].as_array().unwrap() {
+        let mut body = template.clone();
+        body["info"] = case.clone();
+        let (url, task) = server(200, serde_json::to_vec(&body).unwrap()).await;
+        assert!(
+            matches!(client.reach(&url, "23456789").await, Err(Error::Answer)),
+            "{case}"
+        );
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn malformed_reach_and_nearby_answers_are_refused() {
     let client = Client::with_defaults().unwrap();
     let good = String::from_utf8(discovery::encode_node(&node()).unwrap()).unwrap();
