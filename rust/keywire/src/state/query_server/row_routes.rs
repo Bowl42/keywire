@@ -23,6 +23,18 @@ pub(super) struct CollectionRoutes {
     limits: Limits,
 }
 impl CollectionRoutes {
+    pub(super) fn stop_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.state.stop_signal()
+    }
+    pub(super) fn begin_work(&self) -> Option<crate::state::owned::WorkGuard> {
+        self.state.begin_work()
+    }
+    pub(super) fn view_signal(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.state.view_signal()
+    }
+    pub(super) fn serves_guests(&self) -> bool {
+        self.state.serves_guests()
+    }
     pub(super) fn attach(
         &self,
         attachment: crate::network::extension::Attachment,
@@ -139,12 +151,16 @@ impl CollectionRoutes {
             return;
         };
         let mut changed = wake.sender.subscribe();
+        let mut logs_changed = declaration
+            .view
+            .as_ref()
+            .and_then(|_| server.logs.as_ref().map(|logs| logs.change_signal()));
         let input = stream.clone();
         let counts = wire::Counts {
             page_entries: self.limits.page_entries as usize,
             max_collections: self.limits.max_collections as usize,
         };
-        let frame = server.frame;
+        let frame = server.frame();
         let mut monitor = Monitor(tokio::spawn(async move {
             if async_wire::read(input.as_ref(), frame, counts)
                 .await
@@ -163,7 +179,7 @@ impl CollectionRoutes {
                 forbidden(server, stream.as_ref(), first).await;
                 break;
             };
-            let Some((Role::Owner, remote)) = conn.admitted() else {
+            let Some((Role::Owner, remote)) = conn.state_admitted() else {
                 forbidden(server, stream.as_ref(), first).await;
                 break;
             };
@@ -207,7 +223,7 @@ impl CollectionRoutes {
                 server.notify_subscribed(current_peer, &name);
                 subscribed = true;
             }
-            if conn.admitted() != Some((Role::Owner, remote)) {
+            if conn.state_admitted() != Some((Role::Owner, remote)) {
                 guard.refresh();
                 follower = baseline.clone();
                 continue;
@@ -225,6 +241,7 @@ impl CollectionRoutes {
                     baseline = follower.clone();
                     tokio::select! {
                         _ = changed.changed() => {},
+                        _ = optional_change(&mut logs_changed) => {},
                         _ = guard.denied() => { forbidden(server, stream.as_ref(), first).await; break; },
                         _ = &mut monitor.0 => break,
                         _ = stream.ended() => break,
@@ -285,7 +302,9 @@ impl CollectionRoutes {
             .map_err(|_| ReadError::Internal)?;
         let state = self.state.clone();
         let limits = self.limits;
+        let tracked_work = track_work();
         tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             let _permit = permit;
             if state.is_stopped() {
                 return Err(ReadError::Stopped);
@@ -377,7 +396,7 @@ async fn send_failure(
     if matches!(
         tokio::time::timeout(
             server.timeouts.request,
-            async_wire::write(stream, &env, server.frame)
+            async_wire::write(stream, &env, server.frame())
         )
         .await,
         Ok(Ok(()))

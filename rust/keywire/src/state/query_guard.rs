@@ -94,6 +94,13 @@ impl GuardSet {
         registry.feed = Some(feed);
         true
     }
+    pub(super) fn serves_owned(&self) -> bool {
+        let registry = self.0.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.feed.as_ref().is_some_and(|feed| {
+            let state = feed.state();
+            !state.closed && state.role == Some(Role::Owner)
+        })
+    }
     pub(super) fn begin(
         &self,
         conn: Conn,
@@ -387,14 +394,14 @@ async fn run(owner: Weak<Inner>, id: u64, shared: Arc<Shared>, conn: Conn, check
         let revision = *target.borrow_and_update();
         let roster = feed.state();
         let mut peer = peer.clone();
-        let admitted = conn.admitted();
+        let admitted = conn.state_admitted();
         let allowed = match admitted {
             Some((Role::Owner, remote)) if !roster.closed && roster.role == Some(Role::Owner) => {
                 peer.role = remote;
-                access.contains(if remote == Role::Owner {
-                    Access::NODES
-                } else {
-                    Access::MEMBERS
+                access.contains(match remote {
+                    Role::Owner => Access::NODES,
+                    Role::Member => Access::MEMBERS,
+                    Role::Guest => Access::GUESTS,
                 })
             }
             _ => false,
@@ -432,7 +439,7 @@ async fn run(owner: Weak<Inner>, id: u64, shared: Arc<Shared>, conn: Conn, check
                 || current.roster != roster.roster
                 || current.role != roster.role
                 || current.closed != roster.closed
-                || conn.admitted() != admitted
+                || conn.state_admitted() != admitted
             {
                 shared.status.send_replace(Status::Checking);
                 retry = true;
@@ -471,9 +478,10 @@ async fn run(owner: Weak<Inner>, id: u64, shared: Arc<Shared>, conn: Conn, check
 }
 
 fn still_allowed(conn: &Conn, access: Access) -> bool {
-    match conn.admitted() {
+    match conn.state_admitted() {
         Some((Role::Owner, Role::Owner)) => access.contains(Access::NODES),
         Some((Role::Owner, Role::Member)) => access.contains(Access::MEMBERS),
+        Some((Role::Owner, Role::Guest)) => access.contains(Access::GUESTS),
         _ => false,
     }
 }
