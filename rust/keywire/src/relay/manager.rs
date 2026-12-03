@@ -78,6 +78,7 @@ pub struct Status {
 }
 struct Entry {
     status: Status,
+    incompatible: bool,
     session: Option<Session>,
     task: AbortHandle,
     id: u64,
@@ -134,6 +135,22 @@ impl WeakManager {
 impl Manager {
     pub(crate) fn downgrade(&self) -> WeakManager {
         WeakManager(Arc::downgrade(&self.0))
+    }
+
+    /// Snapshot live configured and on-demand sessions without consuming a watch slot.
+    pub(crate) fn active_sessions(&self) -> Vec<(String, Session)> {
+        let state = self.0.lock();
+        state
+            .entries
+            .iter()
+            .filter_map(|(url, entry)| {
+                let session = entry.session.as_ref()?;
+                session
+                    .error()
+                    .is_none()
+                    .then(|| (url.clone(), session.clone()))
+            })
+            .collect()
     }
     /// Start one registration worker for each configured URL.
     pub fn new(urls: Vec<String>, config: Config, dial: Dialer) -> Result<Self, Error> {
@@ -274,6 +291,11 @@ impl Manager {
                         return Ok(session.clone());
                     }
                     if entry.completed > baseline {
+                        if entry.incompatible {
+                            return Err(AcquireError::IncompatibleVersion(
+                                WebSocketError::IncompatibleVersion,
+                            ));
+                        }
                         return Err(AcquireError::Dial(entry.status.last_error.clone()));
                     }
                 }
@@ -372,6 +394,26 @@ fn replaced(error: &mux::SessionError) -> bool {
         _ => false,
     }
 }
+fn incompatible_version(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    for _ in 0..16 {
+        if matches!(
+            error.downcast_ref::<WebSocketError>(),
+            Some(WebSocketError::IncompatibleVersion)
+        ) {
+            return true;
+        }
+        let next = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| {
+                io.get_ref()
+                    .map(|source| source as &(dyn std::error::Error + 'static))
+            })
+            .or_else(|| error.source());
+        let Some(source) = next else { return false };
+        error = source;
+    }
+    false
+}
 fn jitter(delay: Duration, least: Duration, most: Duration) -> Duration {
     let mut bytes = [0u8; 8];
     let factor = if getrandom::fill(&mut bytes).is_ok() {
@@ -406,6 +448,9 @@ pub enum AcquireError {
     /// The dial or handshake failed.
     #[error("relay dial failed: {0}")]
     Dial(String),
+    /// The relay reported an incompatible keywire version.
+    #[error("{0}")]
+    IncompatibleVersion(#[source] WebSocketError),
     /// A Tokio runtime is required.
     #[error("relay manager requires a Tokio runtime")]
     Runtime,
@@ -481,6 +526,7 @@ fn insert_entry(
         url.to_owned(),
         Entry {
             status: initial_status(url),
+            incompatible: false,
             session: None,
             task: handle.abort_handle(),
             id,
@@ -597,13 +643,20 @@ async fn worker(weak: Weak<Inner>, url: String, id: u64, mut wake: signal::Recei
                         entry.idle_since = Instant::now();
                         entry.status.connected = true;
                         entry.status.last_error.clear();
+                        entry.incompatible = false;
                         entry.status.next_attempt = None;
                         entry.session = Some(session);
                     }
                     result => {
                         entry.status.last_error = match result {
-                            Ok(Err(error)) => error_text(error.as_ref()),
-                            Err(_) => "relay handshake timed out".to_owned(),
+                            Ok(Err(error)) => {
+                                entry.incompatible = incompatible_version(error.as_ref());
+                                error_text(error.as_ref())
+                            }
+                            Err(_) => {
+                                entry.incompatible = false;
+                                "relay handshake timed out".to_owned()
+                            }
                             Ok(Ok(session)) => {
                                 session.close();
                                 return;
@@ -664,6 +717,7 @@ async fn worker(weak: Weak<Inner>, url: String, id: u64, mut wake: signal::Recei
                     }
                     delay = delay.saturating_mul(2).clamp(least, most);
                     entry.session = None;
+                    entry.incompatible = false;
                     entry.status.last_error = error_text(&error);
                     entry.status.since = Some(Instant::now());
                     entry.status.connected = false;

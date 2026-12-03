@@ -14,6 +14,33 @@ async fn round_trip_and_maximum() {
 }
 
 #[tokio::test]
+async fn pooled_reads_reuse_capacity_and_refuse_oversize_before_requesting_a_buffer() {
+    let (a, b) = tokio::io::duplex(MAX_WIRE_MESSAGE + 4);
+    let (a, b) = (FramedStream::new(a), FramedStream::new(b));
+    let mut buffer = Vec::with_capacity(MAX_WIRE_MESSAGE);
+    let original = buffer.as_ptr();
+    for message in [vec![], b"hello".to_vec(), vec![7; MAX_WIRE_MESSAGE]] {
+        a.send(&message).await.unwrap();
+        buffer = b.receive_pooled(|| buffer).await.unwrap();
+        assert_eq!(buffer, message);
+        assert_eq!(buffer.as_ptr(), original);
+    }
+
+    let (mut a, b) = tokio::io::duplex(8);
+    a.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+    let b = FramedStream::new(b);
+    let requested = std::sync::atomic::AtomicBool::new(false);
+    let result = b
+        .receive_pooled(|| {
+            requested.store(true, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(!requested.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn oversize_and_truncation_close_the_path() {
     for input in [
         &[255, 255, 255, 255, 1][..],

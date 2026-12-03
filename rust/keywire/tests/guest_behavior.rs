@@ -75,6 +75,22 @@ fn frame_and_name_limits() {
     };
     assert!(guest::valid_name_records(anon, &[]));
     assert!(!guest::valid_name_records(anon, &[vec![0; 98]]));
+    let network = Grantee {
+        anonymous: false,
+        ..anon
+    };
+    let proof = vec![vec![0; 98]; 5];
+    assert!(guest::valid_name_records(network, &proof[..4]));
+    assert!(guest::valid_name_records(
+        network,
+        &[vec![0; keywire::roster::record::MAX_ENVELOPE_SIZE]]
+    ));
+    assert!(!guest::valid_name_records(network, &[vec![0; 97]]));
+    assert!(!guest::valid_name_records(
+        network,
+        &[vec![0; keywire::roster::record::MAX_ENVELOPE_SIZE + 1]]
+    ));
+    assert!(!guest::valid_name_records(network, &proof));
     assert!(guest::decode_revocations(&[0, 1, 0, 1]).is_err());
     assert!(guest::decode_revocations(&[0, 0, 0, 0]).is_err());
 }

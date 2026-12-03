@@ -59,6 +59,9 @@ pub enum Error {
     /// A merge was refused, with per-input results.
     #[error(transparent)]
     Apply(#[from] super::state::ApplyError),
+    /// A synchronization transfer exceeds its bounds.
+    #[error(transparent)]
+    Sync(#[from] crate::roster_sync::Error),
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -163,6 +166,39 @@ impl Roster {
             watcher();
         }
         Ok(result)
+    }
+    /// Atomically merges a complete bounded sync exchange, retrying rejected
+    /// records once after all batches have been processed.
+    ///
+    /// A changed roster is saved and published once. A failed save leaves the
+    /// previously visible roster untouched and sends no notifications.
+    pub fn apply_sync(&self, records: &[Vec<u8>], now: i64) -> Result<bool, Error> {
+        if records.len() > super::RECORD_LIMIT
+            || records
+                .iter()
+                .any(|record| record.len() > super::FRAME_LIMIT)
+        {
+            return Err(crate::roster_sync::Error::Limit.into());
+        }
+        let watchers = {
+            let mut inner = self.inner.lock().map_err(|_| Error::Poisoned)?;
+            let mut next = inner.state.clone();
+            if !crate::roster_sync::apply_records(&mut next, records, now)? {
+                return Ok(false);
+            }
+            self.store.save(&next.records())?;
+            inner.state = next;
+            let _ = self.changed.try_send(());
+            inner
+                .watchers
+                .iter()
+                .map(|(_, w)| Arc::clone(w))
+                .collect::<Vec<_>>()
+        };
+        for watcher in watchers {
+            watcher();
+        }
+        Ok(true)
     }
     /// Registers a change callback and returns its removal token.
     pub fn watch(&self, callback: Arc<dyn Fn() + Send + Sync>) -> Result<u64, Error> {

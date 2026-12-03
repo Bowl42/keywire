@@ -6,6 +6,10 @@ mod guest_relays;
 /// Pairing configuration and network helpers.
 pub mod pair;
 mod race;
+mod rtc_accept;
+mod rtc_policy;
+mod rtc_signal;
+mod stun_config;
 use crate::{
     compress::negotiation::Mode,
     connection::{self, Conn, HandshakeConfig},
@@ -22,6 +26,7 @@ use crate::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use guest_relays::{GuestRelayRetry, GuestRelayStatus};
+pub use rtc_signal::{MAX_RTC_DESCRIPTION, RtcSignal, RtcSignalError};
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
@@ -644,6 +649,7 @@ fn admissions_digest(snapshot: &state::State, now: i64) -> [u8; 32] {
 #[derive(Debug)]
 pub(crate) struct Inner {
     cfg: Config,
+    stun_servers: Vec<String>,
     relay_manager: Mutex<Option<crate::relay::manager::WeakManager>>,
     guest_server: Mutex<Option<crate::guest_server::GuestServer>>,
     managed_guest_relays: Mutex<guest_relays::ManagedRelays>,
@@ -1188,9 +1194,9 @@ impl AcceptPermit {
     /// Authenticate an upgraded or otherwise established incoming path.
     pub async fn accept_path<P: Path + 'static>(self, path: P) -> Result<Conn, Error> {
         let Self { network, permit } = self;
-        let result = network.accept_path_inner(path).await;
-        drop(permit);
-        result
+        network
+            .accept_path_route_elapsed(path, None, Duration::ZERO, Some(permit))
+            .await
     }
     /// Serve an upgraded path until it closes or its request is cancelled.
     ///
@@ -1228,9 +1234,9 @@ impl AcceptPermit {
         first: &connection::FirstMessage,
     ) -> Result<Conn, Error> {
         let Self { network, permit } = self;
-        let result = network.accept_first_inner(path, first).await;
-        drop(permit);
-        result
+        network
+            .accept_first_route_elapsed(path, first, None, Duration::ZERO, Some(permit), None)
+            .await
     }
     /// Authenticate a delivered path and record its forwarding origin.
     pub async fn accept_carried<P: Path + 'static>(
@@ -1247,9 +1253,9 @@ impl AcceptPermit {
             }
         };
         let Self { network, permit } = self;
-        let result = network.accept_path_route(path, origin.route()).await;
-        drop(permit);
-        result
+        network
+            .accept_path_route_elapsed(path, origin.route(), Duration::ZERO, Some(permit))
+            .await
     }
     pub(crate) async fn accept_paired<P: Path + 'static>(
         self,
@@ -1308,11 +1314,16 @@ impl AcceptPermit {
             }
         };
         let Self { network, permit } = self;
-        let result = network
-            .accept_first_route(path, first, origin.route())
-            .await;
-        drop(permit);
-        result
+        network
+            .accept_first_route_elapsed(
+                path,
+                first,
+                origin.route(),
+                Duration::ZERO,
+                Some(permit),
+                None,
+            )
+            .await
     }
     /// Accept a previously dispatched IK message on a forwarded path.
     ///
@@ -1331,9 +1342,16 @@ impl AcceptPermit {
                 return Err(error);
             }
         };
-        let result = network.accept_first_route(path, first, Some(route)).await;
-        drop(permit);
-        result
+        network
+            .accept_first_route_elapsed(
+                path,
+                first,
+                Some(route),
+                Duration::ZERO,
+                Some(permit),
+                None,
+            )
+            .await
     }
 }
 impl Network {
@@ -1347,7 +1365,19 @@ impl Network {
         }
     }
     /// Validate configuration and watch the supplied roster for changes.
-    pub fn new(mut cfg: Config) -> Result<Self, Error> {
+    pub fn new(cfg: Config) -> Result<Self, Error> {
+        Self::new_with_stun(cfg, &[])
+    }
+    /// Validate configuration with up to eight distinct STUN host and port
+    /// addresses, in addition to those derived from configured relays.
+    pub fn new_with_stun(mut cfg: Config, stun_servers: &[String]) -> Result<Self, Error> {
+        if stun_servers.len() > stun_config::MAX_CONFIGURED
+            || stun_servers.iter().enumerate().any(|(index, address)| {
+                !crate::urls::host_port(address) || stun_servers[..index].contains(address)
+            })
+        {
+            return Err(Error::Configuration);
+        }
         cfg.limits = cfg.limits.normalized()?;
         if cfg.extensions.len() > 240 {
             return Err(Error::Configuration);
@@ -1372,7 +1402,7 @@ impl Network {
                 .checked_mul(state::MAX_OWNERS + state::MAX_MEMBERS)
                 .and_then(|count| count.checked_add(cfg.limits.unadmitted_conns))
                 .and_then(|count| count.checked_add(MAX_RELAY_CARRIERS))
-                .and_then(|count| count.checked_add(crate::relay::watch::MAX_RELAYS))
+                .and_then(|count| count.checked_add(crate::relay::manager::MAX_SESSIONS))
                 .is_none()
             || !cfg.handshake.keypair.valid()
         {
@@ -1414,6 +1444,7 @@ impl Network {
             forwards: Arc::new(Semaphore::new(cfg.limits.forwards_per_network)),
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             cfg,
+            stun_servers: stun_servers.to_vec(),
             relay_manager: Mutex::new(None),
             guest_server: Mutex::new(None),
             managed_guest_relays: Mutex::new(guest_relays::ManagedRelays::default()),
@@ -1995,6 +2026,11 @@ impl Network {
         ready: watch::Sender<Option<u64>>,
     ) -> Result<(), mux::SessionError> {
         self.install_forward_service(session, ready.clone())?;
+        // Until an RTC transport is available, reject its signalling stream
+        // with the protocol's cancellation code.
+        session.register_service(7, |mut stream| {
+            let _ = stream.reset(mux::CODE_CANCEL);
+        })?;
         let weak = Arc::downgrade(&self.0);
         let slots = Arc::new(Semaphore::new(self.0.cfg.limits.forwarded_per_conn));
         session.register_service(3, move |mut stream| {
@@ -2082,22 +2118,21 @@ impl Network {
             }
         }
     }
-    async fn accept_path_inner<P: Path + 'static>(&self, path: P) -> Result<Conn, Error> {
-        self.accept_path_elapsed(path, Duration::ZERO).await
-    }
     async fn accept_path_elapsed<P: Path + 'static>(
         &self,
         path: P,
         elapsed: Duration,
+        permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Conn, Error> {
-        self.accept_path_route_elapsed(path, None, elapsed).await
+        self.accept_path_route_elapsed(path, None, elapsed, Some(permit))
+            .await
     }
     async fn accept_path_route<P: Path + 'static>(
         &self,
         path: P,
         route: Option<(String, bool)>,
     ) -> Result<Conn, Error> {
-        self.accept_path_route_elapsed(path, route, Duration::ZERO)
+        self.accept_path_route_elapsed(path, route, Duration::ZERO, None)
             .await
     }
     async fn accept_path_route_elapsed<P: Path + 'static>(
@@ -2105,6 +2140,7 @@ impl Network {
         path: P,
         route: Option<(String, bool)>,
         elapsed: Duration,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Conn, Error> {
         if self.is_closed() {
             let _ = path.close().await;
@@ -2117,15 +2153,8 @@ impl Network {
             result = connection::read_first(&path, remaining) => result?,
             _ = self.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); }
         };
-        self.accept_first_route_elapsed(path, &first, route, elapsed)
+        self.accept_first_route_elapsed(path, &first, route, elapsed, permit, None)
             .await
-    }
-    async fn accept_first_inner<P: Path + 'static>(
-        &self,
-        path: P,
-        first: &connection::FirstMessage,
-    ) -> Result<Conn, Error> {
-        self.accept_first_route(path, first, None).await
     }
     async fn accept_first_route<P: Path + 'static>(
         &self,
@@ -2133,7 +2162,7 @@ impl Network {
         first: &connection::FirstMessage,
         route: Option<(String, bool)>,
     ) -> Result<Conn, Error> {
-        self.accept_first_route_elapsed(path, first, route, Duration::ZERO)
+        self.accept_first_route_elapsed(path, first, route, Duration::ZERO, None, None)
             .await
     }
     async fn accept_first_route_elapsed<P: Path + 'static>(
@@ -2142,6 +2171,8 @@ impl Network {
         first: &connection::FirstMessage,
         route: Option<(String, bool)>,
         elapsed: Duration,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        expected_peer: Option<Key>,
     ) -> Result<Conn, Error> {
         if self.is_closed() {
             let _ = path.close().await;
@@ -2187,7 +2218,9 @@ impl Network {
             let path = Arc::new(path);
             return tokio::select! {
                 result = tokio::time::timeout(remaining, async {
-                    if relayed { server.accept_relayed_first(SharedPath(path.clone()), first.bytes()).await } else { server.accept_first(SharedPath(path.clone()), first.bytes()).await }
+                    if let Some(permit) = permit {
+                        server.accept_first_handoff(SharedPath(path.clone()), first.bytes(), relayed, permit).await
+                    } else if relayed { server.accept_relayed_first(SharedPath(path.clone()), first.bytes()).await } else { server.accept_first(SharedPath(path.clone()), first.bytes()).await }
                 }) => match result {
                     Ok(result) => result.map(|(_, conn)| conn).map_err(Error::from),
                     Err(_) => { let _ = path.close().await; Err(connection::Error::Timeout.into()) },
@@ -2195,6 +2228,7 @@ impl Network {
                 _ = self.wait_closed() => { let _ = path.close().await; Err(Error::Closed) },
             };
         }
+        let _permit = permit;
         let (mux_config, ready, sync) = match self.mux_config() {
             Ok(config) => config,
             Err(error) => {
@@ -2210,6 +2244,10 @@ impl Network {
             },
             _ = self.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); },
         };
+        if expected_peer.is_some_and(|expected| conn.peer_key() != expected) {
+            conn.close();
+            return Err(Error::Refused);
+        }
         self.track_route(conn, ready, route, sync)
     }
     /// Dial a peer over an established path using its pinned Noise key.
@@ -2398,10 +2436,10 @@ impl Network {
                         .limits
                         .handshake_timeout
                         .saturating_sub(first.elapsed());
-                    let result = match server {
+                    match server {
                         Some(server) => tokio::time::timeout(
                             remaining,
-                            server.accept_relayed_first(path, first.bytes()),
+                            server.accept_first_handoff(path, first.bytes(), true, permit.permit),
                         )
                         .await
                         .map_err(|_| Error::Timeout)
@@ -2410,9 +2448,7 @@ impl Network {
                             let _ = path.close().await;
                             Err(Error::Configuration)
                         }
-                    };
-                    drop(permit);
-                    result
+                    }
                 } else {
                     let result = network
                         .accept_first_route(path, &first, Some((String::new(), true)))
@@ -2774,9 +2810,8 @@ impl Network {
                     return Err(error);
                 }
             };
-            let result = self.accept_path_route(path, Some(route)).await;
-            drop(permit);
-            result
+            self.accept_path_route_elapsed(path, Some(route), Duration::ZERO, Some(permit))
+                .await
         }
     }
     async fn request_forward(&self, carrier: &Conn, target: Key) -> Result<ForwardStream, Error> {
@@ -3748,7 +3783,7 @@ impl Network {
                 * (state::MAX_OWNERS + state::MAX_MEMBERS)
                 + network.0.cfg.limits.unadmitted_conns
                 + MAX_RELAY_CARRIERS
-                + crate::relay::watch::MAX_RELAYS;
+                + crate::relay::manager::MAX_SESSIONS;
             loop {
                 let refresh = {
                     let mut work = network
@@ -3781,13 +3816,13 @@ impl Network {
                         .unwrap_or_else(|e| e.into_inner())
                         .as_ref()
                         .and_then(|manager| manager.upgrade());
-                    if let Some(manager) = manager
-                        && let Ok(watch) = manager.registrations().watch()
-                    {
-                        conns.extend(watch.registrations().into_iter().map(|registration| {
-                            let session = registration.session().clone();
-                            (ProbeKey::Registration(registration.url), session)
-                        }));
+                    if let Some(manager) = manager {
+                        conns.extend(
+                            manager
+                                .active_sessions()
+                                .into_iter()
+                                .map(|(url, session)| (ProbeKey::Registration(url), session)),
+                        );
                     }
                     for (id, session) in conns {
                         if let Some(previous) = active.get(&id) {
@@ -3882,10 +3917,9 @@ impl Network {
                             let started = tokio::time::Instant::now();
                             let path = tokio::time::timeout(network.0.cfg.limits.handshake_timeout, WebSocketPath::accept_tcp(socket, MAX_WIRE_MESSAGE))
                                 .await.map_err(|_| Error::Timeout)??;
-                            network.accept_path_elapsed(path, started.elapsed()).await
+                            network.accept_path_elapsed(path, started.elapsed(), permit).await
                         };
                                     tokio::select! { result = operation => drop(result), _ = network.wait_closed() => {} }
-                        drop(permit);
                     });
                 }
             }
@@ -4121,9 +4155,15 @@ mod feed_order_tests {
         })
         .unwrap();
         let session = mux::Session::new(Arc::new(SilentRelay), mux::Config::default()).unwrap();
+        let on_demand = mux::Session::new(Arc::new(SilentRelay), mux::Config::default()).unwrap();
         let dial_session = session.clone();
-        let dial: Dialer = Arc::new(move |_| {
-            let session = dial_session.clone();
+        let other_session = on_demand.clone();
+        let dial: Dialer = Arc::new(move |url| {
+            let session = if url.contains("on-demand") {
+                other_session.clone()
+            } else {
+                dial_session.clone()
+            };
             Box::pin(async move { Ok(session) })
         });
         let manager = manager::Manager::new(
@@ -4140,11 +4180,28 @@ mod feed_order_tests {
         })
         .await
         .unwrap();
+        let lease = manager
+            .acquire("ws://on-demand.example/", Duration::from_secs(2))
+            .await
+            .unwrap();
+        let registrations = manager.registrations();
+        let watches: Vec<_> = (0..crate::relay::watch::MAX_WATCHES)
+            .map(|_| registrations.watch().unwrap())
+            .collect();
+        assert!(matches!(
+            registrations.watch(),
+            Err(crate::relay::watch::Error::Busy)
+        ));
         network.network_changed();
         let error = tokio::time::timeout(Duration::from_secs(2), session.closed())
             .await
             .unwrap();
         assert!(matches!(error, mux::SessionError::Timeout));
+        let error = tokio::time::timeout(Duration::from_secs(2), on_demand.closed())
+            .await
+            .unwrap();
+        assert!(matches!(error, mux::SessionError::Timeout));
+        drop((lease, watches));
         network.close();
         manager.close();
     }
