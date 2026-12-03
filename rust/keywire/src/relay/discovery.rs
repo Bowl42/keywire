@@ -128,6 +128,10 @@ struct Inner {
     entries: Mutex<HashMap<Id, Entry>>,
     requests: Arc<Semaphore>,
     counts: Mutex<Window>,
+    #[cfg(test)]
+    answer_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    answers_while_held: std::sync::atomic::AtomicUsize,
 }
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, HashMap<Id, Entry>> {
@@ -232,6 +236,10 @@ impl Directory {
                 since: Instant::now(),
                 addresses: HashMap::new(),
             }),
+            #[cfg(test)]
+            answer_checks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            answers_while_held: std::sync::atomic::AtomicUsize::new(0),
         })))
     }
     pub(crate) fn options(&self) -> &Config {
@@ -404,7 +412,8 @@ impl Directory {
             !entry.begin_listing(now, self.0.config.listings_per_minute)
         };
         if busy {
-            self.answer(&mut stream, Status::Busy).await;
+            self.answer(&mut stream, Status::Busy, registration.id)
+                .await;
             return;
         }
         let mut guard = ListingGuard {
@@ -432,13 +441,27 @@ impl Directory {
                         None => Status::Invalid,
                     }
                 }
-                _ => Status::Invalid,
+                Ok(Err(ListingReadError::Transport)) => {
+                    self.0.clear_stream(registration.id);
+                    guard.armed = false;
+                    let _ = stream.reset(mux::CODE_CANCEL);
+                    return;
+                }
+                Ok(Err(ListingReadError::Invalid)) | Err(_) => Status::Invalid,
             };
         self.0.clear_stream(registration.id);
         guard.armed = false;
-        self.answer(&mut stream, status).await;
+        self.answer(&mut stream, status, registration.id).await;
     }
-    async fn answer(&self, stream: &mut Stream, status: Status) {
+    async fn answer(&self, stream: &mut Stream, status: Status, _id: Id) {
+        #[cfg(test)]
+        if status != Status::Busy {
+            use std::sync::atomic::Ordering;
+            self.0.answer_checks.fetch_add(1, Ordering::SeqCst);
+            if self.0.lock().get(&_id).is_some_and(|entry| entry.streaming) {
+                self.0.answers_while_held.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         let result = discovery::encode_result(status, &self.0.config.page)
             .and_then(|b| discovery::frame(&b, discovery::MAX_RESULT));
         let Ok(bytes) = result else {
@@ -505,20 +528,35 @@ impl Service for Directory {
         Box::pin(async move { directory.listing(registration, stream).await })
     }
 }
-async fn read_listing(stream: &mut Stream) -> Result<Listing, ()> {
+#[derive(Debug, PartialEq, Eq)]
+enum ListingReadError {
+    Invalid,
+    Transport,
+}
+fn listing_io_error(error: std::io::Error) -> ListingReadError {
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut => {
+            ListingReadError::Invalid
+        }
+        _ => ListingReadError::Transport,
+    }
+}
+async fn read_listing<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Listing, ListingReadError> {
     let mut header = [0; 4];
-    stream.read_exact(&mut header).await.map_err(|_| ())?;
+    stream.read_exact(&mut header).await.map_err(listing_io_error)?;
     let size = u32::from_be_bytes(header) as usize;
     if size > discovery::MAX_LISTING {
-        return Err(());
+        return Err(ListingReadError::Invalid);
     }
     let mut data = vec![0; size];
-    stream.read_exact(&mut data).await.map_err(|_| ())?;
+    stream.read_exact(&mut data).await.map_err(listing_io_error)?;
     let mut extra = [0];
-    if stream.read(&mut extra).await.map_err(|_| ())? != 0 {
-        return Err(());
+    if stream.read(&mut extra).await.map_err(listing_io_error)? != 0 {
+        return Err(ListingReadError::Invalid);
     }
-    Listing::decode(&data).map_err(|_| ())
+    Listing::decode(&data).map_err(|_| ListingReadError::Invalid)
 }
 fn verify_name(
     registration: &Registration,
@@ -554,6 +592,260 @@ mod tests {
         relay::{admission::Admission, sessions::Sessions},
         roster::state::Role,
     };
+
+    #[tokio::test]
+    async fn listing_reads_distinguish_malformed_input_from_transport_failure() {
+        use std::{io, pin::Pin, task::{Context, Poll}};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct Fault {
+            prefix: &'static [u8],
+            kind: io::ErrorKind,
+        }
+        impl AsyncRead for Fault {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buffer: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.prefix.is_empty() {
+                    return Poll::Ready(Err(io::Error::from(self.kind)));
+                }
+                let count = buffer.remaining().min(self.prefix.len());
+                buffer.put_slice(&self.prefix[..count]);
+                self.prefix = &self.prefix[count..];
+                Poll::Ready(Ok(()))
+            }
+        }
+        for prefix in [&b""[..], &b"\0\0\0\x01"[..], &b"\0\0\0\0"[..]] {
+            for (kind, expected) in [
+                (io::ErrorKind::UnexpectedEof, ListingReadError::Invalid),
+                (io::ErrorKind::TimedOut, ListingReadError::Invalid),
+                (io::ErrorKind::ConnectionReset, ListingReadError::Transport),
+                (io::ErrorKind::Other, ListingReadError::Transport),
+            ] {
+                let mut input = Fault { prefix, kind };
+                assert_eq!(read_listing(&mut input).await.unwrap_err(), expected);
+            }
+        }
+        assert!(read_listing(&mut &b"\0\0\0\0"[..]).await.is_ok());
+        assert_eq!(
+            read_listing(&mut &b"\0\0"[..]).await.unwrap_err(),
+            ListingReadError::Invalid
+        );
+        assert_eq!(
+            read_listing(&mut &b"\0\0\0\0x"[..]).await.unwrap_err(),
+            ListingReadError::Invalid
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_slot_is_released_before_any_answer_data_is_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+        #[derive(Debug)]
+        struct Records {
+            tx: mpsc::Sender<Vec<u8>>,
+            rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
+            observer: Option<(Directory, Id, Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+        }
+        impl mux::RecordTransport for Records {
+            async fn send_record(&self, record: &[u8]) -> std::io::Result<()> {
+                if let Some((directory, id, answers, held)) = &self.observer {
+                    let mut remaining = record;
+                    while !remaining.is_empty() {
+                        let (frame, rest) = mux::decode_frame(remaining)
+                            .map_err(|_| std::io::Error::other("invalid mux frame"))?;
+                        if matches!(frame, mux::Frame::Data { .. }) {
+                            answers.fetch_add(1, Ordering::SeqCst);
+                            if directory
+                                .0
+                                .lock()
+                                .get(id)
+                                .is_some_and(|entry| entry.streaming)
+                            {
+                                held.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        remaining = rest;
+                    }
+                }
+                self.tx
+                    .send(record.to_vec())
+                    .await
+                    .map_err(|_| std::io::Error::other("closed"))
+            }
+            async fn receive_record(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let packet = self
+                    .rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or_else(|| std::io::Error::other("closed"))?;
+                if packet.len() > buf.len() {
+                    return Err(std::io::Error::other("record too large"));
+                }
+                buf[..packet.len()].copy_from_slice(&packet);
+                Ok(packet.len())
+            }
+            async fn close(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let directory = Directory::new(Config::default()).unwrap();
+        let mut sessions = Sessions::new(Default::default()).unwrap();
+        let id = sessions
+            .attach(
+                [1; 32],
+                [1; 32],
+                Admission::Device {
+                    role: Role::Owner,
+                    name: "Synthetic".into(),
+                    claim: None,
+                },
+                Instant::now(),
+            )
+            .unwrap()
+            .id;
+        let registration = Arc::new(Registration::for_test(id, 1, "Synthetic"));
+        directory.registered(registration.clone());
+        let (a_tx, b_rx) = mpsc::channel(8);
+        let (b_tx, a_rx) = mpsc::channel(8);
+        let answers = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(AtomicUsize::new(0));
+        let client = mux::Session::new(
+            Arc::new(Records {
+                tx: a_tx,
+                rx: AsyncMutex::new(a_rx),
+                observer: None,
+            }),
+            mux::Config {
+                dialer: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let server = mux::Session::new(
+            Arc::new(Records {
+                tx: b_tx,
+                rx: AsyncMutex::new(b_rx),
+                observer: Some((directory.clone(), id, answers.clone(), held.clone())),
+            }),
+            mux::Config::default(),
+        )
+        .unwrap();
+        let service = directory.clone();
+        server
+            .register_service(6, move |stream| {
+                let service = service.clone();
+                let registration = registration.clone();
+                tokio::spawn(async move { service.listing(registration, stream).await });
+            })
+            .unwrap();
+        for i in 0..4 {
+            let body = if i == 3 {
+                vec![0xff, 0xff]
+            } else {
+                Listing {
+                    info: vec![i],
+                    ..Default::default()
+                }
+                .encode()
+                .unwrap()
+            };
+            let mut stream = client.open_service_stream(6).await.unwrap();
+            stream
+                .write_all(&discovery::frame(&body, discovery::MAX_LISTING).unwrap())
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+            let length = tokio::time::timeout(Duration::from_secs(2), stream.read_u32())
+                .await
+                .unwrap()
+                .unwrap() as usize;
+            assert!(length <= discovery::MAX_RESULT);
+            let mut response = vec![0; length];
+            stream.read_exact(&mut response).await.unwrap();
+            let status = discovery::decode_result(&response).unwrap().0;
+            assert_eq!(status, if i == 3 { Status::Invalid } else { Status::Ok });
+        }
+        assert_eq!(directory.0.answer_checks.load(Ordering::SeqCst), 4);
+        assert_eq!(directory.0.answers_while_held.load(Ordering::SeqCst), 0);
+        assert!(answers.load(Ordering::SeqCst) >= 4);
+        assert_eq!(held.load(Ordering::SeqCst), 0);
+        client.close();
+        server.close();
+    }
+
+    #[test]
+    fn client_address_matches_go_proxy_and_header_cases() {
+        let direct = Directory::new(Config::default()).unwrap();
+        let proxied = Directory::new(Config {
+            client_ip_header: Some("X-Client-IP".into()),
+            trusted_proxies: vec![
+                "10.0.0.0/8".parse().unwrap(),
+                "::ffff:192.0.2.9/128".parse().unwrap(),
+            ],
+            ..Config::default()
+        })
+        .unwrap();
+        let cases: &[(&Directory, &str, &[&str], Option<&str>)] = &[
+            (&direct, "198.51.100.4", &[], Some("198.51.100.4")),
+            (
+                &direct,
+                "198.51.100.4",
+                &["203.0.113.1"],
+                Some("198.51.100.4"),
+            ),
+            (&direct, "::ffff:198.51.100.4", &[], Some("198.51.100.4")),
+            (&proxied, "10.1.2.3", &["203.0.113.1"], Some("203.0.113.1")),
+            (
+                &proxied,
+                "10.1.2.3",
+                &[" 203.0.113.1\t"],
+                Some("203.0.113.1"),
+            ),
+            (&proxied, "192.0.2.9", &["2001:db8::1"], Some("2001:db8::1")),
+            (
+                &proxied,
+                "10.1.2.3",
+                &["::ffff:203.0.113.1"],
+                Some("203.0.113.1"),
+            ),
+            (
+                &proxied,
+                "198.51.100.4",
+                &["203.0.113.1"],
+                Some("198.51.100.4"),
+            ),
+            (&proxied, "10.1.2.3", &[], None),
+            (&proxied, "10.1.2.3", &["203.0.113.1", "203.0.113.1"], None),
+            (&proxied, "10.1.2.3", &["203.0.113.1, 203.0.113.2"], None),
+            (&proxied, "10.1.2.3", &["203.0.113.1,"], None),
+            (&proxied, "10.1.2.3", &["203.0.113.1:80"], None),
+            (&proxied, "10.1.2.3", &["[2001:db8::1]"], None),
+            (&proxied, "10.1.2.3", &["fe80::1%en0"], None),
+            (&proxied, "10.1.2.3", &["relay.example"], None),
+            (&proxied, "10.1.2.3", &[""], None),
+        ];
+        for (directory, peer, values, expected) in cases {
+            let headers: Vec<_> = values
+                .iter()
+                .map(|value| httparse::Header {
+                    name: "X-Client-IP",
+                    value: value.as_bytes(),
+                })
+                .collect();
+            assert_eq!(
+                directory.client_address(peer.parse().unwrap(), &headers),
+                expected.map(|a| a.parse().unwrap()),
+                "peer={peer}, headers={values:?}"
+            );
+        }
+    }
 
     #[test]
     fn request_counts_reset_and_a_full_table_keeps_known_addresses() {

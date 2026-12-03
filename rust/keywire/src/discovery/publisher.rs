@@ -123,8 +123,8 @@ pub enum Error {
     /// A timing option is out of range.
     #[error("invalid discovery publisher options")]
     InvalidOptions,
-    /// The publisher was closed or its lock failed.
-    #[error("publisher closed")]
+    /// The publisher's state lock failed.
+    #[error("publisher state unavailable")]
     Closed,
     /// A registration watch could not be opened.
     #[error(transparent)]
@@ -204,6 +204,7 @@ impl Publisher {
         })
     }
     /// Replaces the listing and draws a new code when a reach lifetime is set.
+    /// After the publisher stops, updates remain local and are not sent.
     pub fn publish(&self, listing: &Listing) -> Result<String, Error> {
         listing.validate()?;
         let now = Instant::now();
@@ -221,9 +222,6 @@ impl Publisher {
             String::new()
         };
         let mut state = self.shared.lock().map_err(|_| Error::Closed)?;
-        if state.input.is_none() {
-            return Err(Error::Closed);
-        }
         state.listing = Some(listing.clone());
         state.generation = state.generation.wrapping_add(1);
         state.code.clone_from(&code);
@@ -234,15 +232,13 @@ impl Publisher {
         Ok(code)
     }
     /// Replaces the listing while preserving any live code; its reach lifetime must be zero.
+    /// After the publisher stops, updates remain local and are not sent.
     pub fn refresh(&self, listing: &Listing) -> Result<(), Error> {
         listing.validate()?;
         if !listing.reach_ttl.is_zero() {
             return Err(Error::InvalidListing);
         }
         let mut state = self.shared.lock().map_err(|_| Error::Closed)?;
-        if state.input.is_none() {
-            return Err(Error::Closed);
-        }
         state.listing = Some(listing.clone());
         state.generation = state.generation.wrapping_add(1);
         if state
@@ -281,13 +277,15 @@ impl Publisher {
     }
     /// Subscribes to coalesced page-change notifications; closes when the publisher stops.
     pub fn watch_pages(&self) -> Result<watch::Receiver<u64>, Error> {
-        self.shared
-            .lock()
-            .map_err(|_| Error::Closed)?
-            .page_changes
-            .as_ref()
-            .map(watch::Sender::subscribe)
-            .ok_or(Error::Closed)
+        let state = self.shared.lock().map_err(|_| Error::Closed)?;
+        Ok(match &state.page_changes {
+            Some(changed) => changed.subscribe(),
+            None => {
+                let (sender, receiver) = watch::channel(0);
+                drop(sender);
+                receiver
+            }
+        })
     }
     /// Stops background work without waiting; existing listings remain at their relays.
     pub fn close(&self) {
@@ -617,6 +615,47 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publisher_options_match_go_timing_limits_and_defaults() {
+        for options in [
+            Options {
+                timeout: Duration::from_millis(1),
+                ..Default::default()
+            },
+            Options {
+                timeout: Duration::from_secs(120),
+                ..Default::default()
+            },
+            Options {
+                backoff: Duration::from_millis(1),
+                ..Default::default()
+            },
+            Options {
+                backoff: Duration::from_secs(7200),
+                ..Default::default()
+            },
+            Options {
+                backoff: Duration::from_secs(60),
+                max_backoff: Duration::from_secs(1),
+                ..Default::default()
+            },
+            Options {
+                max_backoff: Duration::from_secs(7200),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(options.checked(), Err(Error::InvalidOptions)));
+        }
+        let options = Options {
+            backoff: Duration::from_secs(600),
+            ..Default::default()
+        }
+        .checked()
+        .unwrap();
+        assert_eq!(options.backoff, Duration::from_secs(600));
+        assert_eq!(options.max_backoff, Duration::from_secs(600));
+    }
 
     #[test]
     fn retry_jitter_keeps_submillisecond_precision() {

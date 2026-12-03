@@ -112,6 +112,108 @@ fn options() -> Options {
         ..Default::default()
     }
 }
+
+#[tokio::test]
+async fn busy_retry_publishes_the_latest_listing_after_backoff() {
+    let (regs, server, mut streams) = setup();
+    let publisher = Publisher::new(
+        regs.clone(),
+        Options {
+            backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(100),
+            ..options()
+        },
+    )
+    .unwrap();
+    let mut changed = publisher.watch_pages().unwrap();
+    publisher
+        .publish(&Listing {
+            info: b"first".to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
+    let (stream, first) = take(&mut streams).await;
+    assert_eq!(first.info, b"first");
+    answer(stream, Status::Busy, "https://pair.example/join").await;
+    tokio::time::timeout(Duration::from_secs(1), changed.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    publisher
+        .publish(&Listing {
+            nearby: true,
+            info: b"latest".to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), streams.recv())
+            .await
+            .is_err()
+    );
+    let (stream, latest) = take(&mut streams).await;
+    assert!(latest.nearby);
+    assert_eq!(latest.info, b"latest");
+    answer(stream, Status::Ok, "").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), streams.recv())
+            .await
+            .is_err()
+    );
+    publisher.close();
+    regs.close();
+    server.close();
+}
+
+#[tokio::test]
+async fn invalid_listing_is_not_retried_but_a_new_publication_is_sent() {
+    let (regs, server, mut streams) = setup();
+    let failures = Arc::new(StdMutex::new(Vec::new()));
+    let captured = failures.clone();
+    let mut opts = options();
+    opts.on_error = Some(Arc::new(move |url, error| {
+        captured.lock().unwrap().push((url.to_owned(), error));
+    }));
+    let publisher = Publisher::new(regs.clone(), opts).unwrap();
+    publisher
+        .publish(&Listing {
+            name_records: vec![vec![7; 200]],
+            ..Default::default()
+        })
+        .unwrap();
+    let (stream, first) = take(&mut streams).await;
+    assert_eq!(first.name_records, [vec![7; 200]]);
+    answer(stream, Status::Invalid, "").await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while failures.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        failures.lock().unwrap().as_slice(),
+        &[("ws://relay.example".into(), Refusal::Invalid)]
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), streams.recv())
+            .await
+            .is_err()
+    );
+    publisher
+        .publish(&Listing {
+            nearby: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let (stream, next) = take(&mut streams).await;
+    assert!(next.nearby);
+    assert!(next.name_records.is_empty());
+    answer(stream, Status::Ok, "").await;
+    publisher.close();
+    regs.close();
+    server.close();
+}
 #[tokio::test]
 async fn publication_refresh_busy_invalid_and_pages() {
     let (regs, server, mut streams) = setup();
@@ -249,7 +351,7 @@ async fn options_and_listing_validation_precede_publication() {
         .is_err()
     );
     p.close();
-    assert!(p.publish(&Listing::default()).is_err());
+    assert!(p.publish(&Listing::default()).is_ok());
     regs.close();
 }
 
@@ -437,11 +539,52 @@ async fn closing_registrations_stops_pending_publication() {
     })
     .await
     .unwrap();
-    assert!(publisher.publish(&Listing::default()).is_err());
+    assert!(publisher.publish(&Listing::default()).is_ok());
     let mut byte = [0];
     let result = tokio::time::timeout(Duration::from_secs(1), pending.read(&mut byte)).await;
     assert!(matches!(result, Ok(Ok(0) | Err(_))));
     server.close();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopped_publisher_keeps_local_updates_and_closes_page_watches() {
+    let registrations = Registrations::new(vec![]).unwrap();
+    let publisher = Publisher::new(registrations.clone(), options()).unwrap();
+    let mut existing = publisher.watch_pages().unwrap();
+    publisher.close();
+    assert!(existing.changed().await.is_err());
+    let mut after_close = publisher.watch_pages().unwrap();
+    assert!(after_close.changed().await.is_err());
+
+    let code = publisher
+        .publish(&Listing {
+            reach_ttl: Duration::from_secs(2),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(discovery::valid_reach(&code));
+    assert_eq!(publisher.code(), code);
+    publisher
+        .refresh(&Listing {
+            info: vec![1, 2, 3],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(publisher.code(), code);
+    assert!(publisher.pages().is_empty());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(publisher.code().is_empty());
+    publisher.refresh(&Listing::default()).unwrap();
+    assert!(publisher.code().is_empty());
+    assert!(
+        publisher
+            .publish(&Listing {
+                info: vec![0; 65],
+                ..Default::default()
+            })
+            .is_err()
+    );
+    registrations.close();
 }
 
 #[tokio::test]

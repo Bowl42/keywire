@@ -106,29 +106,56 @@ async fn send_multicast(
 ) -> io::Result<()> {
     send_to_interfaces(socket, bytes, interfaces, multicast()).await
 }
+#[derive(Default)]
+struct InterfaceSends {
+    has_non_loopback: bool,
+    non_loopback_success: bool,
+    loopback_success: bool,
+    non_loopback_error: Option<io::Error>,
+    loopback_error: Option<io::Error>,
+}
+impl InterfaceSends {
+    fn record(&mut self, interface: Ipv4Addr, result: io::Result<()>) {
+        if interface.is_loopback() {
+            match result {
+                Ok(()) => self.loopback_success = true,
+                Err(error) => self.loopback_error = Some(error),
+            }
+        } else {
+            self.has_non_loopback = true;
+            match result {
+                Ok(()) => self.non_loopback_success = true,
+                Err(error) => self.non_loopback_error = Some(error),
+            }
+        }
+    }
+    fn finish(self) -> io::Result<()> {
+        if self.non_loopback_success || (!self.has_non_loopback && self.loopback_success) {
+            return Ok(());
+        }
+        Err(if self.has_non_loopback {
+            self.non_loopback_error
+        } else {
+            self.loopback_error
+        }
+        .unwrap_or_else(|| io::Error::other("no multicast interface")))
+    }
+}
 async fn send_to_interfaces(
     socket: &UdpSocket,
     bytes: &[u8],
     interfaces: &[Ipv4Addr],
     destination: SocketAddr,
 ) -> io::Result<()> {
-    let mut success = false;
-    let mut last_error = None;
-    for interface in interfaces {
-        if let Err(e) = socket2::SockRef::from(socket).set_multicast_if_v4(interface) {
-            last_error = Some(e);
-            continue;
-        }
-        match socket.send_to(bytes, destination).await {
-            Ok(_) => success = true,
-            Err(e) => last_error = Some(e),
-        }
+    let mut sends = InterfaceSends::default();
+    for &interface in interfaces {
+        let result = match socket2::SockRef::from(socket).set_multicast_if_v4(&interface) {
+            Ok(()) => socket.send_to(bytes, destination).await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        sends.record(interface, result);
     }
-    if success {
-        Ok(())
-    } else {
-        Err(last_error.unwrap_or_else(|| io::Error::other("no multicast interface")))
-    }
+    sends.finish()
 }
 fn multicast() -> SocketAddr {
     SocketAddrV4::new(MULTICAST, MDNS_PORT).into()
@@ -948,6 +975,66 @@ mod tests {
             path: "/knock".into(),
             addrs: vec!["192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap()],
         }
+    }
+    #[test]
+    fn multicast_requires_a_successful_non_loopback_send_when_available() {
+        let loopback = Ipv4Addr::LOCALHOST;
+        let lan = Ipv4Addr::new(192, 0, 2, 1);
+        let mut sends = InterfaceSends::default();
+        sends.record(loopback, Ok(()));
+        sends.record(
+            lan,
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "LAN denied",
+            )),
+        );
+        assert_eq!(
+            sends.finish().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let mut sends = InterfaceSends::default();
+        sends.record(
+            lan,
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "LAN denied",
+            )),
+        );
+        sends.record(loopback, Err(io::Error::other("loopback failed")));
+        assert_eq!(
+            sends.finish().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let mut sends = InterfaceSends::default();
+        sends.record(loopback, Ok(()));
+        assert!(sends.finish().is_ok());
+        let mut sends = InterfaceSends::default();
+        sends.record(
+            loopback,
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+        );
+        sends.record(lan, Ok(()));
+        assert!(sends.finish().is_ok());
+        assert!(InterfaceSends::default().finish().is_err());
+    }
+    #[tokio::test]
+    async fn multicast_send_accepts_loopback_when_it_is_the_only_interface() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        send_to_interfaces(
+            &sender,
+            b"test",
+            &[Ipv4Addr::LOCALHOST],
+            receiver.local_addr().unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut buffer = [0; 8];
+        let (length, _) = receiver.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..length], b"test");
     }
     fn raw_txt(fields: &[String]) -> Vec<u8> {
         let mut out = Vec::new();

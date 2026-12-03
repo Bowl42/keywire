@@ -145,6 +145,39 @@ async fn joins_member_and_owner_and_retains_roster() {
     );
     assert!(ids.load().unwrap().is_some());
     assert!(!store.load().unwrap().is_empty());
+    let reopened =
+        keywire::nodekit::member::Member::open(&ids, store.clone(), &Domain::default(), now())
+            .unwrap();
+    let key = member.identity.keypair.public();
+    assert_eq!(reopened.identity.keypair.public(), key);
+    let status = reopened.status(now(), std::time::Duration::ZERO).unwrap();
+    assert_eq!(status.standing, Standing::Ok);
+    assert!(status.expires_ms.unwrap() > (now() + 29 * 24 * 60 * 60 * 1000) as u64);
+    assert!(
+        !reopened
+            .roster
+            .snapshot()
+            .unwrap()
+            .credentials(&key, now())
+            .is_empty()
+    );
+    assert_eq!(
+        host.roster.snapshot().unwrap().admit(&key, now()),
+        Some((keywire::roster::state::Role::Member, "device"))
+    );
+    assert!(
+        Node::open(
+            &ids,
+            store.clone(),
+            &SelfInfo {
+                name: "member".into(),
+                meta: vec![]
+            },
+            &Domain::default(),
+            now()
+        )
+        .is_err()
+    );
     let owner_ids = MemoryIdentity::default();
     let owner_store = Arc::new(MemoryStore::default());
     let mut owner_opts = options(&host, url, "other");
@@ -162,6 +195,96 @@ async fn joins_member_and_owner_and_retains_roster() {
             .owners()
             .iter()
             .any(|owner| owner.name == "other" && owner.meta == [3])
+    );
+    network.close();
+}
+
+#[tokio::test]
+async fn invited_owner_pairing_is_recorded_spent_and_reopens() {
+    use keywire::{nodekit::invites::Invites, noise::Pattern, pair_connection::Pairing};
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    let (host, network, _coordinator, url) = host().await;
+    let invites = Arc::new(Invites::default());
+    let (invite, _) = invites.open(Duration::from_secs(60)).unwrap();
+    let received: Arc<Mutex<Option<Pairing>>> = Arc::new(Mutex::new(None));
+    let snapshot = invites.clone();
+    let spend = invites.clone();
+    let capture = received.clone();
+    network.set_pairing(Some(Service {
+        signer: Arc::new(host.identity.signer()),
+        invites: Arc::new(move || snapshot.list(Instant::now()).unwrap()),
+        approve: Arc::new(move |pairing| {
+            let spend = spend.clone();
+            let capture = capture.clone();
+            Box::pin(async move {
+                *capture.lock().unwrap() = Some(pairing.clone());
+                Approval {
+                    allow: spend.use_invite(pairing.invite, Instant::now()).unwrap(),
+                    ..Default::default()
+                }
+            })
+        }),
+        knocks: false,
+    }));
+    let mut opts = options(&host, url, "joining owner");
+    opts.secret = Some(invite.secret);
+    opts.data = b"synthetic data".to_vec();
+    opts.info.meta = vec![3];
+    let ids = MemoryIdentity::default();
+    let records = Arc::new(MemoryStore::default());
+    let mut displayed = None;
+    let joined = join::owner(&ids, records.clone(), &opts, |code| {
+        displayed = Some(code.to_owned())
+    })
+    .await
+    .unwrap();
+    let pairing = received.lock().unwrap().take().unwrap();
+    assert_eq!(Some(pairing.code), displayed);
+    assert_eq!(pairing.pattern, Pattern::Pair);
+    assert_eq!(pairing.key, joined.identity.keypair.public());
+    assert_eq!(pairing.request.kind, 2);
+    assert_eq!(pairing.request.name, "joining owner");
+    assert_eq!(pairing.request.data.as_ref(), b"synthetic data");
+    assert!(invites.list(Instant::now()).unwrap().is_empty());
+    assert!(!joined.identity.genesis(&Domain::default()));
+    assert_eq!(joined.identity.network, host.identity.network);
+    let reopened = Node::open(
+        &ids,
+        records.clone(),
+        &SelfInfo {
+            name: String::new(),
+            meta: vec![],
+        },
+        &Domain::default(),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.identity.keypair.public(),
+        joined.identity.keypair.public()
+    );
+    assert!(
+        reopened
+            .roster
+            .snapshot()
+            .unwrap()
+            .owners()
+            .iter()
+            .any(|owner| owner.noise_key == joined.identity.keypair.public()
+                && owner.name == "joining owner"
+                && owner.meta == [3])
+    );
+    assert!(matches!(
+        join::owner(&ids, records, &opts, |_| {}).await,
+        Err(join::Error::Held)
+    ));
+    assert_eq!(
+        ids.load().unwrap().unwrap().keypair.public(),
+        joined.identity.keypair.public()
     );
     network.close();
 }
@@ -652,4 +775,127 @@ async fn joins_member_and_owner_through_relay() {
     network.close();
     relay.close();
     server_task.abort();
+}
+
+#[tokio::test]
+async fn connected_member_receives_renewal_and_revocation_over_roster_sync() {
+    use keywire::{
+        nodekit::renewal::{Config as RenewalConfig, Renewal},
+        roster::store::{Grant, GrantKind},
+    };
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let (host, network, _host_sync, url) = host().await;
+    network.set_pairing(Some(Service {
+        signer: Arc::new(host.identity.signer()),
+        invites: Arc::new(Vec::new),
+        approve: Arc::new(|_| {
+            Box::pin(async {
+                Approval {
+                    allow: true,
+                    expires_ms: now() + 2 * 60 * 60 * 1000,
+                    ..Default::default()
+                }
+            })
+        }),
+        knocks: true,
+    }));
+    let mut own = Grant::new(GrantKind::Node);
+    own.name = "host".into();
+    own.endpoints = vec![url.clone()];
+    host.roster
+        .grant(&host.identity.signer(), &own, now())
+        .unwrap();
+    let host_id = host.roster.snapshot().unwrap().owners()[0].node_id;
+    let ids = MemoryIdentity::default();
+    let member = Arc::new(
+        join::member_with_clock(
+            &ids,
+            Arc::new(MemoryStore::default()),
+            &options(&host, url, "member"),
+            Arc::new(now),
+            |_| {},
+        )
+        .await
+        .unwrap(),
+    );
+    let key = member.identity.keypair.public();
+    let (tx, mut statuses) = mpsc::channel(16);
+    let watched = member.clone();
+    let watch = tokio::spawn(async move {
+        watched
+            .watch(Duration::ZERO, Duration::from_millis(10), move |status| {
+                let _ = tx.try_send(status);
+            })
+            .await
+    });
+    let first = tokio::time::timeout(Duration::from_secs(10), statuses.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.standing, Standing::Ok);
+    assert!(first.lapsing);
+    let member_network = Network::new(
+        member
+            .network_config("example.test", Limits::default())
+            .unwrap(),
+    )
+    .unwrap();
+    let member_sync = Coordinator::new(
+        member.roster.clone(),
+        Arc::new(HostBackend(member.roster.clone())),
+        key,
+        SessionConfig::default(),
+        TriggerConfig::default(),
+    )
+    .unwrap();
+    member_sync.bind(&member_network).unwrap();
+    let _connection = member_network.node(host_id).connect().await.unwrap();
+    let host = Arc::new(host);
+    let renewal = Arc::new(
+        Renewal::new(
+            host.clone(),
+            RenewalConfig {
+                temporary_every: Duration::from_millis(20),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let connected = network.clone();
+    let renewal_task = tokio::spawn(async move {
+        renewal
+            .run(
+                move |key| connected.connected(key),
+                |error| panic!("renewal failed: {error}"),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = statuses.recv().await.unwrap();
+            if !status.lapsing {
+                assert_eq!(status.standing, Standing::Ok);
+                assert!(status.expires_ms.unwrap() > (now() + 29 * 24 * 60 * 60 * 1000) as u64);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut revoke = Grant::new(GrantKind::Revoke);
+    revoke.noise = Some(key.into());
+    host.roster
+        .grant(&host.identity.signer(), &revoke, now())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while statuses.recv().await.unwrap().standing != Standing::Revoked {}
+    })
+    .await
+    .unwrap();
+    renewal_task.abort();
+    watch.abort();
+    member_network.close();
+    network.close();
 }

@@ -144,9 +144,21 @@ fn guest_store_round_trip_and_fail_closed() {
         fs::remove_file(path).unwrap();
     }
     let path = dir.0.join(format!("{}.json", "02".repeat(32)));
-    fs::write(&path, br#"{"version":1}"#).unwrap();
-    assert!(store.load(b).is_err());
+    for invalid in [
+        br#"{"version":2,"records":[]}"#.as_slice(),
+        br#"{"version":1}"#,
+        br#"{"version":1,"records":[],"x":1}"#,
+        br#" {"version":1,"records":[]}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(store.load(b).is_err());
+    }
     assert!(store.save(b, &vec![vec![]; 2049]).is_err());
+    assert!(
+        GuestRosterDir::new(dir.0.join("missing"))
+            .networks()
+            .is_err()
+    );
 }
 
 #[test]
@@ -211,10 +223,42 @@ fn identity_and_relay_file_round_trip_and_refusals() {
     assert_eq!(restored.network, id.network);
     assert_eq!(restored.keypair.public(), id.keypair.public());
     assert_eq!(restored.signer().public(), id.signer().public());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let original = fs::read(&path).unwrap();
     let mut extra = original.clone();
     extra.push(b'\n');
-    for bad in [extra, b"null".to_vec(), b"{\"version\":2}".to_vec()] {
+    let text = String::from_utf8(original.clone()).unwrap();
+    let noise_start = text.find("\"noise\":\"").unwrap() + "\"noise\":\"".len();
+    let mut upper = original.clone();
+    upper[noise_start..noise_start + 64].make_ascii_uppercase();
+    if upper == original {
+        upper[noise_start] = b'A';
+    }
+    let mut unknown = original.clone();
+    assert_eq!(unknown.pop(), Some(b'}'));
+    unknown.extend_from_slice(b",\"x\":1}");
+    let short_key = text
+        .replacen("\"network\":\"", "\"network\":\"00", 1)
+        .into_bytes();
+    let wrong_version = text
+        .replacen("\"version\":1", "\"version\":2", 1)
+        .into_bytes();
+    for bad in [
+        extra,
+        unknown,
+        b"null".to_vec(),
+        wrong_version,
+        upper,
+        short_key,
+        b"x".to_vec(),
+    ] {
         fs::write(&path, bad).unwrap();
         assert!(store.load().is_err());
     }
@@ -232,6 +276,16 @@ fn identity_and_relay_file_round_trip_and_refusals() {
     );
     assert!(relays.set(&["https://relay.example".into()]).is_err());
     assert!(relays.set(&[list[0].clone(), list[0].clone()]).is_err());
+    assert!(relays.set(&["wss://A.example".into()]).is_err());
+    assert!(
+        relays
+            .set(&[
+                "wss://a.example".into(),
+                "wss://b.example".into(),
+                "wss://c.example".into()
+            ])
+            .is_err()
+    );
     assert_eq!(relays.urls().unwrap(), list);
     for bad in [
         br#"{"version":1,"urls":null}"#.as_slice(),
@@ -319,6 +373,80 @@ fn go_fuzz_file_seeds_round_trip_byte_for_byte() {
     let urls = RelayFile::new(&input).load().unwrap();
     RelayFile::new(&output).save(&urls).unwrap();
     assert_eq!(fs::read(&input).unwrap(), fs::read(&output).unwrap());
+}
+
+#[test]
+fn mutated_go_file_fuzz_seeds_only_accept_canonical_round_trips() {
+    use keywire::nodekit::{
+        identity::{IdentityFile, IdentityStore},
+        relays::{RelayFile, RelayStore},
+    };
+
+    let dir = Temp::new();
+    let input = dir.0.join("input");
+    let output = dir.0.join("output");
+    let identity = format!(
+        "{{\"version\":1,\"noise\":\"{}\",\"signing\":\"{}\",\"network\":\"{}\"}}",
+        "a".repeat(64),
+        "b".repeat(64),
+        "c".repeat(64)
+    );
+    let seeds: [&[u8]; 3] = [
+        identity.as_bytes(),
+        br#"{"version":1,"records":["AQID"]}"#,
+        br#"{"version":1,"urls":["wss://relay.example/"]}"#,
+    ];
+    for (kind, seed) in seeds.iter().enumerate() {
+        let mut accepted_mutations = 0;
+        for position in (0..seed.len()).step_by((seed.len() / 24).max(1)) {
+            for byte in [0, b'0', b'X', b'a', b'\\', 0xff] {
+                if seed[position] == byte {
+                    continue;
+                }
+                let mut mutated = seed.to_vec();
+                mutated[position] = byte;
+                fs::write(&input, &mutated).unwrap();
+                let accepted = match kind {
+                    0 => match IdentityFile::new(&input).load() {
+                        Ok(Some(value)) => {
+                            IdentityFile::new(&output).save(&value).unwrap();
+                            true
+                        }
+                        _ => false,
+                    },
+                    1 => match RosterFile::new(&input).load_optional_records() {
+                        Ok(Some(value)) => {
+                            RosterFile::new(&output)
+                                .save_optional_records(&value)
+                                .unwrap();
+                            true
+                        }
+                        _ => false,
+                    },
+                    2 => match RelayFile::new(&input).load() {
+                        Ok(value) => {
+                            RelayFile::new(&output).save(&value).unwrap();
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => unreachable!(),
+                };
+                if accepted {
+                    accepted_mutations += 1;
+                    assert_eq!(
+                        fs::read(&output).unwrap(),
+                        mutated,
+                        "kind {kind}, byte {position}"
+                    );
+                }
+            }
+        }
+        assert!(
+            accepted_mutations > 0,
+            "no accepted mutations for kind {kind}"
+        );
+    }
 }
 
 #[test]

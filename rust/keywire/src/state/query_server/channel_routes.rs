@@ -691,11 +691,11 @@ impl ServerChannel {
     }
     async fn send_inner(&self, data: &[u8]) -> Result<(), ChannelError> {
         let mut context = self.inner.context.clone();
-        let closed = tokio::select! { lock = self.inner.send.lock() => lock, _ = context.cancelled() => { let _ = self.inner.stream.reset(1).await; return Err(if self.inner.guard.refused() { ChannelError::Forbidden } else { ChannelError::Cancelled }); } };
+        let closed = tokio::select! { lock = self.inner.send.lock() => lock, _ = context.cancelled() => { return Err(self.cancel_before_write().await); } };
         if *closed {
             return Err(ChannelError::Closed);
         }
-        let write = tokio::select! { write = self.inner.guard.begin_write() => write, _ = context.cancelled() => { let _ = self.inner.stream.reset(1).await; return Err(if self.inner.guard.refused() { ChannelError::Forbidden } else { ChannelError::Cancelled }); } };
+        let write = tokio::select! { write = self.inner.guard.begin_write() => write, _ = context.cancelled() => { return Err(self.cancel_before_write().await); } };
         let Some(_write) = write else {
             return Err(ChannelError::Forbidden);
         };
@@ -708,6 +708,14 @@ impl ServerChannel {
         tokio::select! {
             result = async_wire::write(self.inner.stream.as_ref(), &env, self.inner.frame) => result.map_err(|_| ChannelError::Transport),
             _ = context.cancelled() => { let _ = self.inner.stream.reset(1).await; Err(if self.inner.guard.refused() { ChannelError::Forbidden } else { ChannelError::Cancelled }) },
+        }
+    }
+    async fn cancel_before_write(&self) -> ChannelError {
+        if self.inner.guard.refused() {
+            ChannelError::Forbidden
+        } else {
+            let _ = self.inner.stream.reset(1).await;
+            ChannelError::Cancelled
         }
     }
     /// Receive a message, or `None` after the peer closes its sending side.
