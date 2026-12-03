@@ -211,7 +211,26 @@ fn network_name_proof_is_bound_to_guest_network() {
         "Guest network"
     );
     assert!(
-        guest::proven_name([9; 32], &credentials, &[name], c.now_ms, &Domain::default()).is_err()
+        guest::proven_name(
+            [9; 32],
+            &credentials,
+            std::slice::from_ref(&name),
+            c.now_ms,
+            &Domain::default()
+        )
+        .is_err()
+    );
+    let mut forged = name;
+    forged[40] ^= 1;
+    assert!(
+        guest::proven_name(
+            network,
+            &credentials,
+            &[forged],
+            c.now_ms,
+            &Domain::default()
+        )
+        .is_err()
     );
     assert!(guest::proven_name(network, &credentials, &[], c.now_ms, &Domain::default()).is_err());
     assert!(

@@ -154,6 +154,21 @@ pub trait Backend: Send + Sync {
     fn apply_sync(&self, records: &[Vec<u8>]) -> Result<(), crate::roster::store::Error>;
 }
 
+impl Backend for crate::roster::store::Roster {
+    fn snapshot(&self) -> Result<State, crate::roster::store::Error> {
+        crate::roster::store::Roster::snapshot(self)
+    }
+
+    fn apply_sync(&self, records: &[Vec<u8>]) -> Result<(), crate::roster::store::Error> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        crate::roster::store::Roster::apply_sync(self, records, now).map(|_| ())
+    }
+}
+
 /// Bounds for a service 1 exchange.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionConfig {

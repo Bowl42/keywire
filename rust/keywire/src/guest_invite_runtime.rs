@@ -164,8 +164,7 @@ where
         frame.extend_from_slice(&header);
         frame.resize(size + 4, 0);
         stream.read_exact(&mut frame[4..]).await?;
-        let (wire, _): (v1::InviteAccept, _) =
-            guest::decode_invite_frame(&frame).map_err(|_| Error::Decode)?;
+        let (wire, _) = guest::decode_invite_accept_frame(&frame).map_err(|_| Error::Decode)?;
         let ctx = guest::InviteContext {
             serving: context.serving,
             node: context.node,

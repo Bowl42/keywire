@@ -394,6 +394,7 @@ impl GuestServer {
             || snapshot.domain() != config.domain.as_str()
             || !config.handshake.keypair.valid()
             || config.limits.guest_handshakes > Semaphore::MAX_PERMITS
+            || config.limits.extension_streams > Semaphore::MAX_PERMITS
         {
             return Err(Error::Configuration);
         }
@@ -923,6 +924,27 @@ impl GuestServer {
         self.accept_permitted(path, first, permit, true).await
     }
 
+    pub(crate) async fn accept_first_handoff<P: Path + 'static>(
+        &self,
+        path: P,
+        first: &[u8],
+        relayed: bool,
+        ordinary: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(GuestPeer, Conn), Error> {
+        let permit = match self.0.pending.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(error) => {
+                let _ = path.close().await;
+                return Err(match error {
+                    tokio::sync::TryAcquireError::Closed => Error::Closed,
+                    tokio::sync::TryAcquireError::NoPermits => Error::Busy,
+                });
+            }
+        };
+        drop(ordinary);
+        self.accept_permitted(path, first, permit, relayed).await
+    }
+
     async fn accept_permitted<P: Path + 'static>(
         &self,
         path: P,
@@ -1084,18 +1106,32 @@ impl GuestServer {
             Vec::new()
         };
         if share.is_some() {
+            // Count handlers independently of mux stream lifetime: a reset
+            // does not necessarily stop application code already serving it.
+            mux_config.max_extension_streams = mux_config.max_streams;
             let table = Arc::new(mux::ExtensionTable::new());
+            let slots = Arc::new(Semaphore::new(cfg.limits.extension_streams));
             for extension in &extensions {
                 let extension = extension.clone();
                 let ready = ready.subscribe();
                 let server = Arc::downgrade(&self.0);
+                let slots = slots.clone();
                 table
                     .register(extension.service, move |mut stream| {
+                        let Ok(permit) = slots.clone().try_acquire_owned() else {
+                            let _ = stream.reset(mux::CODE_REFUSED);
+                            return;
+                        };
                         let extension = extension.clone();
                         let server = server.clone();
                         let mut ready = ready.clone();
                         tokio::spawn(async move {
-                            let Some(id) = wait_ready(&mut ready).await else {
+                            let _permit = permit;
+                            let id = tokio::select! {
+                                id = wait_ready(&mut ready) => id,
+                                _ = stream.ended() => None,
+                            };
+                            let Some(id) = id else {
                                 let _ = stream.reset(mux::CODE_REFUSED);
                                 return;
                             };

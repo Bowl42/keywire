@@ -1019,6 +1019,126 @@ async fn guest_extensions_work_both_directions_and_require_share() {
     conn.close();
 }
 
+#[tokio::test]
+async fn guest_extension_limit_tracks_handler_lifetime_across_resets() {
+    use keywire::connection_stream::StreamError;
+    let limits = Limits {
+        extension_streams: 1,
+        ..Limits::default()
+    };
+    let (server, cfg, hello, _) = fixtures_with_limits(true, limits);
+    let (events, mut received) = tokio::sync::mpsc::channel(8);
+    let (kept, mut kept_streams) = tokio::sync::mpsc::channel(2);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handler_release = release.clone();
+    let handler_events = events.clone();
+    server
+        .register_extension(
+            guest_server::Extension::new(16, move |_, _, stream| {
+                let release = handler_release.clone();
+                let events = handler_events.clone();
+                async move {
+                    events.send("started").await.unwrap();
+                    stream.ended().await;
+                    events.send("reset").await.unwrap();
+                    release.notified().await;
+                    events.send("finished").await.unwrap();
+                }
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    server
+        .register_extension(
+            guest_server::Extension::new(17, move |_, _, stream| {
+                let events = events.clone();
+                let kept = kept.clone();
+                async move {
+                    kept.send(stream).await.unwrap();
+                    events.send("served").await.unwrap();
+                }
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let (client, accepted) = connect(&server, &cfg, &hello).await;
+    let client = client.unwrap();
+    let (_, conn) = accepted.unwrap();
+    let first = client.open_extension(16, false).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap(),
+        Some("started")
+    );
+    first.reset(mux::CODE_CANCEL).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap(),
+        Some("reset")
+    );
+    let refused = client.open_extension(17, false).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), refused.read(&mut [0]))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, StreamError::Io(ref source) if source.get_ref().and_then(|e| e.downcast_ref::<mux::ResetError>()) == Some(&mux::ResetError { code: mux::CODE_REFUSED, remote: true }))
+    );
+    release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap(),
+        Some("finished")
+    );
+    tokio::task::yield_now().await;
+    let _second = client.open_extension(17, false).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap(),
+        Some("served")
+    );
+    let held = kept_streams.recv().await.unwrap();
+    tokio::task::yield_now().await;
+    let _third = client.open_extension(17, false).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap(),
+        Some("served")
+    );
+    drop(held);
+    conn.close();
+    server.close();
+}
+
+#[tokio::test]
+async fn guest_extension_limit_rejects_unsupported_semaphore_capacity() {
+    let (existing, mut handshake, _, roster) = fixtures(true, 4);
+    handshake.keypair = Keypair::from_private([1; 32]);
+    let result = GuestServer::new(guest_server::Config {
+        handshake,
+        roster,
+        domain: Domain::default(),
+        authority: Arc::new(AuthorityImpl { honors: true }),
+        guest_rosters: None,
+        anonymous_only: true,
+        limits: Limits {
+            extension_streams: tokio::sync::Semaphore::MAX_PERMITS + 1,
+            ..Limits::default()
+        },
+        compression: keywire::compress::negotiation::Mode::Auto,
+        invite_timeout: Duration::ZERO,
+        revocation_timeout: Duration::ZERO,
+        on_roster_error: None,
+    });
+    assert!(matches!(result, Err(guest_server::Error::Configuration)));
+    existing.close();
+}
+
 #[derive(Debug)]
 struct RedeemAuthority {
     share: Vec<u8>,
@@ -1136,6 +1256,24 @@ async fn anonymous_invite_redeems_once_for_verified_share() {
     let (client, accepted) = connect(&server, &client_cfg, &GuestHello::default()).await;
     let client = client.unwrap();
     let (_, server_conn) = accepted.unwrap();
+    for proof in [
+        vec![vec![1; 98]],
+        vec![vec![1; 98]; guest::MAX_NAME_RECORDS + 1],
+    ] {
+        assert!(matches!(
+            client
+                .accept_invite(
+                    &invite,
+                    &invite_key,
+                    b"hello",
+                    &proof,
+                    stamp,
+                    Duration::from_secs(2),
+                )
+                .await,
+            Err(guest_connection::Error::Refused)
+        ));
+    }
     let returned = client
         .accept_invite(
             &invite,
@@ -1383,6 +1521,112 @@ async fn guest_handshake_capacity_refuses_excess_work() {
         first.await.unwrap(),
         Err(guest_server::Error::Closed)
     ));
+}
+
+#[tokio::test]
+async fn guest_handshake_moves_from_member_to_guest_capacity() {
+    use keywire::{
+        compress::negotiation::Mode,
+        network::{self, Network, PathKind},
+    };
+
+    for mode in 0..4 {
+        let limits = Limits {
+            pending_handshakes: 1,
+            guest_handshakes: 1,
+            ..Limits::default()
+        };
+        let (server, cfg, hello, roster) = fixtures_with_limits(true, limits.clone());
+        let network = Network::new(network::Config {
+            handshake: HandshakeConfig {
+                keypair: Keypair::from_private([1; 32]),
+                ..cfg.clone()
+            },
+            host_secret: None,
+            domain: Domain::default(),
+            roster,
+            limits,
+            compression: Mode::Auto,
+            passive: true,
+            extensions: vec![],
+        })
+        .unwrap();
+        network.attach_guest_server(server.clone()).unwrap();
+        let (client_path, server_path) = tokio::io::duplex(131_072);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let gated = GatedReply {
+            inner: FramedStream::new(server_path),
+            first: std::sync::atomic::AtomicBool::new(false),
+            started: started.clone(),
+            resume: resume.clone(),
+        };
+        let client = tokio::spawn(async move {
+            guest_connection::dial_path(
+                FramedStream::new(client_path),
+                &cfg,
+                Keypair::from_private([1; 32]).public,
+                &hello,
+                &Domain::default(),
+                now(),
+                mux::Config::default(),
+            )
+            .await
+        });
+        let permit = network.try_accept().unwrap();
+        assert!(matches!(network.try_accept(), Err(network::Error::Busy)));
+        let accept = tokio::spawn(async move {
+            match mode {
+                0 => permit.accept_path(gated).await,
+                1 => {
+                    permit
+                        .accept_carried(gated, PathKind::Relayed, "ws://relay.test")
+                        .await
+                }
+                _ => {
+                    let first = keywire::connection::read_first(&gated, Duration::from_secs(2))
+                        .await
+                        .unwrap();
+                    if mode == 2 {
+                        permit.accept_first(gated, &first).await
+                    } else {
+                        permit
+                            .accept_first_carried(
+                                gated,
+                                &first,
+                                PathKind::Relayed,
+                                "ws://relay.test",
+                            )
+                            .await
+                    }
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let spare = network.try_accept().expect("guest holds an ordinary slot");
+        let (_unused, second) = tokio::io::duplex(128);
+        assert!(matches!(
+            server.accept_path(FramedStream::new(second)).await,
+            Err(guest_server::Error::Busy)
+        ));
+        drop(spare);
+        resume.notify_one();
+        let accepted = tokio::time::timeout(Duration::from_secs(2), accept)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let guest = tokio::time::timeout(Duration::from_secs(2), client)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        accepted.close();
+        guest.connection().close();
+        network.close();
+    }
 }
 
 #[tokio::test]

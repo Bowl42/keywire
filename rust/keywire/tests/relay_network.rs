@@ -85,23 +85,26 @@ async fn automatic_registrations_deliver_and_track_device_connections() {
                 now,
             )
             .unwrap();
-        Network::new(NetworkConfig {
-            handshake: HandshakeConfig {
-                app: "example.test".into(),
-                network: id,
-                keypair,
-                features: 0,
-                timeout: Duration::from_secs(2),
-                loopback: None,
+        Network::new_with_stun(
+            NetworkConfig {
+                handshake: HandshakeConfig {
+                    app: "example.test".into(),
+                    network: id,
+                    keypair,
+                    features: 0,
+                    timeout: Duration::from_secs(2),
+                    loopback: None,
+                },
+                host_secret: None,
+                domain: Default::default(),
+                roster: Arc::new(roster),
+                limits: Limits::default(),
+                compression: Mode::Auto,
+                passive: true,
+                extensions: vec![],
             },
-            host_secret: None,
-            domain: Default::default(),
-            roster: Arc::new(roster),
-            limits: Limits::default(),
-            compression: Mode::Auto,
-            passive: true,
-            extensions: vec![],
-        })
+            &["stun.example.test:3478".into(), "127.0.0.1:3478".into()],
+        )
         .unwrap()
     };
     let owner = make_network(owner_key.clone());
@@ -161,6 +164,14 @@ async fn automatic_registrations_deliver_and_track_device_connections() {
         ClientConfig::default(),
     )
     .unwrap();
+    assert_eq!(
+        owner.stun_addresses().unwrap(),
+        ["127.0.0.1:3478", "stun.example.test:3478"]
+    );
+    assert_eq!(
+        member.stun_addresses().unwrap(),
+        ["stun.example.test:3478", "127.0.0.1:3478"]
+    );
     let mut changed = member_client.manager().subscribe();
     tokio::time::timeout(Duration::from_secs(2), async {
         while !owner_client.manager().status()[0].connected || relay.sessions() != 1 {
@@ -208,6 +219,10 @@ async fn automatic_registrations_deliver_and_track_device_connections() {
         .manager()
         .set_urls(vec![base.clone()])
         .unwrap();
+    assert_eq!(
+        member.stun_addresses().unwrap(),
+        ["127.0.0.1:3478", "stun.example.test:3478"]
+    );
     assert!(member_client.manager().status()[0].connected);
     assert_eq!(
         member_client
@@ -237,6 +252,124 @@ async fn automatic_registrations_deliver_and_track_device_connections() {
     let mut buffer = [0; 5];
     assert_eq!(received.read(&mut buffer).await.unwrap(), 5);
     assert_eq!(&buffer, b"hello");
+
+    // A device connected through a relay can still request a one-hop forward
+    // from its owner to another member connected to that owner.
+    // Use a separate device instance so its sole carrier cannot be retired
+    // while the earlier duplicate paths are ranked.
+    let requester = make_network(member_key.clone());
+    let requester_client = Client::new(
+        requester.clone(),
+        member_key.clone(),
+        vec![base.clone()],
+        ClientConfig::default(),
+    )
+    .unwrap();
+    let forward_carrier = requester_client
+        .dial(&base, node, owner_key.public(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    let target_key = Keypair::from_private([84; 32]);
+    let target_grant = record::sign(
+        &signer,
+        &id,
+        &RecordPayload {
+            kind: 1,
+            seq: now as u64 + 2,
+            subject_noise_key: target_key.public().to_vec().into(),
+            name: "target".into(),
+            expires_ms: (now + 3_600_000) as u64,
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let target = make_network(target_key.clone());
+    for device in [&owner, &requester, &target] {
+        device
+            .roster()
+            .apply(std::slice::from_ref(&target_grant), now + 2)
+            .unwrap();
+    }
+    let (left, right) = tokio::io::duplex(131_080);
+    let (target_carrier, owner_carrier) = tokio::join!(
+        target.dial_path(keywire::path::FramedStream::new(left), owner_key.public()),
+        owner.accept_path(keywire::path::FramedStream::new(right)),
+    );
+    let (_target_carrier, _owner_carrier) = (target_carrier.unwrap(), owner_carrier.unwrap());
+    let forwarded = tokio::time::timeout(
+        Duration::from_secs(3),
+        requester.open_stream(target_key.public(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (forwarded_peer, incoming) =
+        tokio::time::timeout(Duration::from_secs(3), target.accept_stream())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(forwarded_peer.key, member_key.public());
+    assert!(forwarded_peer.forwarded && !forwarded_peer.relayed);
+    forwarded.write(b"via owner").await.unwrap();
+    let mut data = [0; 9];
+    let mut read = 0;
+    while read < data.len() {
+        let count = incoming.read(&mut data[read..]).await.unwrap();
+        assert_ne!(count, 0);
+        read += count;
+    }
+    assert_eq!(&data, b"via owner");
+    target.close();
+
+    // An owner reached through that relay-backed carrier must not be used
+    // as a further forwarding hop.
+    let other_key = Keypair::from_private([85; 32]);
+    let other_signer = Signer::from_seed(&[86; 32]);
+    let other_grant = record::sign(
+        &signer,
+        &id,
+        &RecordPayload {
+            kind: 3,
+            seq: now as u64 + 3,
+            subject_noise_key: other_key.public().to_vec().into(),
+            subject_signing_key: other_signer.public().to_vec().into(),
+            node_id: vec![10; 16].into(),
+            name: "other owner".into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    let other = make_network(other_key.clone());
+    for device in [&owner, &requester, &other] {
+        device
+            .roster()
+            .apply(std::slice::from_ref(&other_grant), now + 3)
+            .unwrap();
+    }
+    let (left, right) = tokio::io::duplex(131_080);
+    let (other_carrier, owner_carrier) = tokio::join!(
+        other.dial_path(keywire::path::FramedStream::new(left), owner_key.public()),
+        owner.accept_path(keywire::path::FramedStream::new(right)),
+    );
+    let (_other_carrier, _owner_carrier) = (other_carrier.unwrap(), owner_carrier.unwrap());
+    let forwarded_owner = requester
+        .dial_via_node(&forward_carrier, other_key.public())
+        .await
+        .unwrap();
+    assert!(forwarded_owner.peer().unwrap().forwarded);
+    assert!(!forwarded_owner.peer().unwrap().relayed);
+    assert!(matches!(
+        requester
+            .dial_via_node(&forwarded_owner, owner_key.public())
+            .await,
+        Err(keywire::network::Error::Refused)
+    ));
+    other.close();
+    requester_client.close();
+    requester.close();
+
     connection.close();
     owner.close();
     tokio::time::timeout(Duration::from_secs(2), async {

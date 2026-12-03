@@ -505,12 +505,34 @@ pub fn decode_invite_frame<M: Message + prost::Name + Default>(
 ) -> Result<(M, usize), Error> {
     let body = frame_body(input, true)?;
     let closed = proto::Closed {
-        most: &|field| match field.name() {
-            "name_records" => MAX_NAME_RECORDS,
-            "chain" => MAX_CREDENTIALS,
-            _ => 0,
-        },
+        most: &invite_field_limit,
     };
+    Ok((
+        closed.decode(body).map_err(|_| Error::Invalid)?,
+        body.len() + 4,
+    ))
+}
+
+fn invite_field_limit(field: &prost_reflect::FieldDescriptor) -> usize {
+    match field.name() {
+        "name_records" => MAX_NAME_RECORDS,
+        "chain" => MAX_CREDENTIALS,
+        _ => 0,
+    }
+}
+
+/// Decodes an invite request, rejecting excessive repeated fields before
+/// allocating the decoded message or its name records.
+pub fn decode_invite_accept_frame(input: &[u8]) -> Result<(v1::InviteAccept, usize), Error> {
+    static DESCRIPTOR: std::sync::LazyLock<Option<prost_reflect::MessageDescriptor>> =
+        std::sync::LazyLock::new(|| proto::descriptor("keywire.v1.InviteAccept"));
+    let body = frame_body(input, true)?;
+    let closed = proto::Closed {
+        most: &invite_field_limit,
+    };
+    closed
+        .check(body, DESCRIPTOR.as_ref().ok_or(Error::Invalid)?)
+        .map_err(|_| Error::Invalid)?;
     Ok((
         closed.decode(body).map_err(|_| Error::Invalid)?,
         body.len() + 4,

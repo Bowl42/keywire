@@ -27,7 +27,7 @@ pub enum Error {
     #[error(transparent)]
     Registrations(#[from] crate::relay::watch::Error),
     /// The relay session could not be acquired.
-    #[error(transparent)]
+    #[error("{0}")]
     Acquire(#[from] crate::relay::manager::AcquireError),
     /// No active registration is available at the requested URL.
     #[error("relay is not connected")]
