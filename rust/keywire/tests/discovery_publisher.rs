@@ -257,6 +257,7 @@ async fn options_and_listing_validation_precede_publication() {
 async fn publishes_on_replacement_and_forgets_old_page() {
     let (regs, first, mut streams) = setup();
     let publisher = Publisher::new(regs.clone(), options()).unwrap();
+    let mut changed = publisher.watch_pages().unwrap();
     publisher
         .publish(&Listing {
             info: vec![7],
@@ -265,11 +266,15 @@ async fn publishes_on_replacement_and_forgets_old_page() {
         .unwrap();
     let (stream, _) = take(&mut streams).await;
     answer(stream, Status::Ok, "https://pair.example/join").await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    while publisher.pages().is_empty() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(Duration::from_secs(1), changed.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut snapshot = publisher.pages();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].page, "https://pair.example/join");
+    snapshot[0].page = "changed".into();
+    assert_eq!(publisher.pages()[0].page, "https://pair.example/join");
     let (a, b) = sessions();
     let (tx, mut next) = mpsc::channel(8);
     b.register_service(6, move |s| {
@@ -279,8 +284,19 @@ async fn publishes_on_replacement_and_forgets_old_page() {
     regs.register("ws://relay.example", a).unwrap();
     let (stream, wire) = take(&mut next).await;
     assert_eq!(wire.info, [7]);
+    tokio::time::timeout(Duration::from_secs(1), changed.changed())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(publisher.pages().is_empty());
     answer(stream, Status::Ok, "").await;
+    publisher.close();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), changed.changed())
+            .await
+            .unwrap()
+            .is_err()
+    );
     regs.close();
     first.close();
     b.close();

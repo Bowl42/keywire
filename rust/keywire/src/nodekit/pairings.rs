@@ -105,6 +105,7 @@ impl Pairings {
         if getrandom::fill(&mut id).is_err() || id == [0; 16] {
             return Approval::default();
         }
+        let started = clock();
         let (tx, rx) = oneshot::channel();
         {
             let Ok(mut waiting) = self.0.waiting.lock() else {
@@ -117,7 +118,7 @@ impl Pairings {
                 info: Pending {
                     id,
                     pairing,
-                    started: clock(),
+                    started,
                     expires,
                 },
                 answer: tx,

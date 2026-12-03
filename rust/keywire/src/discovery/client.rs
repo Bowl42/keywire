@@ -38,8 +38,16 @@ pub struct Client {
 impl Client {
     /// Creates a client with a total request timeout and redirects disabled.
     pub fn new(timeout: Duration) -> Result<Self, Error> {
+        Self::with_builder(reqwest::Client::builder(), timeout)
+    }
+    /// Creates a client with customized HTTP settings and a total request timeout.
+    ///
+    /// The supplied timeout and the refusal of redirects override those settings
+    /// on the builder. Other settings, such as TLS roots and default headers,
+    /// are retained.
+    pub fn with_builder(builder: reqwest::ClientBuilder, timeout: Duration) -> Result<Self, Error> {
         Ok(Self {
-            http: reqwest::Client::builder()
+            http: builder
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,

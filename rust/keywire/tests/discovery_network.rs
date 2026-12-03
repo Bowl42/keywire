@@ -64,6 +64,7 @@ async fn network_publisher_lists_an_owner_at_a_relay() {
     let publisher = Publisher::for_network(&network, Options::default()).unwrap();
     let code = publisher
         .publish(&Listing {
+            nearby: true,
             reach_ttl: Duration::from_secs(60),
             info: vec![1, 2, 3],
             ..Default::default()
@@ -98,6 +99,16 @@ async fn network_publisher_lists_an_owner_at_a_relay() {
     assert_eq!(found.network, network.network_id());
     assert_eq!(found.key, network.local_key());
     assert_eq!(found.info, [1, 2, 3]);
+    let nearby = lookup.nearby(&url).await.unwrap();
+    assert_eq!(nearby.as_slice(), std::slice::from_ref(&found));
+    let typed = format!("{}-{}", &code[..4], &code[4..]).to_ascii_lowercase();
+    assert_eq!(lookup.reach(&url, &typed).await.unwrap(), Some(found));
+    let other = if code == "ZZZZZZZZ" {
+        "YYYYYYYY"
+    } else {
+        "ZZZZZZZZ"
+    };
+    assert!(lookup.reach(&url, other).await.unwrap().is_none());
     // A refused replacement must not tear down the existing registration or
     // withdraw the already published listing.
     assert!(

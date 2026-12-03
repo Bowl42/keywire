@@ -1,24 +1,30 @@
+mod support;
+
 use keywire::nodekit::lan::{
     Advert,
     mdns::{self, Advertiser},
 };
-use std::time::Duration;
+use std::{io::Write, process::Command, time::Duration};
+
+fn advert(service: &str) -> Advert {
+    Advert {
+        service: service.into(),
+        network: [1; 32],
+        key: [2; 32],
+        name: "Synthetic Node’s".into(),
+        network_name: "Synthetic Network".into(),
+        port: 7878,
+        path: "/knock".into(),
+        addrs: vec!["192.168.1.20".parse().unwrap()],
+    }
+}
 
 #[tokio::test]
 async fn multicast_advertising_and_discovery_when_enabled() {
     if std::env::var_os("KEYWIRE_LAN_TEST").is_none() {
         return;
     }
-    let advert = Advert {
-        service: "_kwtest._tcp".into(),
-        network: [1; 32],
-        key: [2; 32],
-        name: "Synthetic Node".into(),
-        network_name: "Synthetic Network".into(),
-        port: 7878,
-        path: "/knock".into(),
-        addrs: vec!["192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap()],
-    };
+    let advert = advert("_kwtest._tcp");
     let mut advertiser = Advertiser::default();
     advertiser.set(advert.clone()).await.unwrap();
     let nodes = mdns::discover(&advert.service, Duration::from_secs(2))
@@ -37,66 +43,48 @@ async fn multicast_advertising_and_discovery_when_enabled() {
 }
 
 #[tokio::test]
-async fn go_discovers_rust_advertisement_when_enabled() {
-    if std::env::var_os("KEYWIRE_LAN_GO_TEST").is_none() {
-        return;
-    }
-    let advert = Advert {
-        service: "_kwtest._tcp".into(),
-        network: [1; 32],
-        key: [2; 32],
-        name: "Synthetic Node".into(),
-        network_name: "Synthetic Network".into(),
-        port: 7878,
-        path: "/knock".into(),
-        addrs: vec!["192.168.1.20".parse().unwrap()],
-    };
+async fn go_discovers_rust_advertisement() {
+    let binary = support::helper("lan");
+    let advert = advert("_kwrustgo._tcp");
     let mut advertiser = Advertiser::default();
-    advertiser.set(advert).await.unwrap();
-    let mut random = [0; 8];
-    getrandom::fill(&mut random).unwrap();
-    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let path = std::env::temp_dir().join(format!("keywire-lan-{suffix}.go"));
-    std::fs::write(&path, r#"package main
-import (
-    "context"
-    "fmt"
-    "time"
-    "github.com/Bowl42/keywire/go/nodekit/lan"
-)
-func main() {
-    found, err := lan.Discover(context.Background(), "_kwtest._tcp", 2*time.Second)
-    if err != nil { panic(err) }
-    for _, node := range found {
-        if node.Name == "Synthetic Node" && node.Key[0] == 2 && node.Network[0] == 1 { fmt.Print("found"); return }
-    }
-}
-"#).unwrap();
-    let go_tmp = std::env::temp_dir().join("keywire-go-tmp");
-    let go_cache = std::env::temp_dir().join("keywire-go-cache");
-    std::fs::create_dir_all(&go_tmp).unwrap();
-    std::fs::create_dir_all(&go_cache).unwrap();
-    let source = path.clone();
+    advertiser.set(advert.clone()).await.unwrap();
+    let service = advert.service;
     let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("go")
-            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../go"))
-            .env("GOENV", "off")
-            .env("GOCACHEPROG", "")
-            .env("GOTMPDIR", go_tmp)
-            .env("GOCACHE", go_cache)
-            .arg("run")
-            .arg(source)
-            .output()
+        Command::new(binary).args(["discover", &service]).output()
     })
     .await
     .unwrap()
     .unwrap();
-    let _ = std::fs::remove_file(path);
     advertiser.close().await;
     assert!(
         output.status.success(),
-        "{}",
+        "Go discovery failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"found");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["found"], true);
+}
+
+#[tokio::test]
+async fn rust_discovers_go_advertisement() {
+    let advert = advert("_kwgorust._tcp");
+    let mut child =
+        support::Process::start(support::helper("lan"), &["advertise", &advert.service]);
+    let ready: serde_json::Value = child.json();
+    assert_eq!(ready["ready"], true);
+    let found = mdns::discover(&advert.service, Duration::from_secs(3))
+        .await
+        .unwrap();
+    child.0.stdin.take().unwrap().write_all(b"x").unwrap();
+    assert!(child.0.wait().unwrap().success());
+    assert!(
+        found.iter().any(|node| {
+            node.key == advert.key
+                && node.network == advert.network
+                && node.name == advert.name
+                && node.network_name == advert.network_name
+                && node.url == "ws://192.168.1.20:7878/knock"
+        }),
+        "Go advertisement not found: {found:?}"
+    );
 }

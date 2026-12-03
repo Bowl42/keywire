@@ -312,3 +312,87 @@ async fn network_admission_uses_supplied_clock_as_it_advances() {
     ));
     network.close();
 }
+
+#[tokio::test]
+async fn standing_watch_only_reads_lapsing_clock_for_an_admitted_member() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    let now = 1_800_000_000_000i64;
+    let domain = Domain::default();
+    let records = Arc::new(MemoryStore::default());
+    let owner = Node::open(
+        &MemoryIdentity::default(),
+        records.clone(),
+        &SelfInfo {
+            name: "owner".into(),
+            meta: vec![],
+        },
+        &domain,
+        now,
+    )
+    .unwrap();
+    let identity = Identity::from_private([7; 32], [8; 32], owner.identity.network);
+    let key = identity.keypair.public();
+    let ids = MemoryIdentity::default();
+    ids.save(&identity).unwrap();
+    let member = Arc::new(Member::open(&ids, records, &domain, now).unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let watched = member.clone();
+    let (tx, mut statuses) = mpsc::channel(4);
+    let task = tokio::spawn(async move {
+        watched
+            .watch_with_clocks(
+                Duration::ZERO,
+                Duration::from_secs(3600),
+                || now,
+                || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    now
+                },
+                move |status| {
+                    let _ = tx.try_send(status);
+                },
+            )
+            .await
+    });
+    async fn receive(
+        rx: &mut mpsc::Receiver<keywire::nodekit::member::Status>,
+    ) -> keywire::nodekit::member::Status {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    assert_eq!(receive(&mut statuses).await.standing, Standing::Expired);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(key.into());
+    grant.name = "member".into();
+    grant.expires_ms = (now + 100_000) as u64;
+    owner
+        .roster
+        .grant(&owner.identity.signer(), &grant, now + 1)
+        .unwrap();
+    member
+        .roster
+        .apply(&owner.roster.snapshot().unwrap().records(), now + 1)
+        .unwrap();
+    assert_eq!(receive(&mut statuses).await.standing, Standing::Ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let mut revoke = Grant::new(GrantKind::Revoke);
+    revoke.noise = Some(key.into());
+    owner
+        .roster
+        .grant(&owner.identity.signer(), &revoke, now + 2)
+        .unwrap();
+    member
+        .roster
+        .apply(&owner.roster.snapshot().unwrap().records(), now + 2)
+        .unwrap();
+    assert_eq!(receive(&mut statuses).await.standing, Standing::Revoked);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    task.abort();
+    let _ = task.await;
+}

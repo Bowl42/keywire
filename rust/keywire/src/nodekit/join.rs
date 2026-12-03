@@ -104,15 +104,28 @@ pub enum Error {
 }
 fn retained(
     ids: &dyn IdentityStore,
-    records: &[Vec<u8>],
+    records: &[Option<Vec<u8>>],
     domain: &Domain,
-    now_ms: i64,
+    clock: &Clock,
 ) -> Result<(), Error> {
     if records.is_empty() {
         return Ok(());
     }
     let identity = ids.load()?.ok_or(Error::Held)?;
-    let (roster, _) = State::restore(identity.network, domain.as_str(), records, now_ms)?;
+    let now = clock();
+    if records.len() > crate::roster::state::MAX_RECORDS
+        || records
+            .iter()
+            .flatten()
+            .any(|record| record.len() > crate::roster::record::MAX_ENVELOPE_SIZE)
+    {
+        return Err(store::StoreError::Failure("limit".into()).into());
+    }
+    let decoded: Vec<_> = records
+        .iter()
+        .map(|record| record.clone().unwrap_or_default())
+        .collect();
+    let (roster, _) = State::restore(identity.network, domain.as_str(), &decoded, now)?;
     if roster.records().len() == records.len()
         && roster.pristine(&identity.signer().public(), &identity.keypair.public())
     {
@@ -127,14 +140,15 @@ fn prepare(
     options: &Options,
     member: bool,
     clock: &Clock,
-) -> Result<(Identity, Vec<Vec<u8>>), Error> {
+) -> Result<(Identity, store::StoredRecords), Error> {
     options.info.validate().map_err(|_| Error::Invalid)?;
     if options.data.len() > 1024 || (member && !options.info.meta.is_empty()) {
         return Err(Error::Invalid);
     }
-    let old = store.load()?;
-    if !options.force && !old.is_empty() {
-        retained(ids, &old, &options.domain, clock())?;
+    let old = store.load_optional_records()?.unwrap_or_default();
+    let held = retained(ids, &old, &options.domain, clock);
+    if !options.force {
+        held?;
     }
     let mut identity = Identity::generate(&options.domain)?;
     identity.network = options.network;
@@ -259,11 +273,11 @@ fn persist(
     store: &dyn RosterStore,
     identity: &Identity,
     records: &[Vec<u8>],
-    old: &[Vec<u8>],
+    old: &[Option<Vec<u8>>],
 ) -> Result<(), Error> {
     store.save(records)?;
     if let Err(identity_error) = ids.save(identity) {
-        if let Err(rollback) = store.save(old) {
+        if let Err(rollback) = store.save_optional_records(old) {
             return Err(Error::Rollback {
                 identity: identity_error,
                 rollback,
@@ -360,4 +374,72 @@ pub async fn member_with_clock<F: FnOnce(&str)>(
         &old,
     )?;
     Ok(Member::open(ids, store, &options.domain, clock())?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct MissingIdentity {
+        loads: AtomicUsize,
+    }
+    impl IdentityStore for MissingIdentity {
+        fn load(&self) -> Result<Option<Identity>, identity::Error> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn save(&self, _: &Identity) -> Result<(), identity::Error> {
+            unreachable!("preparing a join does not save an identity")
+        }
+    }
+
+    #[test]
+    fn forced_join_checks_a_retained_identity_without_reading_an_unneeded_clock() {
+        let ids = MissingIdentity::default();
+        let store = MemoryStore::default();
+        store.save(&[vec![1]]).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let clock: Clock = {
+            let calls = calls.clone();
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                1_800_000_000_000
+            })
+        };
+        let mut options = Options {
+            app: "example.test".into(),
+            domain: Domain::default(),
+            url: "ws://node.example".into(),
+            remote: [1; 32],
+            network: [2; 32],
+            node: [0; 16],
+            secret: None,
+            data: Vec::new(),
+            info: SelfInfo {
+                name: "device".into(),
+                meta: Vec::new(),
+            },
+            signing: false,
+            limits: Limits::default(),
+            force: false,
+            now_ms: 0,
+        };
+        assert!(matches!(
+            prepare(&ids, &store, &options, false, &clock),
+            Err(Error::Held)
+        ));
+        assert_eq!(ids.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        options.force = true;
+        let (_, old) = prepare(&ids, &store, &options, false, &clock).unwrap();
+        assert_eq!(old, [Some(vec![1])]);
+        assert_eq!(ids.loads.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let empty = MemoryStore::default();
+        assert!(prepare(&ids, &empty, &options, false, &clock).is_ok());
+        assert_eq!(ids.loads.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 }

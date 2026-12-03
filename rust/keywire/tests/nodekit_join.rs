@@ -363,15 +363,13 @@ async fn identity_save_failure_restores_old_roster() {
     }
     let (host, network, _coordinator, url) = host().await;
     let store = Arc::new(MemoryStore::default());
-    let result = join::member(
-        &Failing,
-        store.clone(),
-        &options(&host, url, "device"),
-        |_| {},
-    )
-    .await;
+    let previous = vec![None, Some(Vec::new()), Some(vec![1, 2, 3])];
+    store.save_optional_records(&previous).unwrap();
+    let mut join_options = options(&host, url, "device");
+    join_options.force = true;
+    let result = join::member(&Failing, store.clone(), &join_options, |_| {}).await;
     assert!(matches!(result, Err(join::Error::Identity(_))));
-    assert!(store.load().unwrap().is_empty());
+    assert_eq!(store.load_optional_records().unwrap(), Some(previous));
     network.close();
 }
 

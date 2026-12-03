@@ -117,6 +117,96 @@ fn publisher_validates_and_flushes_latest_record_once() {
     assert_eq!(node.roster.snapshot().unwrap().records(), prior);
 }
 
+#[tokio::test(start_paused = true)]
+async fn publisher_reports_failed_save_and_retries_after_a_later_change() {
+    use keywire::{
+        nodekit::publisher::{Publisher, Record},
+        roster::store::StoreError,
+    };
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    #[derive(Debug, Default)]
+    struct FailingStore {
+        inner: MemoryStore,
+        fail: AtomicBool,
+    }
+    impl RosterStore for FailingStore {
+        fn load(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+            self.inner.load()
+        }
+        fn save(&self, records: &[Vec<u8>]) -> Result<(), StoreError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Failure("injected failure".into()));
+            }
+            self.inner.save(records)
+        }
+    }
+
+    let now = 1_800_000_000_000;
+    let store = Arc::new(FailingStore::default());
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            store.clone(),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let publisher = Arc::new(Publisher::new(
+        node.clone(),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    ));
+    let failures = Arc::new(AtomicUsize::new(0));
+    let runner = publisher.clone();
+    let reported = failures.clone();
+    let task = tokio::spawn(async move {
+        runner
+            .run_with_clock(
+                || now + 1,
+                |_| {
+                    reported.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+    });
+    tokio::task::yield_now().await;
+    let desired = Record {
+        info: SelfInfo {
+            name: "changed".into(),
+            meta: vec![1],
+        },
+        endpoints: Vec::new(),
+        relays: Vec::new(),
+    };
+    store.fail.store(true, Ordering::SeqCst);
+    publisher.set(desired.clone()).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(failures.load(Ordering::SeqCst), 1);
+    assert_eq!(node.roster.snapshot().unwrap().owners()[0].name, "owner");
+
+    store.fail.store(false, Ordering::SeqCst);
+    publisher.set(desired).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let snapshot = node.roster.snapshot().unwrap();
+    assert_eq!(snapshot.owners()[0].name, "changed");
+    assert_eq!(snapshot.owners()[0].meta, [1]);
+    assert_eq!(failures.load(Ordering::SeqCst), 1);
+    task.abort();
+}
+
 #[test]
 fn publisher_refuses_every_invalid_record_without_changing_the_pending_record() {
     use keywire::nodekit::publisher::{Publisher, Record};

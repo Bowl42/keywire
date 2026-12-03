@@ -137,6 +137,14 @@ impl Member {
         lapsing_now_ms: i64,
         lapsing: Duration,
     ) -> Result<Status, Error> {
+        self.status_with_lapsing_clock(roster_now_ms, || lapsing_now_ms, lapsing)
+    }
+    fn status_with_lapsing_clock(
+        &self,
+        roster_now_ms: i64,
+        lapsing_clock: impl FnOnce() -> i64,
+        lapsing: Duration,
+    ) -> Result<Status, Error> {
         let state = self.roster.snapshot()?;
         let key = self.identity.keypair.public();
         let standing = if state.revoked(&key) {
@@ -165,7 +173,7 @@ impl Member {
             expires_ms,
             lapsing: expires_ms.is_some_and(|expires| {
                 let remaining_ms =
-                    (i128::from(expires) - i128::from(lapsing_now_ms)).max(0) as u128;
+                    (i128::from(expires) - i128::from(lapsing_clock())).max(0) as u128;
                 remaining_ms.saturating_mul(1_000_000) < lapse.as_nanos()
             }),
         })
@@ -211,7 +219,7 @@ impl Member {
     ) -> Result<(), Error> {
         self.watch_status(
             every,
-            || self.status_with_clocks(roster_clock(), lapsing_clock(), lapsing),
+            || self.status_with_lapsing_clock(roster_clock(), &mut lapsing_clock, lapsing),
             changed,
         )
         .await

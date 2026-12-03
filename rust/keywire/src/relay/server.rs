@@ -55,6 +55,20 @@ impl Registration {
     pub fn credentials(&self) -> Vec<Vec<u8>> {
         self.credentials.clone()
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(id: Id, byte: u8, name: &str) -> Self {
+        Self {
+            id,
+            network: [byte; 32],
+            node: [byte; 16],
+            key: [byte; 32],
+            name: name.to_owned(),
+            from: None,
+            since: SystemTime::now(),
+            credentials: Vec::new(),
+        }
+    }
 }
 
 /// A generic owner-to-relay service. Lifecycle callbacks must not block.

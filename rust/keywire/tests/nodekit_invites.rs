@@ -73,3 +73,28 @@ fn simultaneous_spenders_only_one_wins() {
         1
     );
 }
+
+#[test]
+fn concurrent_open_list_use_and_close_keep_invites_independent() {
+    let store = Arc::new(Invites::default());
+    let mut threads = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        threads.push(std::thread::spawn(move || {
+            for _ in 0..8 {
+                let (invite, _) = match store.open(Duration::from_secs(60)) {
+                    Ok(invite) => invite,
+                    Err(Error::Full) => continue,
+                    Err(error) => panic!("unexpected invitation error: {error}"),
+                };
+                store.list(Instant::now()).unwrap();
+                assert!(store.use_invite(invite.id, Instant::now()).unwrap());
+                store.close(invite.id).unwrap();
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert!(store.list(Instant::now()).unwrap().is_empty());
+}
