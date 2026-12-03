@@ -8,6 +8,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub const SERVICE: u8 = 7;
 /// Default largest signalling session description, in bytes.
 pub const MAX_DESCRIPTION: usize = 16 << 10;
+/// Maximum number of local network interfaces considered for one channel.
+pub const MAX_INTERFACES: usize = 32;
 
 /// Bounds and deadlines used during WebRTC setup.
 #[derive(Clone, Debug)]
@@ -16,6 +18,12 @@ pub struct Config {
     pub max_setups: usize,
     /// Maximum size of a received SDP message.
     pub max_description: usize,
+    /// Maximum number of local addresses used by a channel.
+    pub max_interfaces: usize,
+    /// Maximum UDP datagrams queued for the ICE driver.
+    pub max_datagrams: usize,
+    /// Maximum bytes read from one UDP datagram.
+    pub max_datagram_size: usize,
     /// Maximum time for the entire setup.
     pub setup_timeout: Duration,
     /// Maximum time spent gathering ICE candidates.
@@ -24,16 +32,25 @@ pub struct Config {
     pub gather_after_reflexive: Duration,
     /// Maximum ICE binding requests for each candidate pair.
     pub binding_requests: u16,
+    /// Ask the local router to map the UDP port while a channel is open.
+    pub map_ports: bool,
+    /// Router discovery, retry and mapping limits.
+    pub portmap: crate::rtc_portmap::Config,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             max_setups: 16,
             max_description: MAX_DESCRIPTION,
+            max_interfaces: MAX_INTERFACES,
+            max_datagrams: 128,
+            max_datagram_size: 65535,
             setup_timeout: Duration::from_secs(15),
             gather_wait: Duration::from_secs(2),
             gather_after_reflexive: Duration::from_millis(250),
             binding_requests: 50,
+            map_ports: true,
+            portmap: crate::rtc_portmap::Config::default(),
         }
     }
 }
@@ -48,13 +65,26 @@ impl Config {
             || self.max_setups > Semaphore::MAX_PERMITS
             || self.max_description == 0
             || self.max_description > crate::path::MAX_WIRE_MESSAGE
+            || self.max_interfaces == 0
+            || self.max_interfaces > MAX_INTERFACES
+            || !(1..=1024).contains(&self.max_datagrams)
+            || !(20..=65535).contains(&self.max_datagram_size)
             || self.setup_timeout.is_zero()
             || self.gather_wait.is_zero()
             || self.binding_requests == 0
+            || self.portmap.wait.is_zero()
+            || self.portmap.retry.is_zero()
+            || self.portmap.lifetime.is_zero()
+            || self.portmap.lifetime > crate::portmap::MAX_LIFETIME
+            || self.portmap.max_description == 0
+            || self.portmap.max_description > crate::path::MAX_WIRE_MESSAGE
             || [
                 self.setup_timeout,
                 self.gather_wait,
                 self.gather_after_reflexive,
+                self.portmap.wait,
+                self.portmap.retry,
+                self.portmap.lifetime,
             ]
             .into_iter()
             .any(|duration| std::time::Instant::now().checked_add(duration).is_none())
@@ -172,6 +202,18 @@ mod tests {
             },
             Config {
                 binding_requests: 0,
+                ..Config::default()
+            },
+            Config {
+                max_interfaces: MAX_INTERFACES + 1,
+                ..Config::default()
+            },
+            Config {
+                max_datagrams: 0,
+                ..Config::default()
+            },
+            Config {
+                max_datagram_size: 65536,
                 ..Config::default()
             },
             Config {

@@ -72,6 +72,7 @@ pub trait Service: std::fmt::Debug + Send + Sync + 'static {
 }
 
 /// Limits and identity for a continuously running relay.
+/// Zero limits and timeouts take their default values.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Signature domain admitted by the relay.
@@ -98,6 +99,11 @@ pub struct Config {
     pub service: Option<Arc<dyn Service>>,
 }
 impl Config {
+    /// Make a relay configuration with a fresh random key and Go defaults.
+    pub fn random() -> Result<Self, crate::identity::RandomError> {
+        Keypair::generate().map(Self::new)
+    }
+
     /// Make a relay configuration with the Go defaults and the supplied key.
     pub fn new(keypair: Keypair) -> Self {
         Self {
@@ -113,6 +119,50 @@ impl Config {
             pair_lifetime: Duration::from_secs(3 * 60),
             service: None,
         }
+    }
+
+    fn normalize(&mut self) {
+        let defaults = Self::new(self.keypair.clone());
+        fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+            *value == T::default()
+        }
+        macro_rules! default_zero {
+            ($target:expr, $default:expr) => {
+                if is_zero(&$target) {
+                    $target = $default;
+                }
+            };
+        }
+        default_zero!(self.pending_handshakes, defaults.pending_handshakes);
+        default_zero!(self.forwards_per_session, defaults.forwards_per_session);
+        default_zero!(self.forwards_per_node, defaults.forwards_per_node);
+        default_zero!(self.handshake_timeout, defaults.handshake_timeout);
+        default_zero!(self.forward_timeout, defaults.forward_timeout);
+        default_zero!(self.max_lifetime, defaults.max_lifetime);
+        default_zero!(self.pair_lifetime, defaults.pair_lifetime);
+        default_zero!(self.sessions.sessions, defaults.sessions.sessions);
+        default_zero!(
+            self.sessions.sessions_per_network,
+            defaults.sessions.sessions_per_network
+        );
+        default_zero!(self.sessions.guests, defaults.sessions.guests);
+        default_zero!(
+            self.sessions.guests_per_network,
+            defaults.sessions.guests_per_network
+        );
+        default_zero!(
+            self.sessions.guests_per_grantee,
+            defaults.sessions.guests_per_grantee
+        );
+        default_zero!(self.sessions.pairings, defaults.sessions.pairings);
+        default_zero!(
+            self.sessions.pairings_per_node,
+            defaults.sessions.pairings_per_node
+        );
+        default_zero!(
+            self.sessions.pairings_per_node_minute,
+            defaults.sessions.pairings_per_node_minute
+        );
     }
 }
 
@@ -205,7 +255,8 @@ impl Drop for AttachedGuard {
 
 impl Relay {
     /// Construct a relay with fixed limits.
-    pub fn new(config: Config) -> Result<Self, Error> {
+    pub fn new(mut config: Config) -> Result<Self, Error> {
+        config.normalize();
         if !config.keypair.valid()
             || [
                 config.pending_handshakes,
@@ -221,7 +272,7 @@ impl Relay {
                 config.pair_lifetime,
             ]
             .into_iter()
-            .any(|d| d.is_zero() || Instant::now().checked_add(d).is_none())
+            .any(|d| d.as_nanos() > i64::MAX as u128 || Instant::now().checked_add(d).is_none())
         {
             return Err(Error::Config);
         }
@@ -608,4 +659,86 @@ fn start_forward(core: Arc<Core>, id: Id, mut stream: Stream) {
             forward::pipe(stream, target).await;
         }
     });
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn random_configuration_draws_a_fresh_valid_relay_key() {
+        let first = Config::random().unwrap();
+        let second = Config::random().unwrap();
+        assert!(first.keypair.valid());
+        assert!(second.keypair.valid());
+        assert_ne!(first.keypair.public, second.keypair.public);
+    }
+
+    #[test]
+    fn zero_limits_take_go_defaults_before_validation() {
+        let key = Keypair::from_private([91; 32]);
+        let defaults = Config::new(key.clone());
+        let mut input = Config::new(key);
+        input.pending_handshakes = 0;
+        input.forwards_per_session = 0;
+        input.forwards_per_node = 0;
+        input.handshake_timeout = Duration::ZERO;
+        input.forward_timeout = Duration::ZERO;
+        input.max_lifetime = Duration::ZERO;
+        input.pair_lifetime = Duration::ZERO;
+        input.sessions = sessions::Limits {
+            sessions: 0,
+            sessions_per_network: 0,
+            guests: 0,
+            guests_per_network: 0,
+            guests_per_grantee: 0,
+            pairings: 0,
+            pairings_per_node: 0,
+            pairings_per_node_minute: 0,
+        };
+        let relay = Relay::new(input).unwrap();
+        let actual = &relay.0.config;
+        assert_eq!(actual.pending_handshakes, defaults.pending_handshakes);
+        assert_eq!(actual.forwards_per_session, defaults.forwards_per_session);
+        assert_eq!(actual.forwards_per_node, defaults.forwards_per_node);
+        assert_eq!(actual.handshake_timeout, defaults.handshake_timeout);
+        assert_eq!(actual.forward_timeout, defaults.forward_timeout);
+        assert_eq!(actual.max_lifetime, defaults.max_lifetime);
+        assert_eq!(actual.pair_lifetime, defaults.pair_lifetime);
+        let actual = actual.sessions;
+        let defaults = defaults.sessions;
+        assert_eq!(actual.sessions, defaults.sessions);
+        assert_eq!(actual.sessions_per_network, defaults.sessions_per_network);
+        assert_eq!(actual.guests, defaults.guests);
+        assert_eq!(actual.guests_per_network, defaults.guests_per_network);
+        assert_eq!(actual.guests_per_grantee, defaults.guests_per_grantee);
+        assert_eq!(actual.pairings, defaults.pairings);
+        assert_eq!(actual.pairings_per_node, defaults.pairings_per_node);
+        assert_eq!(
+            actual.pairings_per_node_minute,
+            defaults.pairings_per_node_minute
+        );
+    }
+
+    #[test]
+    fn normalization_keeps_custom_values_and_refuses_unrepresentable_bounds() {
+        let mut config = Config::new(Keypair::from_private([92; 32]));
+        config.pending_handshakes = 0;
+        config.forwards_per_session = 3;
+        config.sessions.pairings_per_node = 7;
+        config.handshake_timeout = Duration::from_secs(13);
+        let relay = Relay::new(config.clone()).unwrap();
+        assert_eq!(relay.0.config.pending_handshakes, 64);
+        assert_eq!(relay.0.config.forwards_per_session, 3);
+        assert_eq!(relay.0.config.sessions.pairings_per_node, 7);
+        assert_eq!(relay.0.config.handshake_timeout, Duration::from_secs(13));
+        config.pending_handshakes = Semaphore::MAX_PERMITS + 1;
+        assert!(matches!(Relay::new(config.clone()), Err(Error::Config)));
+        config.pending_handshakes = 1;
+        config.handshake_timeout = Duration::from_secs(10_000_000_000);
+        assert!(matches!(Relay::new(config), Err(Error::Config)));
+        let mut invalid_key = Config::new(Keypair::from_private([93; 32]));
+        invalid_key.keypair.public[0] ^= 1;
+        assert!(matches!(Relay::new(invalid_key), Err(Error::Config)));
+    }
 }

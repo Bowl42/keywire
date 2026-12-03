@@ -4,6 +4,63 @@ Inventory extracted from the Go source. This is not a completed behavioral audit
 
 ## Follow-up findings
 
+- `leaving_during_approval_cancels_the_wait_without_granting` exercises Go's
+  `TestPairingWaitEndsWhenDialerLeaves` through a pairing exchange. Aborting
+  the dialer drops the approval future promptly and leaves the roster without
+  a grant. Disabling the responder's disconnect watcher makes the test fail.
+- `stopping_keepalives_ends_a_pending_wait` covers the wait behavior in Go's
+  `TestPairingWaitEndsWhenKeepalivesStop`: regular keepalives sustain a wait
+  past several idle intervals, and stopping them ends it while the path stays
+  open. Disabling the keepalive sends makes the test fail.
+- Go's `TestInboxDropsTheStreamsOfAClosedConnection` is covered by the inbox
+  unit test with two connections sharing one peer key and a third connection
+  on a different key. The integration test also checks a closed connection's
+  queued streams are not returned before asynchronous cleanup completes.
+- Go's incompatible WebSocket close during a fragmented message is covered by
+  `incompatible_close_during_fragmented_message_is_distinct`; separate network
+  tests cover direct dialing and direct and relayed pairing.
+- `member_dial_asks_every_connected_owner` covers Go's
+  `TestMemberDialAsksEveryNode` with two owners and two members. The first
+  owner cannot reach the target and does not answer, while the second forwards
+  a stream; the test fails if member dialing asks only the first owner. Both
+  endpoints report the same forwarding owner, and traffic travels in both
+  directions.
+- The relay registration service test covers each refused service in Go's
+  `TestOpenRelayServiceRefusesOtherServices`, as well as service 6, a stale
+  registration, and a registration owned by another manager.
+- Reapplying an unchanged relay URL while its dial is in backoff does not
+  start another attempt. The retry test checks ten notifications and fails if
+  reconfiguration bypasses backoff, covering that part of Go's
+  `TestRelayClientBackoffAndCancellation`.
+- `direct_owner_dial_succeeds_without_opening_a_relay` covers Go's
+  `TestConnDirectSuccessSkipsRelay`: an advertised direct path succeeds and
+  is reused without opening the advertised relay. The test fails when the
+  direct-path head start is removed.
+- The relay URL seed test also covers every path in Go's
+  `TestRelayURLNetworkStrict`, including mixed-case hex, non-hex text,
+  queries, trailing slashes, and lengths on either side of the network ID.
+  The relay client test covers `TestCheckURLErrorIsBounded` with an invalid
+  scheme and a one-megabyte URL, checking the error remains under 256 bytes.
+- `Relay::new` now replaces zero relay limits and timeouts with Go's defaults
+  before validating and allocating. Unit tests cover every zero field, custom
+  settings, mismatched keys and unrepresentable limits. `Config::random`
+  provides Go's fresh-key behavior explicitly; `Config::new` retains the
+  Rust API's caller-supplied key.
+- Shared dial errors retain the wrapped network error as their immediate
+  standard error source. A regression traverses an unreachable error, its
+  forwarding context, and its busy cause, including the direct unreachable
+  case; previously the transparent wrapper skipped the unreachable error.
+- Network construction refuses a relay pairing bound above Tokio's semaphore
+  capacity, before a relay registration could panic; the maximum supported
+  value remains accepted. This is a Rust runtime bound absent from Go.
+- `network::Config::stun` carries the configured STUN addresses; both normal
+  and custom-clock constructors refuse invalid, duplicate, and excessive
+  entries, and retain up to eight valid addresses. The strict configuration
+  regression covers the Go cases and canonical IPv6 and port boundaries.
+- A network-level regression covers the roster-change reset in Go's
+  `TestPeerDialerSchedulesRoundsAndCancels`: after an endpoint refuses the
+  first attempt, a new member grant causes another attempt before the normal
+  backoff expires. Other scheduling and cancellation cases have separate tests.
 - Mux resets now have a bounded queue independent of other control frames,
   so a full control queue cannot discard a reset. A regression test fills the
   control queue and checks that the writer sends the reset.
@@ -143,6 +200,12 @@ peers, including discarding streams from closed and evicted connections.
 
 Latency is exposed by Conn and Network presence. Existing tests cover relay
 RTT, independent processes using one device key, ranking and draining paths.
+`forwarded_streams_are_authenticated_and_ranked_by_path_class` covers the
+ranking and busy-drain cap in `TestOwnersKeepTheBestConnection` and
+`TestBetterConnectionWaitsWhileTooMuchIsGoingAway`;
+`connections_from_independent_devices_with_one_key_are_retained` covers
+`TestDeviceConnectionsAreNotRedundantPaths`. Relay manager coverage checks
+that status reports its live session's measured RTT.
 
 ## go/network_presence.go
 
@@ -196,7 +259,8 @@ Owner connections use the shorter node keepalive interval. The watcher marks
 silent owner paths unavailable, notifies presence subscribers on changes in
 either direction, and wakes the owner dialer when a path first goes silent.
 `passive_network_watches_silent_owner_paths_and_recovery` covers silence,
-recovery, watcher notification and replacement by a newly available path.
+recovery, watcher notification and replacement by a newly available path,
+corresponding to `TestSilentPathToANodeIsLeftWithinSeconds`.
 
 ## go/conn.go
 
@@ -248,6 +312,19 @@ cover the Go second-message payload refusal end to end, checking that a
 refused response never produces a third message or displays a code. Encrypted
 credential seed cases cover admission of the authenticated key. Further behavior and test parity remain to
 be audited.
+`ik_credentials_are_refused_when_roster_persistence_fails` covers Go's
+`TestIKPersistenceFailureRefuses` with a real persistent roster: it checks
+that both handshakes fail, the save was attempted, the acceptor returns the
+storage error, and the published and stored rosters remain unchanged.
+The encrypted credential test also covers the known and unknown empty cases,
+forged and other-network records, seventeen records, and malformed payloads
+from `TestIKRosterCredentials`. A known peer's structurally valid but forged
+record is ignored, matching Go's admission-before-merge rule.
+The pairing credential vectors also exercise the complete roster verifier's
+refusal of an extra malformed record and more than the allowed number of
+otherwise valid records, alongside the wrong device, role, signer and chain
+cases from `TestCheckPairCredentials`. The keepalive tests cover the
+acknowledgement ordering in `TestWatchPairingTakesDoneOnlyAfterAck`.
 
 ## go/peer.go
 
@@ -321,31 +398,46 @@ are covered by network integration tests.
 Exported declarations:
 - None found by declaration scan.
 
-Automatic owner dialing and relay rotation are implemented. Go also offers
-WebRTC upgrades over indirect paths, including delayed, bounded and retried
-offers for members. Rust has no WebRTC path or signaling implementation, so
-those upgrades and their tests are still missing. Device connections now reset
-service 7 with cancellation code 0 when WebRTC is unavailable, as required by
-the specification; a regression covers both directions and continued traffic.
-`Network::new_with_stun` accepts Go's maximum of eight distinct canonical
+Automatic owner dialing and relay rotation are implemented. Service 7 now
+answers admitted devices' WebRTC offers with a negotiated data channel and an
+authenticated IK handshake. Incoming offers have network-wide and
+per-connection limits. Owner rounds race direct offers with their endpoints;
+forwarded members retry offers with the Go delays and a network-wide limit.
+Tests cover a real channel, malformed and concurrent offers, and automatic
+upgrades of forwarded members and owners. A Rust offer to a Go peer also
+establishes an authenticated channel and echoes 200 KiB over an application
+stream, exercising multiple transport messages.
+`Config::stun` accepts Go's maximum of eight distinct canonical
 host-and-port addresses; `stun_addresses` combines them with the current
 relay hosts, in order, without duplicates. Tests cover invalid and duplicate
 configuration, the eight-server boundary, and relay configuration changes.
-A WebRTC implementation must use these servers and implement bounded
-gathering and authenticated identity checks on the resulting path.
+The transport gathers reflexive candidates on the data socket, with a shorter
+wait once the first server replies. A live and a silent local STUN server test
+the bound and verify the advertised port. Router mappings are requested for
+the selected host candidate and released when the channel closes; network
+changes clear the retry suppression. A fake PCP router exercises candidate
+insertion, lease removal, refusal suppression and retry after a network change;
+another test carries traffic over a channel with an active mapping. The
+transport gathers on a bounded set of IPv4 and IPv6 interfaces. Tests cover
+cross-interface gathering deadlines and a channel whose peer offers only IPv6.
+An oversized offer is refused from its frame header before interface discovery,
+DNS resolution or STUN traffic.
 `Network::offers_rtc` implements the Go role and Noise-key offer ordering;
 its test covers member-to-owner, two owners, two members and unknown keys.
-It is not yet connected to an automatic WebRTC offer.
+Automatic offers use this ordering.
 `RtcSignal` provides bounded four-byte-framed descriptions, refusing a
 description over 16 KiB before reading its body. Tests cover both length
-boundaries, malformed text, truncation and cancellation. The signaling
-service is not yet connected to a data-channel transport.
+boundaries, malformed text, truncation and cancellation. The service is
+connected to the data-channel transport.
 `Network::accept_rtc_path` implements the authenticated IK handoff after a
 data channel opens: it rejects other patterns and a key different from the
 signaling peer before tracking the connection. Tests cover matching and
 different admitted devices, unknown offerers, handshake saturation and
 cancellation. Cleanup retains a handshake slot while closing a cancelled
 path, bounding cleanup tasks as well as handshakes.
+The data-channel driver retains a message when its bounded receive queue is
+full, rather than closing a connection with a slow reader. Its regression
+queues two messages before reading and verifies subsequent traffic.
 Detailed behavior and test
 parity for the remaining peer dialer also require audit. A regression based on
 `TestPeerDialerForwardingSyncAndRedial` closes an automatically established

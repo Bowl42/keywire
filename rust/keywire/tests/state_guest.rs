@@ -389,6 +389,7 @@ async fn guest_queries_subscriptions_and_reauthorization() {
         )
         .unwrap();
     let network = Network::new(network::Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg.clone()
@@ -523,6 +524,7 @@ fn failed_shared_attachment_preserves_the_state_error() {
     let server = QueryServer::new(16, limits, Timeouts::default(), 1).unwrap();
     server.serve_collections(state.clone()).unwrap();
     let result = Network::new(network::Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg

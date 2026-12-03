@@ -30,7 +30,7 @@ impl Network {
             .unwrap_or_default();
         stun::server_addresses(
             &relays,
-            &self.0.stun_servers,
+            &self.0.cfg.stun,
             MAX_RELAYS + MAX_CONFIGURED,
             MAX_ENDPOINT + 7,
         )

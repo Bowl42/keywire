@@ -1,6 +1,6 @@
 //! Role and key ordering for peer-to-peer path offers.
 
-use super::{Error, Network, Role, now_ms};
+use super::{Error, Network, Role};
 use crate::identity::Key;
 
 impl Network {
@@ -11,7 +11,7 @@ impl Network {
     /// currently admitted by the local roster is treated as a non-owner.
     pub fn offers_rtc(&self, remote: Key) -> Result<bool, Error> {
         let roster = self.0.cfg.roster.snapshot()?;
-        let now = now_ms();
+        let now = self.0.now_ms();
         let local = self.0.cfg.handshake.keypair.public;
         let local_owner = roster
             .admit(&local, now)

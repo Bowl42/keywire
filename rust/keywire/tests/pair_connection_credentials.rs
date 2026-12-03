@@ -2,7 +2,7 @@
 use keywire::{
     noise::encode_payload,
     pair_connection::RosterVerifier,
-    pairing::{ExpectedGrant, PairKind, verify_confirmation},
+    pairing::{ExpectedGrant, PairKind, PairingCredentialVerifier, verify_confirmation},
     proto::{
         self,
         v1::{PairAccepted, RecordPayload},
@@ -81,6 +81,22 @@ fn signed_credential_fixtures_admit_the_expected_pairing_identity() {
         assert!(
             verify_confirmation(&wire(&records), 0, &expected, &verifier).is_ok(),
             "{}",
+            case.name
+        );
+        let mut malformed = records.clone();
+        malformed.push(vec![1]);
+        assert!(
+            verify_confirmation(&wire(&malformed), 0, &expected, &verifier).is_err(),
+            "{} accepted a malformed extra record",
+            case.name
+        );
+        let mut too_many = records.clone();
+        too_many.extend((0..16).map(|_| records[0].clone()));
+        let repeated = too_many.iter().cloned().map(Into::into).collect::<Vec<_>>();
+        assert!(verifier.verify(&repeated, &expected).is_err());
+        assert!(
+            verify_confirmation(&wire(&too_many), 0, &expected, &verifier).is_err(),
+            "{} accepted too many records",
             case.name
         );
         let mut reordered = records.clone();

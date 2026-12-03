@@ -81,6 +81,7 @@ async fn fixture(sync: bool) -> Fixture {
             Roster::open(id, "keywire", Arc::new(MemoryStore::default()), now).unwrap();
         roster.apply(&records, now).unwrap();
         Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: id,
@@ -148,6 +149,155 @@ async fn fixture(sync: bool) -> Fixture {
         id,
         now,
     }
+}
+
+#[tokio::test]
+async fn member_dial_asks_every_connected_owner() {
+    use keywire::{network::PathKind, path::Path};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SilentPath {
+        inner: FramedStream<tokio::io::DuplexStream>,
+        silent: Arc<AtomicBool>,
+    }
+    impl Path for SilentPath {
+        async fn send(&self, message: &[u8]) -> std::io::Result<()> {
+            if self.silent.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                self.inner.send(message).await
+            }
+        }
+        async fn receive(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.receive(buffer).await
+        }
+        async fn close(&self) -> std::io::Result<()> {
+            self.inner.close().await
+        }
+    }
+
+    let f = fixture(false).await;
+    let second_signer = (110..=u8::MAX)
+        .map(|seed| Signer::from_seed(&[seed; 32]))
+        .find(|signer| signer.public() > f.signer.public())
+        .unwrap();
+    let second_key = Keypair::from_private([104; 32]);
+    let add_owner = record::sign(
+        &f.signer,
+        &f.id,
+        &RecordPayload {
+            kind: 3,
+            seq: (f.now + 2) as u64,
+            subject_noise_key: second_key.public.to_vec().into(),
+            subject_signing_key: second_signer.public().to_vec().into(),
+            name: "second owner".into(),
+            node_id: vec![8; 16].into(),
+            ..Default::default()
+        },
+        "keywire",
+    )
+    .unwrap();
+    for network in [&f.owner, &f.requester, &f.target] {
+        network
+            .roster()
+            .apply(std::slice::from_ref(&add_owner), f.now + 2)
+            .unwrap();
+    }
+    assert_eq!(
+        f.requester.roster().snapshot().unwrap().owners()[0].noise_key,
+        f.owner_key,
+        "the owner without the target must be tried first"
+    );
+    let (second_roster, _) =
+        Roster::open(f.id, "keywire", Arc::new(MemoryStore::default()), f.now + 2).unwrap();
+    second_roster
+        .apply(&f.owner.roster().snapshot().unwrap().records(), f.now + 2)
+        .unwrap();
+    let second = Network::new(Config {
+        stun: Vec::new(),
+        handshake: HandshakeConfig {
+            app: "example.test".into(),
+            network: f.id,
+            keypair: second_key.clone(),
+            features: 0,
+            timeout: Duration::from_secs(2),
+            loopback: None,
+        },
+        host_secret: None,
+        domain: Default::default(),
+        roster: Arc::new(second_roster),
+        limits: Limits::default(),
+        compression: Mode::Off,
+        passive: true,
+        extensions: vec![],
+    })
+    .unwrap();
+    f.target_conn.close();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while f.owner.connected(f.target_key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.requester_conn.close();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while f.requester.connected(f.owner_key) || f.owner.connected(f.requester.local_key()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let silent = Arc::new(AtomicBool::new(false));
+    let (left, right) = tokio::io::duplex(131_080);
+    let (dialed, accepted) = tokio::join!(
+        f.requester.dial_path(FramedStream::new(left), f.owner_key),
+        f.owner.accept_path(SilentPath {
+            inner: FramedStream::new(right),
+            silent: silent.clone(),
+        })
+    );
+    dialed.unwrap();
+    accepted.unwrap();
+    silent.store(true, Ordering::SeqCst);
+    for member in [&f.requester, &f.target] {
+        let (left, right) = tokio::io::duplex(131_080);
+        let (dialed, accepted) = tokio::join!(
+            member.dial_path(FramedStream::new(left), second_key.public),
+            second.accept_path(FramedStream::new(right))
+        );
+        dialed.unwrap();
+        accepted.unwrap();
+    }
+    let (stream, incoming) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            f.requester.open_stream(f.target_key, false),
+            f.target.accept_stream()
+        )
+    })
+    .await
+    .unwrap();
+    let stream = stream.unwrap();
+    let (peer, incoming) = incoming.unwrap();
+    assert_eq!(peer.key, f.requester.local_key());
+    stream.write(b"forwarded").await.unwrap();
+    let mut data = [0; 9];
+    assert_eq!(incoming.read(&mut data).await.unwrap(), data.len());
+    assert_eq!(&data, b"forwarded");
+    incoming.write(b"back").await.unwrap();
+    let mut response = [0; 4];
+    assert_eq!(stream.read(&mut response).await.unwrap(), response.len());
+    assert_eq!(&response, b"back");
+    let route = f.requester.path(f.target_key).unwrap();
+    assert_eq!(route.kind, PathKind::Forwarded);
+    assert_eq!(route.via, hex::encode(second_key.public));
+    let reverse = f.target.path(f.requester.local_key()).unwrap();
+    assert_eq!(reverse.kind, PathKind::Forwarded);
+    assert_eq!(reverse.via, hex::encode(second_key.public));
+    f.owner.close();
+    f.requester.close();
+    f.target.close();
+    second.close();
 }
 
 #[tokio::test]

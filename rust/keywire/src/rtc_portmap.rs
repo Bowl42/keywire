@@ -2,8 +2,11 @@
 
 use crate::portmap;
 use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::sync::{Mutex, oneshot};
@@ -21,6 +24,8 @@ pub struct Config {
     pub max_description: usize,
     /// Limits for the router protocols.
     pub portmap: portmap::Config,
+    /// Override automatic IPv4 gateway selection.
+    pub gateway: Option<Ipv4Addr>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -30,6 +35,7 @@ impl Default for Config {
             lifetime: Duration::from_secs(7200),
             max_description: 16 << 10,
             portmap: portmap::Config::default(),
+            gateway: None,
         }
     }
 }
@@ -48,11 +54,22 @@ pub struct Mapper {
 struct Inner {
     config: Config,
     skip_until: Mutex<Option<tokio::time::Instant>>,
+    reset_requested: AtomicBool,
 }
 /// An active mapping, removed asynchronously when this value is dropped.
 #[derive(Debug)]
 pub struct Lease {
     release: Option<oneshot::Sender<()>>,
+}
+#[cfg(test)]
+pub(crate) fn test_lease() -> (Lease, oneshot::Receiver<()>) {
+    let (release, receiver) = oneshot::channel();
+    (
+        Lease {
+            release: Some(release),
+        },
+        receiver,
+    )
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -68,12 +85,23 @@ impl Mapper {
             inner: Arc::new(Inner {
                 config,
                 skip_until: Mutex::new(None),
+                reset_requested: AtomicBool::new(false),
             }),
         }
     }
     /// Forget a router failure after a network change.
     pub async fn reset(&self) {
+        self.inner.reset_requested.store(false, Ordering::Release);
         *self.inner.skip_until.lock().await = None;
+    }
+    /// Request a reset before the next router operation without waiting for it.
+    pub fn request_reset(&self) {
+        self.inner.reset_requested.store(true, Ordering::Release);
+    }
+    fn apply_reset(&self, skip: &mut Option<tokio::time::Instant>) {
+        if self.inner.reset_requested.swap(false, Ordering::AcqRel) {
+            *skip = None;
+        }
     }
     /// Add a mapped candidate to a local SDP, when a router mapping succeeds.
     ///
@@ -90,10 +118,11 @@ impl Mapper {
         }
         let operation = async {
             let mut skip = self.inner.skip_until.lock().await;
+            self.apply_reset(&mut skip);
             if skip.is_some_and(|until| tokio::time::Instant::now() < until) {
                 return None;
             }
-            let gateway = match portmap::gateway() {
+            let gateway = match self.inner.config.gateway.map_or_else(portmap::gateway, Ok) {
                 Ok(gateway) => gateway,
                 Err(_) => {
                     *skip = tokio::time::Instant::now().checked_add(self.inner.config.retry);
@@ -249,6 +278,20 @@ fn host_candidate(sdp: &str, address: IpAddr) -> Option<(&str, SocketAddr)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn network_change_resets_router_retry_without_spawning_tasks() {
+        let mapper = Mapper::default();
+        let mut retry = Some(tokio::time::Instant::now() + Duration::from_secs(600));
+        mapper.apply_reset(&mut retry);
+        assert!(retry.is_some());
+        mapper.request_reset();
+        mapper.request_reset();
+        mapper.apply_reset(&mut retry);
+        assert!(retry.is_none());
+        retry = Some(tokio::time::Instant::now() + Duration::from_secs(600));
+        mapper.apply_reset(&mut retry);
+        assert!(retry.is_some());
+    }
     #[test]
     fn mapped_candidate_follows_the_selected_host() {
         let sdp = "v=0\r\na=candidate:1 1 udp 2130706431 198.51.100.7 40001 typ host\r\na=candidate:2 1 udp 2130706431 192.0.2.10 40002 typ host\r\na=end-of-candidates\r\n";
