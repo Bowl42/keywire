@@ -12,13 +12,40 @@ use std::{
 };
 #[test]
 fn open_genesis_owner_and_restart() {
-    let ids = MemoryIdentity::default();
-    let records = Arc::new(MemoryStore::default());
+    use keywire::nodekit::{identity::IdentityFile, store::RosterFile};
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let mut suffix = [0; 16];
+    getrandom::fill(&mut suffix).unwrap();
+    let dir = TempDir(std::env::temp_dir().join(format!("keywire-node-{}", hex::encode(suffix))));
+    std::fs::create_dir(&dir.0).unwrap();
+    let identity_path = dir.0.join("identity.json");
+    let roster_path = dir.0.join("roster.json");
+    let ids = IdentityFile::new(&identity_path);
+    let records = Arc::new(RosterFile::new(&roster_path));
     let info = SelfInfo {
         name: "desk".into(),
         meta: vec![1, 2],
     };
     let now = 1_800_000_000_000;
+    assert!(matches!(
+        Node::open(
+            &ids,
+            records.clone(),
+            &SelfInfo {
+                name: String::new(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now
+        ),
+        Err(Error::SelfInfo)
+    ));
+    assert!(ids.load().unwrap().is_none());
     let node = Node::open(&ids, records.clone(), &info, &Domain::default(), now).unwrap();
     assert!(node.is_owner(now).unwrap());
     let config = node
@@ -39,8 +66,8 @@ fn open_genesis_owner_and_restart() {
     assert_eq!(snapshot.owners()[0].meta, [1, 2]);
     let key = node.identity.keypair.public();
     let reopened = Node::open(
-        &ids,
-        records.clone(),
+        &IdentityFile::new(&identity_path),
+        Arc::new(RosterFile::new(&roster_path)),
         &SelfInfo {
             name: "".into(),
             meta: vec![],
@@ -50,6 +77,15 @@ fn open_genesis_owner_and_restart() {
     )
     .unwrap();
     assert_eq!(reopened.identity.keypair.public(), key);
+    assert_eq!(
+        reopened.identity.keypair.private(),
+        node.identity.keypair.private()
+    );
+    assert_eq!(reopened.identity.network, node.identity.network);
+    assert_eq!(
+        reopened.identity.signer().public(),
+        node.identity.signer().public()
+    );
     assert_eq!(reopened.roster.snapshot().unwrap().records().len(), 2);
     let wrong = MemoryIdentity::default();
     let other = Identity::generate(&Domain::default()).unwrap();
@@ -562,4 +598,147 @@ async fn publisher_run_uses_the_supplied_roster_clock() {
     .await
     .unwrap();
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn publisher_wake_is_consumed_once_across_runners_and_restarts() {
+    use keywire::nodekit::publisher::{Publisher, Record};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    let now = 1_800_000_000_000;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let publisher = Arc::new(Publisher::new(
+        node,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let spawn = || {
+        let publisher = publisher.clone();
+        let calls = calls.clone();
+        tokio::spawn(async move {
+            publisher
+                .run_with_clock(
+                    || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        now + 1
+                    },
+                    |error| panic!("{error}"),
+                )
+                .await;
+        })
+    };
+    let first = spawn();
+    let second = spawn();
+    tokio::task::yield_now().await;
+    let record = Record {
+        info: SelfInfo {
+            name: "changed".into(),
+            meta: vec![],
+        },
+        endpoints: vec![],
+        relays: vec![],
+    };
+    publisher.set(record.clone()).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    first.abort();
+    second.abort();
+    let _ = first.await;
+    let _ = second.await;
+
+    let restarted = spawn();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    publisher.set(record).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    restarted.abort();
+}
+
+#[tokio::test]
+async fn publisher_failure_callback_can_update_the_record() {
+    use keywire::nodekit::publisher::{Publisher, Record};
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    let now = 1_800_000_000_000;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let publisher = Arc::new(Publisher::new(
+        node,
+        Duration::from_millis(1),
+        Duration::MAX,
+    ));
+    let record = Record {
+        info: SelfInfo {
+            name: "changed".into(),
+            meta: vec![],
+        },
+        endpoints: vec![],
+        relays: vec![],
+    };
+    publisher.set(record.clone()).unwrap();
+    publisher.flush(now + 1).unwrap();
+    let completed = Arc::new(AtomicBool::new(false));
+    let observed = completed.clone();
+    let callback_publisher = publisher.clone();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        publisher.run_with_clock(
+            || now + 2,
+            move |_| {
+                let (sender, receiver) = mpsc::sync_channel(1);
+                let publisher = callback_publisher.clone();
+                let record = record.clone();
+                std::thread::spawn(move || {
+                    let _ = sender.send(publisher.set(record));
+                });
+                observed.store(
+                    matches!(receiver.recv_timeout(Duration::from_secs(1)), Ok(Ok(()))),
+                    Ordering::SeqCst,
+                );
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(completed.load(Ordering::SeqCst));
 }

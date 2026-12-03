@@ -142,6 +142,56 @@ async fn ipv6_only_answer_reports_ipv6_and_leaves_port_variation_unknown() {
     assert_eq!(report.ports_vary, None);
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn dual_stack_report_prefers_ipv4_rtt_even_when_ipv6_answers_first() {
+    let Ok(ipv6) = UdpSocket::bind("[::1]:0").await else {
+        return;
+    };
+    let port = ipv6.local_addr().unwrap().port();
+    let ipv4 = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
+    let server = format!("localhost:{port}");
+    let (has_v4, has_v6) = tokio::net::lookup_host(&server)
+        .await
+        .unwrap()
+        .fold((false, false), |(v4, v6), addr| {
+            (v4 || addr.is_ipv4(), v6 || addr.is_ipv6())
+        });
+    if !has_v4 || !has_v6 {
+        return;
+    }
+    let answer = |socket: UdpSocket, mapped: SocketAddr, delay: Duration| {
+        tokio::spawn(async move {
+            let mut request = [0; 256];
+            let (size, peer) = socket.recv_from(&mut request).await.unwrap();
+            assert!(size >= 20);
+            let id = request[8..20].try_into().unwrap();
+            tokio::time::sleep(delay).await;
+            socket
+                .send_to(&stun::binding_response(id, mapped), peer)
+                .await
+                .unwrap();
+        })
+    };
+    let mapped4 = "192.0.2.1:1234".parse().unwrap();
+    let mapped6 = "[2001:db8::1]:4321".parse().unwrap();
+    let v4 = answer(ipv4, mapped4, Duration::from_millis(120));
+    let v6 = answer(ipv6, mapped6, Duration::ZERO);
+    let report = netcheck::check(&Config {
+        stun: vec![server],
+        stun_timeout: Duration::from_secs(2),
+        portmap_timeout: Duration::from_millis(10),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    v4.await.unwrap();
+    v6.await.unwrap();
+    assert_eq!(report.servers[0].ipv4, Some(mapped4));
+    assert_eq!(report.servers[0].ipv6, Some(mapped6));
+    assert!(report.servers[0].rtt_ms >= 100);
+    assert_eq!(report.ports_vary, None);
+}
 #[tokio::test]
 async fn check_refuses_excessive_inputs_and_invalid_timeouts() {
     let cfg = Config {

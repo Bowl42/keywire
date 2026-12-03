@@ -828,6 +828,79 @@ mod discovery_tests {
     }
 
     #[tokio::test]
+    async fn address_and_slot_refusals_precede_method_checks_and_keep_cors() {
+        let directory = Directory::new(DirectoryConfig {
+            requests: 1,
+            origins: vec!["https://site.example".into()],
+            client_ip_header: Some("X-Client-IP".into()),
+            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap()],
+            nearby_per_minute: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let permit = directory.slot().unwrap();
+        async fn send(directory: &Directory, method: &str, valid_address: bool) -> String {
+            let (mut writer, mut reader) = tokio::io::duplex(4096);
+            let origin = httparse::Header {
+                name: "Origin",
+                value: b"https://site.example",
+            };
+            let client = httparse::Header {
+                name: "X-Client-IP",
+                value: b"192.0.2.1",
+            };
+            let headers = [origin, client];
+            discovery_request(
+                &mut writer,
+                directory,
+                "127.0.0.1".parse().unwrap(),
+                method,
+                "/nearby",
+                if valid_address {
+                    &headers
+                } else {
+                    &headers[..1]
+                },
+                &[],
+            )
+            .await;
+            drop(writer);
+            let mut response = Vec::new();
+            reader.read_to_end(&mut response).await.unwrap();
+            String::from_utf8(response).unwrap()
+        }
+        let missing_address = send(&directory, "OPTIONS", false).await;
+        assert!(missing_address.starts_with("HTTP/1.1 400"));
+        assert!(missing_address.contains("Access-Control-Allow-Origin: https://site.example"));
+        for method in ["OPTIONS", "PUT", "GET"] {
+            let busy = send(&directory, method, true).await;
+            assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+            assert!(busy.contains("Access-Control-Allow-Origin: https://site.example"));
+        }
+        drop(permit);
+        assert!(
+            send(&directory, "OPTIONS", true)
+                .await
+                .starts_with("HTTP/1.1 204")
+        );
+        assert!(
+            send(&directory, "PUT", true)
+                .await
+                .starts_with("HTTP/1.1 405")
+        );
+        assert!(
+            send(&directory, "GET", true)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            send(&directory, "GET", true)
+                .await
+                .starts_with("HTTP/1.1 429")
+        );
+    }
+
+    #[tokio::test]
     async fn blocked_responses_release_the_request_slot() {
         let directory = Directory::new(DirectoryConfig {
             requests: 1,

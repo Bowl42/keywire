@@ -409,6 +409,26 @@ mod watcher_tests {
             .unwrap();
         assert_eq!(result, None);
     }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    #[tokio::test]
+    async fn empty_socket_datagram_stops_the_reader_without_signalling_a_change() {
+        use std::os::unix::net::UnixDatagram;
+
+        let (reader, writer) = UnixDatagram::pair().unwrap();
+        let mut changes = watch_socket(reader.into(), |_| true).unwrap();
+        writer.send(&[]).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), changes.receiver.recv())
+            .await
+            .unwrap();
+        assert_eq!(result, None);
+    }
     #[tokio::test(start_paused = true)]
     async fn debounces_bursts_and_caps_delay() {
         let (sender, source) = source();
@@ -484,6 +504,51 @@ mod watcher_tests {
             assert_eq!(fails.load(Ordering::SeqCst), 1);
             task.abort();
         }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn stopped_source_preserves_pending_debounce_and_resets_poll() {
+        let (sender, source) = source();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fails = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let failed = fails.clone();
+        let watcher = Watcher {
+            debounce: Duration::from_secs(2),
+            poll: Duration::from_secs(3),
+            fallback: Duration::from_secs(5),
+        };
+        let task = tokio::spawn(async move {
+            watcher
+                .run_with(
+                    Ok(source),
+                    move || {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    },
+                    move |_| {
+                        failed.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await
+        });
+        sender.send(()).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(sender);
+        tokio::task::yield_now().await;
+        assert_eq!(fails.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The original three-second poll was replaced at source shutdown.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fails.load(Ordering::SeqCst), 1);
+        task.abort();
     }
     #[tokio::test(start_paused = true)]
     async fn polling_stays_on_the_original_schedule_after_a_delay() {
