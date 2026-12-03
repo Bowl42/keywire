@@ -52,6 +52,7 @@ async fn go_server_exchanges_plain_and_compressed_streams() {
         Roster::open(network_id, "keywire", Arc::new(MemoryStore::default()), now).unwrap();
     roster.apply(&records, now).unwrap();
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "interop".into(),
             network: network_id,
@@ -159,6 +160,7 @@ async fn go_client_exchanges_plain_and_compressed_streams() {
         })
         .collect();
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,

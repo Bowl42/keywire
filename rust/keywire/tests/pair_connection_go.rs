@@ -38,6 +38,7 @@ async fn go_peer_accepts_direct_and_relay_pairings() {
         let (roster, _) =
             Roster::open(network, "keywire", Arc::new(MemoryStore::default()), now).unwrap();
         let client = Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "interop".into(),
                 network,
@@ -145,6 +146,7 @@ async fn go_dialer_pairs_with_rust_acceptor() {
     .unwrap();
     roster.apply(&[genesis], now).unwrap();
     let server = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "interop".into(),
             network,

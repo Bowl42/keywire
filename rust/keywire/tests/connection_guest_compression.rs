@@ -133,6 +133,7 @@ async fn paired_streams_negotiate_compression_with_go() {
         let (roster, _) =
             Roster::open(network, "keywire", Arc::new(MemoryStore::default()), now_ms).unwrap();
         let client = Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "interop".into(),
                 network,

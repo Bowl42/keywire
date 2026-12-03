@@ -2084,6 +2084,7 @@ fn network_with_passive(
         limits.conn_window = 64 << 20;
     }
     let node = keywire::Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "interop".into(),
             network,
@@ -3508,6 +3509,7 @@ async fn domain_peer(
         loopback: None,
     };
     let node = keywire::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake,
         host_secret,
         domain: domain.clone(),
@@ -4308,6 +4310,7 @@ async fn serve(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let plain_limits = keywire::Limits::default();
     let plain = keywire::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake: keywire::connection::HandshakeConfig {
             app: "interop".into(),
             network: id,

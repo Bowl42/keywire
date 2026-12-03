@@ -101,6 +101,7 @@ fn fixtures_with_options(
     ));
     let host_secret = Arc::new(keywire::hostsecret::HostSecret::new(path, "test-host").unwrap());
     let cfg = |keypair, roster, extensions, passive| Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -512,6 +513,7 @@ async fn sync_coordinator_uses_one_watcher_and_releases_it() {
     let remote = remote.unwrap();
     let make_network = || {
         Network::new(Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 app: "example.test".into(),
                 network: roster.snapshot().unwrap().network_id(),
@@ -935,6 +937,7 @@ async fn role_feed_observes_roster_change_during_attachment() {
             Ok(())
         });
     let config = Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -1338,6 +1341,7 @@ async fn sync_changes_travel_through_a_member_to_another_peer() {
     let roster_c = Arc::new(roster_c);
     let ckey = ck.public;
     let c = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -1447,6 +1451,7 @@ async fn role_feed_observes_member_expiry_without_a_connection() {
         ..Default::default()
     };
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -1572,6 +1577,7 @@ async fn presence_watch_ignores_idle_checks_and_repeated_revocation() {
         ..Default::default()
     };
     let watcher_network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -2216,6 +2222,7 @@ async fn role_feed_does_not_regress_on_delayed_roster_notification() {
             Ok(())
         });
     let watched = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -2497,6 +2504,7 @@ async fn roster_sync_converges_across_a_three_node_ring() {
     third_roster.apply(&initial, now()).unwrap();
     let third_roster = Arc::new(third_roster);
     let c = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network: network_id,
@@ -2654,6 +2662,7 @@ async fn failed_extension_attachment_closes_all_feeds_and_removes_roster_watcher
             Ok(())
         });
     let result = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,
@@ -2705,6 +2714,7 @@ async fn invalid_extension_configuration_never_calls_attach() {
         });
     let duplicate = Extension::new(16, |_, _| async {}).unwrap();
     let result = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "example.test".into(),
             network,

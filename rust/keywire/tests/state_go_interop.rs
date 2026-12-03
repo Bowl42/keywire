@@ -71,6 +71,7 @@ async fn go_state_operations_and_shared_replication() {
     let routes = QueryServer::new(16, limits, Timeouts::default(), 1).unwrap();
     routes.serve_collections(state.clone()).unwrap();
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             app: "interop".into(),
             network: network_id,

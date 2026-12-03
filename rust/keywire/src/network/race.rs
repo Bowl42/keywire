@@ -12,7 +12,7 @@ pub(super) struct Candidate<T> {
 }
 
 /// The maximum roster endpoints, forwarding owners, and relay addresses.
-const MAX_CANDIDATES: usize = 6 + 32 + 2;
+const MAX_CANDIDATES: usize = 6 + 32 + 2 + 1;
 
 pub(super) async fn race<T: Send + 'static>(
     candidates: Vec<Candidate<T>>,

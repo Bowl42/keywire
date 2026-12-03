@@ -96,13 +96,7 @@ async fn request_exchanges_target_and_status() {
 
 #[tokio::test]
 async fn request_maps_refusals_and_times_out() {
-    for (byte, check) in [
-        (2, "not admitted"),
-        (3, "unreachable"),
-        (4, "busy"),
-        (5, "refused"),
-        (0, "unknown"),
-    ] {
+    for byte in [0, 2, 3, 4, 5, 6, 255] {
         let (client, server) = sessions();
         server
             .register_service(2, move |s| {
@@ -112,7 +106,16 @@ async fn request_maps_refusals_and_times_out() {
         let err = forward::request(&client, &[1; 32], Duration::from_secs(1))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains(check));
+        assert!(
+            match byte {
+                2 => matches!(err, forward::Error::NotAdmitted),
+                3 => matches!(err, forward::Error::Unreachable),
+                4 => matches!(err, forward::Error::Busy),
+                5 => matches!(err, forward::Error::Refused),
+                _ => matches!(err, forward::Error::UnknownStatus(value) if value == byte),
+            },
+            "incorrect error for status {byte}: {err:?}"
+        );
         client.close();
         server.close();
     }

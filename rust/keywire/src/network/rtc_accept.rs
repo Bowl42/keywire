@@ -1,6 +1,6 @@
 //! Admission of a path bound to an authenticated signaling peer.
 
-use super::{Error, Network, SharedPath, now_ms};
+use super::{Error, Network, SharedPath};
 use crate::{connection, identity::Key, noise::Pattern, path::Path};
 use std::{sync::Arc, time::Duration};
 
@@ -43,7 +43,7 @@ impl Network {
         }
         self.start();
         let admitted = match self.0.cfg.roster.snapshot() {
-            Ok(roster) => roster.admit(&offered, now_ms()).is_some(),
+            Ok(roster) => roster.admit(&offered, self.0.now_ms()).is_some(),
             Err(error) => {
                 let _ = path.close().await;
                 return Err(error.into());

@@ -137,6 +137,7 @@ pub(super) fn network_config(
         return Err(Error::NetworkConfig);
     }
     Ok(crate::network::Config {
+        stun: Vec::new(),
         handshake: crate::connection::HandshakeConfig {
             app: app.to_owned(),
             network: identity.network,

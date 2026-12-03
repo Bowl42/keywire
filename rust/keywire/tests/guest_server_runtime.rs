@@ -320,6 +320,7 @@ async fn network_dispatches_guest_handshakes_and_closes_them() {
         Ok(())
     });
     let network = Network::new(network::Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg.clone()
@@ -925,6 +926,7 @@ async fn network_guest_revocation_disconnects_and_is_persisted() {
     let mut guest_handshake = cfg.clone();
     guest_handshake.network = guest_network;
     let network = keywire::network::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake: guest_handshake,
         host_secret: None,
         domain: Domain::default(),
@@ -1332,6 +1334,7 @@ async fn anonymous_invite_redeems_once_for_verified_share() {
         let info: serde_json::Value = serde_json::from_str(&line).unwrap();
         let relay_url = info["relayURL"].as_str().unwrap();
         let node = keywire::network::Network::new(keywire::network::Config {
+            stun: Vec::new(),
             handshake: server_handshake,
             host_secret: None,
             domain: Domain::default(),
@@ -1415,6 +1418,7 @@ async fn go_anonymous_client_connects_to_rust_guest_server() {
     };
     let (server, cfg, hello, roster) = fixtures(true, 4);
     let network = keywire::network::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg.clone()
@@ -1539,6 +1543,7 @@ async fn guest_handshake_moves_from_member_to_guest_capacity() {
         };
         let (server, cfg, hello, roster) = fixtures_with_limits(true, limits.clone());
         let network = Network::new(network::Config {
+            stun: Vec::new(),
             handshake: HandshakeConfig {
                 keypair: Keypair::from_private([1; 32]),
                 ..cfg.clone()
@@ -1752,6 +1757,7 @@ async fn closing_network_interrupts_guest_dial() {
         ..cfg
     };
     let network = keywire::network::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake,
         host_secret: None,
         domain: Domain::default(),
@@ -1820,6 +1826,7 @@ async fn rust_node_receives_guest_through_go_relay() {
     let relay_url = info["relayURL"].as_str().unwrap();
     let (server, cfg, hello, roster) = fixtures(true, 4);
     let network = keywire::network::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg.clone()
@@ -2036,6 +2043,7 @@ async fn maintained_relays_retry_and_validate_configuration() {
     use keywire::network::{Config, GuestRelayRetry, Network};
     let (_, cfg, _, roster) = fixtures(true, 4);
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg
@@ -2108,6 +2116,7 @@ async fn relay_source_refreshes_on_network_change_and_rejects_invalid_lists() {
     use keywire::network::{Config, GuestRelayRetry, Network};
     let (_, cfg, _, roster) = fixtures(true, 4);
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg
@@ -2663,6 +2672,7 @@ async fn replacing_relay_source_discards_an_older_in_flight_result() {
     use keywire::network::{Config, Network};
     let (_, cfg, _, roster) = fixtures(true, 4);
     let network = Network::new(Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg
@@ -2710,6 +2720,7 @@ async fn replacing_relay_source_discards_an_older_in_flight_result() {
 async fn closing_share_notifies_network_even_without_a_live_guest() {
     let (server, cfg, _, roster) = fixtures(true, 4);
     let network = keywire::network::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: Keypair::from_private([1; 32]),
             ..cfg
@@ -2975,6 +2986,7 @@ async fn rust_relay_forwards_guests_and_members_to_registered_owner() {
         ..guest_cfg.clone()
     };
     let owner = keywire::network::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake: owner_cfg.clone(),
         host_secret: None,
         domain: Domain::default(),
@@ -3338,6 +3350,7 @@ async fn guest_through_rust_relay_reaches_attached_node() {
     let (server, guest_cfg, hello, roster) = fixtures(true, 8);
     let owner_key = Keypair::from_private([1; 32]);
     let owner = keywire::network::Network::new(keywire::network::Config {
+        stun: Vec::new(),
         handshake: HandshakeConfig {
             keypair: owner_key.clone(),
             ..guest_cfg.clone()
