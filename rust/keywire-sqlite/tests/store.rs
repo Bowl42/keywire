@@ -3104,3 +3104,336 @@ fn row_reads_during_update_see_only_committed_rows() {
         .unwrap();
     assert_eq!(store.read_rows("c", 0, 10, 1024).unwrap().rows.len(), 2);
 }
+
+#[test]
+fn state_drop_updates_sqlite_usage_and_rollback_restores_it() {
+    use keywire::state::{
+        collections::{Collection, Declarations},
+        config::Access,
+        limits::Limits as StateLimits,
+        owned::{Error, OwnedState},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state-drop.db");
+    init(&path);
+    let store = Arc::new(
+        Store::new(
+            &path,
+            Options {
+                limits: Limits {
+                    collections: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let limits = StateLimits::default();
+    let mut prefix = Collection::owned("item/", Access::MEMBERS);
+    prefix.prefix = true;
+    let state = OwnedState::open(
+        store.clone(),
+        Declarations::new(vec![prefix], limits, 1).unwrap(),
+        limits,
+    )
+    .unwrap();
+    state
+        .update(|tx| {
+            for name in ["item/1", "item/2"] {
+                tx.put(name, "a", &[0; 9])?;
+                tx.put(name, "b", b"")?;
+            }
+            tx.delete("item/1", "b")
+        })
+        .unwrap();
+    let result = state.update(|tx| {
+        assert_eq!(
+            tx.native()
+                .unwrap()
+                .downcast_mut::<Tx>()
+                .unwrap()
+                .usage()
+                .unwrap()
+                .used,
+            Limits {
+                rows: 4,
+                bytes: 22,
+                collections: 2
+            }
+        );
+        tx.drop_collection("item/1")?;
+        assert_eq!(
+            tx.native()
+                .unwrap()
+                .downcast_mut::<Tx>()
+                .unwrap()
+                .usage()
+                .unwrap()
+                .used,
+            Limits {
+                rows: 2,
+                bytes: 11,
+                collections: 1
+            }
+        );
+        Err::<(), _>(Error::Invalid)
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        store.usage().unwrap().used,
+        Limits {
+            rows: 4,
+            bytes: 22,
+            collections: 2
+        }
+    );
+    assert_eq!(state.read("item/1", 0, 10, 100).unwrap().rows.len(), 2);
+    state
+        .update(|tx| {
+            tx.drop_collection("item/1")?;
+            tx.put("item/3", "a", b"")?;
+            assert_eq!(
+                tx.native()
+                    .unwrap()
+                    .downcast_mut::<Tx>()
+                    .unwrap()
+                    .usage()
+                    .unwrap()
+                    .used,
+                Limits {
+                    rows: 3,
+                    bytes: 12,
+                    collections: 2
+                }
+            );
+            Ok(())
+        })
+        .unwrap();
+    for i in 0..20 {
+        let name = format!("item/x{i}");
+        state
+            .update(|tx| {
+                tx.drop_collection("item/3")?;
+                tx.put(&name, "a", b"1")
+            })
+            .unwrap();
+        state.update(|tx| tx.drop_collection(&name)).unwrap();
+    }
+    assert_eq!(
+        store.usage().unwrap().used,
+        Limits {
+            rows: 2,
+            bytes: 11,
+            collections: 1
+        }
+    );
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM keywire_state_colls", [], |r| r
+            .get::<_, u64>(0))
+            .unwrap(),
+        1
+    );
+    state.close().unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_drop_floor_resets_old_cursor_after_reopen() {
+    use keywire::state::{
+        collections::{Collection, Declarations},
+        config::Access,
+        limits::Limits as StateLimits,
+        owned::OwnedState,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state-drop-reopen.db");
+    init(&path);
+    let limits = StateLimits::default();
+    let declarations = || {
+        let mut prefix = Collection::owned("item/", Access::MEMBERS);
+        prefix.prefix = true;
+        Declarations::new(vec![prefix], limits, 1).unwrap()
+    };
+    let store = Arc::new(open(&path));
+    let state = Arc::new(OwnedState::open(store, declarations(), limits).unwrap());
+    state.update(|tx| tx.put("item/1", "a", b"1")).unwrap();
+    let watch = state.watch("item/1", None).unwrap();
+    let first = watch.next().await.unwrap();
+    assert!(first.synced);
+    watch.close();
+    state.update(|tx| tx.drop_collection("item/1")).unwrap();
+    state.close_async().await.unwrap();
+    let state = Arc::new(OwnedState::open(Arc::new(open(&path)), declarations(), limits).unwrap());
+    state.update(|tx| tx.put("item/1", "b", b"2")).unwrap();
+    let watch = state.watch("item/1", Some(first.cursor)).unwrap();
+    let batch = watch.next().await.unwrap();
+    assert!(batch.reset);
+    assert_eq!(batch.rows.len(), 1);
+    assert_eq!(batch.rows[0].id, "b");
+    watch.close();
+    state.close_async().await.unwrap();
+}
+
+#[test]
+fn command_seals_native_handle_before_recording_outcome() {
+    use keywire::state::{
+        collections::{Collection, Declarations},
+        config::Access,
+        limits::Limits as StateLimits,
+        owned::{
+            OwnedState,
+            commands::{Command, Commands},
+        },
+        store::{CommandKey, Outcome, OutcomeMeta, Page, Store as StoreTrait, StoreTx},
+    };
+    use std::{
+        any::Any,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    struct Observed {
+        inner: Store,
+        sealed_before_outcome: AtomicBool,
+    }
+    struct ObservedTx<'a> {
+        inner: &'a mut dyn StoreTx,
+        sealed_before_outcome: &'a AtomicBool,
+    }
+    impl StoreTx for ObservedTx<'_> {
+        fn native(&mut self) -> Option<&mut dyn Any> {
+            self.inner.native()
+        }
+        fn seal_native(&mut self) {
+            self.inner.seal_native();
+        }
+        fn get(&mut self, c: &str, id: &str) -> Result<Option<Row>, StoreError> {
+            self.inner.get(c, id)
+        }
+        fn put(&mut self, c: &str, row: Row) -> Result<u64, StoreError> {
+            self.inner.put(c, row)
+        }
+        fn purge(&mut self, c: &str, id: &str) -> Result<(), StoreError> {
+            self.inner.purge(c, id)
+        }
+        fn discard(&mut self, c: &str) -> Result<(), StoreError> {
+            self.inner.discard(c)
+        }
+        fn drop_collection(&mut self, c: &str) -> Result<(), StoreError> {
+            self.inner.drop_collection(c)
+        }
+        fn tombstones(&mut self, c: &str) -> Result<usize, StoreError> {
+            self.inner.tombstones(c)
+        }
+        fn oldest_tombstone(&mut self, c: &str) -> Result<Option<String>, StoreError> {
+            self.inner.oldest_tombstone(c)
+        }
+        fn outcome(&mut self, key: CommandKey) -> Result<Option<Outcome>, StoreError> {
+            self.inner.outcome(key)
+        }
+        fn put_outcome(&mut self, key: CommandKey, outcome: Outcome) -> Result<(), StoreError> {
+            let tx = self
+                .inner
+                .native()
+                .and_then(|n| n.downcast_mut::<Tx>())
+                .expect("SQLite native handle");
+            self.sealed_before_outcome.store(
+                matches!(tx.usage(), Err(StoreError::TransactionDone)),
+                Ordering::SeqCst,
+            );
+            self.inner.put_outcome(key, outcome)
+        }
+        fn outcomes(&mut self) -> Result<usize, StoreError> {
+            self.inner.outcomes()
+        }
+        fn drop_outcomes(&mut self, before: u64, max: usize) -> Result<usize, StoreError> {
+            self.inner.drop_outcomes(before, max)
+        }
+        fn drop_all_outcomes(&mut self) -> Result<(), StoreError> {
+            self.inner.drop_all_outcomes()
+        }
+        fn outcome_meta(&mut self) -> Result<Option<OutcomeMeta>, StoreError> {
+            self.inner.outcome_meta()
+        }
+        fn set_outcome_meta(&mut self, meta: OutcomeMeta) -> Result<(), StoreError> {
+            self.inner.set_outcome_meta(meta)
+        }
+    }
+    impl StoreTrait for Observed {
+        fn open(&self) -> Result<[u8; 16], StoreError> {
+            self.inner.open()
+        }
+        fn update(
+            &self,
+            f: &mut dyn FnMut(&mut dyn StoreTx) -> Result<(), StoreError>,
+        ) -> Result<(), StoreError> {
+            self.inner.update(&mut |tx| {
+                f(&mut ObservedTx {
+                    inner: tx,
+                    sealed_before_outcome: &self.sealed_before_outcome,
+                })
+            })
+        }
+        fn read_rows(
+            &self,
+            c: &str,
+            after: u64,
+            limit: usize,
+            max: usize,
+        ) -> Result<Page, StoreError> {
+            self.inner.read_rows(c, after, limit, max)
+        }
+        fn outcome(&self, key: CommandKey) -> Result<Option<Outcome>, StoreError> {
+            self.inner.outcome(key)
+        }
+        fn close(&self) -> Result<(), StoreError> {
+            self.inner.close()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seal-order.db");
+    init(&path);
+    let store = Arc::new(Observed {
+        inner: open(&path),
+        sealed_before_outcome: AtomicBool::new(false),
+    });
+    let limits = StateLimits::default();
+    let state = Arc::new(
+        OwnedState::open(
+            store.clone(),
+            Declarations::new(vec![Collection::owned("rows", Access::MEMBERS)], limits, 1).unwrap(),
+            limits,
+        )
+        .unwrap(),
+    );
+    let commands = Commands::open(state.clone()).unwrap();
+    let key = CommandKey {
+        peer: [3; 32],
+        id: [4; 16],
+    };
+    let outcome = commands
+        .execute(
+            Command {
+                key,
+                name: "write",
+                payload: b"",
+                deadline: None,
+            },
+            |tx| {
+                let native = tx.native().unwrap().downcast_mut::<Tx>().unwrap();
+                native
+                    .execute("CREATE TABLE records(id TEXT PRIMARY KEY)", [])
+                    .unwrap();
+                native
+                    .execute("INSERT INTO records VALUES(?)", ["one"])
+                    .unwrap();
+                tx.put("rows", "one", b"value")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(!outcome.rejected);
+    assert!(store.sealed_before_outcome.load(Ordering::SeqCst));
+    assert!(store.outcome(key).unwrap().is_some());
+    assert_eq!(state.get("rows", "one").unwrap().unwrap().data, b"value");
+    state.close().unwrap();
+}

@@ -345,6 +345,11 @@ pub struct MemStore {
     state: RwLock<MemoryState>,
 }
 impl MemStore {
+    #[cfg(test)]
+    pub(crate) fn set_head_for_test(&self, head: u64) {
+        self.state.write().unwrap().head = head;
+    }
+
     /// Create an empty store with a fresh epoch.
     pub fn new(limits: MemLimits) -> Result<Self> {
         Self::new_with_extra_limits(limits, MemExtraLimits::default())

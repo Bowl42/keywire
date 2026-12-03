@@ -679,7 +679,11 @@ impl BlobRoutes {
                 .await;
             return;
         }
-        let mut hashes = vec![[0u8; 32]; count as usize];
+        let Ok(mut hashes) = blobtree::hash_list(count) else {
+            conv.failure("too_large", "the blob is larger than the Node takes")
+                .await;
+            return;
+        };
         if !conv.send_ready(held).await {
             return;
         }
@@ -922,6 +926,7 @@ impl<'a> Conversation<'a> {
                 return false;
             }
             Err(_) => {
+                observe_timeout("the blob took too long");
                 let _ = self.stream.reset(1).await;
                 return false;
             }
@@ -930,14 +935,15 @@ impl<'a> Conversation<'a> {
             version: if self.first { wire::VERSION } else { 0 },
             body: Some(body),
         };
-        let sent = matches!(
-            tokio::time::timeout_at(
-                self.timer.next(),
-                async_wire::write(self.stream.as_ref(), &env, self.server.frame())
-            )
-            .await,
-            Ok(Ok(()))
-        );
+        let result = tokio::time::timeout_at(
+            self.timer.next(),
+            async_wire::write(self.stream.as_ref(), &env, self.server.frame()),
+        )
+        .await;
+        if result.is_err() {
+            observe_timeout("the blob took too long");
+        }
+        let sent = matches!(result, Ok(Ok(())));
         drop(write);
         if !sent {
             let _ = self.stream.reset(1).await;
