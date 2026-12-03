@@ -1,4 +1,6 @@
 //! Direct-path network management for authenticated devices.
+mod clock;
+mod diagnostics;
 /// Extension service definitions.
 pub mod extension;
 mod forward;
@@ -20,6 +22,7 @@ use crate::{
         store::{self, Roster},
     },
 };
+pub use clock::Clock;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use guest_relays::{GuestRelayRetry, GuestRelayStatus};
 use std::{
@@ -644,7 +647,9 @@ fn admissions_digest(snapshot: &state::State, now: i64) -> [u8; 32] {
 #[derive(Debug)]
 pub(crate) struct Inner {
     cfg: Config,
+    clock: clock::Source,
     relay_manager: Mutex<Option<crate::relay::manager::WeakManager>>,
+    relay_registrations: crate::relay::watch::Registrations,
     guest_server: Mutex<Option<crate::guest_server::GuestServer>>,
     managed_guest_relays: Mutex<guest_relays::ManagedRelays>,
     state: Mutex<State>,
@@ -668,6 +673,9 @@ pub(crate) struct Inner {
     pairing: RwLock<Option<Arc<pair::Service>>>,
 }
 impl Inner {
+    fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
     pub(crate) fn matches_sync_context(&self, roster: &Arc<Roster>, local: Key) -> bool {
         Arc::ptr_eq(&self.cfg.roster, roster) && self.cfg.handshake.keypair.public == local
     }
@@ -712,7 +720,7 @@ impl Inner {
         // Obtain the snapshot while holding the feed lock: otherwise a slow
         // older notification can overwrite a newer role and admission view.
         let snapshot = self.cfg.roster.snapshot()?;
-        let now = now_ms();
+        let now = self.now_ms();
         let digest = admissions_digest(&snapshot, now);
         let changed = digest != feeds.digest;
         feeds.digest = digest;
@@ -727,7 +735,7 @@ impl Inner {
     fn guest_changed(&self) {
         if let Ok(snapshot) = self.cfg.roster.snapshot() {
             let role = snapshot
-                .admit(&self.cfg.handshake.keypair.public, now_ms())
+                .admit(&self.cfg.handshake.keypair.public, self.now_ms())
                 .map(|(role, _)| role);
             let feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
             for feed in feeds.feeds.iter().flatten() {
@@ -751,7 +759,7 @@ impl Inner {
         let Ok(snapshot) = self.cfg.roster.snapshot() else {
             return;
         };
-        let now = now_ms();
+        let now = self.now_ms();
         if crate::guest::serving_node(&snapshot, &self.cfg.handshake.keypair.public).is_err() {
             for carrier in std::mem::take(&mut state.relay_carriers).into_values() {
                 carrier.close();
@@ -950,7 +958,7 @@ impl Inner {
                 .peer_key()
         };
         let roster = self.cfg.roster.snapshot()?;
-        let now = now_ms();
+        let now = self.now_ms();
         let local = roster
             .admit(&self.cfg.handshake.keypair.public, now)
             .ok_or(Error::NotAdmitted)?
@@ -996,7 +1004,7 @@ impl Inner {
                 .clone()
         };
         let roster = self.cfg.roster.snapshot().ok()?;
-        let now = now_ms();
+        let now = self.now_ms();
         roster.admit(&self.cfg.handshake.keypair.public, now)?;
         roster.admit(&conn.peer_key(), now)?;
         Some(conn)
@@ -1026,6 +1034,7 @@ impl Inner {
 }
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.relay_registrations.close();
         self.end_feeds();
         if let Some(id) = self
             .watcher
@@ -1082,13 +1091,14 @@ fn jitter_random() -> f64 {
 }
 struct Admission {
     roster: Arc<Roster>,
+    clock: clock::Source,
 }
 impl CredentialRoster for Admission {
     fn admits(&self, key: &Key) -> bool {
         self.roster
             .snapshot()
             .ok()
-            .is_some_and(|r| r.admit(key, now_ms()).is_some())
+            .is_some_and(|r| r.admit(key, self.clock.now_ms()).is_some())
     }
     fn merge_credentials(
         &mut self,
@@ -1104,7 +1114,7 @@ impl CredentialRoster for Admission {
         }
         let records: Vec<_> = records.iter().map(|r| r.to_vec()).collect();
         self.roster
-            .apply(&records, now_ms())
+            .apply(&records, self.clock.now_ms())
             .map_err(|_| noise::PayloadError)?;
         Ok(())
     }
@@ -1347,7 +1357,14 @@ impl Network {
         }
     }
     /// Validate configuration and watch the supplied roster for changes.
-    pub fn new(mut cfg: Config) -> Result<Self, Error> {
+    pub fn new(cfg: Config) -> Result<Self, Error> {
+        Self::new_with_clock(cfg, Arc::new(now_ms))
+    }
+
+    /// Validate configuration using a caller-supplied wall clock in milliseconds.
+    ///
+    /// The callback must be fast and must not call back into this network.
+    pub fn new_with_clock(mut cfg: Config, clock: Clock) -> Result<Self, Error> {
         cfg.limits = cfg.limits.normalized()?;
         if cfg.extensions.len() > 240 {
             return Err(Error::Configuration);
@@ -1390,7 +1407,7 @@ impl Network {
         {
             return Err(Error::Configuration);
         }
-        let now = now_ms();
+        let now = (clock)();
         let role = snapshot
             .admit(&cfg.handshake.keypair.public, now)
             .map(|(role, _)| role);
@@ -1410,11 +1427,14 @@ impl Network {
         let (changed, _) = watch::channel(0);
         let (scheduler_changed, _) = watch::channel(0);
         let inner = Arc::new(Inner {
+            clock: clock::Source(clock),
             pending: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             forwards: Arc::new(Semaphore::new(cfg.limits.forwards_per_network)),
             probes: Arc::new(Semaphore::new(cfg.limits.pending_handshakes)),
             cfg,
             relay_manager: Mutex::new(None),
+            relay_registrations: crate::relay::watch::Registrations::new(Vec::new())
+                .map_err(|_| Error::Configuration)?,
             guest_server: Mutex::new(None),
             managed_guest_relays: Mutex::new(guest_relays::ManagedRelays::default()),
             state: Mutex::new(State::default()),
@@ -1835,7 +1855,9 @@ impl Network {
     }
     fn peer(&self, key: Key) -> Result<Peer, Error> {
         let roster = self.0.cfg.roster.snapshot()?;
-        let (role, name) = roster.admit(&key, now_ms()).ok_or(Error::NotAdmitted)?;
+        let (role, name) = roster
+            .admit(&key, self.0.now_ms())
+            .ok_or(Error::NotAdmitted)?;
         Ok(roster_peer(&roster, key, role, name))
     }
     // A device absent from the roster cannot currently be reached. An
@@ -1849,7 +1871,7 @@ impl Network {
         {
             return Err(Error::ConflictedNode);
         }
-        if roster.admit(&key, now_ms()).is_none() {
+        if roster.admit(&key, self.0.now_ms()).is_none() {
             return Err(Error::Unreachable);
         }
         Ok(())
@@ -2014,7 +2036,7 @@ impl Network {
                 };
                 let Some(inner) = weak.upgrade() else { let _ = stream.reset(mux::CODE_CANCEL); return; };
                 let Some(carrier) = inner.tracked_connection(id) else { let _ = stream.reset(mux::CODE_CANCEL); return; };
-                let admitted_owner = inner.cfg.roster.snapshot().ok().is_some_and(|roster| roster.admit(&carrier.peer_key(), now_ms()).is_some_and(|(role, _)| role == Role::Owner));
+                let admitted_owner = inner.cfg.roster.snapshot().ok().is_some_and(|roster| roster.admit(&carrier.peer_key(), inner.now_ms()).is_some_and(|(role, _)| role == Role::Owner));
                 if !admitted_owner || (carrier.forwarded() && !carrier.relayed()) {
                     let _ = stream.reset(mux::CODE_CANCEL);
                     return;
@@ -2157,6 +2179,7 @@ impl Network {
                 .await;
         }
         let mut admission = Admission {
+            clock: self.0.clock.clone(),
             roster: self.0.cfg.roster.clone(),
         };
         let handshake = self.handshake_config(&path);
@@ -2340,7 +2363,7 @@ impl Network {
             let _ = path.close().await;
             return Err(Error::NotAdmitted);
         }
-        let records = snapshot.credentials(&self.0.cfg.handshake.keypair.public, now_ms());
+        let records = snapshot.credentials(&self.0.cfg.handshake.keypair.public, self.0.now_ms());
         let slots = Arc::new(Semaphore::new(32));
         let (carrier_done, _) = watch::channel(false);
         let weak_network = Arc::downgrade(&self.0);
@@ -2696,7 +2719,7 @@ impl Network {
                 return Err(error.into());
             }
         };
-        let records = snapshot.credentials(&self.0.cfg.handshake.keypair.public, now_ms());
+        let records = snapshot.credentials(&self.0.cfg.handshake.keypair.public, self.0.now_ms());
         let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
         let handshake = self.handshake_config(&path);
         let (mut mux_config, ready, sync) = match self.mux_config() {
@@ -2791,7 +2814,7 @@ impl Network {
         }
         let roster = network.cfg.roster.snapshot()?;
         let remote = roster
-            .admit(&carrier.peer_key(), now_ms())
+            .admit(&carrier.peer_key(), network.now_ms())
             .map(|(role, _)| role);
         if remote != Some(Role::Owner) || (carrier.forwarded() && !carrier.relayed()) {
             return Err(Error::Refused);
@@ -2946,7 +2969,7 @@ impl Network {
             }
         };
         let mut peer = snapshot
-            .admit(&key, now_ms())
+            .admit(&key, self.0.now_ms())
             .map(|(role, name)| roster_peer(&snapshot, key, role, name));
         if peer.is_none() && (!conn.is_dialer() || snapshot.revoked(&key)) {
             conn.close();
@@ -3211,7 +3234,7 @@ impl Network {
         let Ok(snapshot) = self.0.cfg.roster.snapshot() else {
             return;
         };
-        let now = now_ms();
+        let now = self.0.now_ms();
         let local_owner = snapshot
             .admit(&self.0.cfg.handshake.keypair.public, now)
             .is_some_and(|(role, _)| role == Role::Owner);
@@ -3400,6 +3423,7 @@ impl Network {
     pub(crate) fn handshake_timeout(&self) -> Duration {
         self.0.cfg.limits.handshake_timeout
     }
+    #[cfg(test)]
     pub(crate) fn attach_relay_manager(&self, manager: crate::relay::manager::WeakManager) {
         *self
             .0
@@ -3454,7 +3478,7 @@ impl Network {
     }
     async fn dial_peer(&self, key: Key) -> Result<Conn, Error> {
         let snapshot = self.0.cfg.roster.snapshot()?;
-        match snapshot.admit(&key, now_ms()).map(|(role, _)| role) {
+        match snapshot.admit(&key, self.0.now_ms()).map(|(role, _)| role) {
             Some(Role::Owner) => self.dial_owner_with_forwarding(key, true, None).await,
             Some(Role::Member) => self.dial_member(key).await,
             None => Err(Error::Unreachable),
@@ -3612,7 +3636,7 @@ impl Network {
     /// Return local and remote roles when both devices are currently admitted.
     pub fn admitted(&self, key: Key) -> Result<(Role, Role), Error> {
         let roster = self.0.cfg.roster.snapshot()?;
-        let now = now_ms();
+        let now = self.0.now_ms();
         let local = roster
             .admit(&self.0.cfg.handshake.keypair.public, now)
             .ok_or(Error::NotAdmitted)?
@@ -3920,6 +3944,7 @@ impl Network {
         }
         state.inbox.clear();
         drop(state);
+        self.0.relay_registrations.close();
         drop(binding);
         self.0.end_feeds();
         for conn in conns.into_values().flatten() {

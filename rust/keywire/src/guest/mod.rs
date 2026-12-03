@@ -695,6 +695,34 @@ pub trait GuestRosterStore: Send + Sync + std::fmt::Debug {
     fn load(&self, network: NetworkId) -> Result<Vec<Vec<u8>>, StoreError>;
     /// Atomically replaces records and tracks the network.
     fn save(&self, network: NetworkId, records: &[Vec<u8>]) -> Result<(), StoreError>;
+    /// Loads a tracked network while preserving null entries when supported.
+    fn load_optional_records(
+        &self,
+        network: NetworkId,
+    ) -> Result<crate::roster::store::StoredRecords, StoreError> {
+        Ok(self.load(network)?.into_iter().map(Some).collect())
+    }
+    /// Saves a tracked network while preserving null entries when supported.
+    ///
+    /// The default refuses null entries because the basic interface cannot
+    /// represent them.
+    fn save_optional_records(
+        &self,
+        network: NetworkId,
+        records: &[Option<Vec<u8>>],
+    ) -> Result<(), StoreError> {
+        if records.len() > crate::roster::state::MAX_RECORDS
+            || records.iter().any(|record| {
+                record
+                    .as_ref()
+                    .is_none_or(|record| record.len() > record::MAX_ENVELOPE_SIZE)
+            })
+        {
+            return Err(StoreError::Limit);
+        }
+        let records: Vec<_> = records.iter().flatten().cloned().collect();
+        self.save(network, &records)
+    }
     /// Deletes a network, including if it is already absent.
     fn delete(&self, network: NetworkId) -> Result<(), StoreError>;
 }
@@ -703,7 +731,9 @@ pub trait GuestRosterStore: Send + Sync + std::fmt::Debug {
 #[derive(Debug)]
 pub struct MemoryGuestRosterStore {
     limit: usize,
-    records: std::sync::Mutex<std::collections::BTreeMap<NetworkId, Vec<Vec<u8>>>>,
+    records: std::sync::Mutex<
+        std::collections::BTreeMap<NetworkId, crate::roster::store::StoredRecords>,
+    >,
 }
 impl MemoryGuestRosterStore {
     /// Creates an empty store with a fixed network capacity.
@@ -728,6 +758,16 @@ impl GuestRosterStore for MemoryGuestRosterStore {
             .collect())
     }
     fn load(&self, network: NetworkId) -> Result<Vec<Vec<u8>>, StoreError> {
+        Ok(self
+            .load_optional_records(network)?
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect())
+    }
+    fn load_optional_records(
+        &self,
+        network: NetworkId,
+    ) -> Result<crate::roster::store::StoredRecords, StoreError> {
         self.records
             .lock()
             .map_err(|_| StoreError::Failure("lock poisoned".into()))?
@@ -737,7 +777,32 @@ impl GuestRosterStore for MemoryGuestRosterStore {
     }
     fn save(&self, network: NetworkId, records: &[Vec<u8>]) -> Result<(), StoreError> {
         if records.len() > crate::roster::state::MAX_RECORDS
-            || records.iter().any(|r| r.len() > record::MAX_ENVELOPE_SIZE)
+            || records
+                .iter()
+                .any(|record| record.len() > record::MAX_ENVELOPE_SIZE)
+        {
+            return Err(StoreError::Limit);
+        }
+        let mut map = self
+            .records
+            .lock()
+            .map_err(|_| StoreError::Failure("lock poisoned".into()))?;
+        if !map.contains_key(&network) && map.len() >= self.limit {
+            return Err(StoreError::Limit);
+        }
+        map.insert(network, records.iter().cloned().map(Some).collect());
+        Ok(())
+    }
+    fn save_optional_records(
+        &self,
+        network: NetworkId,
+        records: &[Option<Vec<u8>>],
+    ) -> Result<(), StoreError> {
+        if records.len() > crate::roster::state::MAX_RECORDS
+            || records
+                .iter()
+                .flatten()
+                .any(|record| record.len() > record::MAX_ENVELOPE_SIZE)
         {
             return Err(StoreError::Limit);
         }

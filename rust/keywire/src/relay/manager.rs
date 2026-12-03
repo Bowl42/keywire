@@ -99,6 +99,7 @@ struct State {
 struct Inner {
     state: Mutex<State>,
     registrations: Registrations,
+    owns_registrations: bool,
     dial: Dialer,
     config: Config,
     changed: signal::Sender<u64>,
@@ -137,6 +138,9 @@ impl Manager {
     }
     /// Start one registration worker for each configured URL.
     pub fn new(urls: Vec<String>, config: Config, dial: Dialer) -> Result<Self, Error> {
+        Self::new_with_registrations(urls, config, dial, Registrations::new(Vec::new())?, true)
+    }
+    pub(crate) fn validate_start(urls: &[String], config: Config) -> Result<(), Error> {
         if config.handshake_timeout.is_zero()
             || Instant::now()
                 .checked_add(config.handshake_timeout)
@@ -144,7 +148,25 @@ impl Manager {
         {
             return Err(Error::InvalidConfig);
         }
-        let registrations = Registrations::new(Vec::new())?;
+        if urls.len() > watch::MAX_RELAYS
+            || urls
+                .iter()
+                .enumerate()
+                .any(|(i, url)| !crate::urls::endpoint(url) || urls[..i].contains(url))
+        {
+            return Err(watch::Error::InvalidUrls.into());
+        }
+        tokio::runtime::Handle::try_current().map_err(|_| Error::Runtime)?;
+        Ok(())
+    }
+    pub(crate) fn new_with_registrations(
+        urls: Vec<String>,
+        config: Config,
+        dial: Dialer,
+        registrations: Registrations,
+        owns_registrations: bool,
+    ) -> Result<Self, Error> {
+        Self::validate_start(&urls, config)?;
         let (changed, _) = signal::channel(0);
         let manager = Self(Arc::new(Inner {
             state: Mutex::new(State {
@@ -154,6 +176,7 @@ impl Manager {
                 next_id: 1,
             }),
             registrations,
+            owns_registrations,
             dial,
             config,
             changed,
@@ -315,7 +338,7 @@ impl Manager {
     pub fn registrations(&self) -> Registrations {
         self.0.registrations.clone()
     }
-    /// Cancel attempts, close sessions and close registration watches.
+    /// Cancel attempts and close sessions. Owned registration watches close.
     pub fn close(&self) {
         let mut state = self.0.lock();
         if state.closed {
@@ -329,7 +352,11 @@ impl Manager {
             }
         }
         state.urls.clear();
-        self.0.registrations.close();
+        if self.0.owns_registrations {
+            self.0.registrations.close();
+        } else {
+            let _ = self.0.registrations.set_urls(Vec::new());
+        }
         self.0.notify();
     }
 }
@@ -342,7 +369,13 @@ impl Drop for Inner {
                 session.close();
             }
         }
-        self.registrations.close();
+        if !state.closed {
+            if self.owns_registrations {
+                self.registrations.close();
+            } else {
+                let _ = self.registrations.set_urls(Vec::new());
+            }
+        }
     }
 }
 const MAX_ERROR_BYTES: usize = 512;

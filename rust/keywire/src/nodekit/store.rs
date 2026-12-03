@@ -88,7 +88,7 @@ pub(super) fn read_limited(path: &Path, limit: usize) -> io::Result<Option<Vec<u
     }
     Ok(Some(data))
 }
-fn decode(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+fn decode_optional(bytes: &[u8]) -> io::Result<Vec<Option<Vec<u8>>>> {
     let input: Input = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if input.version != 1 {
         return Err(invalid());
@@ -104,24 +104,41 @@ fn decode(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
     input
         .records
         .iter()
-        .map(|r| match r {
-            Some(r) => STANDARD.decode(r).map_err(|_| invalid()),
-            None => Ok(Vec::new()),
+        .map(|record| {
+            record
+                .as_ref()
+                .map(|record| STANDARD.decode(record).map_err(|_| invalid()))
+                .transpose()
         })
         .collect()
 }
-fn encode(records: &[Vec<u8>]) -> io::Result<Vec<u8>> {
-    if records.len() > MAX_RECORDS {
-        return Err(invalid());
-    }
+fn decode(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    Ok(decode_optional(bytes)?
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+fn encode_iter<'a, I>(records: I) -> io::Result<Vec<u8>>
+where
+    I: Iterator<Item = Option<&'a [u8]>> + Clone,
+{
+    let mut count = 0usize;
     let mut size = 0usize;
-    for r in records {
-        size = size.checked_add(r.len()).ok_or_else(invalid)?;
+    for record in records.clone() {
+        count += 1;
+        if count > MAX_RECORDS {
+            return Err(invalid());
+        }
+        size = size
+            .checked_add(record.map_or(0, <[u8]>::len))
+            .ok_or_else(invalid)?;
         if size > MAX_ROSTER_SIZE {
             return Err(invalid());
         }
     }
-    let encoded: Vec<_> = records.iter().map(|r| Some(STANDARD.encode(r))).collect();
+    let encoded: Vec<_> = records
+        .map(|record| record.map(|record| STANDARD.encode(record)))
+        .collect();
     let bytes = serde_json::to_vec(&Output {
         version: 1,
         records: &encoded,
@@ -131,6 +148,9 @@ fn encode(records: &[Vec<u8>]) -> io::Result<Vec<u8>> {
         return Err(invalid());
     }
     Ok(bytes)
+}
+fn encode(records: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+    encode_iter(records.iter().map(|record| Some(record.as_slice())))
 }
 pub(super) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
@@ -250,8 +270,31 @@ impl RosterFile {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
     }
+    /// Loads records while preserving null entries and a missing file.
+    ///
+    /// The ordinary [`RosterStore`] interface represents null records as empty
+    /// byte strings; use this method when preserving the JSON representation.
+    pub fn load_optional_records(&self) -> Result<Option<Vec<Option<Vec<u8>>>>, StoreError> {
+        read(&self.path)
+            .and_then(|bytes| bytes.map(|bytes| decode_optional(&bytes)).transpose())
+            .map_err(|error| StoreError::Failure(error.to_string()))
+    }
+    /// Atomically saves records, preserving null entries.
+    pub fn save_optional_records(&self, records: &[Option<Vec<u8>>]) -> Result<(), StoreError> {
+        encode_iter(records.iter().map(Option::as_deref))
+            .and_then(|bytes| write(&self.path, &bytes))
+            .map_err(|error| StoreError::Failure(error.to_string()))
+    }
 }
 impl RosterStore for RosterFile {
+    fn load_optional_records(
+        &self,
+    ) -> Result<Option<crate::roster::store::StoredRecords>, StoreError> {
+        RosterFile::load_optional_records(self)
+    }
+    fn save_optional_records(&self, records: &[Option<Vec<u8>>]) -> Result<(), StoreError> {
+        RosterFile::save_optional_records(self, records)
+    }
     fn load(&self) -> Result<Vec<Vec<u8>>, StoreError> {
         read(&self.path)
             .and_then(|b| b.map_or(Ok(Vec::new()), |b| decode(&b)))
@@ -273,6 +316,25 @@ impl GuestRosterDir {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
+    /// Loads a tracked roster while preserving null record entries.
+    pub fn load_optional_records(&self, id: NetworkId) -> Result<Vec<Option<Vec<u8>>>, GuestError> {
+        let bytes = read(&self.path(id))
+            .map_err(guest_failure)?
+            .ok_or(GuestError::Missing)?;
+        decode_optional(&bytes).map_err(guest_failure)
+    }
+    /// Atomically saves a tracked roster, preserving null record entries.
+    pub fn save_optional_records(
+        &self,
+        id: NetworkId,
+        records: &[Option<Vec<u8>>],
+    ) -> Result<(), GuestError> {
+        if records.len() > MAX_RECORDS {
+            return Err(GuestError::Limit);
+        }
+        let bytes = encode_iter(records.iter().map(Option::as_deref)).map_err(guest_failure)?;
+        write(&self.path(id), &bytes).map_err(guest_failure)
+    }
     fn path(&self, id: NetworkId) -> PathBuf {
         let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
         self.dir.join(format!("{name}.json"))
@@ -286,6 +348,19 @@ fn guest_failure(e: io::Error) -> GuestError {
     GuestError::Failure(e.to_string())
 }
 impl GuestRosterStore for GuestRosterDir {
+    fn load_optional_records(
+        &self,
+        network: NetworkId,
+    ) -> Result<crate::roster::store::StoredRecords, GuestError> {
+        GuestRosterDir::load_optional_records(self, network)
+    }
+    fn save_optional_records(
+        &self,
+        network: NetworkId,
+        records: &[Option<Vec<u8>>],
+    ) -> Result<(), GuestError> {
+        GuestRosterDir::save_optional_records(self, network, records)
+    }
     fn networks(&self) -> Result<Vec<NetworkId>, GuestError> {
         let mut out = Vec::new();
         for entry in fs::read_dir(&self.dir).map_err(guest_failure)? {

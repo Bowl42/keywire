@@ -128,18 +128,27 @@ impl Member {
     }
     /// Computes standing, expiration and lapsing status at a caller-supplied time.
     pub fn status(&self, now_ms: i64, lapsing: Duration) -> Result<Status, Error> {
+        self.status_with_clocks(now_ms, now_ms, lapsing)
+    }
+    /// Computes admission and lapsing using separate Unix-millisecond clocks.
+    pub fn status_with_clocks(
+        &self,
+        roster_now_ms: i64,
+        lapsing_now_ms: i64,
+        lapsing: Duration,
+    ) -> Result<Status, Error> {
         let state = self.roster.snapshot()?;
         let key = self.identity.keypair.public();
         let standing = if state.revoked(&key) {
             Standing::Revoked
-        } else if state.admit(&key, now_ms).is_some() {
+        } else if state.admit(&key, roster_now_ms).is_some() {
             Standing::Ok
         } else {
             Standing::Expired
         };
         let expires_ms = if standing == Standing::Ok {
             state
-                .members(now_ms)
+                .members(roster_now_ms)
                 .into_iter()
                 .find(|m| m.noise_key == key)
                 .map(|m| m.expires_ms)
@@ -155,7 +164,8 @@ impl Member {
             standing,
             expires_ms,
             lapsing: expires_ms.is_some_and(|expires| {
-                let remaining_ms = (i128::from(expires) - i128::from(now_ms)).max(0) as u128;
+                let remaining_ms =
+                    (i128::from(expires) - i128::from(lapsing_now_ms)).max(0) as u128;
                 remaining_ms.saturating_mul(1_000_000) < lapse.as_nanos()
             }),
         })
@@ -165,6 +175,51 @@ impl Member {
         &self,
         lapsing: Duration,
         every: Duration,
+        changed: impl FnMut(Status),
+    ) -> Result<(), Error> {
+        self.watch_with_clock(
+            lapsing,
+            every,
+            || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            },
+            changed,
+        )
+        .await
+    }
+    /// Watches status using a caller-supplied clock returning Unix milliseconds.
+    pub async fn watch_with_clock(
+        &self,
+        lapsing: Duration,
+        every: Duration,
+        mut clock: impl FnMut() -> i64,
+        changed: impl FnMut(Status),
+    ) -> Result<(), Error> {
+        self.watch_status(every, || self.status(clock(), lapsing), changed)
+            .await
+    }
+    /// Watches status using separate admission and lapsing clocks.
+    pub async fn watch_with_clocks(
+        &self,
+        lapsing: Duration,
+        every: Duration,
+        mut roster_clock: impl FnMut() -> i64,
+        mut lapsing_clock: impl FnMut() -> i64,
+        changed: impl FnMut(Status),
+    ) -> Result<(), Error> {
+        self.watch_status(
+            every,
+            || self.status_with_clocks(roster_clock(), lapsing_clock(), lapsing),
+            changed,
+        )
+        .await
+    }
+    async fn watch_status(
+        &self,
+        every: Duration,
+        status: impl FnMut() -> Result<Status, Error>,
         mut changed: impl FnMut(Status),
     ) -> Result<(), Error> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
@@ -192,18 +247,7 @@ impl Member {
         if tokio::time::Instant::now().checked_add(interval).is_none() {
             return Err(Error::Timing);
         }
-        watch_loop(
-            &mut rx,
-            interval,
-            || {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                self.status(now, lapsing)
-            },
-            &mut changed,
-        )
-        .await
+        watch_loop(&mut rx, interval, status, &mut changed).await
     }
 }
 

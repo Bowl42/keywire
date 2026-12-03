@@ -267,8 +267,16 @@ impl Watcher {
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         continue;
                     }
-                    let now = Instant::now(); let until = *deadline.get_or_insert(now + debounce.saturating_mul(5));
-                    due = Some((now + debounce).min(until));
+                    let now = Instant::now();
+                    let until = match deadline {
+                        Some(until) => until,
+                        None => {
+                            let until = now.checked_add(debounce.saturating_mul(5)).ok_or(Error::Timing)?;
+                            deadline = Some(until);
+                            until
+                        }
+                    };
+                    due = Some(now.checked_add(debounce).ok_or(Error::Timing)?.min(until));
                 },
                 _ = async { match due { Some(due) => tokio::time::sleep_until(due).await, None => std::future::pending().await } } => { due = None; deadline = None; changed(); },
                 _ = ticker.tick() => changed(),

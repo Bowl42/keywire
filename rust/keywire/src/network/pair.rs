@@ -98,7 +98,7 @@ impl Network {
         options.handshake.timeout = options.handshake.timeout.saturating_sub(elapsed);
         let take_knocks = permit_knocks && (relayed || designated || service.knocks);
         let completed = tokio::select! {
-            result = pair_connection::accept(&path, &options, first, &invites, take_knocks, relayed, &self.0.cfg.roster, &service.signer, now_ms(), |pairing| (service.approve)(pairing.clone())) => result?,
+            result = pair_connection::accept_with_clock(&path, &options, first, &invites, take_knocks, relayed, &self.0.cfg.roster, &service.signer, || self.0.now_ms(), |pairing| (service.approve)(pairing.clone())) => result?,
             _ = self.wait_closed() => { let _ = path.close().await; return Err(Error::Closed); }
         };
         let (mut mux, ready, sync) = self.mux_config()?;
@@ -175,7 +175,7 @@ impl Network {
             .iter()
             .map(|record| record.to_vec())
             .collect();
-        if let Err(error) = self.0.cfg.roster.apply(&records, now_ms()) {
+        if let Err(error) = self.0.cfg.roster.apply(&records, self.0.now_ms()) {
             let _ = path.close().await;
             return Err(error.into());
         }
@@ -331,7 +331,7 @@ impl Network {
             carrier.register_service(service, move |mut stream| {
                 let Some(inner) = network.upgrade() else { let _ = stream.reset(mux::CODE_CANCEL); return; };
                 let network = Network(inner);
-                let owner = network.0.cfg.roster.snapshot().ok().and_then(|state| state.admit(&network.0.cfg.handshake.keypair.public, now_ms()).map(|(role, _)| role)) == Some(Role::Owner);
+                let owner = network.0.cfg.roster.snapshot().ok().and_then(|state| state.admit(&network.0.cfg.handshake.keypair.public, network.0.now_ms()).map(|(role, _)| role)) == Some(Role::Owner);
                 if !enabled || !owner {
                     let _ = stream.reset(mux::CODE_CANCEL);
                     return;

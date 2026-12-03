@@ -1,5 +1,5 @@
 //! Bounded forwarding between two authenticated device connections.
-use super::{Network, Role, now_ms};
+use super::{Network, Role};
 use crate::{connection::Conn, mux};
 use std::sync::Arc;
 use tokio::{
@@ -44,8 +44,8 @@ impl Network {
                 };
                 let Some(requester) = inner.tracked_connection(id) else { let _ = stream.reset(mux::CODE_CANCEL); return; };
                 let authorized = inner.cfg.roster.snapshot().ok().is_some_and(|roster| {
-                    roster.admit(&requester.peer_key(), now_ms()).is_some()
-                        && roster.admit(&inner.cfg.handshake.keypair.public, now_ms()).is_some_and(|(role, _)| role == Role::Owner)
+                    roster.admit(&requester.peer_key(), inner.now_ms()).is_some()
+                        && roster.admit(&inner.cfg.handshake.keypair.public, inner.now_ms()).is_some_and(|(role, _)| role == Role::Owner)
                 });
                 if !authorized || (requester.forwarded() && !requester.relayed()) {
                     let _ = stream.reply_and_close(5);
@@ -94,7 +94,7 @@ impl Network {
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             let roster = self.0.cfg.roster.snapshot().map_err(|_| ())?;
-            if roster.admit(&target, now_ms()).is_none()
+            if roster.admit(&target, self.0.now_ms()).is_none()
                 || target == self.0.cfg.handshake.keypair.public
                 || target == requester.peer_key()
             {
@@ -111,7 +111,11 @@ impl Network {
                     }) && entry.conn.error().is_none()
                 })
             });
-            if !requester_live || roster.admit(&requester.peer_key(), now_ms()).is_none() {
+            if !requester_live
+                || roster
+                    .admit(&requester.peer_key(), self.0.now_ms())
+                    .is_none()
+            {
                 let _ = stream.reset(mux::CODE_REFUSED);
                 return Ok(None);
             }

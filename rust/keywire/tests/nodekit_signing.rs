@@ -498,3 +498,69 @@ async fn renewal_ticks_stay_on_schedule_after_delay() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     task.abort();
 }
+
+#[tokio::test]
+async fn renewal_run_uses_the_supplied_roster_clock() {
+    use std::time::Duration;
+    let now = 1_800_000_000_000i64;
+    let node = Arc::new(
+        Node::open(
+            &MemoryIdentity::default(),
+            Arc::new(MemoryStore::default()),
+            &SelfInfo {
+                name: "owner".into(),
+                meta: vec![],
+            },
+            &Domain::default(),
+            now,
+        )
+        .unwrap(),
+    );
+    let key = [17; 32];
+    let mut grant = Grant::new(GrantKind::Member);
+    grant.noise = Some(key.into());
+    grant.name = "member".into();
+    grant.expires_ms = (now + 2 * 60 * 60 * 1000) as u64;
+    node.roster
+        .grant(&node.identity.signer(), &grant, now)
+        .unwrap();
+    let renewal = Arc::new(
+        Renewal::new(
+            node.clone(),
+            Config {
+                temporary_every: Duration::from_millis(10),
+                ..Config::default()
+            },
+        )
+        .unwrap(),
+    );
+    let task = tokio::spawn(async move {
+        renewal
+            .run_with_clock(
+                |candidate| candidate == key,
+                || now,
+                |error| panic!("{error}"),
+            )
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let member = node
+                .roster
+                .snapshot()
+                .unwrap()
+                .members(now)
+                .into_iter()
+                .find(|member| member.noise_key == key)
+                .unwrap();
+            if member.expires_ms != (now + 2 * 60 * 60 * 1000) as u64 {
+                assert_eq!(member.expires_ms, (now + 30 * 24 * 60 * 60 * 1000) as u64);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+}
