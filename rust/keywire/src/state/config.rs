@@ -281,7 +281,11 @@ mod tests {
                 .is_err()
             );
         }
-        for d in [Duration::from_millis(999), Duration::from_secs(11)] {
+        for d in [
+            Duration::ZERO,
+            Duration::from_millis(999),
+            Duration::from_secs(11),
+        ] {
             assert!(
                 RequestOptions {
                     read_timeout: Some(d),
@@ -291,7 +295,11 @@ mod tests {
                 .is_err()
             );
         }
-        for d in [Duration::from_millis(999), Duration::from_secs(86401)] {
+        for d in [
+            Duration::ZERO,
+            Duration::from_millis(999),
+            Duration::from_secs(86401),
+        ] {
             assert!(
                 RequestOptions {
                     deadline: Some(d),
@@ -319,5 +327,18 @@ mod tests {
             .validate(100, timeout, true)
             .is_ok()
         );
+        for read_timeout in [Duration::from_secs(1), timeout] {
+            for deadline in [Duration::from_secs(1), Duration::from_secs(86400)] {
+                let validated = RequestOptions {
+                    read_timeout: Some(read_timeout),
+                    deadline: Some(deadline),
+                    ..Default::default()
+                }
+                .validate(100, timeout, true)
+                .unwrap();
+                assert_eq!(validated.read_timeout, read_timeout);
+                assert_eq!(validated.deadline, Some(deadline));
+            }
+        }
     }
 }

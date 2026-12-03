@@ -30,6 +30,7 @@ struct Attached {
 #[derive(Debug)]
 pub(super) struct Replicas {
     inner: Mutex<Attached>,
+    refresh_lock: Mutex<()>,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
 impl Default for Replicas {
@@ -37,6 +38,7 @@ impl Default for Replicas {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
             inner: Mutex::new(Attached::default()),
+            refresh_lock: Mutex::new(()),
             shutdown,
         }
     }
@@ -72,11 +74,16 @@ impl Replicas {
             return Err(error);
         }
         {
+            let work = state.begin_work().ok_or(Error::Stopped)?;
             let mut shutdown = self.shutdown.subscribe();
             let weak_state = Arc::downgrade(state);
             let weak_replicas = Arc::downgrade(self);
             let worker = async move {
+                let _work = work;
                 loop {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                     tokio::select! {
                         result = changed.changed() => if result.is_err() { break; },
                         _ = shutdown.changed() => break,
@@ -120,7 +127,7 @@ impl Replicas {
     }
 
     fn refresh(&self, state: &OwnedState) -> Result<(), Error> {
-        let _update = state.update.lock().map_err(|_| Error::Poisoned)?;
+        let _refresh = self.refresh_lock.lock().map_err(|_| Error::Poisoned)?;
         state.check()?;
         loop {
             let mut attached = self.inner.lock().map_err(|_| Error::Poisoned)?;
@@ -148,7 +155,7 @@ impl Replicas {
             }
             drop(attached);
             for name in &discard {
-                state.wakes.notify(name);
+                state.notify_rows(name);
             }
             let mut held = Vec::new();
             for name in &discard {
@@ -157,6 +164,8 @@ impl Replicas {
                 }
             }
             if !held.is_empty() {
+                let _update = state.update.lock().map_err(|_| Error::Poisoned)?;
+                state.check()?;
                 state.store.update(&mut |tx| {
                     for name in &held {
                         tx.discard(name)?;
@@ -172,7 +181,10 @@ impl Replicas {
                     shared::load(state.store.as_ref(), name, declaration.shared, state.limits)?,
                 );
             }
+            let _update = state.update.lock().map_err(|_| Error::Poisoned)?;
+            state.check()?;
             let mut attached = self.inner.lock().map_err(|_| Error::Poisoned)?;
+            state.check()?;
             for name in discard {
                 if let Some(replica) = attached.replicas.get_mut(&name) {
                     replica.generation = role.generation;
@@ -191,7 +203,7 @@ impl Replicas {
                     replica.generation = role.generation;
                     replica.synced = role.role == Some(crate::roster::state::Role::Owner);
                 }
-                state.wakes.notify(&name);
+                state.notify_rows(&name);
             }
             return Ok(());
         }
@@ -210,7 +222,9 @@ impl Replicas {
     }
 
     pub(super) fn check(&self, state: &OwnedState, name: &str) -> Result<(), Error> {
+        state.check()?;
         let attached = self.inner.lock().map_err(|_| Error::Poisoned)?;
+        state.check()?;
         let feed = attached.feed.as_ref().ok_or(Error::NotReady)?;
         let replica = attached.replicas.get(name).ok_or(Error::NotFound)?;
         let declaration = state.declarations.get(name).ok_or(Error::NotFound)?;
@@ -290,6 +304,14 @@ impl Replicas {
 
     pub(super) fn close(&self) {
         self.shutdown.send_replace(true);
+        let mut attached = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for replica in attached.replicas.values_mut() {
+            replica.index = None;
+            replica.synced = false;
+        }
+    }
+    pub(super) fn wait_idle(&self) -> Result<std::sync::MutexGuard<'_, ()>, Error> {
+        self.refresh_lock.lock().map_err(|_| Error::Poisoned)
     }
     pub(super) fn shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
         self.shutdown.subscribe()
@@ -358,7 +380,7 @@ mod tests {
             store.read_rows("shared", 0, 10, 1024).unwrap().rows.len(),
             2
         );
-        state.close().unwrap();
+        state.close_async().await.unwrap();
     }
 
     #[tokio::test]
@@ -404,7 +426,7 @@ mod tests {
         let page = store.read_rows("shared", 0, 10, 1024).unwrap();
         assert!(page.rows.is_empty());
         assert!(page.floor > 0);
-        state.close().unwrap();
+        state.close_async().await.unwrap();
     }
 
     #[tokio::test]
@@ -473,7 +495,7 @@ mod tests {
         .unwrap();
         assert!(matches!(state.get("shared", "held"), Err(Error::Stopped)));
         assert_eq!(store.read_rows("shared", 0, 10, 100).unwrap().rows.len(), 1);
-        state.close().unwrap();
+        state.close_async().await.unwrap();
     }
 
     #[tokio::test]
@@ -515,7 +537,7 @@ mod tests {
         state
             .update(|tx| tx.put("shared", "other", b"value"))
             .unwrap();
-        state.close().unwrap();
+        state.close_async().await.unwrap();
     }
 
     #[tokio::test]
@@ -540,7 +562,7 @@ mod tests {
                 tx.delete("shared", "a")
             })
             .unwrap();
-        first.close().unwrap();
+        first.close_async().await.unwrap();
         let reopened = Arc::new(
             OwnedState::open_with_clock(store.clone(), declarations(), limits, || 50).unwrap(),
         );
@@ -556,7 +578,7 @@ mod tests {
         let row = reopened.get("shared", "a").unwrap().unwrap();
         assert_eq!(row.data, b"new");
         assert_eq!((row.stamp.time_ms, row.stamp.counter), (1000, 3));
-        reopened.close().unwrap();
+        reopened.close_async().await.unwrap();
     }
 
     #[tokio::test]
@@ -609,7 +631,7 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(state.get("shared", "new"), Err(Error::Forbidden)));
-        state.close().unwrap();
+        state.close_async().await.unwrap();
     }
 
     #[tokio::test]
@@ -641,7 +663,7 @@ mod tests {
             .update(|tx| tx.put("admitted", "one", b"value"))
             .unwrap();
         assert!(!watch.next().await.unwrap().synced);
-        state.close().unwrap();
+        state.close_async().await.unwrap();
     }
 
     #[tokio::test]
@@ -674,7 +696,7 @@ mod tests {
             .unwrap();
         assert!(batch.reset && batch.rows.is_empty() && !batch.synced);
         assert!(matches!(watch.next().await, Err(Error::Forbidden)));
-        state.close().unwrap();
+        state.close_async().await.unwrap();
     }
 
     #[tokio::test]
@@ -701,7 +723,7 @@ mod tests {
         })
         .await
         .unwrap();
-        state.close().unwrap();
+        state.close_async().await.unwrap();
     }
 
     #[test]
@@ -778,6 +800,268 @@ mod tests {
         state.update(|tx| tx.put("shared", "c", b"c")).unwrap();
         let stamp = state.get("shared", "c").unwrap().unwrap().stamp;
         assert_eq!((stamp.time_ms, stamp.counter), (100, 2));
-        state.close().unwrap();
+        state.close_async().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn demotion_during_load_discards_owner_rows_even_after_repromotion() {
+        use crate::state::{
+            collections::Participants,
+            store::{CommandKey, Outcome, Page, Row, Stamp, StoreError, StoreTx},
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        struct Gated {
+            inner: MemStore,
+            armed: AtomicBool,
+            entered: mpsc::SyncSender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl Store for Gated {
+            fn open(&self) -> Result<[u8; 16], StoreError> {
+                self.inner.open()
+            }
+            fn update(
+                &self,
+                f: &mut dyn FnMut(&mut dyn StoreTx) -> Result<(), StoreError>,
+            ) -> Result<(), StoreError> {
+                self.inner.update(f)
+            }
+            fn read_rows(
+                &self,
+                name: &str,
+                after: u64,
+                limit: usize,
+                bytes: usize,
+            ) -> Result<Page, StoreError> {
+                if name == "secret" && limit > 1 && self.armed.swap(false, Ordering::AcqRel) {
+                    self.entered.send(()).map_err(|_| StoreError::Cancelled)?;
+                    self.release
+                        .lock()
+                        .map_err(|_| StoreError::Poisoned)?
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| StoreError::Cancelled)?;
+                }
+                self.inner.read_rows(name, after, limit, bytes)
+            }
+            fn outcome(&self, key: CommandKey) -> Result<Option<Outcome>, StoreError> {
+                self.inner.outcome(key)
+            }
+            fn close(&self) -> Result<(), StoreError> {
+                self.inner.close()
+            }
+        }
+        for regain_owner in [false, true] {
+            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let store = Arc::new(Gated {
+                inner: MemStore::new(MemLimits::default()).unwrap(),
+                armed: AtomicBool::new(false),
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            });
+            store
+                .update(&mut |tx| {
+                    for name in ["secret", "kv"] {
+                        tx.put(
+                            name,
+                            Row {
+                                id: "row".into(),
+                                data: b"value".to_vec(),
+                                stamp: Stamp {
+                                    time_ms: 1,
+                                    writer: [7; 32],
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let limits = Limits::default();
+            let mut admitted = Collection::shared("kv");
+            admitted.participants = Participants::Admitted;
+            let declarations = Declarations::new(
+                vec![
+                    Collection::shared("secret"),
+                    admitted,
+                    Collection::owned("items", crate::state::config::Access::MEMBERS),
+                ],
+                limits,
+                3,
+            )
+            .unwrap();
+            let state = Arc::new(OwnedState::open(store.clone(), declarations, limits).unwrap());
+            let feed = RoleFeed::new(Some(Role::Owner));
+            store.armed.store(true, Ordering::Release);
+            let attach = {
+                let state = state.clone();
+                let feed = feed.clone();
+                tokio::task::spawn_blocking(move || {
+                    state.attach(Attachment {
+                        local_key: [8; 32],
+                        role: feed,
+                    })
+                })
+            };
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            state
+                .update(|tx| tx.put("items", "independent", b"value"))
+                .unwrap();
+            feed.set(Some(Role::Member), false);
+            if regain_owner {
+                feed.set(Some(Role::Owner), false);
+            }
+            release_tx.send(()).unwrap();
+            attach.await.unwrap().unwrap();
+            if regain_owner {
+                assert!(state.get("secret", "row").unwrap().is_none());
+            } else {
+                assert!(matches!(state.get("secret", "row"), Err(Error::Forbidden)));
+            }
+            assert!(
+                store
+                    .read_rows("secret", 0, 10, 1024)
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
+            assert_eq!(state.get("kv", "row").unwrap().unwrap().data, b"value");
+            assert_eq!(
+                state.get("items", "independent").unwrap().unwrap().data,
+                b"value"
+            );
+            state.close_async().await.unwrap();
+        }
+        for mode in 0..3 {
+            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let store = Arc::new(Gated {
+                inner: MemStore::new(MemLimits::default()).unwrap(),
+                armed: AtomicBool::new(false),
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            });
+            let limits = Limits::default();
+            let declarations =
+                Declarations::new(vec![Collection::shared("secret")], limits, 1).unwrap();
+            let state = Arc::new(OwnedState::open(store.clone(), declarations, limits).unwrap());
+            let feed = RoleFeed::new(Some(Role::Member));
+            state
+                .attach(Attachment {
+                    local_key: [8; 32],
+                    role: feed.clone(),
+                })
+                .unwrap();
+            store.armed.store(true, Ordering::Release);
+            feed.set(Some(Role::Owner), false);
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let closing = match mode {
+                0 => {
+                    feed.set(Some(Role::Member), false);
+                    None
+                }
+                1 => {
+                    feed.end();
+                    None
+                }
+                _ => {
+                    let state = state.clone();
+                    Some(tokio::task::spawn_blocking(move || state.close()))
+                }
+            };
+            if mode == 2 {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !state.is_stopped() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            release_tx.send(()).unwrap();
+            if mode != 0 {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !state.is_stopped() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(matches!(state.get("secret", "row"), Err(Error::Stopped)));
+                if let Some(closing) = closing {
+                    closing.await.unwrap().unwrap();
+                }
+                let attached = state.replicas.inner.lock().unwrap();
+                assert!(attached.replicas.get("secret").unwrap().index.is_none());
+            } else {
+                assert!(matches!(state.get("secret", "row"), Err(Error::Forbidden)));
+                feed.set(Some(Role::Owner), false);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !matches!(state.get("secret", "row"), Ok(None)) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            state.close_async().await.unwrap();
+        }
+    }
+    #[test]
+    fn close_during_shared_transaction_rolls_back_and_returns_stopped() {
+        use std::sync::mpsc;
+        let limits = Limits::default();
+        let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+        let declarations =
+            Declarations::new(vec![Collection::shared("shared")], limits, 1).unwrap();
+        let state = Arc::new(OwnedState::open(store.clone(), declarations, limits).unwrap());
+        state
+            .attach(Attachment {
+                local_key: [7; 32],
+                role: RoleFeed::new(Some(Role::Owner)),
+            })
+            .unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let worker = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                state.update(|tx| {
+                    tx.put("shared", "row", b"value")?;
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                })
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let closing = {
+            let state = state.clone();
+            std::thread::spawn(move || state.close())
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !state.is_stopped() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "close did not stop State"
+            );
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+        assert!(matches!(worker.join().unwrap(), Err(Error::Stopped)));
+        closing.join().unwrap().unwrap();
+        assert!(
+            store
+                .read_rows("shared", 0, 10, 1024)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
     }
 }

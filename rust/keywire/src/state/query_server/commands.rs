@@ -48,6 +48,12 @@ impl std::fmt::Debug for CommandRoutes {
     }
 }
 impl CommandRoutes {
+    pub(super) fn stop_signal(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.commands.stop_signal()
+    }
+    pub(super) fn begin_work(&self) -> Option<crate::state::owned::WorkGuard> {
+        self.commands.begin_work()
+    }
     /// Create a bounded command registration table.
     pub fn new(
         commands: Arc<Commands>,
@@ -153,11 +159,11 @@ impl CommandRoutes {
         self.all_access.fetch_or(access.bits(), Ordering::AcqRel);
         Ok(())
     }
-    pub(super) fn freeze(&self) {
+    pub(super) fn freeze(&self) -> bool {
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .freeze();
+            .freeze()
     }
     pub(super) async fn serve_info(
         &self,
@@ -179,7 +185,7 @@ impl CommandRoutes {
         let limits = self.limits;
         let info = state::Info {
             versions: vec![wire::VERSION],
-            frame_bound: server.frame as u64,
+            frame_bound: server.frame() as u64,
             outcome_epoch: self.commands.epoch().to_vec().into(),
             outcome_age_ms: limits.outcome_age.as_millis() as u64,
             max_outcomes: limits.max_outcomes,
@@ -201,7 +207,7 @@ impl CommandRoutes {
         if matches!(
             tokio::time::timeout(
                 server.timeouts.request,
-                async_wire::write(stream.as_ref(), &env, server.frame)
+                async_wire::write(stream.as_ref(), &env, server.frame())
             )
             .await,
             Ok(Ok(()))
@@ -249,7 +255,9 @@ impl CommandRoutes {
         };
         let coordinator = self.commands.clone();
         let key = CommandKey { peer: peer.key, id };
+        let tracked_work = track_work();
         let mut task = tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             let _permit = permit;
             coordinator.status(key)
         });
@@ -350,7 +358,7 @@ impl CommandRoutes {
         if matches!(
             tokio::time::timeout(
                 server.timeouts.request,
-                async_wire::write(stream.as_ref(), &env, server.frame)
+                async_wire::write(stream.as_ref(), &env, server.frame())
             )
             .await,
             Ok(Ok(()))
@@ -381,6 +389,17 @@ impl CommandRoutes {
                 .map(|r| (r.access, r.handler.clone()))
         };
         let Some((allowed, route)) = route else {
+            if access == Access::GUESTS {
+                server
+                    .fail(
+                        stream.as_ref(),
+                        "forbidden",
+                        "this peer may not make this request",
+                        vec![],
+                    )
+                    .await;
+                return;
+            }
             let result = state::CommandResult {
                 outcome: Some(state::command_result::Outcome::Rejected(state::Rejected {
                     code: "unknown_command".into(),
@@ -398,7 +417,7 @@ impl CommandRoutes {
             if matches!(
                 tokio::time::timeout(
                     server.timeouts.request,
-                    async_wire::write(stream.as_ref(), &env, server.frame)
+                    async_wire::write(stream.as_ref(), &env, server.frame())
                 )
                 .await,
                 Ok(Ok(()))
@@ -462,6 +481,7 @@ impl CommandRoutes {
             return;
         }
         let (cancel, cancellation) = tokio::sync::watch::channel(false);
+        register_command_cancel(cancel.clone());
         let mut admission = if let Some(admit) = &route.admit {
             let Ok(permit) = server.admitting.clone().try_acquire_owned() else {
                 server
@@ -483,7 +503,9 @@ impl CommandRoutes {
             let admit_peer = peer.clone();
             let name = head.name.clone();
             let size = head.payload;
+            let tracked_work = track_work();
             let mut task = tokio::spawn(async move {
+                let _tracked_work = tracked_work;
                 let _permit = permit;
                 admit(ctx, admit_peer, name, size).await
             });
@@ -603,7 +625,9 @@ impl CommandRoutes {
         let payload = request.payload.to_vec();
         let key = CommandKey { peer: peer.key, id };
         let handler_admission = admission.clone();
+        let tracked_work = track_work();
         let mut task = tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             let _permit = permit;
             let _admission = handler_admission;
             commands.execute(
@@ -784,7 +808,7 @@ impl CommandRoutes {
         };
         let sent = if let Some(due) = due {
             let result = tokio::time::timeout_at(due, async {
-                async_wire::write(stream.as_ref(), &env, server.frame).await?;
+                async_wire::write(stream.as_ref(), &env, server.frame()).await?;
                 stream.drain().await.map_err(std::io::Error::other)?;
                 Ok::<(), wire::Error>(())
             })
@@ -794,7 +818,7 @@ impl CommandRoutes {
             }
             matches!(result, Ok(Ok(())))
         } else {
-            async_wire::write(stream.as_ref(), &env, server.frame)
+            async_wire::write(stream.as_ref(), &env, server.frame())
                 .await
                 .is_ok()
         };
@@ -863,7 +887,7 @@ async fn fail_by(
             })),
         };
         let result = tokio::time::timeout_at(deadline, async {
-            async_wire::write(stream, &env, server.frame).await?;
+            async_wire::write(stream, &env, server.frame()).await?;
             stream.drain().await.map_err(std::io::Error::other)?;
             Ok::<(), wire::Error>(())
         })

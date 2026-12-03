@@ -76,9 +76,25 @@ struct RefusalScope {
     version: Option<u32>,
     rejection: Option<Rejection>,
     admission: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    command_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    work: Option<crate::state::owned::WorkGuard>,
 }
 tokio::task_local! {
     static REFUSAL_SCOPE: std::cell::RefCell<RefusalScope>;
+}
+fn track_work() -> Option<crate::state::owned::WorkGuard> {
+    REFUSAL_SCOPE
+        .try_with(|scope| scope.borrow().work.as_ref().map(|work| work.child()))
+        .ok()
+        .flatten()
+}
+async fn optional_change(receiver: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    match receiver {
+        Some(receiver) => {
+            let _ = receiver.changed().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 pub(super) fn record_authorization_refusal(reason: Option<authorization::Error>) {
     let _ = REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().authorization = reason);
@@ -110,6 +126,15 @@ fn set_refusal_name(name: &str) {
 }
 fn set_refusal_peer(peer: Peer) {
     let _ = REFUSAL_SCOPE.try_with(|scope| scope.borrow_mut().peer = Some(peer));
+}
+fn register_command_cancel(cancel: tokio::sync::watch::Sender<bool>) {
+    let _ = REFUSAL_SCOPE.try_with(|scope| {
+        *scope
+            .borrow()
+            .command_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cancel);
+    });
 }
 pub(super) fn observe_refusal(code: &str, message: &str) {
     let values = REFUSAL_SCOPE
@@ -310,6 +335,9 @@ pub enum Error {
     /// Blob routes and server configuration differ.
     #[error("blob routes use different State limits or timeouts")]
     BlobLimits,
+    /// The default in-memory outcome coordinator could not be initialized.
+    #[error("failed to initialize state outcome coordinator: {0}")]
+    Initialization(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 /// A bounded State extension serving queries, commands, logs, rows, and channels.
 ///
@@ -318,16 +346,19 @@ pub struct QueryServer {
     service: u8,
     limits: Limits,
     timeouts: Timeouts,
-    frame: usize,
+    frame: std::sync::atomic::AtomicUsize,
     routes: Mutex<Table<Route>>,
     querying: Arc<Semaphore>,
     admitting: Arc<Semaphore>,
     guards: GuardSet,
-    commands: Option<Arc<CommandRoutes>>,
+    commands: Mutex<Option<Arc<CommandRoutes>>>,
+    default_commands: bool,
     logs: Option<Arc<LogRoutes>>,
     collections: Mutex<row_routes::Config>,
     channels: Mutex<channel_routes::Config>,
     blobs: Mutex<blob_routes::Config>,
+    empty_channels: Arc<ChannelRoutes>,
+    empty_blobs: Arc<BlobRoutes>,
     sync_routes: Mutex<Option<Arc<sync_routes::SyncRoutes>>>,
 }
 impl std::fmt::Debug for QueryServer {
@@ -336,11 +367,14 @@ impl std::fmt::Debug for QueryServer {
             .field("service", &self.service)
             .field("limits", &self.limits)
             .field("timeouts", &self.timeouts)
-            .field("frame", &self.frame)
+            .field("frame", &self.frame())
             .finish_non_exhaustive()
     }
 }
 impl QueryServer {
+    fn frame(&self) -> usize {
+        self.frame.load(std::sync::atomic::Ordering::Acquire)
+    }
     /// Create an empty query server with a caller-supplied route bound.
     pub fn new(
         service: u8,
@@ -449,11 +483,36 @@ impl QueryServer {
         }
         let frame = limits::frame_bound(limits, &[])?;
         let routes = Table::new(limits.max_name as usize, max_routes, false)?;
+        let logs = Some(match logs {
+            Some(logs) => logs,
+            None => LogRoutes::new(limits, 1)?,
+        });
+        let empty_channels = ChannelRoutes::new(limits, timeouts.request, 1)?;
+        let empty_blobs = BlobRoutes::new(limits, timeouts, 1)?;
+        let default_commands = commands.is_none();
+        let commands = match commands {
+            Some(commands) => Some(commands),
+            None => {
+                let declarations = super::collections::Declarations::new(Vec::new(), limits, 1)
+                    .map_err(|error| Error::Initialization(Box::new(error)))?;
+                let store = super::store::MemStore::new(super::store::MemLimits::default())
+                    .map_err(|error| Error::Initialization(Box::new(error)))?;
+                let state = super::owned::OwnedState::open(Arc::new(store), declarations, limits)
+                    .map_err(|error| Error::Initialization(Box::new(error)))?;
+                let coordinator = super::owned::commands::Commands::open(Arc::new(state))
+                    .map_err(|error| Error::Initialization(Box::new(error)))?;
+                Some(CommandRoutes::new(
+                    Arc::new(coordinator),
+                    timeouts.request,
+                    max_routes,
+                )?)
+            }
+        };
         Ok(Arc::new(Self {
             service,
             limits,
             timeouts,
-            frame,
+            frame: std::sync::atomic::AtomicUsize::new(frame),
             routes: Mutex::new(routes),
             querying: Arc::new(Semaphore::new(limits.querying as usize)),
             admitting: Arc::new(Semaphore::new(limits.commanding as usize)),
@@ -462,11 +521,14 @@ impl QueryServer {
                     as usize,
                 authorizer,
             ),
-            commands,
+            commands: Mutex::new(commands),
+            default_commands,
             logs,
             collections: Mutex::new(row_routes::Config::default()),
             channels: Mutex::new(channel_routes::Config::default()),
             blobs: Mutex::new(blob_routes::Config::default()),
+            empty_channels,
+            empty_blobs,
             sync_routes: Mutex::new(None),
         }))
     }
@@ -556,8 +618,17 @@ impl QueryServer {
         if config.routes.is_some() {
             return Err(registration::Error::Duplicate.into());
         }
+        let frame = limits::frame_bound(self.limits, &state.shared_limits())?;
         let sync =
             sync_routes::SyncRoutes::new(state.clone(), self.service, self.limits, self.timeouts)?;
+        if self.default_commands {
+            let coordinator = super::owned::commands::Commands::open(state.clone())
+                .map_err(|error| Error::Initialization(Box::new(error)))?;
+            let commands = CommandRoutes::new(Arc::new(coordinator), self.timeouts.request, 1)?;
+            *self.commands.lock().map_err(|_| Error::Poisoned)? = Some(commands);
+        }
+        self.frame
+            .store(frame, std::sync::atomic::Ordering::Release);
         *self.sync_routes.lock().map_err(|_| Error::Poisoned)? = Some(sync);
         config.routes = Some(Arc::new(row_routes::CollectionRoutes::new(
             state,
@@ -661,15 +732,16 @@ impl QueryServer {
     }
     /// Freeze registrations and create the extension for a network.
     pub fn extension(self: &Arc<Self>) -> Result<Extension, InvalidService> {
-        self.routes
+        let mut guests = self
+            .routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .freeze();
-        if let Some(commands) = &self.commands {
-            commands.freeze();
+        if let Some(commands) = &*self.commands.lock().unwrap_or_else(|e| e.into_inner()) {
+            guests |= commands.freeze();
         }
         if let Some(logs) = &self.logs {
-            logs.freeze();
+            guests |= logs.freeze();
         }
         self.collections
             .lock()
@@ -679,14 +751,14 @@ impl QueryServer {
             let mut channels = self.channels.lock().unwrap_or_else(|e| e.into_inner());
             channels.frozen = true;
             if let Some(routes) = &channels.routes {
-                routes.freeze();
+                guests |= routes.freeze();
             }
         }
         {
             let mut blobs = self.blobs.lock().unwrap_or_else(|e| e.into_inner());
             blobs.frozen = true;
             if let Some(routes) = &blobs.routes {
-                routes.freeze();
+                guests |= routes.freeze();
             }
         }
         let server = self.clone();
@@ -704,6 +776,9 @@ impl QueryServer {
             .clone();
         let connected = sync.clone();
         let ended = sync.clone();
+        if let Some(routes) = &collections {
+            guests |= routes.serves_guests();
+        }
         Extension::new(self.service, move |conn, stream| {
             let server = server.clone();
             async move {
@@ -712,11 +787,12 @@ impl QueryServer {
         })
         .map(|extension| {
             extension
+                .serve_guests(guests)
                 .on_attach(move |attachment| {
                     if let Some(collections) = &collections {
                         collections
                             .attach(attachment.clone())
-                            .map_err(|_| AttachError)?;
+                            .map_err(AttachError::with_source)?;
                     }
                     if guards.attach(attachment.role) {
                         Ok(())
@@ -741,15 +817,37 @@ impl QueryServer {
         self.guards.reauthorize().await.map_err(|_| Error::Revision)
     }
     async fn serve(&self, conn: Conn, stream: Stream) {
-        let observer = self
-            .collections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_refused
-            .clone();
-        let peer = conn.peer().cloned();
-        REFUSAL_SCOPE
-            .scope(
+        let (observer, stop, work, attached) = {
+            let config = self.collections.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                config.on_refused.clone(),
+                config.routes.as_ref().map(|routes| routes.stop_signal()),
+                config
+                    .routes
+                    .as_ref()
+                    .and_then(|routes| routes.begin_work()),
+                config.routes.is_some(),
+            )
+        };
+        let (stop, work, attached) = if attached {
+            (stop, work, true)
+        } else {
+            let commands = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                commands.as_ref().map(|commands| commands.stop_signal()),
+                commands.as_ref().and_then(|commands| commands.begin_work()),
+                commands.is_some(),
+            )
+        };
+        if attached && work.is_none() {
+            let _ = stream.reset(1).await;
+            return;
+        }
+        let peer = conn.state_peer();
+        let command_cancel = Arc::new(Mutex::new(None));
+        let stream = Arc::new(stream);
+        let reset = {
+            let request = REFUSAL_SCOPE.scope(
                 std::cell::RefCell::new(RefusalScope {
                     observer,
                     peer,
@@ -758,13 +856,36 @@ impl QueryServer {
                     version: None,
                     rejection: None,
                     admission: None,
+                    command_cancel: command_cancel.clone(),
+                    work: work.as_ref().map(|work| work.child()),
                 }),
-                self.serve_inner(conn, stream),
-            )
-            .await;
+                self.serve_inner(conn, stream.clone()),
+            );
+            tokio::pin!(request);
+            if let Some(mut stop) = stop {
+                if *stop.borrow() {
+                    true
+                } else {
+                    tokio::select! {
+                        _ = &mut request => false,
+                        _ = stop.changed() => {
+                            if let Some(cancel) = command_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                cancel.send_replace(true);
+                            }
+                            true
+                        }
+                    }
+                }
+            } else {
+                request.await;
+                false
+            }
+        };
+        if reset {
+            let _ = stream.reset(1).await;
+        }
     }
-    async fn serve_inner(&self, conn: Conn, stream: Stream) {
-        let stream = Arc::new(stream);
+    async fn serve_inner(&self, conn: Conn, stream: Arc<Stream>) {
         stream.set_write_compression(false);
         let counts = wire::Counts {
             page_entries: self.limits.page_entries as usize,
@@ -774,7 +895,7 @@ impl QueryServer {
             self.timeouts.request,
             async_wire::read_head(
                 stream.as_ref(),
-                self.frame,
+                self.frame(),
                 self.limits.max_name as usize,
                 counts,
             ),
@@ -804,11 +925,15 @@ impl QueryServer {
             }
             return;
         }
-        let Some(mut peer) = conn.peer().cloned() else {
+        let Some(mut peer) = conn.state_peer() else {
             let _ = stream.reset(1).await;
             return;
         };
         if head.body == 11 {
+            if peer.role == Role::Guest {
+                let _ = stream.reset(1).await;
+                return;
+            }
             let sync = self
                 .sync_routes
                 .lock()
@@ -821,7 +946,9 @@ impl QueryServer {
             }
             return;
         }
-        let Some((Role::Owner, remote)) = conn.admitted() else {
+        let Some((Role::Owner, remote)) =
+            conn.state_admitted().filter(|_| self.guards.serves_owned())
+        else {
             self.fail(
                 stream.as_ref(),
                 "forbidden",
@@ -833,10 +960,10 @@ impl QueryServer {
         };
         peer.role = remote;
         set_refusal_peer(peer.clone());
-        let access = if remote == Role::Owner {
-            Access::NODES
-        } else {
-            Access::MEMBERS
+        let access = match remote {
+            Role::Owner => Access::NODES,
+            Role::Member => Access::MEMBERS,
+            Role::Guest => Access::GUESTS,
         };
         if head.body == 8 || head.body == 9 {
             let routes = self
@@ -845,13 +972,10 @@ impl QueryServer {
                 .unwrap_or_else(|e| e.into_inner())
                 .routes
                 .clone();
-            if let Some(routes) = routes {
-                routes
-                    .serve(self, conn, stream.clone(), head, peer, access)
-                    .await;
-            } else {
-                let _ = stream.reset(0).await;
-            }
+            routes
+                .unwrap_or_else(|| self.empty_blobs.clone())
+                .serve(self, conn, stream.clone(), head, peer, access)
+                .await;
             return;
         }
         if head.body == wire::BODY_OPEN_CHANNEL {
@@ -861,13 +985,10 @@ impl QueryServer {
                 .unwrap_or_else(|e| e.into_inner())
                 .routes
                 .clone();
-            if let Some(routes) = routes {
-                routes
-                    .serve(self, conn, stream.clone(), head, peer, access)
-                    .await;
-            } else {
-                let _ = stream.reset(0).await;
-            }
+            routes
+                .unwrap_or_else(|| self.empty_channels.clone())
+                .serve(self, conn, stream.clone(), head, peer, access)
+                .await;
             return;
         }
         if head.body == 3 {
@@ -882,7 +1003,23 @@ impl QueryServer {
                     .serve(self, conn, stream.clone(), head, peer, access)
                     .await;
             } else {
-                let _ = stream.reset(0).await;
+                match head.rest().await {
+                    Ok(state::Envelope {
+                        body: Some(Body::Subscribe(request)),
+                        ..
+                    }) => {
+                        self.fail(
+                            stream.as_ref(),
+                            "not_found",
+                            &format!("no collection {}", request.collection),
+                            vec![],
+                        )
+                        .await;
+                    }
+                    _ => {
+                        let _ = stream.reset(0).await;
+                    }
+                }
             }
             return;
         }
@@ -890,13 +1027,26 @@ impl QueryServer {
             if let Some(logs) = &self.logs {
                 logs.serve(self, conn, stream.clone(), head, peer, access)
                     .await;
+            } else if access == Access::GUESTS {
+                self.fail(
+                    stream.as_ref(),
+                    "forbidden",
+                    "this peer may not make this request",
+                    vec![],
+                )
+                .await;
             } else {
                 let _ = stream.reset(0).await;
             }
             return;
         }
+        let commands = self
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if head.body == BODY_INFO {
-            if let Some(commands) = &self.commands {
+            if let Some(commands) = &commands {
                 commands.serve_info(self, stream.clone(), head).await;
             } else {
                 let _ = stream.reset(0).await;
@@ -904,20 +1054,36 @@ impl QueryServer {
             return;
         }
         if head.body == BODY_READ_OUTCOME {
-            if let Some(commands) = &self.commands {
+            if let Some(commands) = &commands {
                 commands
                     .serve_outcome(self, conn, stream.clone(), head, peer, access)
                     .await;
+            } else if access == Access::GUESTS {
+                self.fail(
+                    stream.as_ref(),
+                    "forbidden",
+                    "this peer may not make this request",
+                    vec![],
+                )
+                .await;
             } else {
                 let _ = stream.reset(0).await;
             }
             return;
         }
         if head.body == wire::BODY_COMMAND {
-            if let Some(commands) = &self.commands {
+            if let Some(commands) = &commands {
                 commands
                     .serve(self, conn, stream.clone(), head, peer, access)
                     .await;
+            } else if access == Access::GUESTS {
+                self.fail(
+                    stream.as_ref(),
+                    "forbidden",
+                    "this peer may not make this request",
+                    vec![],
+                )
+                .await;
             } else {
                 let _ = stream.reset(0).await;
             }
@@ -934,6 +1100,16 @@ impl QueryServer {
                 .map(|r| (r.access, r.handler.clone()))
         };
         let Some((allowed, route)) = route else {
+            if access == Access::GUESTS {
+                self.fail(
+                    stream.as_ref(),
+                    "forbidden",
+                    "this peer may not make this request",
+                    vec![],
+                )
+                .await;
+                return;
+            }
             self.fail(
                 stream.as_ref(),
                 "not_found",
@@ -1012,7 +1188,9 @@ impl QueryServer {
             let admit_peer = peer.clone();
             let name = head.name.clone();
             let payload = head.payload;
+            let tracked_work = track_work();
             let mut task = tokio::spawn(async move {
+                let _tracked_work = tracked_work;
                 let _permit = permit;
                 admit(ctx, admit_peer, name, payload).await
             });
@@ -1154,7 +1332,9 @@ impl QueryServer {
         let handler_admission = admission.clone();
         let handler = route.handler.clone();
         let handler_context = context.clone();
+        let tracked_work = track_work();
         let mut task = tokio::spawn(async move {
+            let _tracked_work = tracked_work;
             let _permit = handler_permit;
             let _admission = handler_admission;
             handler(handler_context, peer, query.args.to_vec()).await
@@ -1257,14 +1437,14 @@ impl QueryServer {
             matches!(
                 tokio::time::timeout(
                     self.timeouts.request,
-                    async_wire::write(stream.as_ref(), &env, self.frame),
+                    async_wire::write(stream.as_ref(), &env, self.frame()),
                 )
                 .await,
                 Ok(Ok(()))
             )
         } else if let Some(deadline) = due {
             let result = tokio::time::timeout_at(deadline, async {
-                async_wire::write(stream.as_ref(), &env, self.frame).await?;
+                async_wire::write(stream.as_ref(), &env, self.frame()).await?;
                 stream.drain().await.map_err(std::io::Error::other)?;
                 Ok::<(), wire::Error>(())
             })
@@ -1277,13 +1457,13 @@ impl QueryServer {
             matches!(
                 tokio::time::timeout(
                     self.timeouts.request,
-                    async_wire::write(stream.as_ref(), &env, self.frame),
+                    async_wire::write(stream.as_ref(), &env, self.frame()),
                 )
                 .await,
                 Ok(Ok(()))
             )
         } else {
-            async_wire::write(stream.as_ref(), &env, self.frame)
+            async_wire::write(stream.as_ref(), &env, self.frame())
                 .await
                 .is_ok()
         };
@@ -1343,7 +1523,7 @@ impl QueryServer {
                 })),
             };
             let result = tokio::time::timeout_at(deadline, async {
-                async_wire::write(stream, &env, self.frame).await?;
+                async_wire::write(stream, &env, self.frame()).await?;
                 stream.drain().await.map_err(std::io::Error::other)?;
                 Ok::<(), wire::Error>(())
             })
@@ -1391,7 +1571,7 @@ impl QueryServer {
         };
         match tokio::time::timeout(
             self.timeouts.request,
-            async_wire::write(stream, &env, self.frame),
+            async_wire::write(stream, &env, self.frame()),
         )
         .await
         {
@@ -1405,9 +1585,10 @@ impl QueryServer {
     }
 }
 fn still_allowed(conn: &Conn, access: Access) -> bool {
-    match conn.admitted() {
+    match conn.state_admitted() {
         Some((Role::Owner, Role::Owner)) => access.contains(Access::NODES),
         Some((Role::Owner, Role::Member)) => access.contains(Access::MEMBERS),
+        Some((Role::Owner, Role::Guest)) => access.contains(Access::GUESTS),
         _ => false,
     }
 }

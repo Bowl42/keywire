@@ -206,11 +206,11 @@ impl ChannelRoutes {
         )?;
         Ok(())
     }
-    pub(super) fn freeze(&self) {
+    pub(super) fn freeze(&self) -> bool {
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .freeze();
+            .freeze()
     }
     pub(super) async fn serve(
         &self,
@@ -229,6 +229,17 @@ impl ChannelRoutes {
                 .map(|r| (r.access, r.handler.clone()))
         };
         let Some((allowed, route)) = route else {
+            if access == Access::GUESTS {
+                server
+                    .fail(
+                        stream.as_ref(),
+                        "forbidden",
+                        "this peer may not make this request",
+                        vec![],
+                    )
+                    .await;
+                return;
+            }
             server
                 .fail(
                     stream.as_ref(),
@@ -325,7 +336,9 @@ impl ChannelRoutes {
             let admit_peer = peer.clone();
             let name = head.name.clone();
             let size = head.payload;
+            let tracked_work = track_work();
             let mut task = tokio::spawn(async move {
+                let _tracked_work = tracked_work;
                 let _permit = permit;
                 admit(context, admit_peer, name, size).await
             });
@@ -451,13 +464,13 @@ impl ChannelRoutes {
             matches!(
                 tokio::time::timeout_at(
                     due,
-                    async_wire::write(stream.as_ref(), &response, server.frame)
+                    async_wire::write(stream.as_ref(), &response, server.frame())
                 )
                 .await,
                 Ok(Ok(()))
             )
         } else {
-            async_wire::write(stream.as_ref(), &response, server.frame)
+            async_wire::write(stream.as_ref(), &response, server.frame())
                 .await
                 .is_ok()
         };
@@ -487,7 +500,7 @@ impl ChannelRoutes {
         let channel = ServerChannel {
             inner: Arc::new(Shared {
                 stream: stream.clone(),
-                frame: server.frame,
+                frame: server.frame(),
                 limits: self.limits,
                 guard: guard.clone(),
                 context: context.clone(),
@@ -502,7 +515,7 @@ impl ChannelRoutes {
         let input_stream = stream.clone();
         let input_cancel = cancel.clone();
         let limits = self.limits;
-        let frame = server.frame;
+        let frame = server.frame();
         let reader = Monitor(tokio::spawn(async move {
             read_channel(input_stream, frame, limits, tx, end_tx).await;
             input_cancel.send_replace(true);
@@ -513,7 +526,9 @@ impl ChannelRoutes {
         let handler_admission = admission.clone();
         let handler_slot = Arc::new(slot);
         let serving_slot = handler_slot.clone();
+        let tracked_work = track_work();
         let mut task = tokio::spawn(async move {
+            let _tracked_work = tracked_work;
             let _slot = handler_slot;
             let _admission = handler_admission;
             handler(
@@ -834,7 +849,7 @@ async fn raw_failure(server: &QueryServer, stream: &Stream, code: &str, message:
     if matches!(
         tokio::time::timeout(
             server.timeouts.request,
-            async_wire::write(stream, &env, server.frame)
+            async_wire::write(stream, &env, server.frame())
         )
         .await,
         Ok(Ok(()))

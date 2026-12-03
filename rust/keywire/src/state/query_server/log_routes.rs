@@ -64,6 +64,7 @@ pub struct LogRoutes {
     pub(super) limits: Limits,
     routes: Mutex<Table<Route>>,
     wakes: Arc<Wakes>,
+    changes: tokio::sync::watch::Sender<u64>,
     workers: Arc<Semaphore>,
 }
 impl std::fmt::Debug for LogRoutes {
@@ -77,6 +78,7 @@ impl LogRoutes {
     /// Create a prefix table with caller-supplied State and registration bounds.
     pub fn new(limits: Limits, max_routes: usize) -> Result<Arc<Self>, Error> {
         let limits = limits.with_defaults()?;
+        let (changes, _) = tokio::sync::watch::channel(0);
         Ok(Arc::new(Self {
             limits,
             routes: Mutex::new(Table::new(limits.max_name as usize, max_routes, true)?),
@@ -84,6 +86,7 @@ impl LogRoutes {
                 (limits.commanding + limits.querying + limits.reading + limits.authorize_queue)
                     as usize,
             ),
+            changes,
             workers: Arc::new(Semaphore::new(limits.reading as usize)),
         }))
     }
@@ -108,12 +111,16 @@ impl LogRoutes {
     /// are queued by this method.
     pub fn notify(&self, name: &str) {
         self.wakes.notify(name);
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
-    pub(super) fn freeze(&self) {
+    pub(super) fn change_signal(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+    pub(super) fn freeze(&self) -> bool {
         self.routes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .freeze();
+            .freeze()
     }
     pub(super) async fn serve(
         &self,
@@ -159,6 +166,17 @@ impl LogRoutes {
                 .map(|r| (r.access, r.handler.clone()))
         };
         let Some((allowed, route)) = route else {
+            if access == Access::GUESTS {
+                server
+                    .fail(
+                        stream.as_ref(),
+                        "forbidden",
+                        "this peer may not make this request",
+                        vec![],
+                    )
+                    .await;
+                return;
+            }
             server
                 .fail(
                     stream.as_ref(),
@@ -276,7 +294,9 @@ impl Exchange<'_> {
             deadline: None,
         };
         let max_bytes = self.logs.limits.page_bytes as usize;
+        let tracked_work = track_work();
         let mut task = tokio::task::spawn_blocking(move || {
+            let _tracked_work = tracked_work;
             let _permit = permit;
             source.read_log(context, peer, &name, from, limit, max_bytes)
         });
@@ -341,7 +361,7 @@ impl Exchange<'_> {
         if matches!(
             tokio::time::timeout(
                 self.server.timeouts.request,
-                async_wire::write(self.stream.as_ref(), &env, self.server.frame)
+                async_wire::write(self.stream.as_ref(), &env, self.server.frame())
             )
             .await,
             Ok(Ok(()))
@@ -356,7 +376,7 @@ impl Exchange<'_> {
             version: if self.first { wire::VERSION } else { 0 },
             body: Some(Body::Log(batch)),
         };
-        if async_wire::write(self.stream.as_ref(), &env, self.server.frame)
+        if async_wire::write(self.stream.as_ref(), &env, self.server.frame())
             .await
             .is_err()
         {
@@ -381,8 +401,16 @@ impl Exchange<'_> {
             return;
         };
         let mut changed = wake.sender.subscribe();
+        let mut views_changed = self
+            .server
+            .collections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .routes
+            .as_ref()
+            .map(|routes| routes.view_signal());
         let input = self.stream.clone();
-        let frame = self.server.frame;
+        let frame = self.server.frame();
         let counts = wire::Counts {
             page_entries: self.logs.limits.page_entries as usize,
             max_collections: self.logs.limits.max_collections as usize,
@@ -401,7 +429,7 @@ impl Exchange<'_> {
                 self.forbidden().await;
                 break;
             };
-            let Some((Role::Owner, remote)) = self.conn.admitted() else {
+            let Some((Role::Owner, remote)) = self.conn.state_admitted() else {
                 self.forbidden().await;
                 break;
             };
@@ -446,7 +474,7 @@ impl Exchange<'_> {
             }
             let count = page.entries.len() as u64;
             if reset || first || count > 0 {
-                if self.conn.admitted() != Some((Role::Owner, remote)) {
+                if self.conn.state_admitted() != Some((Role::Owner, remote)) {
                     self.guard.refresh();
                     continue;
                 }
@@ -472,7 +500,7 @@ impl Exchange<'_> {
             if from < page.head {
                 continue;
             }
-            tokio::select! { _ = changed.changed() => {}, _ = self.guard.denied() => { self.forbidden().await; break; }, _ = &mut monitor.0 => break, _ = self.stream.ended() => break }
+            tokio::select! { _ = changed.changed() => {}, _ = optional_change(&mut views_changed) => {}, _ = self.guard.denied() => { self.forbidden().await; break; }, _ = &mut monitor.0 => break, _ = self.stream.ended() => break }
         }
         let _ = self.stream.close().await;
     }

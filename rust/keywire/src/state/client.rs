@@ -28,6 +28,13 @@ impl Opener for Conn {
         self.open_extension_stream(service, compressed).await
     }
 }
+impl Opener for crate::guest_connection::GuestConn {
+    async fn open(&self, service: u8, compressed: bool) -> Result<Stream, network::Error> {
+        self.open_extension(service, compressed)
+            .await
+            .map_err(network::Error::GuestDial)
+    }
+}
 /// An opener that follows a device across connections in a network.
 #[derive(Debug, Clone)]
 pub struct PeerOpener {

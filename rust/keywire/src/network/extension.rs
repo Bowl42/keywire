@@ -188,9 +188,41 @@ pub struct Attachment {
     pub role: RoleFeed,
 }
 /// An extension declined attachment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("extension attachment failed")]
-pub struct AttachError;
+#[derive(Debug, Clone)]
+pub struct AttachError {
+    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
+}
+/// An attachment failure without a more specific cause.
+#[allow(non_upper_case_globals)]
+pub const AttachError: AttachError = AttachError { source: None };
+impl AttachError {
+    /// Preserve the local error that caused an extension to decline attachment.
+    pub fn with_source(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self {
+            source: Some(Arc::new(error)),
+        }
+    }
+}
+impl std::fmt::Display for AttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("extension attachment failed")
+    }
+}
+impl PartialEq for AttachError {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.source, &other.source) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+impl Eq for AttachError {}
+impl std::error::Error for AttachError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|error| error as _)
+    }
+}
 
 #[cfg(test)]
 mod tests {

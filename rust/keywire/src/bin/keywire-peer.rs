@@ -3071,6 +3071,7 @@ fn check_statement(roster: &keywire::roster::store::Roster, data: &[u8]) -> Stri
             let role = match who.role {
                 keywire::roster::state::Role::Member => 1,
                 keywire::roster::state::Role::Owner => 2,
+                keywire::roster::state::Role::Guest => 3,
             };
             format!("ok {role} {}", hex(&who.noise))
         }

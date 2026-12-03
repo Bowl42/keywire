@@ -214,5 +214,5 @@ async fn go_state_operations_and_shared_replication() {
     .await
     .unwrap();
     network.close();
-    state.close().unwrap();
+    state.close_async().await.unwrap();
 }

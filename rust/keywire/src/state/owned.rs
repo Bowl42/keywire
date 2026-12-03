@@ -92,7 +92,9 @@ pub struct OwnedState {
     commands_open: AtomicBool,
     wakes: Arc<Wakes>,
     replicas: Arc<replicas::Replicas>,
+    work: Arc<Work>,
     push: tokio::sync::watch::Sender<u64>,
+    view_changes: tokio::sync::watch::Sender<u64>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 impl std::fmt::Debug for OwnedState {
@@ -131,6 +133,7 @@ impl OwnedState {
         let epoch = store.open()?;
         let live = live::Live::new(limits.live_rows, limits.live_bytes)?;
         let (push, _) = tokio::sync::watch::channel(0);
+        let (view_changes, _) = tokio::sync::watch::channel(0);
         Ok(Self {
             store,
             live: std::sync::RwLock::new(live),
@@ -146,7 +149,9 @@ impl OwnedState {
                     as usize,
             ),
             replicas: Arc::new(replicas::Replicas::default()),
+            work: Arc::new(Work::default()),
             push,
+            view_changes,
             clock: Arc::new(clock),
         })
     }
@@ -166,11 +171,24 @@ impl OwnedState {
     pub(crate) fn declaration(&self, name: &str) -> Option<Collection> {
         self.declarations.get(name).cloned()
     }
+    pub(crate) fn serves_guests(&self) -> bool {
+        self.declarations.serves_guests()
+    }
     pub(crate) fn wake(&self, name: &str, view: bool) -> Option<Wake> {
         self.wakes.acquire(if view { "\0view" } else { name })
     }
     /// Notify subscriptions that peer-specific views may have changed.
     pub fn views_changed(&self) {
+        if !self.is_stopped() {
+            self.wakes.notify_all();
+            self.view_changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+    pub(crate) fn view_signal(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.view_changes.subscribe()
+    }
+    pub(crate) fn notify_rows(&self, name: &str) {
+        self.wakes.notify(name);
         self.wakes.notify("\0view");
     }
     pub(crate) fn is_stopped(&self) -> bool {
@@ -327,7 +345,7 @@ impl OwnedState {
                 .declarations
                 .get(&name)
                 .is_some_and(|d| d.mode == Mode::Shared);
-            self.wakes.notify(&name);
+            self.notify_rows(&name);
         }
         if shared_changed {
             self.push.send_modify(|n| *n = n.wrapping_add(1));
@@ -360,15 +378,84 @@ impl OwnedState {
             closed,
         })
     }
-    /// Stop the facade and close its store. Repeated closes are harmless.
+    /// Stop the facade, wait for serving work, and close its store.
+    ///
+    /// This blocks the calling thread. In asynchronous code use
+    /// [`Self::close_async`] so that other tasks can finish shutting down.
+    /// Repeated closes are harmless.
     pub fn close(&self) -> Result<(), Error> {
-        let _guard = self.update.lock().map_err(|_| Error::Poisoned)?;
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        self.work.stop();
         self.stop();
+        self.work.wait();
+        let _refresh = self.replicas.wait_idle()?;
+        let _guard = self.update.lock().map_err(|_| Error::Poisoned)?;
         self.store.close()?;
         Ok(())
+    }
+    /// Stop the facade without blocking the asynchronous executor.
+    pub async fn close_async(self: &Arc<Self>) -> Result<(), Error> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.close())
+            .await
+            .map_err(|_| Error::Poisoned)?
+    }
+    pub(crate) fn begin_work(&self) -> Option<WorkGuard> {
+        self.work.begin()
+    }
+}
+
+/// Tracks serving work without retaining a queue of tasks.
+#[derive(Debug, Default)]
+pub(crate) struct Work {
+    inner: Mutex<WorkCount>,
+    idle: std::sync::Condvar,
+}
+#[derive(Debug, Default)]
+struct WorkCount {
+    stopping: bool,
+    active: usize,
+}
+impl Work {
+    fn begin(self: &Arc<Self>) -> Option<WorkGuard> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.stopping {
+            return None;
+        }
+        inner.active += 1;
+        Some(WorkGuard(self.clone()))
+    }
+    fn stop(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopping = true;
+    }
+    fn wait(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.active != 0 {
+            inner = self.idle.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+/// A live unit of serving work; children may outlive their parent.
+pub(crate) struct WorkGuard(Arc<Work>);
+impl WorkGuard {
+    pub(crate) fn child(&self) -> Self {
+        let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active += 1;
+        Self(self.0.clone())
+    }
+}
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active -= 1;
+        if inner.active == 0 {
+            self.0.idle.notify_all();
+        }
     }
 }
 /// A local subscription to a collection's committed rows.
@@ -681,5 +768,69 @@ impl Tx<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::Work;
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+
+    #[test]
+    fn stopping_rejects_new_work_but_waits_for_children() {
+        let work = Arc::new(Work::default());
+        let parent = work.begin().unwrap();
+        work.stop();
+        assert!(work.begin().is_none());
+        let child = parent.child();
+        let (finished, done) = mpsc::sync_channel(1);
+        let waiter = {
+            let work = work.clone();
+            std::thread::spawn(move || {
+                work.wait();
+                finished.send(()).unwrap();
+            })
+        };
+        drop(parent);
+        assert!(done.recv_timeout(Duration::from_millis(30)).is_err());
+        drop(child);
+        done.recv_timeout(Duration::from_secs(1)).unwrap();
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn commits_wake_views_and_views_changed_wakes_all_rows() {
+        use crate::state::{
+            collections::{Collection, Declarations},
+            config::Access,
+            limits::Limits,
+            store::{MemLimits, MemStore},
+        };
+        let limits = Limits::default();
+        let state = super::OwnedState::open(
+            Arc::new(MemStore::new(MemLimits::default()).unwrap()),
+            Declarations::new(vec![Collection::owned("items", Access::MEMBERS)], limits, 1)
+                .unwrap(),
+            limits,
+        )
+        .unwrap();
+        let row = state.wake("other", false).unwrap();
+        let view = state.wake("view", true).unwrap();
+        let mut row_changes = row.sender.subscribe();
+        let mut view_changes = view.sender.subscribe();
+        let mut all_changes = state.view_signal();
+        state.update(|tx| tx.put("items", "a", b"value")).unwrap();
+        assert!(!row_changes.has_changed().unwrap());
+        assert!(view_changes.has_changed().unwrap());
+        view_changes.borrow_and_update();
+        state.views_changed();
+        assert!(row_changes.has_changed().unwrap());
+        assert!(view_changes.has_changed().unwrap());
+        assert!(all_changes.has_changed().unwrap());
+        row_changes.borrow_and_update();
+        state.close().unwrap();
     }
 }

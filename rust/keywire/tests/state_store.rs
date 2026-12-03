@@ -513,3 +513,240 @@ fn memory_outcome_time_boundaries_are_unsigned_and_strict() {
         .unwrap();
     assert_eq!(store.outcome(key(3)).unwrap().unwrap().at, u64::MAX);
 }
+
+#[test]
+fn pages_are_committed_snapshots_during_atomic_updates() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+    store
+        .update(&mut |tx| {
+            tx.put("c", row("a", b"0", false))?;
+            tx.put("c", row("b", b"0", false))?;
+            Ok(())
+        })
+        .unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let store = store.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            for i in 1..=100 {
+                let data = i.to_string();
+                store
+                    .update(&mut |tx| {
+                        tx.put("c", row("a", data.as_bytes(), false))?;
+                        tx.put("c", row("b", data.as_bytes(), false))?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            done.store(true, Ordering::Release);
+        })
+    };
+    loop {
+        let page = store.read_rows("c", 0, 10, 1024).unwrap();
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].data, page.rows[1].data);
+        assert_eq!(page.rows[1].version, page.head);
+        if done.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    writer.join().unwrap();
+}
+
+#[test]
+fn paged_readers_converge_after_concurrent_tombstone_compaction() {
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    let store = Arc::new(MemStore::new(MemLimits::default()).unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let store = store.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            for i in 0..200 {
+                let id = (i % 17).to_string();
+                if i % 5 == 4 {
+                    store
+                        .update(&mut |tx| {
+                            tx.put("c", row(&id, b"", true))?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    store
+                        .update(&mut |tx| {
+                            if tx.tombstones("c")? > 2
+                                && let Some(old) = tx.oldest_tombstone("c")?
+                            {
+                                tx.purge("c", &old)?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                } else {
+                    let value = i.to_string();
+                    store
+                        .update(&mut |tx| {
+                            tx.put("c", row(&id, value.as_bytes(), false))?;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }
+            done.store(true, Ordering::Release);
+        })
+    };
+    let mut held = BTreeMap::new();
+    let mut after = 0;
+    let mut started = 0;
+    let mut read = || {
+        let page = store.read_rows("c", after, 3, 1 << 20).unwrap();
+        if after == 0 {
+            started = page.floor;
+        } else if page.floor > started.max(after) {
+            held.clear();
+            after = 0;
+            return;
+        }
+        for row in page.rows {
+            assert!(row.version > after);
+            after = row.version;
+            held.insert(row.id.clone(), row);
+        }
+        if !page.more {
+            after = after.max(page.head);
+        }
+    };
+    while !done.load(Ordering::Acquire) {
+        read();
+    }
+    writer.join().unwrap();
+    for _ in 0..100 {
+        read();
+    }
+    let expected: BTreeMap<_, _> = store
+        .read_rows("c", 0, 100, 1 << 20)
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter(|r| !r.deleted)
+        .map(|r| (r.id, r.data))
+        .collect();
+    let actual: BTreeMap<_, _> = held
+        .into_values()
+        .filter(|r| !r.deleted)
+        .map(|r| (r.id, r.data))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn store_versions_and_pages_follow_changes_across_collections() {
+    let store = MemStore::new(MemLimits::default()).unwrap();
+    let mut versions = Vec::new();
+    store
+        .update(&mut |tx| {
+            versions.push(tx.put("c", row("a", b"12345", false))?);
+            versions.push(tx.put("c", row("b", b"12345", false))?);
+            versions.push(tx.put("d", row("a", b"1", false))?);
+            versions.push(tx.put("c", row("a", b"second", false))?);
+            Ok(())
+        })
+        .unwrap();
+    assert!(versions.windows(2).all(|pair| pair[0] < pair[1]));
+    let page = store.read_rows("c", 0, 10, 1024).unwrap();
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b", "a"]
+    );
+    assert_eq!(page.head, versions[3]);
+    let page = store.read_rows("c", 0, 1, 1024).unwrap();
+    assert!(page.more);
+    assert_eq!(page.rows.len(), 1);
+    let page = store.read_rows("c", 0, 10, 1).unwrap();
+    assert!(page.more);
+    assert_eq!(page.rows.len(), 1);
+    let rest = store
+        .read_rows("c", page.rows[0].version, 10, 1024)
+        .unwrap();
+    assert!(!rest.more);
+    assert_eq!(rest.rows[0].data, b"second");
+}
+
+#[test]
+fn store_keeps_exact_stamps_and_discard_is_local() {
+    use keywire::state::store::Stamp;
+    let store = MemStore::new(MemLimits::default()).unwrap();
+    let stamp = Stamp {
+        time_ms: (1 << 53) - 1,
+        counter: u32::MAX,
+        writer: [7; 32],
+    };
+    store
+        .update(&mut |tx| {
+            tx.put(
+                "c",
+                Row {
+                    id: "日本/ id".into(),
+                    data: vec![0, 255, b'x', 0],
+                    stamp: stamp.clone(),
+                    ..Default::default()
+                },
+            )?;
+            tx.put(
+                "c",
+                Row {
+                    id: "gone".into(),
+                    deleted: true,
+                    stamp: stamp.clone(),
+                    ..Default::default()
+                },
+            )?;
+            tx.put("other", row("row", b"kept", false))?;
+            Ok(())
+        })
+        .unwrap();
+    let before = store.read_rows("c", 0, 10, 1024).unwrap();
+    assert_eq!(before.rows[0].stamp, stamp);
+    assert_eq!(before.rows[0].data, [0, 255, b'x', 0]);
+    assert_eq!(before.rows[1].stamp, stamp);
+    assert!(before.rows[1].deleted);
+    store
+        .update(&mut |tx| {
+            tx.discard("c")?;
+            assert!(tx.get("c", "日本/ id")?.is_none());
+            assert_eq!(tx.tombstones("c")?, 0);
+            Ok(())
+        })
+        .unwrap();
+    let after = store.read_rows("c", 0, 10, 1024).unwrap();
+    assert!(after.rows.is_empty());
+    assert_eq!(after.floor, before.head + 1);
+    assert_eq!(after.head, before.head + 1);
+    assert_eq!(
+        store.read_rows("other", 0, 10, 1024).unwrap().rows[0].data,
+        b"kept"
+    );
+    store
+        .update(&mut |tx| {
+            tx.put("c", row("new", b"value", false))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.read_rows("c", 0, 10, 1024).unwrap().rows[0].version,
+        after.head + 1
+    );
+}

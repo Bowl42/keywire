@@ -184,10 +184,12 @@ pub enum Error {
 }
 
 /// Identity and share information for an admitted guest.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestPeer {
     /// Authenticated Noise key.
     pub key: Key,
+    /// The name proved by a network guest's credentials; empty for anonymous guests.
+    pub name: String,
     /// Guest network or anonymous key.
     pub grantee: Grantee,
     /// Share identifier, absent for an invite-only connection.
@@ -327,6 +329,14 @@ impl Drop for Reservation {
     }
 }
 impl Inner {
+    pub(crate) fn guest_current(&self, id: u64) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.closed
+            && state
+                .connections
+                .get(&id)
+                .is_some_and(|live| live.peer.share.is_some() && live.conn.error().is_none())
+    }
     pub(crate) fn authorize_extension(
         &self,
         id: u64,
@@ -1061,6 +1071,14 @@ impl GuestServer {
             .and_then(|token| token.payload.share_id.as_ref().try_into().ok());
         let peer = GuestPeer {
             key: established.peer,
+            name: guest::guest_device_name(
+                admission.grantee,
+                &credentials,
+                established.peer,
+                now_ms(),
+                &cfg.domain,
+            )
+            .map_err(|_| Error::Refused)?,
             grantee: admission.grantee,
             share,
             grant: admission.grant.as_ref().map(|grant| grant.grant.clone()),
