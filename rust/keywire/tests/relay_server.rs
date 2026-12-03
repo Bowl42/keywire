@@ -1029,6 +1029,15 @@ async fn discovery_service_enforces_listing_rate_and_frame_bounds() {
     assert_eq!(discovery::decode_result(&body).unwrap().0, Status::Invalid);
     assert_eq!(publish(&owner, &Listing::default()).await, Status::Ok);
     assert_eq!(publish(&owner, &Listing::default()).await, Status::Busy);
+    // The rate limit takes precedence over even an invalid frame header.
+    let mut rejected = owner.open_service_stream(6).await.unwrap();
+    rejected.write_all(&[0xff; 4]).await.unwrap();
+    rejected.shutdown().await.unwrap();
+    let size = rejected.read_u32().await.unwrap() as usize;
+    assert!(size <= discovery::MAX_RESULT);
+    let mut reply = vec![0; size];
+    rejected.read_exact(&mut reply).await.unwrap();
+    assert_eq!(discovery::decode_result(&reply).unwrap().0, Status::Busy);
     relay.close();
     task.await.unwrap().unwrap();
     owner.close();

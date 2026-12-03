@@ -37,6 +37,25 @@ fn node() -> discovery::Node {
 }
 
 #[tokio::test]
+async fn invalid_reach_codes_never_connect_but_still_validate_the_relay_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = format!("ws://{}/", listener.local_addr().unwrap());
+    let client = Client::with_defaults().unwrap();
+    for code in ["not a code", "", "12345678", "2345-678"] {
+        assert!(client.reach(&relay, code).await.unwrap().is_none());
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        client.reach("http://relay.example/", "not a code").await,
+        Err(Error::Url)
+    ));
+}
+
+#[tokio::test]
 async fn customized_transport_retains_headers_and_never_follows_redirects() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-keywire-test", "custom".parse().unwrap());

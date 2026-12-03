@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::{sync::Notify, time::Instant};
 
 /// Default delay after the last record change.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(5);
@@ -43,6 +43,7 @@ pub enum Error {
 struct State {
     record: Option<Record>,
     last: Option<Instant>,
+    wake: bool,
 }
 /// Holds the latest desired node record and publishes it on request.
 #[derive(Debug)]
@@ -52,12 +53,11 @@ pub struct Publisher {
     throttle: Duration,
     state: Mutex<State>,
     signing: Mutex<()>,
-    changed: watch::Sender<u64>,
+    changed: Notify,
 }
 impl Publisher {
     /// Creates a publisher; zero durations select the Go defaults.
     pub fn new(node: Arc<Node>, debounce: Duration, throttle: Duration) -> Self {
-        let (changed, _) = watch::channel(0);
         Self {
             node,
             debounce: if debounce.is_zero() {
@@ -72,7 +72,7 @@ impl Publisher {
             },
             state: Mutex::new(State::default()),
             signing: Mutex::new(()),
-            changed,
+            changed: Notify::new(),
         }
     }
     /// Validates and replaces the desired record, coalescing pending changes.
@@ -88,8 +88,12 @@ impl Publisher {
                 return Err(Error::Invalid);
             }
         }
-        self.state.lock().map_err(|_| Error::Poisoned)?.record = Some(record);
-        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        {
+            let mut state = self.state.lock().map_err(|_| Error::Poisoned)?;
+            state.record = Some(record);
+            state.wake = true;
+        }
+        self.changed.notify_one();
         Ok(())
     }
     /// Signs the latest desired record immediately if it differs from the roster.
@@ -146,14 +150,9 @@ impl Publisher {
     /// The clock returns milliseconds since the Unix epoch. Debounce and
     /// throttle deadlines use monotonic time independently of that clock.
     pub async fn run_with_clock(&self, clock: impl Fn() -> i64, mut failed: impl FnMut(Error)) {
-        let mut changes = self.changed.subscribe();
-        let mut pending = self
-            .state
-            .lock()
-            .map(|s| s.record.is_some())
-            .unwrap_or(false);
         loop {
-            if !pending && changes.changed().await.is_err() {
+            if let Err(error) = self.wait_change().await {
+                failed(error);
                 return;
             }
             loop {
@@ -162,20 +161,32 @@ impl Publisher {
                     failed(Error::Invalid);
                     return;
                 };
-                if let Ok(state) = self.state.lock() {
-                    if let Some(last) = state.last {
-                        let Some(throttle) = last.checked_add(self.throttle) else {
-                            failed(Error::Invalid);
-                            return;
-                        };
-                        due = due.max(throttle);
+                let last = self
+                    .state
+                    .lock()
+                    .map(|state| state.last)
+                    .map_err(|_| Error::Poisoned);
+                let last = match last {
+                    Ok(last) => last,
+                    Err(error) => {
+                        failed(error);
+                        return;
                     }
-                } else {
-                    failed(Error::Poisoned);
-                    return;
+                };
+                if let Some(last) = last {
+                    let Some(throttle) = last.checked_add(self.throttle) else {
+                        failed(Error::Invalid);
+                        return;
+                    };
+                    due = due.max(throttle);
                 }
                 tokio::select! {
-                    changed = changes.changed() => { if changed.is_err() { return; } },
+                    changed = self.wait_change() => {
+                        if let Err(error) = changed {
+                            failed(error);
+                            return;
+                        }
+                    },
                     _ = tokio::time::sleep_until(due) => { break; }
                 }
             }
@@ -183,7 +194,20 @@ impl Publisher {
             if let Err(error) = self.flush(now) {
                 failed(error);
             }
-            pending = false;
+        }
+    }
+
+    async fn wait_change(&self) -> Result<(), Error> {
+        loop {
+            let notified = self.changed.notified();
+            {
+                let mut state = self.state.lock().map_err(|_| Error::Poisoned)?;
+                if state.wake {
+                    state.wake = false;
+                    return Ok(());
+                }
+            }
+            notified.await;
         }
     }
 }

@@ -17,7 +17,7 @@ pub const TTL_CEILING: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Invitation operation failed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    /// A lifetime is outside its permitted range.
+    /// A lifetime is outside its permitted range or its expiry cannot be represented.
     #[error("invite lifetime out of range")]
     Ttl,
     /// All invitation slots are occupied.
@@ -95,7 +95,8 @@ impl Invites {
     ) -> Result<(Invite, Instant), Error> {
         self.open_with_clock(ttl, || now, random)
     }
-    fn open_with_clock(
+    /// Opens an invitation using a clock sampled after the collection is locked.
+    pub fn open_with_clock(
         &self,
         ttl: Duration,
         clock: impl FnOnce() -> Instant,
@@ -106,7 +107,6 @@ impl Invites {
         }
         let mut open = self.open.lock().map_err(|_| Error::Poisoned)?;
         let now = clock();
-        let expires = now.checked_add(ttl).ok_or(Error::Ttl)?;
         reclaim(&mut open, now);
         if open.len() >= MAX_INVITES {
             return Err(Error::Full);
@@ -124,6 +124,7 @@ impl Invites {
         {
             return Err(Error::Random);
         }
+        let expires = now.checked_add(ttl).ok_or(Error::Ttl)?;
         open.push(OpenInvite {
             invite: invite.clone(),
             expires,
@@ -132,8 +133,16 @@ impl Invites {
     }
     /// Spends an unexpired invitation, returning whether it was still open.
     pub fn use_invite(&self, id: [u8; 16], now: Instant) -> Result<bool, Error> {
+        self.use_invite_with_clock(id, || now)
+    }
+    /// Spends an invitation using a clock sampled after the collection is locked.
+    pub fn use_invite_with_clock(
+        &self,
+        id: [u8; 16],
+        clock: impl FnOnce() -> Instant,
+    ) -> Result<bool, Error> {
         let mut open = self.open.lock().map_err(|_| Error::Poisoned)?;
-        reclaim(&mut open, now);
+        reclaim(&mut open, clock());
         if let Some(index) = open.iter().position(|entry| entry.invite.id == id) {
             remove(&mut open, index);
             Ok(true)
@@ -151,8 +160,12 @@ impl Invites {
     }
     /// Returns copies of the unexpired invitations in creation order.
     pub fn list(&self, now: Instant) -> Result<Vec<Invite>, Error> {
+        self.list_with_clock(|| now)
+    }
+    /// Lists unexpired invitations using a clock sampled after the collection is locked.
+    pub fn list_with_clock(&self, clock: impl FnOnce() -> Instant) -> Result<Vec<Invite>, Error> {
         let mut open = self.open.lock().map_err(|_| Error::Poisoned)?;
-        reclaim(&mut open, now);
+        reclaim(&mut open, clock());
         Ok(open.iter().map(|entry| entry.invite.clone()).collect())
     }
 }
@@ -193,6 +206,92 @@ mod tests {
         assert_eq!(first.id, second.id);
         assert_eq!(expires, later + ttl);
         assert_eq!(invites.list(later).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn spending_and_listing_sample_the_clock_under_the_lock() {
+        let invites = Invites::default();
+        let start = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let draw = |bytes: &mut [u8]| {
+            bytes.fill(5);
+            Ok(())
+        };
+        let (first, expires) = invites.open_with(ttl, start, draw).unwrap();
+        assert!(
+            !invites
+                .use_invite_with_clock(first.id, || {
+                    assert!(invites.open.try_lock().is_err());
+                    expires
+                })
+                .unwrap()
+        );
+
+        invites.open_with(ttl, start, draw).unwrap();
+        assert!(
+            invites
+                .list_with_clock(|| {
+                    assert!(invites.open.try_lock().is_err());
+                    expires
+                })
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn full_and_reclaimed_invites_take_precedence_over_expiry_overflow() {
+        let start = Instant::now();
+        // Find the last Instant reachable from start on this platform. If its
+        // range exceeds Duration's, there is no boundary to exercise here.
+        if start.checked_add(Duration::MAX).is_some() {
+            return;
+        }
+        let (mut low, mut high) = (0_u128, Duration::MAX.as_nanos());
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            let duration =
+                Duration::new((mid / 1_000_000_000) as u64, (mid % 1_000_000_000) as u32);
+            if start.checked_add(duration).is_some() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let offset = Duration::new((low / 1_000_000_000) as u64, (low % 1_000_000_000) as u32);
+        let latest = start.checked_add(offset).unwrap();
+        let before = latest.checked_sub(Duration::from_nanos(1)).unwrap();
+        assert!(before.checked_add(MIN_TTL).is_none());
+
+        let invites = Invites::default();
+        {
+            let mut open = invites.open.lock().unwrap();
+            for value in 1..=MAX_INVITES {
+                open.push(OpenInvite {
+                    invite: Invite {
+                        id: [value as u8; 16],
+                        secret: [value as u8; 32],
+                    },
+                    expires: latest,
+                });
+            }
+        }
+        assert!(matches!(
+            invites.open_with(MIN_TTL, before, |_| panic!("full store drew randomness")),
+            Err(Error::Full)
+        ));
+
+        let mut draws = 0;
+        assert!(matches!(
+            invites.open_with(MIN_TTL, latest, |bytes| {
+                draws += 1;
+                bytes.fill(9);
+                Ok(())
+            }),
+            Err(Error::Ttl)
+        ));
+        assert_eq!(draws, 2);
+        assert!(invites.open.lock().unwrap().is_empty());
     }
 
     #[test]

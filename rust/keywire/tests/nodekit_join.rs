@@ -5,10 +5,11 @@ use keywire::{
     limits::Limits,
     network::{Config, Network, pair::Service},
     nodekit::{
-        identity::{IdentityStore, MemoryIdentity},
+        identity::{IdentityFile, IdentityStore, MemoryIdentity},
         join::{self, Options},
         member::Standing,
         node::{Node, SelfInfo},
+        store::RosterFile,
     },
     pair_connection::Approval,
     roster::{
@@ -19,10 +20,28 @@ use keywire::{
     roster_sync_trigger::{Coordinator, TriggerConfig},
 };
 use std::{
+    path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        let mut suffix = [0; 16];
+        getrandom::fill(&mut suffix).unwrap();
+        let path = std::env::temp_dir().join(format!("keywire-join-{}", hex::encode(suffix)));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -126,8 +145,15 @@ fn options(host: &Node, url: String, name: &str) -> Options {
 #[tokio::test]
 async fn joins_member_and_owner_and_retains_roster() {
     let (host, network, _coordinator, url) = host().await;
-    let ids = MemoryIdentity::default();
-    let store = Arc::new(MemoryStore::default());
+    let dir = TempDir::new();
+    let identity_path = dir.0.join("identity.json");
+    let roster_path = dir.0.join("roster.json");
+    let ids = IdentityFile::new(&identity_path);
+    let store = Arc::new(RosterFile::new(&roster_path));
+    assert!(matches!(
+        keywire::nodekit::member::Member::open(&ids, store.clone(), &Domain::default(), now()),
+        Err(keywire::nodekit::member::Error::Missing)
+    ));
     let member = join::member(
         &ids,
         store.clone(),
@@ -145,11 +171,25 @@ async fn joins_member_and_owner_and_retains_roster() {
     );
     assert!(ids.load().unwrap().is_some());
     assert!(!store.load().unwrap().is_empty());
-    let reopened =
-        keywire::nodekit::member::Member::open(&ids, store.clone(), &Domain::default(), now())
-            .unwrap();
+    let reopened_ids = IdentityFile::new(&identity_path);
+    let reopened = keywire::nodekit::member::Member::open(
+        &reopened_ids,
+        Arc::new(RosterFile::new(&roster_path)),
+        &Domain::default(),
+        now(),
+    )
+    .unwrap();
     let key = member.identity.keypair.public();
     assert_eq!(reopened.identity.keypair.public(), key);
+    assert_eq!(
+        reopened.identity.keypair.private(),
+        member.identity.keypair.private()
+    );
+    assert_eq!(reopened.identity.network, member.identity.network);
+    assert_eq!(
+        reopened.identity.signer().public(),
+        member.identity.signer().public()
+    );
     let status = reopened.status(now(), std::time::Duration::ZERO).unwrap();
     assert_eq!(status.standing, Standing::Ok);
     assert!(status.expires_ms.unwrap() > (now() + 29 * 24 * 60 * 60 * 1000) as u64);
@@ -207,6 +247,7 @@ async fn invited_owner_pairing_is_recorded_spent_and_reopens() {
         time::{Duration, Instant},
     };
 
+    let dir = TempDir::new();
     let (host, network, _coordinator, url) = host().await;
     let invites = Arc::new(Invites::default());
     let (invite, _) = invites.open(Duration::from_secs(60)).unwrap();
@@ -234,8 +275,10 @@ async fn invited_owner_pairing_is_recorded_spent_and_reopens() {
     opts.secret = Some(invite.secret);
     opts.data = b"synthetic data".to_vec();
     opts.info.meta = vec![3];
-    let ids = MemoryIdentity::default();
-    let records = Arc::new(MemoryStore::default());
+    let identity_path = dir.0.join("identity.json");
+    let roster_path = dir.0.join("roster.json");
+    let ids = IdentityFile::new(&identity_path);
+    let records = Arc::new(RosterFile::new(&roster_path));
     let mut displayed = None;
     let joined = join::owner(&ids, records.clone(), &opts, |code| {
         displayed = Some(code.to_owned())
@@ -252,9 +295,10 @@ async fn invited_owner_pairing_is_recorded_spent_and_reopens() {
     assert!(invites.list(Instant::now()).unwrap().is_empty());
     assert!(!joined.identity.genesis(&Domain::default()));
     assert_eq!(joined.identity.network, host.identity.network);
+    let reopened_ids = IdentityFile::new(&identity_path);
     let reopened = Node::open(
-        &ids,
-        records.clone(),
+        &reopened_ids,
+        Arc::new(RosterFile::new(&roster_path)),
         &SelfInfo {
             name: String::new(),
             meta: vec![],
@@ -267,6 +311,15 @@ async fn invited_owner_pairing_is_recorded_spent_and_reopens() {
         reopened.identity.keypair.public(),
         joined.identity.keypair.public()
     );
+    assert_eq!(
+        reopened.identity.keypair.private(),
+        joined.identity.keypair.private()
+    );
+    assert_eq!(reopened.identity.network, joined.identity.network);
+    assert_eq!(
+        reopened.identity.signer().public(),
+        joined.identity.signer().public()
+    );
     assert!(
         reopened
             .roster
@@ -278,10 +331,14 @@ async fn invited_owner_pairing_is_recorded_spent_and_reopens() {
                 && owner.name == "joining owner"
                 && owner.meta == [3])
     );
+    let identity_before = std::fs::read(&identity_path).unwrap();
+    let roster_before = std::fs::read(&roster_path).unwrap();
     assert!(matches!(
         join::owner(&ids, records, &opts, |_| {}).await,
         Err(join::Error::Held)
     ));
+    assert_eq!(std::fs::read(&identity_path).unwrap(), identity_before);
+    assert_eq!(std::fs::read(&roster_path).unwrap(), roster_before);
     assert_eq!(
         ids.load().unwrap().unwrap().keypair.public(),
         joined.identity.keypair.public()
