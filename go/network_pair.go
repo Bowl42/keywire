@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/wspath"
 )
 
@@ -29,7 +30,7 @@ func (n *Network) Pair(ctx context.Context, url string, remote Key, secret []byt
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
 	defer cancel()
-	ws, err := wspath.Dial(ctx, url, maxWireMessage)
+	ws, err := wspath.Dial(dialpolicy.WithPolicy(ctx, n.cfg.DialPolicy), url, maxWireMessage)
 	if err != nil {
 		return nil, err
 	}

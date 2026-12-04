@@ -13,6 +13,8 @@ import (
 	"net/netip"
 	"net/url"
 	"time"
+
+	"github.com/Bowl42/keywire/go/dialpolicy"
 )
 
 // UPnP IGD services that can map ports, most capable first.
@@ -175,7 +177,18 @@ func httpDo(ctx context.Context, method, target string, header http.Header, body
 	for k, v := range header {
 		req.Header[k] = v
 	}
-	res, err := httpClient.Do(req)
+	base := *httpClient
+	base.Transport = nil
+	client, cleanup, err := dialpolicy.HTTPClient(ctx, &base)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	// Preserve the bounded gateway transport when no policy is configured.
+	if client.Transport == nil {
+		client.Transport = httpClient.Transport
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("portmap: UPnP: %w", err)
 	}

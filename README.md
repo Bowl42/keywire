@@ -221,3 +221,22 @@ macOS 27.
 ## License
 
 MIT
+
+For Go dials to endpoints received from untrusted peers, attach an optional
+connect-time policy to the dial context:
+
+```go
+ctx = dialpolicy.WithPolicy(ctx, dialpolicy.Public(func(at netip.AddrPort) bool {
+    return trustedLAN.Contains(at.Addr())
+}))
+```
+
+Import `github.com/Bowl42/keywire/go/dialpolicy` and `net/netip`; `trustedLAN`
+is a caller-chosen `netip.Prefix`. Pass this context to direct, guest, relay,
+pairing and discovery operations. Without a policy, local destinations remain
+allowed. Go WebSocket redirects are always refused. See
+[the outbound policy specification](spec/paths.md#outbound-dial-policy-go) for
+proxy behavior, custom transport restrictions and TypeScript limitations.
+
+Set `Config.DialPolicy` to retain the policy on a Network's automatic
+WebSocket reconnects. Context and config policies both apply when supplied.

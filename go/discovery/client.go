@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"io"
 	"net/http"
 	"net/url"
@@ -124,7 +125,12 @@ func (c *Client) ask(ctx context.Context, relay, path, method string, body []byt
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return errors.New("discovery: the relay redirected")
 	}
-	res, err := hc.Do(req)
+	client, cleanup, err := dialpolicy.HTTPClient(ctx, &hc)
+	if err != nil {
+		return nil, false, err
+	}
+	defer cleanup()
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, false, err
 	}

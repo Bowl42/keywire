@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/domain"
 	"github.com/Bowl42/keywire/go/internal/mux"
 	"github.com/Bowl42/keywire/go/internal/strictpb"
@@ -54,7 +55,7 @@ func dialGuest(ctx context.Context, url string, s NetworkID, node Key, share []b
 	if err != nil {
 		return nil, err
 	}
-	ws, err := wspath.Dial(ctx, url, maxWireMessage)
+	ws, err := wspath.Dial(dialpolicy.WithPolicy(ctx, cfg.DialPolicy), url, maxWireMessage)
 	if err != nil {
 		return nil, err
 	}
