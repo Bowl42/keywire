@@ -1,6 +1,6 @@
 {
   "name": "@bowl42/keywire",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "End-to-end encrypted transport between your own devices: pairing, Noise channels, direct paths and relays.",
   "license": "MIT",
   "repository": {
