@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/coder/websocket"
 )
 
@@ -142,7 +143,12 @@ func Dial(ctx context.Context, url string, maxMessage int) (*Conn, error) {
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
 		local, remote = addrPort(info.Conn.LocalAddr()), addrPort(info.Conn.RemoteAddr())
 	}})
-	ws, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{Subprotocols: []string{Subprotocol}})
+	client, cleanup, err := dialpolicy.HTTPClient(ctx, http.DefaultClient)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	ws, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: client, Subprotocols: []string{Subprotocol}})
 	if err != nil {
 		return nil, err
 	}

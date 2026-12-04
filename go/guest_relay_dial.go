@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/domain"
 	"github.com/Bowl42/keywire/go/internal/strictpb"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
@@ -71,7 +72,7 @@ func dialGuestRelay(ctx context.Context, url string, s NetworkID, node Key, toke
 	if err != nil {
 		return nil, err
 	}
-	ws, err := wspath.Dial(ctx, at, maxRelayMessage)
+	ws, err := wspath.Dial(dialpolicy.WithPolicy(ctx, cfg.DialPolicy), at, maxRelayMessage)
 	if err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/wspath"
 )
@@ -125,7 +126,7 @@ func (n *Network) dialRelay(ctx context.Context, url string) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	ws, err := wspath.Dial(ctx, at, maxRelayMessage)
+	ws, err := wspath.Dial(dialpolicy.WithPolicy(ctx, n.cfg.DialPolicy), at, maxRelayMessage)
 	if err != nil {
 		return nil, err
 	}

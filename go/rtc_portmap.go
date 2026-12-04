@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/portmap"
 )
 
@@ -37,8 +38,15 @@ type portMapper struct {
 	unmapPort func(context.Context, netip.Addr, portmap.Mapping, netip.AddrPort) error
 }
 
-func newPortMapper() *portMapper {
-	return &portMapper{gateway: portmap.Gateway, source: portmap.Source, mapPort: portmap.Map, unmapPort: portmap.Unmap}
+func newPortMapper(policy dialpolicy.Policy) *portMapper {
+	return &portMapper{gateway: portmap.Gateway, source: portmap.Source,
+		mapPort: func(ctx context.Context, gateway netip.Addr, local netip.AddrPort, lifetime time.Duration) (portmap.Mapping, error) {
+			return portmap.Map(dialpolicy.WithPolicy(ctx, policy), gateway, local, lifetime)
+		},
+		unmapPort: func(ctx context.Context, gateway netip.Addr, mapping portmap.Mapping, local netip.AddrPort) error {
+			return portmap.Unmap(dialpolicy.WithPolicy(ctx, policy), gateway, mapping, local)
+		},
+	}
 }
 
 // reset has the next path ask the router again, as on a network change.
@@ -86,11 +94,11 @@ func (m *portMapper) mapPath(ctx context.Context, sdp string) (string, func()) {
 	candidate := fmt.Sprintf("a=candidate:keywiremap 1 udp %d %s %d typ srflx raddr %s rport %d",
 		portMapPriority, mapping.External.Addr(), mapping.External.Port(), local.Addr(), local.Port())
 	sdp = strings.Replace(sdp, line, line+"\r\n"+candidate, 1)
-	return sdp, m.keep(gateway, local, mapping)
+	return sdp, m.keep(ctx, gateway, local, mapping)
 }
 
 // keep renews mapping until the returned func removes it.
-func (m *portMapper) keep(gateway netip.Addr, local netip.AddrPort, mapping portmap.Mapping) func() {
+func (m *portMapper) keep(base context.Context, gateway netip.Addr, local netip.AddrPort, mapping portmap.Mapping) func() {
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
@@ -100,7 +108,7 @@ func (m *portMapper) keep(gateway netip.Addr, local netip.AddrPort, mapping port
 			select {
 			case <-done:
 				renew.Stop()
-				ctx, cancel := context.WithTimeout(context.Background(), portMapWait)
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(base), portMapWait)
 				m.mu.Lock()
 				_ = m.unmapPort(ctx, gateway, mapping, local)
 				m.mu.Unlock()
@@ -108,7 +116,7 @@ func (m *portMapper) keep(gateway netip.Addr, local netip.AddrPort, mapping port
 				return
 			case <-renew.C:
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), portMapWait)
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(base), portMapWait)
 			m.mu.Lock()
 			next, err := m.mapPort(ctx, gateway, local, portMapLifetime)
 			m.mu.Unlock()

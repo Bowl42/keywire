@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
 	"github.com/Bowl42/keywire/go/internal/wspath"
 )
@@ -40,7 +41,7 @@ func (n *Network) PairRelay(ctx context.Context, url string, node NodeID, remote
 	defer stopWait()
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
 	defer cancel()
-	ws, err := wspath.Dial(ctx, at, maxRelayMessage)
+	ws, err := wspath.Dial(dialpolicy.WithPolicy(ctx, n.cfg.DialPolicy), at, maxRelayMessage)
 	if err != nil {
 		return nil, err
 	}

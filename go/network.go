@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/mux"
 	"github.com/Bowl42/keywire/go/internal/urls"
 	"github.com/Bowl42/keywire/go/internal/wspath"
@@ -193,6 +194,9 @@ func DefaultLimits() Limits {
 // are required; every other field is optional, and its zero value is the
 // default its comment states.
 type Config struct {
+	// DialPolicy optionally checks resolved TCP destinations before connecting.
+	// It also applies to background reconnects and composes with context policies.
+	DialPolicy dialpolicy.Policy
 	// App identifies the application, as ValidApp requires; devices of
 	// different applications never connect. Required.
 	App string
@@ -449,7 +453,7 @@ func New(cfg Config) (*Network, error) {
 	n.extensions, n.guestExtensions = n.extensionTable(false), n.extensionTable(true)
 	n.initPeers()
 	if cfg.MapPorts {
-		n.portmap = newPortMapper()
+		n.portmap = newPortMapper(cfg.DialPolicy)
 	}
 	var err error
 	n.unwatch, err = cfg.Roster.Watch(n.rosterChanged)
@@ -536,7 +540,7 @@ func (n *Network) dial(ctx context.Context, url string, remote Key) (*Conn, erro
 	}
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
 	defer cancel()
-	ws, err := wspath.Dial(ctx, url, maxWireMessage)
+	ws, err := wspath.Dial(dialpolicy.WithPolicy(ctx, n.cfg.DialPolicy), url, maxWireMessage)
 	if err != nil {
 		return nil, err
 	}

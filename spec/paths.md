@@ -250,3 +250,53 @@ one. A device that keeps them:
 
 Path selection does not use LAN discovery (lan.md); a device on the same
 LAN is reached through the direct endpoints in node records.
+
+## Outbound dial policy (Go)
+
+`dialpolicy.WithPolicy(ctx, policy)` attaches an optional
+`func(context.Context, netip.AddrPort) error` to the context supplied to a dial.
+It applies to all keywire WebSocket dials (direct, pairing, guest and relay),
+discovery HTTP requests, and UPnP HTTP probes using that context. The policy
+runs in `net.Dialer.ControlContext`, immediately before every TCP connect,
+after resolution, including each IPv4/IPv6 attempt. Return an error to refuse
+that destination; callbacks must support concurrent calls. Carry the context
+into reconnects and subsequent operations. This does not filter UDP, WebRTC,
+STUN, mDNS, or inbound connections.
+
+`dialpolicy.Public(allow func(netip.AddrPort) bool) dialpolicy.Policy` refuses
+loopback, RFC1918, fc00::/7, link-local, CGNAT 100.64/10, unspecified and
+multicast addresses, unmapping IPv4-mapped IPv6 first. A non-nil `allow`
+callback can grant trusted IP/prefix/port exceptions, including LAN peers.
+Hostnames are not exemptions: callers should authorize their resolved
+addresses rather than trusting a hostname that can rebind. The helper is not
+a complete reserved-address registry.
+
+With a policy, keywire uses a fresh direct HTTP transport, with no proxy or
+connection reuse across calls. This ensures the policy sees the destination
+actually connected to. Discovery's custom HTTP transports are rejected when
+a policy is active, rather than silently bypassing it. The caller's HTTP
+client timeout and other non-transport settings are retained. Without a policy,
+existing proxy and address behavior is retained.
+
+Go WebSocket upgrades never follow HTTP redirects; every 3xx fails the dial.
+Discovery and UPnP HTTP requests also refuse redirects. No endpoint is learned
+from a redirect. This changes behavior for servers that previously redirected
+WebSocket clients; callers must supply the final endpoint directly.
+
+TypeScript discovery already uses `redirect: "error"`. TypeScript WebSocket
+paths use the platform `WebSocket` API, which exposes neither a resolved-address
+connect hook nor redirect control. They do not implement this Go policy or
+guarantee redirect refusal; applications requiring that control must use a
+transport/runtime that exposes it or enforce network egress restrictions.
+
+`Config.DialPolicy dialpolicy.Policy` applies the same policy to a Network's
+WebSocket connections, including internally scheduled reconnects and guest or
+pairing dials. Non-nil context and config policies compose: both must permit
+the connect. `WithPolicy(ctx, nil)` leaves ctx unchanged. Anonymous standalone
+dials use the context policy. Discovery uses the context passed to each request;
+`Config.DialPolicy` does not implicitly configure separate discovery clients.
+
+`Config.DialPolicy` also applies to port-mapping HTTP requests, including
+renewal and cleanup. Context policies survive those background operations.
+Using the public-address helper with port mapping requires an explicit trusted
+gateway exception for UPnP; it does not affect PCP/NAT-PMP UDP packets.

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/discovery"
 )
 
@@ -122,10 +123,15 @@ func publishDiscovery(n *keywire.Network, url string) string {
 	if err != nil {
 		log.Fatal(err)
 	}
+	client, cleanup, err := dialpolicy.HTTPClient(context.Background(), &http.Client{Timeout: 10 * time.Second})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer cleanup()
 	body, _ := json.Marshal(map[string]string{"code": code})
 	at := "http" + url[len("ws"):] + "/reach"
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		res, err := http.Post(at, "application/json", bytes.NewReader(body))
+		res, err := client.Post(at, "application/json", bytes.NewReader(body))
 		if err == nil {
 			_ = res.Body.Close()
 			if res.StatusCode == http.StatusOK {
