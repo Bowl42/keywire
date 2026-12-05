@@ -2,22 +2,17 @@
 
 ## 0.6.2
 
-- Keep peer relay dials independent of registration queues, bound relay races
-  without delaying direct paths, and release idle TypeScript relay carriers.
-- Measure relay-hint expiry from receipt, retry refused services slowly,
-  and honor relay-file edits made by older binaries.
-- Preserve complete relay lists across data-directory copies; warn and use
-  bootstrap relays when a sidecar is corrupt or its content hash mismatches.
-
-- Preserve displacement backoff and rate-limit retries after network changes.
-- Support up to 256 relays per owner while retaining two bootstrap URLs in
-  signed rosters, readable by 0.6.0 and 0.6.1 peers.
-- Exchange expiring relay hints on authenticated optional mux service 9;
-  signed URLs are retained when learned URLs are merged.
-- Bound relay dialing and probes, cap STUN fan-out, and retain retry backoff.
-- Keep relay files readable after downgrade using a separate full-list file.
-- Exercise published 0.6.1 Go and TypeScript peers, anonymous guests, and the
-  packaged Cloudflare relay against five-relay Nodes.
+- Support up to 256 relays per owner. Signed rosters keep two bootstrap relays,
+  so 0.6.0 and 0.6.1 peers are unaffected; the complete list travels as
+  expiring relay hints on authenticated optional mux service 9 and is merged
+  with the signed relays.
+- Store complete relay lists beside the legacy relay file, which older binaries
+  still read; a sidecar whose bootstrap content hash no longer matches is
+  ignored with a warning.
+- Bound relay registration, relay dialing and probes independently, so dead
+  relays delay neither direct paths nor peer dials; cap STUN fan-out.
+- Keep displacement backoff across network changes and retry refused services
+  slowly; release idle TypeScript relay carriers.
 
 ## 0.6.1
 
