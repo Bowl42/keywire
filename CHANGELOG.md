@@ -1,12 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
 - Add optional native IPv4 locality proofs for dialing a pinned remote Network's
   node. Go `locality` discovers and challenges an observed LAN source; TypeScript
   verifies native proofs and guards anonymous dials by expiry and current local
   prefixes. No existing roster or handshake format changes. Responding is
   unsupported on Windows; discovery callers may still use `Find` there.
+
+## 0.6.0
 
 - Go: add optional `dialpolicy.WithPolicy` connect-time IP/port checks across
   WebSocket, discovery and UPnP HTTP dials, with `dialpolicy.Public` to refuse
