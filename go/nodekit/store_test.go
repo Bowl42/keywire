@@ -146,11 +146,19 @@ func TestRelayFileSidecarPrecedence(t *testing.T) {
 	if err := store.Save(list); err != nil {
 		t.Fatal(err)
 	}
+	stat, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	original, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(`{"version":1,"urls":["wss://edited.example/"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A mismatched prefix must fail even when a copy preserves timestamps.
+	if err := os.Chtimes(path, stat.ModTime(), stat.ModTime()); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Load()
