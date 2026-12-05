@@ -5,6 +5,8 @@
 Go's `locality` package discovers one pinned remote node on a local network.
 Connected prefixes must come from active multicast-capable interfaces, excluding
 loopback, point-to-point interfaces and conventional tunnel/VPN interface names.
+Tunnel exclusion is best effort: it uses interface flags and name heuristics.
+Virtual bridges and user-named VPN adapters may still count as local.
 VPN routes alone are not evidence of physical LAN proximity. Native hosts giving
 prefixes to TypeScript must apply the same interface exclusions.
 
@@ -27,14 +29,18 @@ a NetworkID and Noise host key. A discovery request and hint are exactly:
 The node responds from its separate ephemeral unicast proof socket. A hint is
 untrusted: the caller sends a new cryptographic nonce to that observed source
 IP and UDP port. It keeps at most four outstanding challenges, replacing the oldest unverified
-hint when full. Discovery uses at most 32 interfaces and 64 connected IPv4
+hint when full, and sends at most sixteen challenges per Find attempt.
+Discovery uses at most 32 interfaces and 64 connected IPv4
 prefixes, with an overall one-second deadline (or the caller's shorter deadline):
 
 ```
 1(u8) | NetworkID(32) | host key(32) | nonce(32)
 ```
 
-Discovery and challenge traffic is limited to one IP hop. The responder only answers on-link sources. It signs the following statement,
+Discovery and challenge traffic is limited to one IP hop. The responder only answers on-link sources.
+Discovery-request sender addresses are not verified: a sender may spoof another
+local address, causing bounded hints or challenges to that address. These packets
+carry no dial permission. The responder signs the following statement,
 under the configured domain and purpose `node.locality`:
 
 ```

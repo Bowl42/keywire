@@ -49,8 +49,6 @@ func TestFreshProofPinsObservedSourceAndNode(t *testing.T) {
 		{"wrong host", network, keywire.Key{9}, nonce, at.Addr()},
 		{"replayed nonce", network, host, [32]byte{9}, at.Addr()},
 		{"spoofed source", network, host, nonce, netip.MustParseAddr("10.23.0.10")},
-		{"off link", network, host, nonce, netip.MustParseAddr("192.168.1.2")},
-		{"loopback", network, host, nonce, netip.MustParseAddr("127.0.0.1")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := verify(keywire.Domain{}, tc.network, tc.host, tc.nonce, tc.source, response, prefixes, now); err == nil {

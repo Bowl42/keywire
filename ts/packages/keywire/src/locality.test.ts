@@ -1,8 +1,12 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { expect, it, vi } from "vitest";
 import vector from "../../../../testdata/vectors/locality.json";
+import { DEFAULT_DOMAIN } from "./domain.ts";
+import { dialGuest } from "./guest.ts";
 import { verifyLocalityProof } from "./locality.ts";
 import { generateKeypair } from "./noise/crypto.ts";
+
+vi.mock("./guest.ts", { spy: true });
 
 it("verifies a native proof and refuses another nonce, host or observed source", () => {
   const options = {
@@ -59,6 +63,47 @@ it("refuses expired native permission and a destination no longer on-link before
     ).rejects.toThrow("expired");
     vi.spyOn(Date, "now").mockReturnValue(vector.now);
     await expect(proof.dialAnonymous(options, () => [])).rejects.toThrow("no longer on-link");
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+it("dials only the fixed URL and pinned identity after successful native verification", async () => {
+  const proof = verifyLocalityProof({
+    network: hexToBytes(vector.network),
+    hostKey: hexToBytes(vector.host),
+    nonce: hexToBytes(vector.nonce),
+    response: hexToBytes(vector.response),
+    observedIPv4: Uint8Array.of(10, 23, 0, 9),
+    prefixes: [{ address: Uint8Array.of(10, 23, 0, 0), bits: 24 }],
+    nowMs: vector.now,
+  });
+  const connection = {} as Awaited<ReturnType<typeof dialGuest>>;
+  const options = {
+    app: "synthetic",
+    keypair: await generateKeypair(),
+    network: new Uint8Array(32),
+    remote: new Uint8Array(32),
+    domain: "other",
+    anonymous: false,
+  };
+  try {
+    vi.spyOn(Date, "now").mockReturnValue(vector.now);
+    vi.mocked(dialGuest).mockResolvedValueOnce(connection);
+    expect(
+      await proof.dialAnonymous(options, () => [
+        { address: Uint8Array.of(10, 23, 0, 0), bits: 24 },
+      ]),
+    ).toBe(connection);
+    expect(dialGuest).toHaveBeenCalledWith(
+      "ws://10.23.0.9:7878/ws",
+      expect.objectContaining({
+        network: hexToBytes(vector.network),
+        remote: hexToBytes(vector.host),
+        domain: DEFAULT_DOMAIN,
+        anonymous: true,
+      }),
+    );
   } finally {
     vi.restoreAllMocks();
   }

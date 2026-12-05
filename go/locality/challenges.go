@@ -13,7 +13,10 @@ type challenge struct {
 }
 
 // Unverified hints never reserve a slot for the lifetime of discovery.
-type challenges struct{ pending []challenge }
+type challenges struct {
+	pending []challenge
+	sent    int
+}
 
 func (c *challenges) contains(source netip.AddrPort) bool {
 	for _, pending := range c.pending {
@@ -23,11 +26,16 @@ func (c *challenges) contains(source netip.AddrPort) bool {
 	}
 	return false
 }
-func (c *challenges) add(source netip.AddrPort, nonce [32]byte) {
+func (c *challenges) add(source netip.AddrPort, nonce [32]byte) bool {
+	if c.sent == 16 {
+		return false
+	}
+	c.sent++
 	if len(c.pending) == 4 {
 		c.pending = c.pending[1:]
 	}
 	c.pending = append(c.pending, challenge{source, nonce})
+	return true
 }
 func (c *challenges) prove(domain keywire.Domain, network keywire.NetworkID, host keywire.Key, source netip.AddrPort, b []byte, prefixes []netip.Prefix, now time.Time) (Proof, error) {
 	for i, pending := range c.pending {

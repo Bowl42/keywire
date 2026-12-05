@@ -292,7 +292,9 @@ func Find(ctx context.Context, domain keywire.Domain, network keywire.NetworkID,
 			if _, err = rand.Read(nonce[:]); err != nil {
 				return Proof{}, err
 			}
-			outstanding.add(source, nonce)
+			if !outstanding.add(source, nonce) {
+				continue
+			}
 			_, _ = conn.WriteToUDPAddrPort(append(request(1, network, host), nonce[:]...), source)
 			continue
 		}

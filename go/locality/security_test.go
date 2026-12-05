@@ -96,3 +96,21 @@ func TestLocalInterfaceAndPrefixBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestChallengeBudgetKeepsLatestProofs(t *testing.T) {
+	pending := &challenges{}
+	for i := 1; i <= 16; i++ {
+		if !pending.add(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 23, 0, byte(i)}), 12345), [32]byte{byte(i)}) {
+			t.Fatal("budget exhausted early", i)
+		}
+		if len(pending.pending) > 4 {
+			t.Fatal("too many outstanding challenges")
+		}
+	}
+	if pending.add(netip.MustParseAddrPort("10.23.0.99:12345"), [32]byte{99}) {
+		t.Fatal("challenge budget exceeded")
+	}
+	if pending.contains(netip.MustParseAddrPort("10.23.0.1:12345")) || !pending.contains(netip.MustParseAddrPort("10.23.0.16:12345")) {
+		t.Fatal("oldest replacement stopped")
+	}
+}

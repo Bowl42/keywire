@@ -1,3 +1,4 @@
+import { DEFAULT_DOMAIN } from "./domain.ts";
 import { equalBytes as equal } from "./guest/equal-bytes.ts";
 import { dialGuest, type GuestDialOptions } from "./guest.ts";
 import { verifyStatementProof } from "./roster/state.ts";
@@ -83,7 +84,7 @@ export function verifyLocalityProof(options: {
   const address = ip.slice();
   const network = options.network.slice(),
     remote = options.hostKey.slice();
-  const domain = options.domain ?? "keywire";
+  const domain = options.domain ?? DEFAULT_DOMAIN;
   return Object.freeze({
     url,
     expiresMs,
