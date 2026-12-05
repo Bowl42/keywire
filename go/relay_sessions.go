@@ -45,6 +45,7 @@ func (n *Network) runRelays() {
 			if e.conn != nil {
 				select {
 				case <-e.conn.Done():
+					e.state.RTT = e.conn.RTT()
 					e.state.Connected = false
 					e.state.Since = time.Now()
 					err := e.conn.Err()
@@ -98,7 +99,7 @@ func (n *Network) runRelays() {
 // startRelayLocked starts at most one attempt per URL; r.mu is held.
 func (n *Network) startRelayLocked(e *relayEntry) {
 	r := n.relays
-	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.Limits.HandshakeTimeout)
+	ctx, cancel := context.WithCancel(context.Background())
 	e.cancel, e.ready = cancel, make(chan struct{})
 	r.workers.Go(func() {
 		defer cancel()
@@ -106,7 +107,17 @@ func (n *Network) startRelayLocked(e *relayEntry) {
 		if n.cfg.relayDial != nil {
 			dial = n.cfg.relayDial
 		}
-		c, err := dial(ctx, e.state.URL)
+		var c *Conn
+		var err error
+		select {
+		case r.dials <- struct{}{}:
+			attempt, stop := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
+			c, err = dial(attempt, e.state.URL)
+			stop()
+			<-r.dials
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
 		if err == nil && ctx.Err() != nil {
 			_ = c.Close()
 			c = nil

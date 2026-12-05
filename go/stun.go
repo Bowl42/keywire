@@ -62,6 +62,8 @@ func ServeSTUN(conn net.PacketConn) error {
 // stunAddrs are the host:port addresses of the STUN servers of relays, at
 // each one's host, and then of others.
 func stunAddrs(relays, others []string) []string {
+	relays = relays[:min(len(relays), 4)]
+	others = others[:min(len(others), 4)]
 	var addrs []string
 	add := func(addr string) {
 		if !slices.Contains(addrs, addr) {

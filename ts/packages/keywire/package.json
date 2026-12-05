@@ -1,6 +1,6 @@
 {
   "name": "@bowl42/keywire",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "End-to-end encrypted transport between your own devices: pairing, Noise channels, direct paths and relays.",
   "license": "MIT",
   "repository": {
@@ -68,8 +68,9 @@
     "@bufbuild/protoc-gen-es": "^2.16.0",
     "@types/ws": "^8.18.2",
     "@vitest/browser-playwright": "^5.1.2",
+    "keywire-legacy": "npm:@bowl42/keywire@0.6.1",
     "playwright": "1.64.1",
-    "ws": "^8.22.1",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "ws": "^8.22.1"
   }
 }

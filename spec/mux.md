@@ -125,7 +125,8 @@ service byte counts against the flow-control windows like any data.
 | 6 | Node, to a relay with discovery | discovery listing (optional) | discovery.md |
 | 7 | device, to a device | WebRTC offer | paths.md |
 | 8 | Network guest admitted with a share, to a Node | revocation push | guest.md |
-| 9-15 | - | reserved for the core | - |
+| 9 | admitted Network members | relay hints | relay-hints.md |
+| 10-15 | - | reserved for the core | - |
 | 16 | either roster device; Node or guest, if the Node's State registers for guests | State (an extension), by default | state.md |
 | 17-255 | either roster device; Node or guest, if the Node's extension serves guests | extensions | guest.md |
 

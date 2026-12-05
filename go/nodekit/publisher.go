@@ -24,7 +24,7 @@ type Record struct {
 	// Endpoints are the URLs at which it is dialed, best first: at most
 	// six distinct ones keywire.ValidEndpoint takes.
 	Endpoints []string
-	// Relays are the relays at which it registers: at most two.
+	// Relays are the relays at which it registers: at most keywire.MaxRelays.
 	Relays []string
 }
 
@@ -77,7 +77,7 @@ func (p *Publisher) Flush() error {
 	if !set || p.current(rec) {
 		return nil
 	}
-	if err := p.Node.Roster.Grant(p.Node.Identity.Signer(), keywire.Grant{Kind: keywire.GrantNode, Name: rec.Name, Meta: rec.Meta, Endpoints: rec.Endpoints, Relays: rec.Relays}); err != nil {
+	if err := p.Node.Roster.Grant(p.Node.Identity.Signer(), keywire.Grant{Kind: keywire.GrantNode, Name: rec.Name, Meta: rec.Meta, Endpoints: rec.Endpoints, Relays: rec.Relays[:min(len(rec.Relays), roster.MaxRelays)]}); err != nil {
 		return err
 	}
 	p.mu.Lock()
@@ -122,7 +122,7 @@ func (p *Publisher) wake() chan struct{} {
 func (p *Publisher) current(rec Record) bool {
 	for _, o := range p.Node.Roster.Owners() {
 		if o.NoiseKey == p.Node.Identity.Keypair.Public {
-			return o.Name == rec.Name && bytes.Equal(o.Meta, rec.Meta) && slices.Equal(o.Endpoints, rec.Endpoints) && slices.Equal(o.Relays, rec.Relays)
+			return o.Name == rec.Name && bytes.Equal(o.Meta, rec.Meta) && slices.Equal(o.Endpoints, rec.Endpoints) && slices.Equal(o.Relays, rec.Relays[:min(len(rec.Relays), roster.MaxRelays)])
 		}
 	}
 	return false
@@ -137,8 +137,8 @@ func validRecord(rec Record) error {
 		return errors.New("nodekit: Record.Meta must be at most keywire.MaxMeta bytes")
 	case len(rec.Endpoints) > roster.MaxEndpoints || !distinct(rec.Endpoints) || slices.ContainsFunc(rec.Endpoints, invalidEndpoint):
 		return errors.New("nodekit: Record.Endpoints must be at most six distinct ws or wss URLs keywire takes")
-	case len(rec.Relays) > roster.MaxRelays || !distinct(rec.Relays) || slices.ContainsFunc(rec.Relays, invalidEndpoint):
-		return errors.New("nodekit: Record.Relays must be at most two distinct ws or wss URLs keywire takes")
+	case len(rec.Relays) > keywire.MaxRelays || !distinct(rec.Relays) || slices.ContainsFunc(rec.Relays, invalidEndpoint):
+		return errors.New("nodekit: Record.Relays must be at most 256 distinct ws or wss URLs keywire takes")
 	}
 	return nil
 }

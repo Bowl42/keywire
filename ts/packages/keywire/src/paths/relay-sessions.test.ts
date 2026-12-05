@@ -9,10 +9,14 @@ function connection() {
   const closed = Promise.withResolvers<Error>();
   return {
     closed: closed.promise,
+    rtt: () => 0,
     close: vi.fn(() => closed.resolve(new Error("closed"))),
   } as unknown as Conn;
 }
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 it("shares an opening session across Nodes and reuses it while open", async () => {
   const conn = connection();
@@ -72,11 +76,14 @@ it("aborts the last waiter and closes a session that finishes after cancellation
   sessions.close();
 });
 
-it("evicts failed sessions and closes URLs removed from the roster", async () => {
+it("backs off failed sessions and closes URLs removed from the roster", async () => {
+  vi.useFakeTimers();
   const conn = connection();
   const dial = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(conn);
   const sessions = new RelaySessions(dial);
   await expect(sessions.get(url, options)).rejects.toThrow("offline");
+  await expect(sessions.get(url, options)).rejects.toThrow("offline");
+  await vi.advanceTimersByTimeAsync(1000);
   expect(await sessions.get(url, options)).toBe(conn);
   sessions.retain(new Set([url]));
   expect(conn.close).not.toHaveBeenCalled();

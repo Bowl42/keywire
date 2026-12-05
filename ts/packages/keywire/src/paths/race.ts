@@ -39,6 +39,11 @@ export function raceNode(
     let done = false;
     let forwarding = false;
     let pending = 0;
+    let relayActive = 0;
+    const relayQueue: (() => void)[] = [];
+    const nextRelay = () => {
+      if (!done && relayActive < 4) relayQueue.shift()?.();
+    };
     let directs = 0;
     let best: NodeConnection | undefined;
     let selection: ReturnType<typeof setTimeout> | undefined;
@@ -65,7 +70,7 @@ export function raceNode(
     };
     const abort = () => finish(undefined, new Error("Node connection cancelled"));
     const settled = () => {
-      if (forwarding && pending === 0) finish(best);
+      if (forwarding && pending === 0 && relayQueue.length === 0) finish(best);
     };
     const start = (
       path: NodePath,
@@ -99,6 +104,10 @@ export function raceNode(
           (conn) => {
             attempts.delete(attempt);
             pending--;
+            if (path === "relayed") {
+              relayActive--;
+              nextRelay();
+            }
             if (done) return conn.close();
             const result = { conn, path, ...via };
             if (path === "direct") return finish(result);
@@ -117,6 +126,10 @@ export function raceNode(
           (error: unknown) => {
             attempts.delete(attempt);
             pending--;
+            if (path === "relayed") {
+              relayActive--;
+              nextRelay();
+            }
             last = error;
             if (path === "direct" && --directs === 0) indirect();
             settled();
@@ -136,27 +149,31 @@ export function raceNode(
           carrier: conn,
         });
       }
-      for (const url of node ? usableEndpoints(options.relays ?? []) : []) {
-        start(
-          "relayed",
-          async (signal) => {
-            const conn = await (dialers.relay ?? dialRelay)(url, { ...options, signal });
-            try {
-              signal.throwIfAborted();
-              const target = await (dialers.relayed ?? dialViaRelay)(conn, node!, {
-                ...options,
-                signal,
-              });
-              if (!dialers.relay) void target.closed.then(() => conn.close());
-              return target;
-            } catch (error) {
-              if (!dialers.relay) conn.close();
-              throw error;
-            }
-          },
-          { relay: url },
-        );
+      for (const url of node ? usableEndpoints(options.relays ?? []).slice(0, 256) : []) {
+        relayQueue.push(() => {
+          relayActive++;
+          start(
+            "relayed",
+            async (signal) => {
+              const conn = await (dialers.relay ?? dialRelay)(url, { ...options, signal });
+              try {
+                signal.throwIfAborted();
+                const target = await (dialers.relayed ?? dialViaRelay)(conn, node!, {
+                  ...options,
+                  signal,
+                });
+                if (!dialers.relay) void target.closed.then(() => conn.close());
+                return target;
+              } catch (error) {
+                if (!dialers.relay) conn.close();
+                throw error;
+              }
+            },
+            { relay: url },
+          );
+        });
       }
+      for (let i = 0; i < 4; i++) nextRelay();
       settled();
     };
     const headStart = setTimeout(indirect, 1500);

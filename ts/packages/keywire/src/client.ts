@@ -34,6 +34,7 @@ import { NodePaths } from "./paths/node-paths.ts";
 import { improvesPath, type NodeConnection, type NodePath } from "./paths/path.ts";
 import type { Dialers } from "./paths/race.ts";
 import { type NetworkEvents, watchNetwork } from "./paths/upgrades.ts";
+import { RelayHints } from "./relay-hints.ts";
 import { maxOwners } from "./roster/limits.ts";
 import type { Roster } from "./roster/state.ts";
 import { type RosterSync, syncRoster } from "./roster-sync/sync.ts";
@@ -202,6 +203,7 @@ class Peer {
 // TypeScript counterpart of Go's Network, for devices that sign nothing.
 export class Client {
   readonly #opts: ClientOptions;
+  readonly #relayHints: RelayHints;
   readonly #paths: NodePaths;
   readonly #peers = new Map<string, Peer>();
   readonly #queues = new Map<string, Incoming[]>();
@@ -240,6 +242,7 @@ export class Client {
       throw new Error("keywire: roster domain mismatch");
     compressionModeOf(opts);
     this.#opts = opts;
+    this.#relayHints = new RelayHints(opts.roster);
     this.#extensions = [...(opts.extensions ?? [])];
     checkExtensions(this.#extensions);
     this.#retryMin = positive(opts.retryMinMs, 1000, "retryMinMs");
@@ -521,7 +524,7 @@ export class Client {
     if (owner)
       return {
         endpoints: owner.endpoints,
-        relays: owner.relays,
+        relays: this.#relayHints.urls(key, owner.relays),
         node: new Uint8Array(owner.nodeId),
         offer: this.#offers(key, true),
       };
@@ -622,6 +625,7 @@ export class Client {
       initiate: dialer,
     });
     this.#syncs.set(conn, sync);
+    this.#relayHints.attach(conn, this.#opts.keypair.publicKey, peer.key);
     const links: [Extension, ExtensionLink][] = this.#extensions.map((e) => [
       e,
       extensionLink(conn, e, dialer, () => this.#roles(peer.key)),

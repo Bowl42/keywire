@@ -28,7 +28,13 @@ export class NodePaths {
   }
 
   link(hooks: LinkHooks): NodeLink {
-    return new NodeLink(this.#dialers, this.#stun, hooks);
+    return new NodeLink(this.#dialers, this.#stun, {
+      ...hooks,
+      target: () => {
+        const target = hooks.target();
+        return { ...target, relays: this.#relays.order(target.relays) };
+      },
+    });
   }
 
   // retainRelays closes the sessions with Relays no Node lists any more.

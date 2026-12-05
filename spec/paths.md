@@ -222,14 +222,17 @@ rules decide which connections carry them.
 
 - **A Node:** races the direct endpoints of the target first; after a
   **1.5 s** head start (or once all direct attempts fail) also forwarding
-  through each connected Node (at most 32) and the target's first relay.
+  through each connected Node (at most 32) and the target's relays, merging
+  signed bootstrap URLs and unexpired owner hints. At most four attempts
+  run at once.
   Attempts time out after **5 s** (direct) and **10 s** (indirect). The
   first connection made wins; later ones are ranked as above.
 - **A member**, which has no address: asks every Node it holds a
   connection to that is not Node-forwarded (at most 32) at once, and dials
-  through the first to answer `OK`, resetting the streams of later ones
-  before they carry a handshake. If none answers `OK`, the member is
-  unreachable. A member is reachable while some Node holds a connection to
+  through the first to answer `OK`. If its handshake fails, it tries the
+  remaining offers within the same handshake deadline. Once one succeeds,
+  later streams are reset before they carry a handshake. If none succeeds,
+  the member is unreachable. A member is reachable while some Node holds a connection to
   it: one that keeps connections to the owner Nodes is reached through any
   of them.
 

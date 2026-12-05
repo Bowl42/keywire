@@ -41,7 +41,7 @@ export interface RtcOptions extends DialOptions {
 // the others.
 function stunServers(relays: readonly string[], others: readonly string[]): RTCIceServer[] {
   const urls = new Set<string>();
-  for (const raw of relays) {
+  for (const raw of relays.slice(0, 4)) {
     let host: string;
     try {
       host = new URL(raw).hostname;
@@ -51,7 +51,7 @@ function stunServers(relays: readonly string[], others: readonly string[]): RTCI
     if (!host) continue;
     urls.add(`stun:${host}:${STUN_PORT}`);
   }
-  for (const addr of others) urls.add(`stun:${addr}`);
+  for (const addr of others.slice(0, 4)) urls.add(`stun:${addr}`);
   return urls.size ? [{ urls: [...urls] }] : [];
 }
 

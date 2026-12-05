@@ -332,3 +332,25 @@ it("tries a relay at once when no direct path is left to answer", async () => {
     expect(await result).toEqual({ conn: target, path: "relayed", relay: "wss://relay.test" });
   }
 });
+
+it("limits many relay attempts to four and cancels the queued URLs", async () => {
+  const abort = new AbortController();
+  const relay = vi.fn(() => pending());
+  const result = raceNode(
+    [],
+    () => [],
+    {
+      ...options,
+      relays: Array.from({ length: 12 }, (_, i) => `wss://relay-${i}.test/`),
+    },
+    abort.signal,
+    { direct: vi.fn(), forwarded: vi.fn(), relay },
+  );
+  const rejected = expect(result).rejects.toThrow("cancelled");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(relay).toHaveBeenCalledTimes(4);
+  abort.abort();
+  await rejected;
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(relay).toHaveBeenCalledTimes(4);
+});

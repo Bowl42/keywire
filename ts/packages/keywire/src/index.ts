@@ -60,6 +60,7 @@ export { pairRelay } from "./pair-relay.ts";
 export { isDirect, type NodePath } from "./paths/path.ts";
 export type { Dialers } from "./paths/race.ts";
 export { type NetworkEvents, watchNetwork } from "./paths/upgrades.ts";
+export { MAX_RELAYS } from "./relay-hints.ts";
 export { networkID } from "./roster/envelope.ts";
 export { type RosterCode, RosterError } from "./roster/errors.ts";
 export { maxMeta as MAX_META } from "./roster/limits.ts";

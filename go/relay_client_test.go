@@ -3,6 +3,7 @@ package keywire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -157,6 +158,44 @@ func TestRelayClientCancelsUnsharedAttempt(t *testing.T) {
 		case <-canceled:
 		default:
 			t.Fatal("unshared relay attempt survived cancellation")
+		}
+	})
+}
+
+func TestRelayRegistrationsBoundHandshakesAndReachEveryURL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardDevice(t)
+		urls := make([]string, 12)
+		for i := range urls {
+			urls[i] = fmt.Sprintf("wss://relay-%d.example/", i)
+		}
+		release := make(chan struct{})
+		var active, peak, calls atomic.Int32
+		n, err := New(Config{App: testApp, Network: testNetwork, Keypair: f.kp, Roster: f.net.cfg.Roster, Relays: func() []string { return urls }, relayDial: func(ctx context.Context, _ string) (*Conn, error) {
+			calls.Add(1)
+			count := active.Add(1)
+			for old := peak.Load(); count > old && !peak.CompareAndSwap(old, count); old = peak.Load() {
+			}
+			defer active.Add(-1)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return nil, errors.New("synthetic offline relay")
+			}
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		synctest.Wait()
+		if calls.Load() != 4 {
+			t.Fatalf("initial handshakes: %d", calls.Load())
+		}
+		close(release)
+		synctest.Wait()
+		if calls.Load() != int32(len(urls)) || peak.Load() > 4 {
+			t.Fatalf("calls=%d, peak=%d", calls.Load(), peak.Load())
 		}
 	})
 }

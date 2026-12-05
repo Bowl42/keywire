@@ -3,6 +3,8 @@ import { type Bytes, dialGuestRelay, importKeypair, type Stream } from "@bowl42/
 import { dialRelay, dialViaRelay } from "@bowl42/keywire/dial";
 import { nearby, reach } from "@bowl42/keywire/discovery";
 import { SUBPROTOCOL } from "@bowl42/keywire/relay-server";
+import * as legacy from "keywire-legacy";
+import { dialRelay as legacyRelay, dialViaRelay as legacyVia } from "keywire-legacy/dial";
 import { afterAll, expect, inject, test } from "vitest";
 import { startWorker } from "./start-worker.ts";
 
@@ -15,13 +17,13 @@ const fromHex = (s: string): Bytes => Uint8Array.from(s.match(/../g) ?? [], (b) 
 const http = world.url.replace(/^ws/, "http");
 const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
-async function readAll(st: Stream): Promise<number[]> {
+async function readAll(st: Pick<Stream, "read">): Promise<number[]> {
   const out: number[] = [];
   for (let c = await st.read(); c; c = await st.read()) out.push(...c);
   return out;
 }
 
-async function echo(st: Stream, size: number) {
+async function echo(st: Pick<Stream, "read" | "write" | "closeWrite">, size: number) {
   const payload = new Uint8Array(size).map((_, i) => i * 7);
   const sent = st.write(payload).then(() => st.closeWrite());
   expect(new Uint8Array(await readAll(st))).toEqual(payload);
@@ -271,4 +273,43 @@ test("closes a client of another keywire version as incompatible", async () => {
   expect([event.code, event.reason]).toEqual([4002, "incompatible version"]);
   // Offering no keywire version, it is refused before upgrading.
   expect(await upgradeStatus(`${world.url}${home.network}`, "other.v1")).toBe(400);
+});
+
+test("published 0.6.1 members and anonymous guests cross the packaged Worker to a five-relay Node", async () => {
+  const network = fromHex(home.network);
+  const keypair = await legacy.importKeypair(
+    fromHex(world.clientPkcs8),
+    fromHex(world.clientPublic),
+  );
+  const credentials = home.clientCredentials.split(",").map(fromHex);
+  const relay = await legacyRelay(world.url, { network, keypair, credentials });
+  try {
+    const conn = await legacyVia(relay, fromHex(home.forwardNode), {
+      app: INTEROP_APP,
+      network,
+      keypair,
+      remote: fromHex(home.forwardKey),
+      credentials,
+    });
+    try {
+      await echo(conn.openStream(), 4096);
+    } finally {
+      conn.close();
+    }
+  } finally {
+    relay.close();
+  }
+  const guest = await legacy.dialGuestRelay(world.url, {
+    app: INTEROP_APP,
+    network,
+    keypair: await legacy.importKeypair(fromHex(world.guestPkcs8), fromHex(world.guestPublic)),
+    remote: fromHex(home.forwardKey),
+    anonymous: true,
+    token: fromHex(home.guestShare),
+  });
+  try {
+    await echo(guest.openStream(), 4096);
+  } finally {
+    guest.close();
+  }
 });

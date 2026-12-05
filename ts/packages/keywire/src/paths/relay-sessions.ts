@@ -12,14 +12,21 @@ interface Session {
 // only the last waiter can cancel a handshake shared by several Nodes.
 export class RelaySessions {
   readonly #sessions = new Map<string, Session>();
+  readonly #history = new Map<
+    string,
+    { next: number; delay: number; error?: unknown; rtt: number }
+  >();
 
   constructor(private readonly dialer: typeof dialRelay = dialRelay) {}
 
   get = (url: string, options: RelayOptions): Promise<Conn> => {
     options.signal?.throwIfAborted();
+    const previous = this.#history.get(url);
+    if (previous && previous.next > Date.now()) return Promise.reject(previous.error);
     let session = this.#sessions.get(url);
     if (!session) {
-      if (this.#sessions.size >= 256) return Promise.reject(new Error("Too many relay sessions"));
+      if (this.#sessions.size >= 32 * 256)
+        return Promise.reject(new Error("Too many relay sessions"));
       const abort = new AbortController();
       const current: Session = {
         abort,
@@ -36,12 +43,23 @@ export class RelaySessions {
                 throw new Error("Relay connection cancelled");
               }
               current.conn = conn;
+              this.#remember(url, { next: 0, delay: 0, rtt: conn.rtt() });
               void conn.closed.then(() => {
+                this.#remember(url, { next: 0, delay: 0, rtt: conn.rtt() });
                 if (this.#sessions.get(url) === current) this.#sessions.delete(url);
               });
               return conn;
             },
             (error) => {
+              if (!abort.signal.aborted) {
+                const delay = Math.min(60_000, Math.max(1000, (previous?.delay ?? 0) * 2));
+                this.#remember(url, {
+                  next: Date.now() + delay,
+                  delay,
+                  error,
+                  rtt: previous?.rtt ?? 0,
+                });
+              }
               if (this.#sessions.get(url) === current) this.#sessions.delete(url);
               throw error;
             },
@@ -81,6 +99,24 @@ export class RelaySessions {
     });
   };
 
+  #remember(
+    url: string,
+    history: { next: number; delay: number; error?: unknown; rtt: number },
+  ): void {
+    if (!this.#history.has(url) && this.#history.size >= 32 * 256)
+      this.#history.delete(this.#history.keys().next().value!);
+    this.#history.set(url, history);
+  }
+
+  order(urls: string[]): string[] {
+    const rank = (url: string) => {
+      const conn = this.#sessions.get(url)?.conn;
+      if (conn) return conn.rtt() || 1;
+      return this.#history.get(url)?.rtt || Infinity;
+    };
+    return urls.slice().sort((a, b) => rank(a) - rank(b));
+  }
+
   retain(urls: Set<string>): void {
     for (const [url, session] of this.#sessions) {
       if (urls.has(url)) continue;
@@ -91,12 +127,18 @@ export class RelaySessions {
   }
 
   probe(timeoutMs: number): Promise<void> {
-    return Promise.allSettled(
-      [...this.#sessions.values()].flatMap(({ conn }) => (conn ? [conn.probe(timeoutMs)] : [])),
+    const pending = [...this.#sessions.values()].flatMap(({ conn }) => (conn ? [conn] : []));
+    return Promise.all(
+      Array.from({ length: Math.min(4, pending.length) }, async () => {
+        for (let conn = pending.shift(); conn; conn = pending.shift()) {
+          await conn.probe(timeoutMs).catch(() => {});
+        }
+      }),
     ).then(() => {});
   }
 
   close(): void {
+    this.#history.clear();
     this.retain(new Set());
   }
 }

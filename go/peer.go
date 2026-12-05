@@ -262,6 +262,9 @@ func (n *Network) setupConn(c *Conn, cfg *mux.Config) {
 	c.mode = n.cfg.Compression
 	n.serveStreams(c, cfg)
 	n.withExtensions(c, cfg)
+	if c.sync != nil {
+		cfg.Services[9] = func(st *mux.Stream) { n.serveRelayHints(c, st) }
+	}
 	// New streams to the peer now take another connection, or need one.
 	cfg.OnGoAway = func() {
 		n.peersMoved()

@@ -7,14 +7,15 @@ import (
 	"slices"
 	"sync"
 
+	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/roster"
 )
 
-// CheckRelays refuses a relay list keywire does not take: more than two
-// URLs, as a node record holds no more, one twice, or one keywire.ValidEndpoint refuses.
+// CheckRelays refuses a relay list keywire does not take: more than keywire.MaxRelays
+// URLs, duplicates, or one keywire.ValidEndpoint refuses.
 func CheckRelays(urls []string) error {
-	if len(urls) > roster.MaxRelays || len(slices.Compact(slices.Sorted(slices.Values(urls)))) != len(urls) || slices.ContainsFunc(urls, invalidEndpoint) {
-		return errors.New("nodekit: a relay list is at most two distinct ws or wss URLs keywire takes")
+	if len(urls) > keywire.MaxRelays || len(slices.Compact(slices.Sorted(slices.Values(urls)))) != len(urls) || slices.ContainsFunc(urls, invalidEndpoint) {
+		return errors.New("nodekit: a relay list is at most 256 distinct ws or wss URLs keywire takes")
 	}
 	return nil
 }
@@ -36,16 +37,31 @@ type relaysJSON struct {
 	URLs    []string `json:"urls"`
 }
 
-const maxRelayFile = 1024
+const maxRelayFile = 36 << 10
 
 func (f relayFile) Load() ([]string, error) {
-	b, ok, err := readFile(f.path, maxRelayFile)
+	legacy, err := loadRelayFile(f.path)
+	if err != nil {
+		return nil, err
+	}
+	full, err := loadRelayFile(f.path + ".full")
+	if err != nil {
+		return nil, err
+	}
+	if full != nil && slices.Equal(full[:min(len(full), roster.MaxRelays)], legacy) {
+		return full, nil
+	}
+	return legacy, nil
+}
+
+func loadRelayFile(path string) ([]string, error) {
+	b, ok, err := readFile(path, maxRelayFile)
 	if err != nil || !ok {
 		return nil, err
 	}
 	var j relaysJSON
 	if err := strictJSON(b, &j); err != nil || j.Version != 1 || j.URLs == nil || CheckRelays(j.URLs) != nil {
-		return nil, fmt.Errorf("nodekit: %s is not a relay list as nodekit writes it", f.path)
+		return nil, fmt.Errorf("nodekit: %s is not a relay list as nodekit writes it", path)
 	}
 	return j.URLs, nil
 }
@@ -54,7 +70,17 @@ func (f relayFile) Save(urls []string) error {
 	if urls == nil {
 		urls = []string{}
 	}
-	b, err := json.Marshal(relaysJSON{Version: 1, URLs: urls})
+	if err := CheckRelays(urls); err != nil {
+		return err
+	}
+	full, err := json.Marshal(relaysJSON{Version: 1, URLs: urls})
+	if err != nil {
+		return err
+	}
+	if err := writeFile(f.path+".full", full); err != nil {
+		return err
+	}
+	b, err := json.Marshal(relaysJSON{Version: 1, URLs: urls[:min(len(urls), roster.MaxRelays)]})
 	if err != nil {
 		return err
 	}

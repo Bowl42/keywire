@@ -82,10 +82,35 @@ func TestPublisherRefusesRecordsARosterDoesNot(t *testing.T) {
 		"endpoint":        {Self: Self{Name: "N"}, Endpoints: []string{"http://a.example"}},
 		"endpoint twice":  {Self: Self{Name: "N"}, Endpoints: []string{"ws://a.example", "ws://a.example"}},
 		"seven endpoints": {Self: Self{Name: "N"}, Endpoints: many},
-		"three relays":    {Self: Self{Name: "N"}, Relays: many[:3]},
+		"relay limit":     {Self: Self{Name: "N"}, Relays: make([]string, keywire.MaxRelays+1)},
 	} {
 		if err := p.Set(rec); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestPublisherKeepsLegacyBootstrapWithManyRelays(t *testing.T) {
+	n, err := Open(MemoryIdentity(), MemoryRosterStore(), Self{Name: "Synthetic Node"}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Publisher{Node: n}
+	urls := []string{"wss://one.example/", "wss://two.example/", "wss://three.example/", "wss://four.example/", "wss://five.example/"}
+	if err := p.Set(Record{Self: Self{Name: "Synthetic Node"}, Relays: urls}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ownRecord(n).Relays; !slices.Equal(got, urls[:2]) {
+		t.Fatalf("bootstrap: %v", got)
+	}
+	before := n.Roster.Records()
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.EqualFunc(before, n.Roster.Records(), func(a, b []byte) bool { return slices.Equal(a, b) }) {
+		t.Fatal("unchanged bootstrap signed again")
 	}
 }
