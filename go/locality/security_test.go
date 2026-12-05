@@ -4,6 +4,7 @@ import (
 	"context"
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/nodekit"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -41,8 +42,17 @@ func TestSignedForbiddenAddressesAndReplay(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		pending.add(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 23, 0, byte(i)}), 12345), [32]byte{byte(i)})
 	}
+	if len(pending.pending) != 4 {
+		t.Fatal("challenge bound", len(pending.pending))
+	}
 	pending.add(source, nonce)
+	if len(pending.pending) != 4 || pending.contains(netip.MustParseAddrPort("10.23.0.1:12345")) {
+		t.Fatal("unverified hint did not yield its slot")
+	}
 	response := responseFor("10.23.0.9")
+	if _, err := pending.prove(keywire.Domain{}, network, host, netip.AddrPortFrom(source.Addr(), source.Port()+1), response, prefixes, now); err == nil {
+		t.Fatal("reply from unchallenged port accepted")
+	}
 	proof, err := pending.prove(keywire.Domain{}, network, host, source, response, prefixes, now)
 	if err != nil {
 		t.Fatal("spoofed hints prevented valid proof", err)
@@ -57,5 +67,32 @@ func TestSignedForbiddenAddressesAndReplay(t *testing.T) {
 	}
 	if err := proof.policy()(context.Background(), proof.at); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLocalInterfaceAndPrefixBoundaries(t *testing.T) {
+	flags := net.FlagUp | net.FlagMulticast | net.FlagBroadcast
+	for _, tc := range []struct {
+		name    string
+		flags   net.Flags
+		allowed bool
+	}{
+		{"en0", flags, true}, {"eth0", flags, true}, {"utun3", flags | net.FlagPointToPoint, false}, {"tunnel", flags | net.FlagPointToPoint, false}, {"tap0", flags, false}, {"wg0", flags, false}, {"en0", flags | net.FlagLoopback, false},
+	} {
+		if localInterface(net.Interface{Name: tc.name, Flags: tc.flags}) != tc.allowed {
+			t.Fatal("interface eligibility", tc)
+		}
+	}
+	for _, tc := range []struct {
+		prefix, ip string
+		allowed    bool
+	}{
+		{"10.23.0.0/24", "10.23.0.0", false}, {"10.23.0.0/24", "10.23.0.255", false},
+		{"10.23.0.8/31", "10.23.0.8", true}, {"10.23.0.8/31", "10.23.0.9", true}, {"10.23.0.8/31", "10.23.0.10", false},
+		{"10.23.0.9/32", "10.23.0.9", true}, {"10.23.0.9/32", "10.23.0.8", false},
+	} {
+		if onLink(netip.MustParseAddr(tc.ip), []netip.Prefix{netip.MustParsePrefix(tc.prefix)}) != tc.allowed {
+			t.Fatal("prefix boundary", tc)
+		}
 	}
 }

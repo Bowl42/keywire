@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 
@@ -14,6 +15,9 @@ import (
 )
 
 func TestNativeDiscoveryAndPacketDestination(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("native responder requires IPv4 destination control messages")
+	}
 	ifaces, prefixes := interfaces()
 	if len(ifaces) == 0 {
 		t.Skip("no multicast LAN interface")

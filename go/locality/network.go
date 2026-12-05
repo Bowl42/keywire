@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +49,20 @@ func (l *limiter) take() bool {
 	return true
 }
 
+// Tunnel routes are not independent evidence of physical LAN proximity.
+func localInterface(iface net.Interface) bool {
+	if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 || iface.Flags&net.FlagMulticast == 0 {
+		return false
+	}
+	name := strings.ToLower(iface.Name)
+	for _, prefix := range []string{"utun", "tun", "tap", "wg", "ipsec", "gif", "stf", "gre", "sit", "ip6tnl", "vxlan", "tailscale", "zt"} {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
 func interfaces() ([]net.Interface, []netip.Prefix) {
 	all, _ := net.Interfaces()
 	var found []net.Interface
@@ -55,7 +71,7 @@ func interfaces() ([]net.Interface, []netip.Prefix) {
 		if len(found) >= 32 {
 			break
 		}
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagMulticast == 0 {
+		if !localInterface(iface) {
 			continue
 		}
 		addresses, _ := iface.Addrs()
@@ -94,6 +110,9 @@ func target(b []byte, kind byte, network keywire.NetworkID, host keywire.Key) bo
 func Serve(ctx context.Context, opts Options) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if runtime.GOOS == "windows" {
+		return nil, errors.New("locality: responder unavailable on Windows: IPv4 destination control messages are unsupported")
 	}
 	if opts.Roster == nil || opts.TCPPort == 0 || opts.Signer.Public() == ([32]byte{}) {
 		return nil, errors.New("locality: a roster and TCP port are required")

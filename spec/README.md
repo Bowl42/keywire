@@ -38,6 +38,7 @@ path: WebSocket | WebRTC data channel | framed stream     (paths.md, relay.md)
 | [compression.md](compression.md) | Features stated in handshakes, the encoding byte, compressed streams (deflate blocks), compression and security limits |
 | [paths.md](paths.md) | WebSocket, framed streams, WebRTC, STUN, port mapping, path selection |
 | [state.md](state.md) | State (an extension): owned and shared collections, commands, logs, queries, blobs, channels, stores, wire, limits |
+| [remote-reach.md](remote-reach.md) | Optional native `locality` package: fresh source-bound proof before dialing a pinned remote node on the LAN |
 | [lan.md](lan.md) | Advertising and discovering Nodes over multicast DNS (optional) |
 | [discovery.md](discovery.md) | Reach codes and nearby listing at a relay, for a web page to find a Node (optional) |
 | [nodekit.md](nodekit.md) | Library helpers whose rules applications rely on: endpoint merging |
