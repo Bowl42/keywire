@@ -16,9 +16,9 @@ a NetworkID and Noise host key. A discovery request and hint are exactly:
 
 The node responds from its separate ephemeral unicast proof socket. A hint is
 untrusted: the caller sends a new cryptographic nonce to that observed source
-IP and UDP port. It challenges at most four hints, on at most 32 interfaces and
-64 connected IPv4 prefixes, with an overall one-second deadline (or the caller's
-shorter deadline):
+IP and UDP port. It keeps at most four outstanding challenges, replacing the oldest unverified
+hint when full. Discovery uses at most 32 interfaces and 64 connected IPv4
+prefixes, with an overall one-second deadline (or the caller's shorter deadline):
 
 ```
 1(u8) | NetworkID(32) | host key(32) | nonce(32)
@@ -49,11 +49,15 @@ existing paths, not a weaker proof.
 Verification requires a fresh outstanding nonce, a valid owner signer proof
 whose Noise key matches the pinned host, and equality between the signed IP and
 the observed response source. The source must lie on a current connected prefix,
-excluding loopback, unspecified, multicast, network and broadcast addresses.
+excluding 0.0.0.0/8, loopback, multicast, 240.0.0.0/4, and each prefix's network
+and broadcast addresses (except point-to-point /31 and host /32 prefixes).
 Successful verification creates a 30-second permission for that exact IP and
 TCP port. Its dial method fixes `/ws`, preserves any caller policy, and performs
 the ordinary pinned Noise handshake. It never authorizes a relay connection.
-Manual exceptions and public-only remote dialing remain application policy.
+The TypeScript proof exposes a guarded anonymous dial method: it rechecks expiry
+and caller-supplied current native prefixes, fixes the URL and pins the identity.
+Returned URL text alone is not a private-dial authorization. Manual exceptions
+and public-only remote dialing remain application policy.
 
 Signing an advertisement, sharing public egress at a relay, or receiving a
 multicast reply alone does not prove locality. The unicast challenge prevents a

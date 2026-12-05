@@ -43,8 +43,18 @@ func (p Proof) DialAnonymous(ctx context.Context, app string, static keywire.Key
 	if !onLink(p.at.Addr(), prefixes) {
 		return nil, errors.New("locality: destination is no longer on-link")
 	}
-	ctx = dialpolicy.WithPolicy(ctx, dialpolicy.Public(func(at netip.AddrPort) bool { return time.Now().Before(p.until) && at == p.at }))
+	ctx = dialpolicy.WithPolicy(ctx, p.policy())
 	return keywire.DialAnonymous(ctx, app, p.URL(), p.network, p.host, static, share, p.domain)
+}
+
+func (p Proof) policy() dialpolicy.Policy {
+	return func(_ context.Context, at netip.AddrPort) error {
+		at = netip.AddrPortFrom(at.Addr().Unmap(), at.Port())
+		if !time.Now().Before(p.until) || at != p.at {
+			return errors.New("locality: destination is not the proved IP and port")
+		}
+		return nil
+	}
 }
 
 func statementData(nonce [32]byte, at netip.AddrPort) []byte {
@@ -81,7 +91,7 @@ func verify(domain keywire.Domain, network keywire.NetworkID, host keywire.Key, 
 }
 func onLink(ip netip.Addr, prefixes []netip.Prefix) bool {
 	ip = ip.Unmap()
-	if !ip.Is4() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+	if !ip.Is4() || ip.IsLoopback() || ip.As4()[0] == 0 || ip.As4()[0] >= 224 {
 		return false
 	}
 	for _, prefix := range prefixes {

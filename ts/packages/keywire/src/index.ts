@@ -34,7 +34,12 @@ export { type InviteOptions, MAX_INVITE_DATA, MAX_NAME_RECORDS } from "./guest/i
 export { dialGuest, type GuestDialOptions } from "./guest.ts";
 export { type ExtensionStream, GuestConn } from "./guest-conn.ts";
 export { dialGuestRelay, type GuestRelayOptions } from "./guest-relay.ts";
-export { verifyLocalityProof } from "./locality.ts";
+export {
+  type LocalityDialOptions,
+  type LocalityPrefix,
+  type LocalityProof,
+  verifyLocalityProof,
+} from "./locality.ts";
 export type { CodecReader, CodecWriter, Compression } from "./mux/codec.ts";
 export { CompressionError, CompressionMemoryError } from "./mux/codec.ts";
 export {

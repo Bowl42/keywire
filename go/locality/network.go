@@ -163,11 +163,11 @@ func Serve(ctx context.Context, opts Options) (func(), error) {
 			if err != nil {
 				return
 			}
-			if n != 65 || !target(buffer[:n], 0, opts.Network, opts.HostKey) || !rate.take() {
+			if n != 65 || !target(buffer[:n], 0, opts.Network, opts.HostKey) {
 				continue
 			}
 			_, prefixes := interfaces()
-			if !onLink(from.Addr(), prefixes) {
+			if !onLink(from.Addr(), prefixes) || !rate.take() {
 				continue
 			}
 			_, _ = proof.WriteToUDPAddrPort(request(0, opts.Network, opts.HostKey), from)
@@ -181,7 +181,7 @@ func Serve(ctx context.Context, opts Options) (func(), error) {
 				return
 			}
 			addr, ok := from.(*net.UDPAddr)
-			if !ok || control == nil || n != 97 || !target(buffer[:n], 1, opts.Network, opts.HostKey) || !rate.take() {
+			if !ok || control == nil || n != 97 || !target(buffer[:n], 1, opts.Network, opts.HostKey) {
 				continue
 			}
 			source, ok := netip.AddrFromSlice(addr.IP)
@@ -194,7 +194,7 @@ func Serve(ctx context.Context, opts Options) (func(), error) {
 			}
 			destination = destination.Unmap()
 			_, prefixes := interfaces()
-			if !onLink(source, prefixes) || !onLink(destination, prefixes) {
+			if !onLink(source, prefixes) || !onLink(destination, prefixes) || !rate.take() {
 				continue
 			}
 			nonce := [32]byte(buffer[65:97])
@@ -213,8 +213,8 @@ func Serve(ctx context.Context, opts Options) (func(), error) {
 }
 
 // Find discovers and proves one pinned remote node on an on-link IPv4 address.
-// The caller bounds discovery with ctx. At most four observed discovery hints
-// are challenged, each with a fresh nonce sent by unicast to the observed source.
+// The caller bounds discovery with ctx. At most four challenges are outstanding.
+// New hints replace the oldest unverified one, preventing permanent slot capture.
 // A hint alone cannot authorize a TCP request, including if its source is spoofed.
 func Find(ctx context.Context, domain keywire.Domain, network keywire.NetworkID, host keywire.Key) (Proof, error) {
 	if err := ctx.Err(); err != nil {
@@ -250,11 +250,14 @@ func Find(ctx context.Context, domain keywire.Domain, network keywire.NetworkID,
 			_, _ = conn.WriteToUDP(request(0, network, host), &group)
 		}
 	}
-	outstanding := make(map[netip.AddrPort][32]byte, 4)
+	outstanding := &challenges{}
 	buffer := make([]byte, maxResponse+1)
 	for {
 		n, source, err := conn.ReadFromUDPAddrPort(buffer)
 		if err != nil {
+			if ctx.Err() != nil {
+				return Proof{}, ctx.Err()
+			}
 			return Proof{}, err
 		}
 		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
@@ -263,22 +266,18 @@ func Find(ctx context.Context, domain keywire.Domain, network keywire.NetworkID,
 		}
 		b := buffer[:n]
 		if n == 65 && target(b, 0, network, host) {
-			if _, seen := outstanding[source]; seen || len(outstanding) == 4 {
+			if outstanding.contains(source) {
 				continue
 			}
 			var nonce [32]byte
 			if _, err = rand.Read(nonce[:]); err != nil {
 				return Proof{}, err
 			}
-			outstanding[source] = nonce
+			outstanding.add(source, nonce)
 			_, _ = conn.WriteToUDPAddrPort(append(request(1, network, host), nonce[:]...), source)
 			continue
 		}
-		nonce, ok := outstanding[source]
-		if !ok {
-			continue
-		}
-		if proof, err := verify(domain, network, host, nonce, source.Addr(), b, prefixes, time.Now()); err == nil {
+		if proof, err := outstanding.prove(domain, network, host, source, b, prefixes, time.Now()); err == nil {
 			return proof, nil
 		}
 	}
