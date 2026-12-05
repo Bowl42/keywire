@@ -108,8 +108,11 @@ func (n *Network) NetworkChanged() {
 	}
 	n.mu.Unlock()
 	n.relays.mu.Lock()
+	retryAt := time.Now().Add(time.Second)
 	for _, e := range n.relays.entries {
-		e.next, e.delay = time.Time{}, 0
+		if !e.displaced && e.next.After(retryAt) {
+			e.next = retryAt
+		}
 		if e.conn != nil {
 			conns = append(conns, e.conn)
 		}

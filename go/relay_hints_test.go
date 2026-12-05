@@ -254,23 +254,33 @@ func TestDialPeerUsesRelaysLearnedOverHintService(t *testing.T) {
 	}
 }
 
-func TestRelayHintsStopRefreshingRefusedService(t *testing.T) {
+func TestRelayHintsRetryRefusedServiceSlowly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newForwardFixture(t, nil)
 		synctest.Wait()
 		var calls atomic.Int32
-		f.requester.registerService(9, func(st *mux.Stream) { calls.Add(1); st.Reset(mux.CodeRefused) })
-		f.client.net.refreshRelayHints(f.via)
+		f.requester.registerService(9, func(st *mux.Stream) { calls.Add(1); f.a.net.serveRelayHints(f.requester, st) })
+		// The initial attempt was refused before the service became available.
+		time.Sleep(5 * time.Minute)
 		synctest.Wait()
+		if calls.Load() != 0 {
+			t.Fatal("refused service retried too soon")
+		}
 		time.Sleep(5 * time.Minute)
 		synctest.Wait()
 		if calls.Load() != 1 {
-			t.Fatalf("refused service retried %d times", calls.Load())
+			t.Fatalf("refused service did not recover: %d", calls.Load())
 		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if calls.Load() != 2 {
+			t.Fatal("recovered service did not resume normal refresh")
+		}
+
 	})
 }
 
-func TestRelayCancellationDoesNotBackOffAndNetworkChangeClearsDelay(t *testing.T) {
+func TestRelayCancellationDoesNotBackOffAndNetworkChangePreservesDelay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newForwardFixture(t, nil)
 		n := f.client.net
@@ -293,8 +303,26 @@ func TestRelayCancellationDoesNotBackOffAndNetworkChangeClearsDelay(t *testing.T
 		n.NetworkChanged()
 		n.relays.mu.Lock()
 		defer n.relays.mu.Unlock()
-		if !e.next.IsZero() || e.delay != 0 {
-			t.Fatal("network change retained relay backoff")
+		if !e.next.Equal(time.Now().Add(time.Second)) || e.delay != time.Minute {
+			t.Fatal("network change lost relay backoff")
 		}
 	})
+}
+
+func TestNetworkChangesPreserveDisplacedBackoff(t *testing.T) {
+	f := newForwardFixture(t, nil)
+	n := f.client.net
+	next := time.Now().Add(5 * time.Minute)
+	e := &relayEntry{state: RelayState{URL: "wss://displaced.example/"}, displaced: true, next: next, delay: 5 * time.Minute, refs: 1}
+	n.relays.mu.Lock()
+	n.relays.entries[e.state.URL] = e
+	n.relays.mu.Unlock()
+	for range 10 {
+		n.NetworkChanged()
+	}
+	n.relays.mu.Lock()
+	defer n.relays.mu.Unlock()
+	if e.next != next || e.delay != 5*time.Minute {
+		t.Fatal("network changes bypassed displacement backoff")
+	}
 }

@@ -128,12 +128,24 @@ it("releases losing carriers while preserving a carrier shared by another target
   expect(conn.close).toHaveBeenCalledOnce();
 });
 
-it("retries immediately after a network change and does not back off cancellation", async () => {
+it("network event bursts preserve backoff and permit a retry after one second", async () => {
+  vi.useFakeTimers();
   const conn = connection();
-  const dial = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(conn);
+  const dial = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue(conn);
   const sessions = new RelaySessions(dial);
   await expect(sessions.get(url, options)).rejects.toThrow("offline");
-  sessions.networkChanged();
+  await vi.advanceTimersByTimeAsync(1000);
+  await expect(sessions.get(url, options)).rejects.toThrow("offline");
+  for (let i = 0; i < 10; i++) {
+    sessions.networkChanged();
+    await expect(sessions.get(url, options)).rejects.toThrow("offline");
+  }
+  expect(dial).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(1000);
   expect(await sessions.get(url, options)).toBe(conn);
   sessions.release(url, conn);
 });

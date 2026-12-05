@@ -112,9 +112,12 @@ export class RelayHints {
         delay = 60_000;
         backoff = 1000;
       } catch (error) {
-        if (error instanceof ResetError && error.code === CODE_REFUSED) return;
-        delay = backoff;
-        backoff = Math.min(backoff * 2, 60_000);
+        if (error instanceof ResetError && error.code === CODE_REFUSED) {
+          delay = 600_000;
+        } else {
+          delay = backoff;
+          backoff = Math.min(backoff * 2, 60_000);
+        }
       }
       if (!closed) timer = setTimeout(() => void refresh(), delay);
     };
