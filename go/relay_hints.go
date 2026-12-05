@@ -161,9 +161,8 @@ func (n *Network) refreshRelayHints(c *Conn) {
 			cancel()
 			var reset *ResetError
 			if errors.As(err, &reset) && reset.Code == mux.CodeRefused {
-				return
-			}
-			if err == nil {
+				delay = 10 * time.Minute
+			} else if err == nil {
 				delay = time.Minute
 				backoff = time.Second
 			} else {

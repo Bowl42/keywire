@@ -4,11 +4,12 @@
 
 - Keep peer relay dials independent of registration queues, bound relay races
   without delaying direct paths, and release idle TypeScript relay carriers.
-- Measure relay-hint expiry from receipt, stop retries on refused services,
+- Measure relay-hint expiry from receipt, retry refused services slowly,
   and honor relay-file edits made by older binaries.
 - Preserve complete relay lists across data-directory copies; warn and use
   bootstrap relays when a sidecar is corrupt or its content hash mismatches.
 
+- Preserve displacement backoff and rate-limit retries after network changes.
 - Support up to 256 relays per owner while retaining two bootstrap URLs in
   signed rosters, readable by 0.6.0 and 0.6.1 peers.
 - Exchange expiring relay hints on authenticated optional mux service 9;

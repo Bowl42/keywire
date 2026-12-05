@@ -115,7 +115,8 @@ export class RelaySessions {
   };
 
   networkChanged(): void {
-    this.#history.clear();
+    const retryAt = Date.now() + 1000;
+    for (const history of this.#history.values()) history.next = Math.min(history.next, retryAt);
   }
 
   #remember(

@@ -31,13 +31,17 @@ then prefers existing sessions and previously measured faster paths. An
 expired hint never removes the signed bootstrap list.
 
 Both sides refresh once a minute. Failures retry with exponential backoff
-from one second up to one minute. A refused service is not retried until
-a new connection is established.
+from one second up to one minute. A refused service retries every ten minutes: refusal can also mean
+a temporary stream limit or backlog, rather than an unknown service.
 Closing a connection ends its refresh loop. Relay registrations cover the
 whole locally configured list; individual failures use per-relay retry
 backoff. Registration attempts and peer relay dials have separate four-slot
 limits. Relay races run at most four attempts at once; direct paths,
 forwarders and tiny liveness probes are not queued behind relay work. STUN considers at most four relay hosts and four explicit servers.
+
+Network changes shorten ordinary relay retry timers to at most one second,
+without resetting the accumulated delay. Sooner retries are preserved, and
+displacement backoff is unchanged.
 
 The local relay file keeps its version-1 shape and the first two URLs.
 The full list is stored separately with suffix `.full`; it is used only
