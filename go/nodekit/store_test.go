@@ -98,12 +98,12 @@ func TestRelaysKeepsOnlyListsKeywireTakes(t *testing.T) {
 	}
 	var told [][]string
 	r.Changed = func(urls []string) { told = append(told, urls) }
-	list := []string{"wss://relay.example/", "wss://other.example"}
+	list := []string{"wss://relay.example/", "wss://other.example", "wss://third.example", "wss://fourth.example", "wss://fifth.example"}
 	if err := r.Set(list); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range [][]string{
-		{"wss://a.example", "wss://b.example", "wss://c.example"},
+		make([]string, 257),
 		{"wss://a.example", "wss://a.example"},
 		{"https://a.example"},
 		{"wss://A.example"},

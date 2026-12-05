@@ -10,13 +10,12 @@ import (
 	"time"
 
 	"github.com/Bowl42/keywire/go/dialpolicy"
-	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/wspath"
 )
 
 // maxRelayURLs bounds the relays held: this Node's registrations, and the
-// relays of each of 32 owners, each at most roster.MaxRelays.
-const maxRelayURLs = roster.MaxRelays + 32*roster.MaxRelays
+// relays of each of 32 owners, each at most MaxRelays.
+const maxRelayURLs = MaxRelays + 32*MaxRelays
 const relayIdle = 30 * time.Second
 
 // RelayState describes this Node's registration at one of Config.Relays.
@@ -39,6 +38,7 @@ type relayClient struct {
 	wake    chan struct{}
 	done    chan struct{}
 	workers sync.WaitGroup
+	dials   chan struct{}
 	// regs are the registrations up, as RelayWatch reports them; watches
 	// are the watches open, and closed is set as the Network closes.
 	regs    []RelayRegistration
@@ -60,7 +60,7 @@ type relayEntry struct {
 }
 
 func (n *Network) initRelays() {
-	n.relays = &relayClient{entries: make(map[string]*relayEntry), wake: make(chan struct{}, 1), done: make(chan struct{}), watches: make(map[*RelayWatch]struct{})}
+	n.relays = &relayClient{entries: make(map[string]*relayEntry), wake: make(chan struct{}, 1), done: make(chan struct{}), dials: make(chan struct{}, 4), watches: make(map[*RelayWatch]struct{})}
 	go n.runRelays()
 }
 
@@ -90,8 +90,8 @@ func (n *Network) relayURLs() []string {
 	}
 	list := n.cfg.Relays()
 	// A list keywire cannot take is not cut to fit: no relay is used.
-	if len(list) > roster.MaxRelays || slices.ContainsFunc(list, func(u string) bool { return !ValidEndpoint(u) }) || len(slices.Compact(slices.Sorted(slices.Values(list)))) != len(list) {
-		slog.Warn("keywire: Config.Relays must give at most two distinct ws or wss URLs; using none", "relays", list)
+	if !validRelayList(list) {
+		slog.Warn("keywire: Config.Relays must give at most 256 distinct ws or wss URLs; using none", "count", len(list))
 		return nil
 	}
 	return slices.Clone(list)
@@ -177,10 +177,14 @@ func (n *Network) acquireRelay(ctx context.Context, url string) (*Conn, func(), 
 		default:
 		}
 	}
-	if e.conn == nil && e.ready == nil && e.displaced && time.Now().Before(e.next) {
+	if e.conn == nil && e.ready == nil && time.Now().Before(e.next) {
+		displaced, last := e.displaced, e.state.LastError
 		r.mu.Unlock()
 		release()
-		return nil, nil, wspath.ErrReplaced
+		if displaced {
+			return nil, nil, wspath.ErrReplaced
+		}
+		return nil, nil, errors.New(last)
 	}
 	if e.conn == nil {
 		if e.ready == nil {

@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -169,7 +170,13 @@ func main() {
 	if *extraRelay != "" {
 		relays = append(relays, *extraRelay)
 	}
+	for len(relays) < 5 {
+		relays = append(relays, startRelay())
+	}
 	forward.Relays = func() []string { return relays }
+	if err := forward.Roster.Grant(forward.Signer, keywire.Grant{Kind: keywire.GrantNode, Name: "Forward target", Relays: relays[:2]}); err != nil {
+		log.Fatal(err)
+	}
 	// The forward target, reachable only through the Relay, lets in any
 	// device that pairs with the invite or knocks through it.
 	forward.Invites = func() []keywire.Invite { return open }
@@ -201,7 +208,7 @@ func main() {
 	out := map[string]string{
 		"url": url, "freshURL": freshURL, "key": kp.Public.String(), "network": hex.EncodeToString(network[:]),
 		"forwardKey": forwardKey.String(), "forwardNode": forwardNodeID.String(), "courierRecord": courierRecord,
-		"relayURL": relayURL, "clientCredentials": credentials(roster, keywire.Key(client)),
+		"relayURL": relayURL, "forwardRelays": strings.Join(relays, ","), "clientCredentials": credentials(roster, keywire.Key(client)),
 		"memberKey": memberKey.Public.String(), "memberURL": memberURL,
 		"discoveryURL": discoveryURL, "reachCode": reachCode, "plainURL": plainURL,
 	}

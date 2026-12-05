@@ -305,8 +305,7 @@ type Config struct {
 	LoopbackSecretFile string
 	// Relays returns the external URLs at which this Node registers, so
 	// that devices that cannot reach it directly reach it through them:
-	// at most two distinct ws or wss URLs ValidEndpoint takes, as a node
-	// record holds no more. It is
+	// at most MaxRelays distinct ws or wss URLs ValidEndpoint takes. It is
 	// called each time the Network needs the list, which may change
 	// between calls, and must not block; a list that breaks those bounds
 	// is logged and none is used. Nil registers at none.
@@ -342,6 +341,7 @@ type Network struct {
 	cfg Config
 	// extensions routes the extension services of the connections to
 	// admitted devices, shared by all of them; nil without extensions.
+	hints      relayHints
 	extensions *mux.ExtensionTable
 	// guestExtensions routes those of the extensions that serve guests,
 	// for the connections of guests admitted with a share; nil without
@@ -617,6 +617,9 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 	}
 	if c.sync != nil {
 		n.syncConnection(c, !accepted, n.syncInterval)
+	}
+	if c.sync != nil {
+		n.refreshRelayHints(c)
 	}
 	c.expireGuest()
 	n.peersMoved()

@@ -31,12 +31,14 @@ inlines.
 
 ```sh
 cd ts && pnpm install && cd ..
+go -C interop/legacy mod download
 make generated lint optional test
 ```
 
 `make test` runs the Go tests with `-race`, the TypeScript tests in Node,
 Chromium, WebKit and Firefox, the Go and TypeScript interop tests and the
-examples. A fix comes with a test that fails without it.
+examples. The published 0.6.1 Go peer is a setup dependency, downloaded
+before testing; its test build disables module downloads. A fix comes with a test that fails without it.
 
 `make gen` regenerates the Go and TypeScript code from `proto/`; commit the
 result with the change.

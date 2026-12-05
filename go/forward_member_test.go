@@ -362,3 +362,36 @@ func TestOfferRule(t *testing.T) {
 		t.Fatal("of two Nodes one offers")
 	}
 }
+
+func TestMemberDialRetainsAlternativesUntilAHandshakeSucceeds(t *testing.T) {
+	m := newMemberMesh(t, false)
+	_, first := connectForwardTest(t, m.a, m.x)
+	_, next := connectForwardTest(t, m.a, m.y)
+	connectForwardTest(t, m.b, m.y)
+	failed := make(chan struct{})
+	first.registerService(2, func(st *mux.Stream) {
+		go func() {
+			var target [32]byte
+			if _, err := io.ReadFull(st, target[:]); err != nil {
+				st.Reset(CodeCancel)
+				return
+			}
+			if _, err := st.Write([]byte{byte(wirepb.ForwardStatus_FORWARD_STATUS_OK)}); err != nil {
+				st.Reset(CodeCancel)
+				return
+			}
+			var head [1]byte
+			_, _ = io.ReadFull(st, head[:])
+			st.Reset(CodeCancel)
+			close(failed)
+		}()
+	})
+	next.registerService(2, func(st *mux.Stream) {
+		go func() { <-failed; m.y.net.serveForward(next, st) }()
+	})
+	echoAll(t, m.b)
+	echoes(t, m.a, m.b.kp.Public)
+	if got := m.a.net.Path(m.b.kp.Public); got.Via != m.y.kp.Public.String() {
+		t.Fatalf("fallback went via %s", got.Via)
+	}
+}

@@ -22,16 +22,17 @@ const CodeCancel = mux.CodeCancel
 type Conn struct {
 	// tracked is closed once a Network keeps the connection, sets net and
 	// has told its extensions; a connection it refuses is closed instead.
-	tracked chan struct{}
-	peer    Peer
-	relay   bool
-	via     string
-	probing atomic.Bool
-	order   uint64
-	since   time.Time
-	sess    *mux.Session
-	sync    *rosterSync
-	hash    []byte
+	tracked     chan struct{}
+	peer        Peer
+	relay       bool
+	via         string
+	probing     atomic.Bool
+	hintServing atomic.Bool
+	order       uint64
+	since       time.Time
+	sess        *mux.Session
+	sync        *rosterSync
+	hash        []byte
 	// dialer is set on the side that made the connection.
 	dialer bool
 	// net is the Network that keeps the connection, if one does.

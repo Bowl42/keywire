@@ -1,6 +1,8 @@
 package keywire
 
 import (
+	"context"
+	"errors"
 	"testing"
 )
 
@@ -34,7 +36,7 @@ func TestConfigURLsStrict(t *testing.T) {
 		}
 	}
 	for name, list := range map[string][]string{
-		"three":   {"wss://a.example/", "wss://b.example/", "wss://c.example/"},
+		"limit":   make([]string, MaxRelays+1),
 		"twice":   {"wss://a.example/", "wss://a.example/"},
 		"invalid": {"https://a.example/"},
 	} {
@@ -49,7 +51,7 @@ func TestConfigURLsStrict(t *testing.T) {
 	}
 	// Two, as many as a node record holds, are taken.
 	two := []string{"wss://a.example/", "wss://b.example/"}
-	n, err := New(Config{App: testApp, Network: testNetwork, Keypair: kp, Roster: networkRoster(t, testNetwork), Relays: func() []string { return two }})
+	n, err := New(Config{App: testApp, Network: testNetwork, Keypair: kp, Roster: networkRoster(t, testNetwork), Relays: func() []string { return two }, relayDial: func(context.Context, string) (*Conn, error) { return nil, errors.New("synthetic offline relay") }})
 	if err != nil {
 		t.Fatal(err)
 	}

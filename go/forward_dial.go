@@ -121,8 +121,8 @@ func (n *Network) forwarders(target Key) []*Conn {
 // dialMember connects to target, a device that is no Node and so has no
 // address, through a Node that holds a connection to it. It asks every
 // Node it is connected to at once, at most peers.MaxOwners, and dials
-// through the first that answers OK; the streams of later ones are reset
-// before they carry a handshake.
+// through the first that answers OK. If its handshake fails, another
+// offer is tried. Once a handshake succeeds, later streams are reset.
 func (n *Network) dialMember(ctx context.Context, target Key) (*Conn, error) {
 	vias := n.forwarders(target)
 	if len(vias) == 0 {
@@ -152,6 +152,11 @@ func (n *Network) dialMember(ctx context.Context, target Key) (*Conn, error) {
 			last = a.err
 			continue
 		}
+		c, err := n.dialForwarded(ctx, a.via, a.st, target)
+		if err != nil {
+			last = err
+			continue
+		}
 		stopAsking()
 		go func() {
 			for range remaining {
@@ -160,7 +165,7 @@ func (n *Network) dialMember(ctx context.Context, target Key) (*Conn, error) {
 				}
 			}
 		}()
-		return n.dialForwarded(ctx, a.via, a.st, target)
+		return c, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

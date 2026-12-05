@@ -16,10 +16,13 @@ func (n *Network) probeConns(conns []*Conn) {
 			probes = append(probes, c)
 		}
 	}
+	slots := make(chan struct{}, 4)
 	// Mark the whole batch before any completion can retire a fallback.
 	for _, c := range probes {
 		go func() {
+			slots <- struct{}{}
 			err := c.sess.Probe(context.Background(), probeTimeout)
+			<-slots
 			c.probing.Store(false)
 			if err != nil {
 				n.wakePeers()

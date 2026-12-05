@@ -103,7 +103,7 @@ export function interopSuite(name: string, backend: Backend): void {
         }
       });
 
-      test.each([3, 9])("the Node resets service %i and keeps echoing", async (service) => {
+      test.each([3, 10])("the Node resets service %i and keeps echoing", async (service) => {
         const conn = await dial(echo.url, {
           app: INTEROP_APP,
           network,

@@ -130,3 +130,36 @@ func TestRaceLeavesWinnersAfterTheFirst(t *testing.T) {
 		}
 	})
 }
+
+func TestRaceBoundsConcurrentAttemptsAndCancelsQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var active, peak, calls atomic.Int32
+		ctx, cancel := context.WithCancel(t.Context())
+		paths := make([]candidateOf[*fakeConn], 20)
+		for i := range paths {
+			paths[i] = candidateOf[*fakeConn]{indirect: true, dial: func(ctx context.Context) (*fakeConn, error) {
+				calls.Add(1)
+				count := active.Add(1)
+				for old := peak.Load(); count > old && !peak.CompareAndSwap(old, count); old = peak.Load() {
+				}
+				defer active.Add(-1)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}}
+		}
+		done := make(chan error, 1)
+		go func() { _, err := race(ctx, paths); done <- err }()
+		synctest.Wait()
+		if peak.Load() != 4 {
+			t.Fatalf("concurrent attempts: %d", peak.Load())
+		}
+		cancel()
+		synctest.Wait()
+		if err := <-done; err == nil {
+			t.Fatal("cancelled race succeeded")
+		}
+		if calls.Load() != 4 {
+			t.Fatalf("queued attempts ran after cancellation: %d", calls.Load())
+		}
+	})
+}

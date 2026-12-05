@@ -30,6 +30,7 @@ export interface EchoPeer {
   ownerStatement: string;
   ownerProof: string;
   relayURL: string;
+  forwardRelays: string;
   // memberKey is a Go member's, connected to the echo Node, which it
   // reaches at memberURL too.
   memberKey: string;

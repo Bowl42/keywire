@@ -42,18 +42,31 @@ func race[C closer](ctx context.Context, candidates []candidateOf[C]) (C, error)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan raceResult[C], len(candidates))
-	run := func(c candidateOf[C]) {
-		timeout := directAttempt
-		if c.indirect {
-			timeout = indirectAttempt
-		}
+	defer cancel()
+	queue := make(chan candidateOf[C], len(candidates))
+	for range min(4, len(candidates)) {
 		go func() {
-			attempt, stop := context.WithTimeout(ctx, timeout)
-			defer stop()
-			conn, err := c.dial(attempt)
-			results <- raceResult[C]{conn, err}
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case c := <-queue:
+					if ctx.Err() != nil {
+						return
+					}
+					timeout := directAttempt
+					if c.indirect {
+						timeout = indirectAttempt
+					}
+					attempt, stop := context.WithTimeout(ctx, timeout)
+					conn, err := c.dial(attempt)
+					stop()
+					results <- raceResult[C]{conn, err}
+				}
+			}
 		}()
 	}
+	run := func(c candidateOf[C]) { queue <- c }
 	var direct, indirect []candidateOf[C]
 	for _, c := range candidates {
 		if c.indirect {
@@ -81,6 +94,8 @@ func race[C closer](ctx context.Context, candidates []candidateOf[C]) (C, error)
 	var last error
 	for pending > 0 || len(indirect) > 0 {
 		select {
+		case <-ctx.Done():
+			return none, ctx.Err()
 		case <-headStart.C:
 			startIndirect()
 		case r := <-results:
