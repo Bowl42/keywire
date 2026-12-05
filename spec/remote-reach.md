@@ -3,6 +3,16 @@
 ## Native IPv4 locality proof
 
 Go's `locality` package discovers one pinned remote node on a local network.
+Connected prefixes must come from active multicast-capable interfaces, excluding
+loopback, point-to-point interfaces and conventional tunnel/VPN interface names.
+VPN routes alone are not evidence of physical LAN proximity. Native hosts giving
+prefixes to TypeScript must apply the same interface exclusions.
+
+`Serve` is unsupported on Windows and returns a clear error: the required IPv4
+packet destination control messages are unavailable. `Find` remains available
+when multicast and an eligible IPv4 interface are usable. On other platforms,
+failure to enable destination control messages also closes the sockets and
+returns an error; no responder runs without destination binding.
 Browsers cannot observe a UDP packet's source or the host's connected prefixes;
 they must delegate discovery to a native host. TypeScript verifies the shared
 proof format when a native transport supplies that observation.

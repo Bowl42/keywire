@@ -18,6 +18,13 @@ it("verifies a native proof and refuses another nonce, host or observed source",
     url: "ws://10.23.0.9:7878/ws",
     expiresMs: vector.now + 30_000,
   });
+  for (const prefix of [
+    { address: Uint8Array.of(10, 23, 0, 8), bits: 31 },
+    { address: Uint8Array.of(10, 23, 0, 9), bits: 32 },
+  ])
+    expect(verifyLocalityProof({ ...options, prefixes: [prefix] }).url).toBe(
+      "ws://10.23.0.9:7878/ws",
+    );
   for (const change of [
     { nonce: new Uint8Array(32) },
     { hostKey: new Uint8Array(32) },
@@ -25,6 +32,7 @@ it("verifies a native proof and refuses another nonce, host or observed source",
     { observedIPv4: Uint8Array.of(10, 23, 0, 10) },
     { observedIPv4: Uint8Array.of(127, 0, 0, 1) },
     { prefixes: [] },
+    { prefixes: [{ address: Uint8Array.of(10, 23, 0, 8), bits: 32 }] },
     { response: new Uint8Array(0) },
   ])
     expect(() => verifyLocalityProof({ ...options, ...change })).toThrow();

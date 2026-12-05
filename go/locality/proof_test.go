@@ -1,6 +1,7 @@
 package locality
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -87,14 +88,24 @@ func TestSharedLocalityVector(t *testing.T) {
 	if err = json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	bytes := func(s string) []byte {
+	decodeHex := func(s string) []byte {
 		b, err := hex.DecodeString(s)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return b
 	}
-	proof, err := verify(keywire.Domain{}, keywire.NetworkID(bytes(v.Network)), keywire.Key(bytes(v.Host)), [32]byte(bytes(v.Nonce)), netip.MustParseAddr("10.23.0.9"), bytes(v.Response), []netip.Prefix{netip.MustParsePrefix("10.23.0.0/24")}, time.UnixMilli(v.Now))
+	response := decodeHex(v.Response)
+	statement, records, err := decodeResponse(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := encodeResponse(statement, records)
+	if err != nil || !bytes.Equal(encoded, response) {
+		t.Fatal("shared vector encoding differs", err)
+	}
+
+	proof, err := verify(keywire.Domain{}, keywire.NetworkID(decodeHex(v.Network)), keywire.Key(decodeHex(v.Host)), [32]byte(decodeHex(v.Nonce)), netip.MustParseAddr("10.23.0.9"), decodeHex(v.Response), []netip.Prefix{netip.MustParsePrefix("10.23.0.0/24")}, time.UnixMilli(v.Now))
 	if err != nil || proof.URL() != "ws://10.23.0.9:7878/ws" {
 		t.Fatal(proof, err)
 	}
