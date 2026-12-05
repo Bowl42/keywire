@@ -23,6 +23,7 @@ export class NodePaths {
       member: dialers.member ?? dialMember,
       relayed: dialers.relayed ?? dialViaRelay,
       relay: this.#relays.get,
+      releaseRelay: this.#relays.release,
       rtc: dialers.rtc ?? dialRtc,
     };
   }
@@ -37,13 +38,9 @@ export class NodePaths {
     });
   }
 
-  // retainRelays closes the sessions with Relays no Node lists any more.
-  retainRelays(urls: Set<string>): void {
-    this.#relays.retain(urls);
-  }
-
   // probeRelays checks each Relay session is still alive.
   probeRelays(timeoutMs: number): Promise<void> {
+    this.#relays.networkChanged();
     return this.#relays.probe(timeoutMs);
   }
 

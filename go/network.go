@@ -338,10 +338,10 @@ type Config struct {
 
 // Network accepts and dials connections for one local device.
 type Network struct {
-	cfg Config
+	cfg   Config
+	hints relayHints
 	// extensions routes the extension services of the connections to
 	// admitted devices, shared by all of them; nil without extensions.
-	hints      relayHints
 	extensions *mux.ExtensionTable
 	// guestExtensions routes those of the extensions that serve guests,
 	// for the connections of guests admitted with a share; nil without

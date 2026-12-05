@@ -33,12 +33,13 @@ type RelayState struct {
 }
 
 type relayClient struct {
-	mu      sync.Mutex
-	entries map[string]*relayEntry
-	wake    chan struct{}
-	done    chan struct{}
-	workers sync.WaitGroup
-	dials   chan struct{}
+	mu        sync.Mutex
+	entries   map[string]*relayEntry
+	wake      chan struct{}
+	done      chan struct{}
+	workers   sync.WaitGroup
+	dials     chan struct{}
+	peerDials chan struct{}
 	// regs are the registrations up, as RelayWatch reports them; watches
 	// are the watches open, and closed is set as the Network closes.
 	regs    []RelayRegistration
@@ -46,21 +47,22 @@ type relayClient struct {
 	closed  bool
 }
 type relayEntry struct {
-	state  RelayState
-	conn   *Conn
-	wanted bool
-	refs   int
-	idle   time.Time
-	ready  chan struct{}
-	cancel context.CancelFunc
-	next   time.Time
-	delay  time.Duration
+	state    RelayState
+	conn     *Conn
+	wanted   bool
+	refs     int
+	idle     time.Time
+	ready    chan struct{}
+	priority chan struct{}
+	cancel   context.CancelFunc
+	next     time.Time
+	delay    time.Duration
 	// displaced is set while another process holds this Node's registration.
 	displaced bool
 }
 
 func (n *Network) initRelays() {
-	n.relays = &relayClient{entries: make(map[string]*relayEntry), wake: make(chan struct{}, 1), done: make(chan struct{}), dials: make(chan struct{}, 4), watches: make(map[*RelayWatch]struct{})}
+	n.relays = &relayClient{entries: make(map[string]*relayEntry), wake: make(chan struct{}, 1), done: make(chan struct{}), dials: make(chan struct{}, 4), peerDials: make(chan struct{}, 4), watches: make(map[*RelayWatch]struct{})}
 	go n.runRelays()
 }
 
@@ -107,6 +109,7 @@ func (n *Network) NetworkChanged() {
 	n.mu.Unlock()
 	n.relays.mu.Lock()
 	for _, e := range n.relays.entries {
+		e.next, e.delay = time.Time{}, 0
 		if e.conn != nil {
 			conns = append(conns, e.conn)
 		}
@@ -161,6 +164,10 @@ func (n *Network) acquireRelay(ctx context.Context, url string) (*Conn, func(), 
 		r.entries[url] = e
 	}
 	e.refs++
+	if e.priority != nil {
+		close(e.priority)
+		e.priority = nil
+	}
 	release := func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -177,18 +184,14 @@ func (n *Network) acquireRelay(ctx context.Context, url string) (*Conn, func(), 
 		default:
 		}
 	}
-	if e.conn == nil && e.ready == nil && time.Now().Before(e.next) {
-		displaced, last := e.displaced, e.state.LastError
+	if e.conn == nil && e.ready == nil && e.displaced && time.Now().Before(e.next) {
 		r.mu.Unlock()
 		release()
-		if displaced {
-			return nil, nil, wspath.ErrReplaced
-		}
-		return nil, nil, errors.New(last)
+		return nil, nil, wspath.ErrReplaced
 	}
 	if e.conn == nil {
 		if e.ready == nil {
-			n.startRelayLocked(e)
+			n.startRelayLocked(e, true)
 		}
 		ready := e.ready
 		r.mu.Unlock()

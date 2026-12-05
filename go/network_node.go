@@ -59,7 +59,7 @@ func (n *Network) dialPeer(key Key) (*Conn, error) {
 		}})
 	}
 	for _, url := range n.ownerRelays(target) {
-		candidates = append(candidates, candidate{indirect: true, dial: func(ctx context.Context) (*Conn, error) {
+		candidates = append(candidates, candidate{indirect: true, relay: true, dial: func(ctx context.Context) (*Conn, error) {
 			return n.dialRelayed(ctx, url, node)
 		}})
 	}

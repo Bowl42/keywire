@@ -18,6 +18,7 @@ export interface Dialers {
   relayed?: typeof dialViaRelay;
   // A supplied relay dialer owns shared sessions beyond an individual race.
   relay?: typeof dialRelay;
+  releaseRelay?: (url: string, conn: Conn) => void;
   rtc?: typeof dialRtc;
 }
 
@@ -162,10 +163,14 @@ export function raceNode(
                   ...options,
                   signal,
                 });
-                if (!dialers.relay) void target.closed.then(() => conn.close());
+                void target.closed.then(() => {
+                  if (dialers.releaseRelay) dialers.releaseRelay(url, conn);
+                  else if (!dialers.relay) conn.close();
+                });
                 return target;
               } catch (error) {
-                if (!dialers.relay) conn.close();
+                if (dialers.releaseRelay) dialers.releaseRelay(url, conn);
+                else if (!dialers.relay) conn.close();
                 throw error;
               }
             },

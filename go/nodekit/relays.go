@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 
@@ -44,12 +45,26 @@ func (f relayFile) Load() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	full, err := loadRelayFile(f.path + ".full")
+	if legacy == nil {
+		return nil, nil
+	}
+	b, ok, err := readFile(f.path+".full", maxRelayFile)
+	if err != nil || !ok {
+		return legacy, err
+	}
+	var full struct {
+		relaysJSON
+		BootstrapModified int64 `json:"bootstrap_modified"`
+	}
+	if err := strictJSON(b, &full); err != nil || full.Version != 1 || full.URLs == nil || CheckRelays(full.URLs) != nil {
+		return nil, fmt.Errorf("nodekit: invalid complete relay list")
+	}
+	stat, err := os.Stat(f.path)
 	if err != nil {
 		return nil, err
 	}
-	if full != nil && slices.Equal(full[:min(len(full), roster.MaxRelays)], legacy) {
-		return full, nil
+	if full.BootstrapModified == stat.ModTime().UnixNano() && slices.Equal(full.URLs[:min(len(full.URLs), roster.MaxRelays)], legacy) {
+		return full.URLs, nil
 	}
 	return legacy, nil
 }
@@ -73,18 +88,25 @@ func (f relayFile) Save(urls []string) error {
 	if err := CheckRelays(urls); err != nil {
 		return err
 	}
-	full, err := json.Marshal(relaysJSON{Version: 1, URLs: urls})
-	if err != nil {
-		return err
-	}
-	if err := writeFile(f.path+".full", full); err != nil {
-		return err
-	}
 	b, err := json.Marshal(relaysJSON{Version: 1, URLs: urls[:min(len(urls), roster.MaxRelays)]})
 	if err != nil {
 		return err
 	}
-	return writeFile(f.path, b)
+	if err := writeFile(f.path, b); err != nil {
+		return err
+	}
+	stat, err := os.Stat(f.path)
+	if err != nil {
+		return err
+	}
+	full, err := json.Marshal(struct {
+		relaysJSON
+		BootstrapModified int64 `json:"bootstrap_modified"`
+	}{relaysJSON{Version: 1, URLs: urls}, stat.ModTime().UnixNano()})
+	if err != nil {
+		return err
+	}
+	return writeFile(f.path+".full", full)
 }
 
 // Relays is the relay list a device registers at, kept in a RelayStore:
