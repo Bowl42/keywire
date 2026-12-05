@@ -1,4 +1,5 @@
 import { equalBytes as equal } from "./guest/equal-bytes.ts";
+import { dialGuest, type GuestDialOptions } from "./guest.ts";
 import { verifyStatementProof } from "./roster/state.ts";
 import { MAX_SIGNER_PROOF, MAX_STATEMENT_SIZE, parseStatement } from "./roster/statement.ts";
 
@@ -18,7 +19,7 @@ export function verifyLocalityProof(options: {
   response: Uint8Array;
   nowMs: number;
   domain?: string;
-}): { url: string; expiresMs: number } {
+}): LocalityProof {
   const bad = () => new Error("keywire: invalid locality proof");
   const { response, observedIPv4: ip } = options;
   if (
@@ -29,27 +30,7 @@ export function verifyLocalityProof(options: {
     ip[0]! >= 224
   )
     throw bad();
-  const integer = (bytes: Uint8Array) =>
-    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
-  const value = integer(ip);
-  if (
-    !options.prefixes.some((prefix) => {
-      if (
-        prefix.address.length !== 4 ||
-        !Number.isInteger(prefix.bits) ||
-        prefix.bits < 0 ||
-        prefix.bits > 32
-      )
-        return false;
-      const mask = prefix.bits ? (0xffffffff << (32 - prefix.bits)) >>> 0 : 0;
-      const base = (integer(prefix.address) & mask) >>> 0;
-      return (
-        (value & mask) >>> 0 === base &&
-        (prefix.bits >= 31 || (value !== base && value !== (base | ~mask) >>> 0))
-      );
-    })
-  )
-    throw bad();
+  if (!onLink(ip, options.prefixes)) throw bad();
   if (response.length < 4 || response.length > maxResponse || response[0] !== 1) throw bad();
   let offset = 1;
   const size = () => {
@@ -97,5 +78,56 @@ export function verifyLocalityProof(options: {
     options.domain,
   );
   if (peer.role !== "owner" || !equal(peer.noiseKey, options.hostKey)) throw bad();
-  return { url: `ws://${[...ip].join(".")}:${port}/ws`, expiresMs: options.nowMs + 30_000 };
+  const url = `ws://${[...ip].join(".")}:${port}/ws`;
+  const expiresMs = options.nowMs + 30_000;
+  const address = ip.slice();
+  const network = options.network.slice(),
+    remote = options.hostKey.slice();
+  const domain = options.domain ?? "keywire";
+  return Object.freeze({
+    url,
+    expiresMs,
+    async dialAnonymous(opts: LocalityDialOptions, currentPrefixes: () => LocalityPrefix[]) {
+      if (Date.now() >= expiresMs || !onLink(address, currentPrefixes()))
+        throw new Error("keywire: locality proof expired or destination no longer on-link");
+      return dialGuest(url, { ...opts, network, remote, domain, anonymous: true });
+    },
+  });
+}
+
+export type LocalityDialOptions = Omit<
+  GuestDialOptions,
+  "network" | "remote" | "domain" | "anonymous" | "guestNetwork" | "roster"
+>;
+/** Only a native host can supply current connected prefixes. */
+export interface LocalityProof {
+  readonly url: string;
+  readonly expiresMs: number;
+  dialAnonymous(
+    options: LocalityDialOptions,
+    currentPrefixes: () => LocalityPrefix[],
+  ): ReturnType<typeof dialGuest>;
+}
+
+export type LocalityPrefix = { address: Uint8Array; bits: number };
+function onLink(ip: Uint8Array, prefixes: LocalityPrefix[]): boolean {
+  if (ip.length !== 4 || ip[0] === 0 || ip[0] === 127 || ip[0]! >= 224) return false;
+  const integer = (bytes: Uint8Array) =>
+    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
+  const value = integer(ip);
+  return prefixes.some((prefix) => {
+    if (
+      prefix.address.length !== 4 ||
+      !Number.isInteger(prefix.bits) ||
+      prefix.bits < 0 ||
+      prefix.bits > 32
+    )
+      return false;
+    const mask = prefix.bits ? (0xffffffff << (32 - prefix.bits)) >>> 0 : 0;
+    const base = (integer(prefix.address) & mask) >>> 0;
+    return (
+      (value & mask) >>> 0 === base &&
+      (prefix.bits >= 31 || (value !== base && value !== (base | ~mask) >>> 0))
+    );
+  });
 }
