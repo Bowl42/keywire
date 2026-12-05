@@ -41,7 +41,10 @@ forwarders and tiny liveness probes are not queued behind relay work. STUN consi
 
 The local relay file keeps its version-1 shape and the first two URLs.
 The full list is stored separately with suffix `.full`; it is used only
-while its first two URLs and recorded bootstrap modification time still
-match the bootstrap file. Thus a legacy
+while its first two URLs and SHA-256 hash of the bootstrap file contents
+still match. Timestamps are irrelevant; copying the data directory preserves the full
+list. A byte-identical bootstrap rewrite is indistinguishable from an
+unchanged copy and retains the full list. Unreadable or mismatched sidecars
+produce a warning and fall back to the bootstrap list. Thus a legacy
 reader accepts the bootstrap file, and changes made after downgrade take
 precedence over a stale sidecar.

@@ -1,9 +1,12 @@
 package nodekit
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"sync"
@@ -41,44 +44,37 @@ type relaysJSON struct {
 const maxRelayFile = 36 << 10
 
 func (f relayFile) Load() ([]string, error) {
-	legacy, err := loadRelayFile(f.path)
-	if err != nil {
+	b, ok, err := readFile(f.path, maxRelayFile)
+	if !ok && err == nil {
+		if _, statErr := os.Stat(f.path + ".full"); !errors.Is(statErr, os.ErrNotExist) {
+			slog.Warn("nodekit: ignoring complete relay list without bootstrap file", "path", f.path+".full")
+		}
+	}
+	if err != nil || !ok {
 		return nil, err
 	}
-	if legacy == nil {
-		return nil, nil
+	var legacy relaysJSON
+	if err := strictJSON(b, &legacy); err != nil || legacy.Version != 1 || legacy.URLs == nil || CheckRelays(legacy.URLs) != nil {
+		return nil, fmt.Errorf("nodekit: %s is not a relay list as nodekit writes it", f.path)
 	}
-	b, ok, err := readFile(f.path+".full", maxRelayFile)
-	if err != nil || !ok {
-		return legacy, err
+	fullBytes, ok, err := readFile(f.path+".full", maxRelayFile)
+	if !ok && err == nil {
+		return legacy.URLs, nil
 	}
 	var full struct {
 		relaysJSON
-		BootstrapModified int64 `json:"bootstrap_modified"`
+		BootstrapHash string `json:"bootstrap_hash"`
 	}
-	if err := strictJSON(b, &full); err != nil || full.Version != 1 || full.URLs == nil || CheckRelays(full.URLs) != nil {
-		return nil, fmt.Errorf("nodekit: invalid complete relay list")
+	if err != nil || strictJSON(fullBytes, &full) != nil || full.Version != 1 || full.URLs == nil || CheckRelays(full.URLs) != nil {
+		slog.Warn("nodekit: ignoring unreadable complete relay list; using bootstrap relays", "path", f.path+".full")
+		return legacy.URLs, nil
 	}
-	stat, err := os.Stat(f.path)
-	if err != nil {
-		return nil, err
+	sum := sha256.Sum256(b)
+	if full.BootstrapHash != hex.EncodeToString(sum[:]) || !slices.Equal(full.URLs[:min(len(full.URLs), roster.MaxRelays)], legacy.URLs) {
+		slog.Warn("nodekit: ignoring complete relay list after bootstrap contents changed", "path", f.path+".full")
+		return legacy.URLs, nil
 	}
-	if full.BootstrapModified == stat.ModTime().UnixNano() && slices.Equal(full.URLs[:min(len(full.URLs), roster.MaxRelays)], legacy) {
-		return full.URLs, nil
-	}
-	return legacy, nil
-}
-
-func loadRelayFile(path string) ([]string, error) {
-	b, ok, err := readFile(path, maxRelayFile)
-	if err != nil || !ok {
-		return nil, err
-	}
-	var j relaysJSON
-	if err := strictJSON(b, &j); err != nil || j.Version != 1 || j.URLs == nil || CheckRelays(j.URLs) != nil {
-		return nil, fmt.Errorf("nodekit: %s is not a relay list as nodekit writes it", path)
-	}
-	return j.URLs, nil
+	return full.URLs, nil
 }
 
 func (f relayFile) Save(urls []string) error {
@@ -95,14 +91,11 @@ func (f relayFile) Save(urls []string) error {
 	if err := writeFile(f.path, b); err != nil {
 		return err
 	}
-	stat, err := os.Stat(f.path)
-	if err != nil {
-		return err
-	}
+	sum := sha256.Sum256(b)
 	full, err := json.Marshal(struct {
 		relaysJSON
-		BootstrapModified int64 `json:"bootstrap_modified"`
-	}{relaysJSON{Version: 1, URLs: urls}, stat.ModTime().UnixNano()})
+		BootstrapHash string `json:"bootstrap_hash"`
+	}{relaysJSON{Version: 1, URLs: urls}, hex.EncodeToString(sum[:])})
 	if err != nil {
 		return err
 	}

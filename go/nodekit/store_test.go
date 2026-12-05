@@ -2,6 +2,7 @@ package nodekit
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -173,8 +174,30 @@ func TestRelayFileSidecarPrecedence(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err = store.Load()
+	if err != nil || len(got) != 5 {
+		t.Fatalf("timestamp change dropped complete list: %v %v", got, err)
+	}
+	// Byte-identical rewrites are indistinguishable from a copy.
+	legacy, err := json.Marshal(relaysJSON{Version: 1, URLs: list[:2]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
+	if err != nil || len(got) != 5 {
+		t.Fatalf("identical contents dropped complete list: %v %v", got, err)
+	}
+	if err := store.Save(list); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".full", []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
 	if err != nil || len(got) != 2 {
-		t.Fatalf("stale tail resurrected: %v %v", got, err)
+		t.Fatalf("corrupt sidecar blocked bootstrap: %v %v", got, err)
 	}
 	if err := store.Save(nil); err != nil {
 		t.Fatal(err)
