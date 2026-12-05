@@ -19,7 +19,8 @@ const relayHintLifetime = 10 * time.Minute
 
 type relayHint struct {
 	URLs    []string `json:"urls"`
-	Expires int64    `json:"expires"`
+	TTL     int64    `json:"ttl"`
+	Expires int64    `json:"-"`
 }
 
 type relayHints struct {
@@ -74,14 +75,14 @@ func (n *Network) relayHint(c *Conn) relayHint {
 		if urls == nil {
 			urls = []string{}
 		}
-		return relayHint{URLs: urls, Expires: time.Now().Add(relayHintLifetime).Unix()}
+		return relayHint{URLs: urls, TTL: int64(relayHintLifetime / time.Second)}
 	}
-	return relayHint{URLs: []string{}, Expires: time.Now().Add(relayHintLifetime).Unix()}
+	return relayHint{URLs: []string{}, TTL: int64(relayHintLifetime / time.Second)}
 }
 
 func (n *Network) receiveRelayHint(c *Conn, h relayHint) error {
 	_, role, ok := c.Admitted()
-	if !ok || h.URLs == nil || !validRelayList(h.URLs) || h.Expires <= time.Now().Unix() || h.Expires > time.Now().Add(relayHintLifetime+time.Minute).Unix() {
+	if !ok || h.URLs == nil || !validRelayList(h.URLs) || h.TTL <= 0 || h.TTL > int64(relayHintLifetime/time.Second) {
 		return errors.New("keywire: invalid relay hint")
 	}
 	if role != RoleOwner {
@@ -105,6 +106,7 @@ func (n *Network) receiveRelayHint(c *Conn, h relayHint) error {
 	if _, exists := n.hints.owners[c.peer.Key]; !exists && len(n.hints.owners) >= 32 {
 		return ErrRefused
 	}
+	h.Expires = time.Now().Unix() + h.TTL
 	n.hints.owners[c.peer.Key] = h
 	return nil
 }
@@ -157,6 +159,10 @@ func (n *Network) refreshRelayHints(c *Conn) {
 				stopClose()
 			}
 			cancel()
+			var reset *ResetError
+			if errors.As(err, &reset) && reset.Code == mux.CodeRefused {
+				return
+			}
 			if err == nil {
 				delay = time.Minute
 				backoff = time.Second

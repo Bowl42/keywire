@@ -121,7 +121,7 @@ func (n *Network) dialPeers() {
 					p.mu.Unlock()
 					tried = url
 					for _, url := range []string{url} {
-						candidates = append(candidates, candidate{indirect: true, dial: func(ctx context.Context) (*Conn, error) {
+						candidates = append(candidates, candidate{indirect: true, relay: true, dial: func(ctx context.Context) (*Conn, error) {
 							return p.options.relay(ctx, url, node)
 						}})
 					}

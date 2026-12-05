@@ -116,3 +116,24 @@ it("probes each open shared relay once, skips handshakes, and tolerates failed p
   opening.resolve(connection());
   await cancelled;
 });
+
+it("releases losing carriers while preserving a carrier shared by another target", async () => {
+  const conn = connection();
+  const sessions = new RelaySessions(vi.fn().mockResolvedValue(conn));
+  await sessions.get(url, options);
+  await sessions.get(url, options);
+  sessions.release(url, conn);
+  expect(conn.close).not.toHaveBeenCalled();
+  sessions.release(url, conn);
+  expect(conn.close).toHaveBeenCalledOnce();
+});
+
+it("retries immediately after a network change and does not back off cancellation", async () => {
+  const conn = connection();
+  const dial = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(conn);
+  const sessions = new RelaySessions(dial);
+  await expect(sessions.get(url, options)).rejects.toThrow("offline");
+  sessions.networkChanged();
+  expect(await sessions.get(url, options)).toBe(conn);
+  sessions.release(url, conn);
+});

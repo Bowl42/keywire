@@ -137,7 +137,7 @@ func TestRaceBoundsConcurrentAttemptsAndCancelsQueue(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		paths := make([]candidateOf[*fakeConn], 20)
 		for i := range paths {
-			paths[i] = candidateOf[*fakeConn]{indirect: true, dial: func(ctx context.Context) (*fakeConn, error) {
+			paths[i] = candidateOf[*fakeConn]{indirect: true, relay: true, dial: func(ctx context.Context) (*fakeConn, error) {
 				calls.Add(1)
 				count := active.Add(1)
 				for old := peak.Load(); count > old && !peak.CompareAndSwap(old, count); old = peak.Load() {
@@ -160,6 +160,22 @@ func TestRaceBoundsConcurrentAttemptsAndCancelsQueue(t *testing.T) {
 		}
 		if calls.Load() != 4 {
 			t.Fatalf("queued attempts ran after cancellation: %d", calls.Load())
+		}
+	})
+}
+
+func TestHangingDirectPathsDoNotQueueIndirectPaths(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		paths := make([]candidateOf[*fakeConn], 8)
+		for i := range paths {
+			paths[i] = candidateOf[*fakeConn]{dial: func(ctx context.Context) (*fakeConn, error) { <-ctx.Done(); return nil, ctx.Err() }}
+		}
+		want := &fakeConn{name: "relay"}
+		paths = append(paths, candidateOf[*fakeConn]{indirect: true, relay: true, dial: func(context.Context) (*fakeConn, error) { return want, nil }})
+		before := time.Now()
+		got, err := race(t.Context(), paths)
+		if err != nil || got != want || time.Since(before) != raceHeadStart {
+			t.Fatalf("indirect delayed: %v %v %v", got, err, time.Since(before))
 		}
 	})
 }

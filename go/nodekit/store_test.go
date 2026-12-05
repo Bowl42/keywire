@@ -2,11 +2,13 @@ package nodekit
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIdentityFileKeepsTheIdentityInOneForm(t *testing.T) {
@@ -103,7 +105,7 @@ func TestRelaysKeepsOnlyListsKeywireTakes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, bad := range [][]string{
-		make([]string, 257),
+		validRelayURLs(257),
 		{"wss://a.example", "wss://a.example"},
 		{"https://a.example"},
 		{"wss://A.example"},
@@ -126,5 +128,54 @@ func TestRelaysKeepsOnlyListsKeywireTakes(t *testing.T) {
 		if _, err := OpenRelays(RelayFile(path)); err == nil {
 			t.Fatalf("%s opened", b)
 		}
+	}
+}
+
+func validRelayURLs(count int) []string {
+	urls := make([]string, count)
+	for i := range urls {
+		urls[i] = fmt.Sprintf("wss://relay-%d.example/", i)
+	}
+	return urls
+}
+
+func TestRelayFileSidecarPrecedence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "relays.json")
+	store := RelayFile(path)
+	list := validRelayURLs(5)
+	if err := store.Save(list); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"version":1,"urls":["wss://edited.example/"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load()
+	if err != nil || len(got) != 1 || got[0] != "wss://edited.example/" {
+		t.Fatalf("legacy edit lost: %v %v", got, err)
+	}
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().Add(time.Second)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("stale tail resurrected: %v %v", got, err)
+	}
+	if err := store.Save(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
+	if err != nil || got != nil {
+		t.Fatalf("missing bootstrap: %v %v", got, err)
 	}
 }

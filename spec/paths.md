@@ -223,8 +223,8 @@ rules decide which connections carry them.
 - **A Node:** races the direct endpoints of the target first; after a
   **1.5 s** head start (or once all direct attempts fail) also forwarding
   through each connected Node (at most 32) and the target's relays, merging
-  signed bootstrap URLs and unexpired owner hints. At most four attempts
-  run at once.
+  signed bootstrap URLs and unexpired owner hints. At most four relay attempts
+  run at once; direct endpoints and forwarders start independently.
   Attempts time out after **5 s** (direct) and **10 s** (indirect). The
   first connection made wins; later ones are ranked as above.
 - **A member**, which has no address: asks every Node it holds a

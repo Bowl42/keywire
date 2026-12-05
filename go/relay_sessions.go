@@ -71,7 +71,7 @@ func (n *Network) runRelays() {
 				continue
 			}
 			if wanted && e.conn == nil && e.ready == nil && !time.Now().Before(e.next) {
-				n.startRelayLocked(e)
+				n.startRelayLocked(e, false)
 			}
 		}
 		r.noteLocked()
@@ -97,10 +97,16 @@ func (n *Network) runRelays() {
 }
 
 // startRelayLocked starts at most one attempt per URL; r.mu is held.
-func (n *Network) startRelayLocked(e *relayEntry) {
+func (n *Network) startRelayLocked(e *relayEntry, peer bool) {
 	r := n.relays
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancel, e.ready = cancel, make(chan struct{})
+	priority := make(chan struct{})
+	e.priority = priority
+	if peer {
+		close(priority)
+		e.priority = nil
+	}
 	r.workers.Go(func() {
 		defer cancel()
 		dial := n.dialRelay
@@ -109,14 +115,32 @@ func (n *Network) startRelayLocked(e *relayEntry) {
 		}
 		var c *Conn
 		var err error
-		select {
-		case r.dials <- struct{}{}:
+		slots := r.dials
+		acquired := false
+		if !peer {
+			select {
+			case slots <- struct{}{}:
+				acquired = true
+			case <-priority:
+				peer = true
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		if peer && err == nil {
+			slots = r.peerDials
+			select {
+			case slots <- struct{}{}:
+				acquired = true
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		if acquired {
 			attempt, stop := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
 			c, err = dial(attempt, e.state.URL)
 			stop()
-			<-r.dials
-		case <-ctx.Done():
-			err = ctx.Err()
+			<-slots
 		}
 		if err == nil && ctx.Err() != nil {
 			_ = c.Close()
@@ -126,12 +150,13 @@ func (n *Network) startRelayLocked(e *relayEntry) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		e.cancel = nil
+		e.priority = nil
 		if err == nil {
 			e.conn, e.state.Connected, e.state.LastError = c, true, ""
 			e.state.Since = time.Now()
 			e.idle = time.Now()
 			r.noteLocked()
-		} else {
+		} else if !errors.Is(err, context.Canceled) {
 			e.state.Connected, e.state.LastError = false, err.Error()
 			e.state.Since = time.Now()
 			e.retry(time.Second, time.Minute)

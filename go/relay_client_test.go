@@ -96,6 +96,7 @@ func TestRelayClientBackoffAndCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer func() { _ = n.Close() }()
 		synctest.Wait()
 		if calls.Load() != 1 {
 			t.Fatal("missing initial attempt")
@@ -104,18 +105,11 @@ func TestRelayClientBackoffAndCancellation(t *testing.T) {
 		if len(states) != 1 || states[0].Connected || states[0].LastError == "" {
 			t.Fatal("missing failure status")
 		}
-		// A notification must not collapse failure backoff into a busy loop.
-		for range 10 {
-			n.NetworkChanged()
-			synctest.Wait()
-		}
-		if calls.Load() != 1 {
-			t.Fatal("backoff bypassed")
-		}
-		time.Sleep(2 * time.Second)
+		// A network change permits an immediate retry on the new network.
+		n.NetworkChanged()
 		synctest.Wait()
 		if calls.Load() != 2 {
-			t.Fatal("missing jittered retry")
+			t.Fatal("network change retained backoff")
 		}
 		time.Sleep(3 * time.Second)
 		synctest.Wait()

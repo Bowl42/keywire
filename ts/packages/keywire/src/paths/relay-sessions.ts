@@ -6,6 +6,7 @@ interface Session {
   promise: Promise<Conn>;
   conn?: Conn;
   waiters: number;
+  users: number;
 }
 
 // One open or opening session per URL. Attempts cancel their own wait;
@@ -25,12 +26,12 @@ export class RelaySessions {
     if (previous && previous.next > Date.now()) return Promise.reject(previous.error);
     let session = this.#sessions.get(url);
     if (!session) {
-      if (this.#sessions.size >= 32 * 256)
-        return Promise.reject(new Error("Too many relay sessions"));
+      if (this.#sessions.size >= 256) return Promise.reject(new Error("Too many relay sessions"));
       const abort = new AbortController();
       const current: Session = {
         abort,
         waiters: 0,
+        users: 0,
         promise: Promise.resolve()
           .then(() => {
             abort.signal.throwIfAborted();
@@ -90,7 +91,10 @@ export class RelaySessions {
       options.signal?.addEventListener("abort", cancel, { once: true });
       void current.promise.then(
         (conn) => {
-          if (finish()) resolve(conn);
+          if (finish()) {
+            current.users++;
+            resolve(conn);
+          }
         },
         (error) => {
           if (finish()) reject(error);
@@ -99,11 +103,26 @@ export class RelaySessions {
     });
   };
 
+  release = (url: string, conn: Conn): void => {
+    const session = this.#sessions.get(url);
+    if (!session || session.conn !== conn) return;
+    session.users--;
+    if (session.users === 0 && session.waiters === 0) {
+      this.#sessions.delete(url);
+      session.abort.abort();
+      session.conn?.close();
+    }
+  };
+
+  networkChanged(): void {
+    this.#history.clear();
+  }
+
   #remember(
     url: string,
     history: { next: number; delay: number; error?: unknown; rtt: number },
   ): void {
-    if (!this.#history.has(url) && this.#history.size >= 32 * 256)
+    if (!this.#history.has(url) && this.#history.size >= 256)
       this.#history.delete(this.#history.keys().next().value!);
     this.#history.set(url, history);
   }
@@ -128,13 +147,7 @@ export class RelaySessions {
 
   probe(timeoutMs: number): Promise<void> {
     const pending = [...this.#sessions.values()].flatMap(({ conn }) => (conn ? [conn] : []));
-    return Promise.all(
-      Array.from({ length: Math.min(4, pending.length) }, async () => {
-        for (let conn = pending.shift(); conn; conn = pending.shift()) {
-          await conn.probe(timeoutMs).catch(() => {});
-        }
-      }),
-    ).then(() => {});
+    return Promise.all(pending.map((conn) => conn.probe(timeoutMs).catch(() => {}))).then(() => {});
   }
 
   close(): void {

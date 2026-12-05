@@ -20,6 +20,7 @@ type closer interface{ Close() error }
 
 type candidateOf[C closer] struct {
 	indirect bool
+	relay    bool
 	dial     func(context.Context) (C, error)
 }
 
@@ -43,30 +44,39 @@ func race[C closer](ctx context.Context, candidates []candidateOf[C]) (C, error)
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan raceResult[C], len(candidates))
 	defer cancel()
-	queue := make(chan candidateOf[C], len(candidates))
+	attempt := func(c candidateOf[C]) {
+		if ctx.Err() != nil {
+			return
+		}
+		timeout := directAttempt
+		if c.indirect {
+			timeout = indirectAttempt
+		}
+		dialCtx, stop := context.WithTimeout(ctx, timeout)
+		conn, err := c.dial(dialCtx)
+		stop()
+		results <- raceResult[C]{conn, err}
+	}
+	relayQueue := make(chan candidateOf[C], len(candidates))
 	for range min(4, len(candidates)) {
 		go func() {
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case c := <-queue:
-					if ctx.Err() != nil {
-						return
-					}
-					timeout := directAttempt
-					if c.indirect {
-						timeout = indirectAttempt
-					}
-					attempt, stop := context.WithTimeout(ctx, timeout)
-					conn, err := c.dial(attempt)
-					stop()
-					results <- raceResult[C]{conn, err}
+				case c := <-relayQueue:
+					attempt(c)
 				}
 			}
 		}()
 	}
-	run := func(c candidateOf[C]) { queue <- c }
+	run := func(c candidateOf[C]) {
+		if c.relay {
+			relayQueue <- c
+		} else {
+			go attempt(c)
+		}
+	}
 	var direct, indirect []candidateOf[C]
 	for _, c := range candidates {
 		if c.indirect {

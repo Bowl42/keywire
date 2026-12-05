@@ -1,7 +1,8 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { type Conn, openServiceStream, registerService } from "./conn.ts";
 import { FramedStream } from "./framed-stream.ts";
-import { CODE_CANCEL } from "./mux/frame.ts";
+import { ResetError } from "./mux/errors.ts";
+import { CODE_CANCEL, CODE_REFUSED } from "./mux/frame.ts";
 import type { Stream } from "./mux/stream.ts";
 import type { Bytes } from "./noise/crypto.ts";
 import type { Roster } from "./roster/state.ts";
@@ -14,7 +15,8 @@ const LIFETIME = 600;
 const MAX_BYTES = 36 << 10;
 interface Hint {
   urls: string[];
-  expires: number;
+  ttl: number;
+  expires?: number;
 }
 
 export class RelayHints {
@@ -25,7 +27,7 @@ export class RelayHints {
     const id = bytesToHex(key);
     const hint = this.#owners.get(id);
     if (!hint) return signed.slice();
-    if (hint.expires <= Date.now() / 1000) {
+    if ((hint.expires ?? 0) <= Date.now() / 1000) {
       this.#owners.delete(id);
       return signed.slice();
     }
@@ -47,11 +49,7 @@ export class RelayHints {
         const path = new FramedStream(stream);
         // TypeScript clients do not register on relays.
         const send = () =>
-          path.send(
-            new TextEncoder().encode(
-              JSON.stringify({ urls: [], expires: Math.floor(Date.now() / 1000) + LIFETIME }),
-            ),
-          );
+          path.send(new TextEncoder().encode(JSON.stringify({ urls: [], ttl: LIFETIME })));
         if (opener) send();
         const bytes = await path.read();
         if (bytes.length > MAX_BYTES) throw new Error("keywire: relay hint too large");
@@ -63,9 +61,9 @@ export class RelayHints {
           hint.urls.length > MAX_RELAYS ||
           new Set(hint.urls).size !== hint.urls.length ||
           !hint.urls.every((url) => typeof url === "string" && validEndpoint(url)) ||
-          !Number.isSafeInteger(hint.expires) ||
-          hint.expires <= now ||
-          hint.expires > now + LIFETIME + 60 ||
+          !Number.isSafeInteger(hint.ttl) ||
+          hint.ttl <= 0 ||
+          hint.ttl > LIFETIME ||
           !admitted()
         )
           throw new Error("keywire: invalid relay hint");
@@ -79,8 +77,11 @@ export class RelayHints {
         if (owner) {
           const owners = new Set(this.roster.owners().map((o) => bytesToHex(o.noiseKey)));
           for (const [id, h] of this.#owners)
-            if (!owners.has(id) || h.expires <= now) this.#owners.delete(id);
-          this.#owners.set(bytesToHex(remote), hint);
+            if (!owners.has(id) || (h.expires ?? 0) <= now) this.#owners.delete(id);
+          const id = bytesToHex(remote);
+          if (!this.#owners.has(id) && this.#owners.size >= 32)
+            throw new Error("keywire: too many relay owners");
+          this.#owners.set(id, { ...hint, expires: now + hint.ttl });
         }
       } catch (error) {
         stream.reset(CODE_CANCEL);
@@ -110,7 +111,8 @@ export class RelayHints {
         await exchange(openServiceStream(conn, 9), true);
         delay = 60_000;
         backoff = 1000;
-      } catch {
+      } catch (error) {
+        if (error instanceof ResetError && error.code === CODE_REFUSED) return;
         delay = backoff;
         backoff = Math.min(backoff * 2, 60_000);
       }
