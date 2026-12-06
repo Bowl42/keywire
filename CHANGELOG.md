@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3
+
+- Use a pure TypeScript X25519 where WebCrypto lacks it (older WebKit, such as
+  Safari 18.1, rejects X25519 with NotSupportedError while supporting the
+  rest), decided once by a probe. Hashing, HMAC, AES-GCM and wrapped key
+  storage stay in WebCrypto, and wrapped identities stay readable across both.
+
 ## 0.6.2
 
 - Support up to 256 relays per owner. Signed rosters keep two bootstrap relays,
