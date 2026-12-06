@@ -15,7 +15,8 @@ export interface WrappedKeypair {
 
 // Pages without crypto.subtle (plain HTTP on the local network) cannot make
 // a non-extractable key, so their record keeps the private key in the clear
-// in IndexedDB. Either backend opens it; only WebCrypto opens a wrapped one.
+// in IndexedDB. Either backend opens it; wrapped records require WebCrypto
+// AES-GCM but do not require WebCrypto X25519 support.
 interface RawKeypair {
   kind: "raw-v1";
   privateKey: Bytes;
