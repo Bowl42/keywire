@@ -1,6 +1,7 @@
 import type { Backend, PrivateKey } from "./backend.ts";
 import { noble } from "./noble.ts";
 import type { WrappedKeypair } from "./sealed.ts";
+import { webcryptoNoble } from "./webcrypto-noble.ts";
 
 // WebKit on Linux (GTK and WPE, whose WebCrypto is libgcrypt) refuses an
 // X25519 private key whose first byte is zero: importKey fails with DataError,
@@ -41,16 +42,22 @@ export function webcrypto(subtle: SubtleCrypto): Backend {
   }
 
   async function openWrappedKeypair(s: WrappedKeypair) {
-    const key = await subtle.unwrapKey(
-      "pkcs8",
-      s.privateKey,
-      s.key,
-      { name: "AES-GCM", iv: s.iv },
-      { name: "X25519" },
-      false,
-      ["deriveBits"],
-    );
-    return { privateKey: privateKey(key), publicKey: s.publicKey };
+    try {
+      const key = await subtle.unwrapKey(
+        "pkcs8",
+        s.privateKey,
+        s.key,
+        { name: "AES-GCM", iv: s.iv },
+        { name: "X25519" },
+        false,
+        ["deriveBits"],
+      );
+      return { privateKey: privateKey(key), publicKey: s.publicKey };
+    } catch (error) {
+      // A fallback writer can produce the zero-first-byte key WebKit refuses.
+      if (errorName(error) !== "DataError") throw error;
+      return webcryptoNoble(subtle, noble).openWrappedKeypair(s);
+    }
   }
 
   return {
