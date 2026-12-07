@@ -34,6 +34,7 @@ fn refusing_a_long_endpoint_does_not_allocate_in_proportion_to_input() {
             port: 7000,
             path: "/knock".into(),
             addrs: vec!["10.0.0.1".parse().unwrap(); length],
+            datagrams: None,
         };
         let region = Region::new(ALLOCATOR);
         assert!(advert.endpoints().is_err());

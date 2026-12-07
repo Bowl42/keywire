@@ -1,6 +1,7 @@
 //! Local network endpoint construction and service validation.
 
 /// Multicast DNS advertising and discovery.
+pub mod datagram;
 pub mod mdns;
 
 use std::net::IpAddr;
@@ -176,6 +177,9 @@ pub struct Advert {
     pub path: String,
     /// Distinct local IPv4 addresses.
     pub addrs: Vec<IpAddr>,
+    /// Where the Node also answers datagram queries, if it does; see
+    /// [`datagram::scan`].
+    pub datagrams: Option<datagram::Datagrams>,
 }
 
 /// Invalid advertisement fields.
@@ -196,6 +200,9 @@ pub enum AdvertError {
     /// The listener port or path is invalid.
     #[error("invalid advertisement port or path")]
     Endpoint,
+    /// The datagram group or port is invalid, or an answer would be too large.
+    #[error("invalid datagram group, port or answer")]
+    Datagrams,
 }
 
 /// Reports whether an address is private, link-local, or in shared address space.
@@ -239,6 +246,9 @@ impl Advert {
             if !addr.is_ipv4() || !local(*addr) || self.addrs[..i].contains(addr) {
                 return Err(AdvertError::Addresses);
             }
+        }
+        if let Some(d) = &self.datagrams {
+            d.validate()?;
         }
         Ok(())
     }
