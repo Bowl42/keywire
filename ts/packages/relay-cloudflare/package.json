@@ -39,6 +39,6 @@
     "@bowl42/keywire": "workspace:*",
     "@types/node": "^26.6.11",
     "typescript": "^7.0.2",
-    "wrangler": "^4.168.0"
+    "wrangler": "^4.171.0"
   }
 }
