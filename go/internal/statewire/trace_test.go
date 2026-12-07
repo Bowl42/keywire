@@ -14,9 +14,31 @@ import (
 )
 
 type traceVector struct {
-	Why, Hex, Side, Parent, State string
-	MaxRead                       int
+	Why, Hex, Side, Parent, State, Request string
+	MaxRead                                int
 }
+
+// traceReadLimit detects even an attempted read past the refusal boundary.
+type traceReadLimit struct {
+	r    io.Reader
+	left int
+	past bool
+}
+
+func (r *traceReadLimit) Read(b []byte) (int, error) {
+	if r.left == 0 {
+		r.past = true
+		return 0, io.ErrUnexpectedEOF
+	}
+	if len(b) > r.left {
+		r.past = true
+		return 0, io.ErrUnexpectedEOF
+	}
+	n, err := r.r.Read(b)
+	r.left -= n
+	return n, err
+}
+
 type traceVectors struct {
 	Bound, PageEntries, MaxCollections int
 	Valid, Refused                     []traceVector
@@ -97,17 +119,27 @@ func TestTraceVectors(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				cr := &counting{r: bytes.NewReader(b)}
+				var source io.Reader = bytes.NewReader(b)
+				var limit *traceReadLimit
+				if tc.MaxRead != 0 {
+					limit = &traceReadLimit{r: source, left: tc.MaxRead}
+					source = limit
+				}
+				cr := &counting{r: source}
 				r := NewReader(cr, v.Bound, NewDecoder(Counts{v.PageEntries, v.MaxCollections}))
 				err = traceSequence(r, tc.Side)
 				if (err == nil) != group.valid {
 					t.Fatalf("accepted=%v, error=%v", group.valid, err)
 				}
-				if tc.MaxRead != 0 && (cr.n > tc.MaxRead || cap(r.buf) != 0) {
+				if tc.MaxRead != 0 && (cr.n > tc.MaxRead || cap(r.buf) != 0 || limit.past) {
 					t.Fatalf("read %d, allocated frame %d", cr.n, cap(r.buf))
 				}
 				if group.valid {
-					expected := append(Encode(&statepb.Envelope{Version: Version, Body: &statepb.Envelope_Trace{Trace: &statepb.TraceContext{Parent: tc.Parent, State: tc.State}}}), Encode(&statepb.Envelope{Body: &statepb.Envelope_Info{Info: &statepb.InfoRequest{}}})...)
+					request := &statepb.Envelope{Body: &statepb.Envelope_Info{Info: &statepb.InfoRequest{}}}
+					if tc.Request == "sync_open" {
+						request = &statepb.Envelope{Body: &statepb.Envelope_SyncOpen{SyncOpen: &statepb.SyncSummary{}}}
+					}
+					expected := append(Encode(&statepb.Envelope{Version: Version, Body: &statepb.Envelope_Trace{Trace: &statepb.TraceContext{Parent: tc.Parent, State: tc.State}}}), Encode(request)...)
 					if !bytes.Equal(b, expected) {
 						t.Fatal("trace encoding differs")
 					}

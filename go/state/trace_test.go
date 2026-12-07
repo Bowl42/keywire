@@ -20,7 +20,7 @@ import (
 
 const traceParent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
 
-type traceCase struct{ Why, Hex, Side string }
+type traceCase struct{ Why, Hex, Side, Request string }
 
 func traceCases(t *testing.T) ([]traceCase, []traceCase) {
 	t.Helper()
@@ -376,8 +376,48 @@ func TestTraceValidVectorsWithoutObserver(t *testing.T) {
 				t.Fatal(e)
 			}
 			env, _, e := x.r.Read()
-			if e != nil || env.GetInfoResult() == nil {
+			if e != nil || (tc.Request == "info" && env.GetInfoResult() == nil) || (tc.Request == "sync_open" && env.GetSyncSummary() == nil) {
 				t.Fatalf("answer %v, %v", env, e)
+			}
+		})
+	}
+}
+
+// An invalid second head is rejected before role checks and extraction, even
+// on a member that cannot serve owned requests.
+func TestTraceNonRequestBeforeRouting(t *testing.T) {
+	_, cases := traceCases(t)
+	var data []byte
+	for _, tc := range cases {
+		if tc.Why == "non-request after trace" {
+			data, _ = hex.DecodeString(tc.Hex)
+		}
+	}
+	if data == nil {
+		t.Fatal("missing vector")
+	}
+	for _, member := range []bool{false, true} {
+		t.Run(fmt.Sprint(member), func(t *testing.T) {
+			r := new(observetest.Recorder)
+			a := openState(t, Options{Observer: r})
+			b := openState(t, Options{Observer: r})
+			w := newWorld(t)
+			owner := w.start(w.owner("Node"), a)
+			other := w.start(w.member("Member"), b)
+			connect(t, other, owner)
+			from, to := other, owner
+			if member {
+				from, to = owner, other
+			}
+			x := raw(t, from, to, nil)
+			if _, err := x.st.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			if c := resetCode(t, x); c != 0 {
+				t.Fatalf("reset %d", c)
+			}
+			if len(r.Extracted()) != 0 {
+				t.Fatal("invalid second head reached Extract")
 			}
 		})
 	}

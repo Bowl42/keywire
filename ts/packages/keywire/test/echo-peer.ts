@@ -114,6 +114,9 @@ export async function setup(project: TestProject): Promise<void> {
   const args = ["-allow", clientPublic, "-invite", invite, "-relay", relay.url];
   args.push("-loopback-secret", join(dirname(bin), "loopback-secret"));
   args.push("-discovery-relay", relay.url);
+  // State interop requires Go-opened traced syncs; startup must fail if
+  // the fixture cannot provide them.
+  args.push("-state-trace");
   child = spawn(bin, [...args, "-guest", guest.public], {
     stdio: ["ignore", "pipe", "inherit"],
   });

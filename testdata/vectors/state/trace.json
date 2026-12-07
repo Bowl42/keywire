@@ -1,5 +1,5 @@
 {
-  "description": "State trace exchanges: hex concatenates complete length-prefixed Envelopes, except declared-length refusal prefixes. side is the sender (opener or responder). Valid opener sequences contain trace then request without version. Refused sequences must reset code 0; maxRead, when present, bounds bytes read from hex before refusal.",
+  "description": "State trace exchanges: hex concatenates complete length-prefixed Envelopes, except declared-length refusal prefixes. side is the sender (opener or responder). Valid opener sequences contain trace then request without version. Refused sequences must reset code 0; maxRead, when present, bounds bytes read from hex before refusal. Valid entries name the request body in request (info or sync_open). maxRead includes all preceding complete frames.",
   "bound": 4096,
   "pageEntries": 4,
   "maxCollections": 2,
@@ -9,21 +9,32 @@
       "hex": "0000003e0801a202390a3730302d30313233343536373839616263646566303132333435363738396162636465662d303132333435363738396162636465662d3031000000021200",
       "side": "opener",
       "parent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
-      "state": ""
+      "state": "",
+      "request": "info"
     },
     {
       "why": "trace state then info",
       "hex": "000000580801a202530a3730302d30313233343536373839616263646566303132333435363738396162636465662d303132333435363738396162636465662d30311218613d622c2074656e616e744073797374656d3d76616c7565000000021200",
       "side": "opener",
       "parent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
-      "state": "a=b, tenant@system=value"
+      "state": "a=b, tenant@system=value",
+      "request": "info"
     },
     {
       "why": "maximal trace then info",
       "hex": "000002420801a202bc040a3730302d30313233343536373839616263646566303132333435363738396162636465662d303132333435363738396162636465662d3031128004613d626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262622c633d6464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464000000021200",
       "side": "opener",
       "parent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
-      "state": "a=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,c=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      "state": "a=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,c=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "request": "info"
+    },
+    {
+      "why": "trace then sync_open",
+      "hex": "0000003e0801a202390a3730302d30313233343536373839616263646566303132333435363738396162636465662d303132333435363738396162636465662d3031000000025a00",
+      "side": "opener",
+      "parent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+      "state": "",
+      "request": "sync_open"
     }
   ],
   "refused": [
@@ -168,6 +179,18 @@
       "hex": "000000640801a2025f0a38",
       "side": "opener",
       "maxRead": 11
+    },
+    {
+      "why": "version after trace prefix",
+      "hex": "0000003e0801a202390a3730302d30313233343536373839616263646566303132333435363738396162636465662d303132333435363738396162636465662d3031000010000801",
+      "side": "opener",
+      "maxRead": 71
+    },
+    {
+      "why": "second trace prefix",
+      "hex": "0000003e0801a202390a3730302d30313233343536373839616263646566303132333435363738396162636465662d303132333435363738396162636465662d303100001000a202",
+      "side": "opener",
+      "maxRead": 72
     }
   ]
 }

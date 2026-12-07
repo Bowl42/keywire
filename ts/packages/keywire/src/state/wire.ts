@@ -181,7 +181,7 @@ export class Conv {
   // another version throws VersionError, for the responder to answer.
   // Only recvRequest allows a first trace context.
   async recv(allowTrace = false): Promise<Envelope | null> {
-    const env = await this.raw(allowTrace);
+    const env = await this.raw(allowTrace ? "firstRequest" : "message");
     if (env === null) return null;
     if (env.body.case === "trace" && (!allowTrace || this.#read))
       throw new InvalidExchange("an unexpected trace context");
@@ -197,7 +197,7 @@ export class Conv {
     let env = await this.recv(true);
     if (env?.body.case === "trace") {
       this.receivedTrace = true;
-      env = await this.recv();
+      env = await this.raw("afterTrace");
       if (!env || !requests.has(env.body.case!))
         throw new InvalidExchange("no request after trace context");
     }
@@ -206,7 +206,9 @@ export class Conv {
 
   // raw reads the next message. In firstRequest mode, another version
   // is refused on its prefix alone so the responder can answer at once.
-  async raw(firstRequest = false): Promise<Envelope | null> {
+  // After trace, version and trace tags are refused before their contents
+  // are read or a frame buffer is allocated.
+  async raw(mode: "message" | "firstRequest" | "afterTrace" = "message"): Promise<Envelope | null> {
     const header = new Uint8Array(4);
     if (!(await this.#readInto(header, true))) return null;
     const size = new DataView(header.buffer).getUint32(0);
@@ -232,9 +234,16 @@ export class Conv {
       throw new InvalidExchange("a malformed state varint");
     };
     let tag = await readVarint(size);
+    if (mode === "afterTrace" && (tag >>> 3 === 1 || tag >>> 3 === 36))
+      throw new InvalidExchange("an unexpected version or trace after trace context");
     if (tag === 8) {
       this.lastVersion = await readVarint(size);
-      if (firstRequest && !this.#read && this.lastVersion !== 0 && this.lastVersion !== VERSION)
+      if (
+        mode === "firstRequest" &&
+        !this.#read &&
+        this.lastVersion !== 0 &&
+        this.lastVersion !== VERSION
+      )
         throw new VersionError(create(EnvelopeSchema, { version: this.lastVersion }));
       tag = await readVarint(size);
     }
