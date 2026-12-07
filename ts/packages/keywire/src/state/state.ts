@@ -846,13 +846,13 @@ export class State implements RemoteHost {
     const timer = setTimeout(() => stream.reset(CODE_INVALID), this.settings.requestTimeoutMs);
     let env: Awaited<ReturnType<Conv["recv"]>>;
     try {
-      env = await conv.recv();
+      env = await conv.recvRequest();
     } catch (e) {
       clearTimeout(timer);
       // A first message of another version is answered whatever its body:
       // its version comes first (spec/state.md, 5.1).
       const v = e instanceof VersionError ? e.env.version : conv.lastVersion;
-      if (v !== undefined && v !== 0 && v !== VERSION) {
+      if (!conv.receivedTrace && v !== undefined && v !== 0 && v !== VERSION) {
         try {
           await conv.send({
             case: "failure",

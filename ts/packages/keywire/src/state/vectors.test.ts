@@ -5,12 +5,18 @@ import blobs from "../../../../../testdata/vectors/state/blob.json";
 import envelopes from "../../../../../testdata/vectors/state/envelope.json";
 import frames from "../../../../../testdata/vectors/state/frames.json";
 import vectors from "../../../../../testdata/vectors/state/shared.json";
-import { type SharedEntry, SharedEntrySchema } from "../gen/keywire/state/v1/state_pb.ts";
+import traces from "../../../../../testdata/vectors/state/trace.json";
+import {
+  EnvelopeSchema,
+  type SharedEntry,
+  SharedEntrySchema,
+} from "../gen/keywire/state/v1/state_pb.ts";
+import type { Stream } from "../mux/stream.ts";
 import { decode } from "../strict-proto.ts";
 import { frameBoundOf, type SharedLimits, sharedLimits, stateLimits } from "./limits.ts";
 import { bucket, compare, compareNames, type Entry, hash, Index, validEntry } from "./shared.ts";
 import { hashList } from "./test-node.ts";
-import { closedForm, decodeEnvelope, encodeEnvelope } from "./wire.ts";
+import { Conv, closedForm, decodeEnvelope, encodeEnvelope } from "./wire.ts";
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 const limits: SharedLimits = sharedLimits({}, stateLimits());
@@ -139,4 +145,58 @@ describe("blob vectors", () => {
       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     );
   });
+});
+
+describe("trace vectors", () => {
+  function conversation(h: string) {
+    const bytes = hexToBytes(h);
+    let read = 0;
+    const stream = {
+      read: async () => (read < bytes.length ? bytes.subarray(read, ++read) : null),
+    } as unknown as Stream;
+    return { conv: new Conv(stream, traces.bound, closedForm(traces)), read: () => read };
+  }
+  test("trace strings reject trailing newlines and non-ASCII values", () => {
+    const parent = traces.valid[0]!.parent;
+    for (const value of [
+      { parent: `${parent}\n`, state: "" },
+      { parent, state: "a=b\n" },
+      { parent, state: "a\n=b" },
+      { parent, state: "a=é" },
+    ]) {
+      const body = toBinary(
+        EnvelopeSchema,
+        create(EnvelopeSchema, {
+          version: 1,
+          body: { case: "trace", value },
+        }),
+      );
+      expect(() => decodeEnvelope(body, closedForm(traces))).toThrow();
+    }
+  });
+  for (const v of traces.valid)
+    test(v.why, async () => {
+      const { conv } = conversation(v.hex);
+      const trace = await conv.recv(true);
+      expect(trace?.body).toMatchObject({
+        case: "trace",
+        value: { parent: v.parent, state: v.state },
+      });
+      expect(v.hex.startsWith(hex(encodeEnvelope(trace!)))).toBe(true);
+      expect((await conv.recv())?.body.case).toBe("info");
+      expect(await conv.recv()).toBeNull();
+      const request = conversation(v.hex);
+      expect((await request.conv.recvRequest())?.body.case).toBe("info");
+    });
+  for (const v of traces.refused)
+    test(v.why, async () => {
+      const { conv, read } = conversation(v.hex);
+      await expect(
+        (async () => {
+          if (v.side === "opener") await conv.recvRequest();
+          while (await conv.recv());
+        })(),
+      ).rejects.toThrow();
+      if ("maxRead" in v) expect(read()).toBeLessThanOrEqual(v.maxRead!);
+    });
 });

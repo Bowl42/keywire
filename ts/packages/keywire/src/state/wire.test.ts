@@ -1,5 +1,7 @@
 import { create } from "@bufbuild/protobuf";
+import { hexToBytes } from "@noble/hashes/utils.js";
 import { describe, expect, test } from "vitest";
+import traces from "../../../../../testdata/vectors/state/trace.json";
 import type { ExtensionLink } from "../extension.ts";
 import { type Envelope, EnvelopeSchema } from "../gen/keywire/state/v1/state_pb.ts";
 import { ResetError } from "../mux/errors.ts";
@@ -445,4 +447,95 @@ describe("framing", () => {
       await expect(c.recv(), String(cut)).rejects.toThrow(/cut short/);
     }
   });
+});
+
+const traceBody = {
+  case: "trace",
+  value: {
+    parent: "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01",
+    state: "a=b, tenant@system=value",
+  },
+} as const;
+
+describe("trace requests", () => {
+  test("trace refusals reset the stream with code zero", async () => {
+    const a = await device(opts, "owner");
+    await a.state.ready();
+    const p = raw(a, "owner");
+    try {
+      for (const v of traces.refused) {
+        if (v.side !== "opener" || v.why === "trace after request") continue;
+        const c = p.open();
+        await c.stream.write(hexToBytes(v.hex));
+        await c.stream.closeWrite();
+        expect(await resetCode(c), v.why).toBe(CODE_INVALID);
+      }
+      // After an accepted request, context is also forbidden.
+      const c = p.open();
+      await c.send({ case: "syncOpen", value: { collections: [] } });
+      expect((await c.recv())?.body.case).toBe("syncSummary");
+      await c.send(traceBody);
+      expect(await resetCode(c)).toBe(CODE_INVALID);
+    } finally {
+      p.end();
+    }
+  });
+
+  test("responder trace refusals reset the stream with code zero", async () => {
+    for (const v of traces.refused.filter((v) => v.side === "responder")) {
+      const a = await device(opts, "owner");
+      await a.state.ready();
+      const p = raw(a, "owner", true);
+      try {
+        await a.state.update((tx) => tx.put("s", "k", text.encode("v")));
+        const c = await p.accept();
+        expect((await c.recv())?.body.case).toBe("syncOpen");
+        await c.stream.write(hexToBytes(v.hex));
+        expect(await resetCode(c), v.why).toBe(CODE_INVALID);
+      } finally {
+        p.end();
+      }
+    }
+  });
+
+  test("a peer sync_open succeeds after trace context", async () => {
+    const a = await device(opts, "owner");
+    await a.state.ready();
+    const p = raw(a, "owner");
+    try {
+      const c = p.open();
+      await c.send(traceBody);
+      await c.send({
+        case: "syncOpen",
+        value: { collections: [{ collection: "s", buckets: BUCKETS }] },
+      });
+      expect(summarised(await c.recv())).toEqual(["s"]);
+      await c.stream.closeWrite();
+      expect(await c.recv()).toBeNull();
+    } finally {
+      p.end();
+    }
+  });
+
+  test.each([false, true])(
+    "one deadline covers a trickled trace and request: complete trace %s",
+    async (complete) => {
+      const a = await device({ ...opts, requestTimeoutMs: 1000 }, "owner");
+      await a.state.ready();
+      const p = raw(a, "owner");
+      try {
+        const c = p.open();
+        const frame = encodeEnvelope(create(EnvelopeSchema, { version: 1, body: traceBody }));
+        const start = Date.now();
+        await c.stream.write(frame.subarray(0, 8));
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await c.stream.write(frame.subarray(8, complete ? frame.length : frame.length - 1));
+        expect(await resetCode(c)).toBe(CODE_INVALID);
+        expect(Date.now() - start).toBeGreaterThanOrEqual(900);
+        expect(Date.now() - start).toBeLessThan(1500);
+      } finally {
+        p.end();
+      }
+    },
+  );
 });

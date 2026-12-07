@@ -9,6 +9,54 @@ import { InvalidExchange } from "./errors.ts";
 import { BATCH_ENTRIES, BUCKETS } from "./shared.ts";
 
 export const VERSION = 1;
+export const MAX_TRACE = 578;
+
+function validTrace(parent: string, state: string): boolean {
+  if (
+    parent.length !== 55 ||
+    !/^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/.test(parent) ||
+    /^0{32}$/.test(parent.slice(3, 35)) ||
+    /^0{16}$/.test(parent.slice(36, 52))
+  )
+    return false;
+  if (state === "") return true;
+  if (state.length > 512) return false;
+  const members = state.split(",");
+  if (members.length > 32) return false;
+  const keys = new Set<string>();
+  for (const member of members) {
+    const m = member.replace(/^[ \t]+|[ \t]+$/g, "");
+    if (/[^\x20-\x7e]/.test(m)) return false;
+    const at = m.indexOf("=");
+    if (at < 1) return false;
+    const key = m.slice(0, at);
+    const value = m.slice(at + 1);
+    if (
+      !/^(?:[a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13})$/.test(
+        key,
+      ) ||
+      !/^[\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255}[\x21-\x2b\x2d-\x3c\x3e-\x7e]$/.test(value) ||
+      keys.has(key)
+    )
+      return false;
+    keys.add(key);
+  }
+  return true;
+}
+
+const requests = new Set([
+  "info",
+  "subscribe",
+  "subscribeLog",
+  "readLog",
+  "command",
+  "readOutcome",
+  "query",
+  "readBlob",
+  "writeBlob",
+  "openChannel",
+  "syncOpen",
+]);
 export const MAX_CODE = 64;
 export const MAX_MESSAGE = 256;
 export const MAX_VERSIONS = 16;
@@ -78,6 +126,11 @@ export function decodeEnvelope(b: Uint8Array, closed: Closed): Envelope {
     throw new InvalidExchange("a malformed state message");
   }
   if (env.body.case === undefined) throw new InvalidExchange("a state message with no body");
+  if (
+    env.body.case === "trace" &&
+    (b.length > MAX_TRACE || !validTrace(env.body.value.parent, env.body.value.state))
+  )
+    throw new InvalidExchange("an invalid trace context");
   return env;
 }
 
@@ -98,6 +151,7 @@ export class Conv {
   #offset = 0;
   #wrote = false;
   #read = false;
+  receivedTrace = false;
   // lastSize is the length of the message read last.
   lastSize = 0;
   // lastVersion is the version field of the message read last, decoded or
@@ -124,11 +178,13 @@ export class Conv {
 
   // recv reads the next message, or null if the stream ended at a message
   // boundary. The first carries the version, later ones none. A message of
-  // another version is returned as it is with versionError set, for the
-  // responder to answer.
-  async recv(): Promise<Envelope | null> {
-    const env = await this.raw();
+  // another version throws VersionError, for the responder to answer.
+  // Only recvRequest allows a first trace context.
+  async recv(allowTrace = false): Promise<Envelope | null> {
+    const env = await this.raw(allowTrace);
     if (env === null) return null;
+    if (env.body.case === "trace" && (!allowTrace || this.#read))
+      throw new InvalidExchange("an unexpected trace context");
     const first = !this.#read;
     this.#read = true;
     if (first !== (env.version !== 0) || (first && env.version !== VERSION))
@@ -136,16 +192,77 @@ export class Conv {
     return env;
   }
 
-  // raw reads the next message, checking nothing of its version.
-  async raw(): Promise<Envelope | null> {
+  // recvRequest consumes optional context under the caller's existing deadline.
+  async recvRequest(): Promise<Envelope | null> {
+    let env = await this.recv(true);
+    if (env?.body.case === "trace") {
+      this.receivedTrace = true;
+      env = await this.recv();
+      if (!env || !requests.has(env.body.case!))
+        throw new InvalidExchange("no request after trace context");
+    }
+    return env;
+  }
+
+  // raw reads the next message. In firstRequest mode, another version
+  // is refused on its prefix alone so the responder can answer at once.
+  async raw(firstRequest = false): Promise<Envelope | null> {
     const header = new Uint8Array(4);
     if (!(await this.#readInto(header, true))) return null;
     const size = new DataView(header.buffer).getUint32(0);
     if (size > this.bound) throw new InvalidExchange("a state message past its bound");
     this.lastSize = size;
-    const body = new Uint8Array(size);
-    await this.#readInto(body, false);
-    this.lastVersion = leadingVersion(body);
+    this.lastVersion = undefined;
+    // The prefix is fixed-size; identify trace before allocating its frame.
+    let body = new Uint8Array(16);
+    let off = 0;
+    const readVarint = async (end: number): Promise<number> => {
+      let value = 0;
+      for (let i = 0; i < 5; i++) {
+        if (off >= end) throw new InvalidExchange("a state message cut short");
+        await this.#readInto(body.subarray(off, off + 1), false);
+        const byte = body[off++]!;
+        value += (byte & 127) * 2 ** (7 * i);
+        if (byte < 128) {
+          if ((i > 0 && byte === 0) || value > 0xffffffff)
+            throw new InvalidExchange("a malformed state varint");
+          return value;
+        }
+      }
+      throw new InvalidExchange("a malformed state varint");
+    };
+    let tag = await readVarint(size);
+    if (tag === 8) {
+      this.lastVersion = await readVarint(size);
+      if (firstRequest && !this.#read && this.lastVersion !== 0 && this.lastVersion !== VERSION)
+        throw new VersionError(create(EnvelopeSchema, { version: this.lastVersion }));
+      tag = await readVarint(size);
+    }
+    if (tag >>> 3 === 36) {
+      if (size > MAX_TRACE) throw new InvalidExchange("a trace message past its bound");
+      if (tag !== 290) throw new InvalidExchange("a malformed trace tag");
+    }
+    const prefix = body.subarray(0, off);
+    body = new Uint8Array(size);
+    body.set(prefix);
+    if (tag === 290) {
+      const length = await readVarint(size);
+      if (length !== size - off) throw new InvalidExchange("an invalid trace length");
+      let previous = 0;
+      while (off < size) {
+        const field = await readVarint(size);
+        if ((field !== 10 && field !== 18) || field <= previous)
+          throw new InvalidExchange("a malformed trace field");
+        previous = field;
+        const n = await readVarint(size);
+        if (n > size - off || (field === 10 ? n !== 55 : n < 1 || n > 512))
+          throw new InvalidExchange("an invalid trace field length");
+        await this.#readInto(body.subarray(off, off + n), false);
+        off += n;
+      }
+    } else {
+      await this.#readInto(body.subarray(off), false);
+    }
     return decodeEnvelope(body, this.closed);
   }
 
@@ -169,17 +286,6 @@ export class Conv {
     }
     return true;
   }
-}
-
-// leadingVersion is the version field b begins with, if it does.
-function leadingVersion(b: Uint8Array): number | undefined {
-  if (b[0] !== 0x08) return undefined;
-  let v = 0;
-  for (let i = 1, mul = 1; i < b.length && i <= 5; i++, mul *= 128) {
-    v += (b[i]! & 0x7f) * mul;
-    if (b[i]! < 0x80) return v <= 0xffffffff ? v : undefined;
-  }
-  return undefined;
 }
 
 // VersionError is a message of a version the other side does not speak.
