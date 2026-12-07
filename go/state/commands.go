@@ -273,6 +273,9 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 			return t.st.SetOutcomeMeta(c.meta(s))
 		})
 		switch {
+		case errors.Is(err, ErrIndeterminate):
+			release(false)
+			return Outcome{}, errIndeterminate
 		case errors.Is(err, errRecorded):
 			if recorded.Digest != digest {
 				return Outcome{}, errConflict
