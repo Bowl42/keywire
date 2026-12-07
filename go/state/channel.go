@@ -64,6 +64,12 @@ func (ch *channel) stopReading() { ch.stopped.Do(func() { close(ch.stop) }) }
 
 // read takes the other side's messages until it ends.
 func (ch *channel) read() {
+	if ch.x.server != nil {
+		defer func() { ch.x.server.wireFailure(ch.err) }()
+	}
+	if ch.x.observation != nil {
+		defer func() { ch.x.observation.finish(ch.err) }()
+	}
 	defer close(ch.done)
 	for {
 		env, err := ch.x.recv(false)
@@ -91,6 +97,12 @@ func (ch *channel) read() {
 			ch.x.st.Reset(codeInvalid)
 			ch.err = ErrInvalidExchange
 			return
+		}
+		if ch.x.observation != nil {
+			ch.x.observation.message(int64(len(data)))
+		}
+		if ch.x.server != nil {
+			ch.x.server.message(int64(len(data)))
 		}
 		if data == nil {
 			data = []byte{}
@@ -189,7 +201,11 @@ func (ch *channel) Send(ctx context.Context, data []byte) error {
 		}
 	}
 	send := func() error {
-		return ch.x.send(&statepb.Envelope{Body: &statepb.Envelope_ChannelMessage{ChannelMessage: &statepb.ChannelMessage{Data: data}}})
+		err := ch.x.send(&statepb.Envelope{Body: &statepb.Envelope_ChannelMessage{ChannelMessage: &statepb.ChannelMessage{Data: data}}})
+		if err == nil && ch.x.observation != nil {
+			ch.x.observation.message(int64(len(data)))
+		}
+		return err
 	}
 	var err error
 	if ch.g != nil {
@@ -235,12 +251,18 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 	}
 	cs := s.conn(c)
 	if cs == nil {
+		if s.opts.Observer != nil {
+			s.busy(ctx, "channels_per_conn", "open_channel")
+		}
 		return errBusy
 	}
 	select {
 	case cs.channels <- struct{}{}:
 		defer func() { <-cs.channels }()
 	default:
+		if s.opts.Observer != nil {
+			s.busy(ctx, "channels_per_conn", "open_channel")
+		}
 		return errBusy
 	}
 	g, ctx := s.guard(ctx, c, x.st, peer, KindOpenChannel, name, func() Access { return reg.access })
@@ -305,7 +327,7 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 	if pastDue(ctx) {
 		return errTimedOut
 	}
-	err = reg.h(ctx, peer, req.GetPayload(), ch)
+	err = s.channelHandler(ctx, reg.h, peer, req.GetPayload(), ch)
 	if !due.IsZero() {
 		// What the handler sent is gone by the deadline, or the channel
 		// is reset with code 1: on a compressed stream, the encoder may

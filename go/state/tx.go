@@ -8,6 +8,7 @@ import (
 
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/stateshared"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // errTxEnded is a Tx used after its update returned.
@@ -17,10 +18,12 @@ var errTxEnded = errors.New("keywire: a state Tx used after its update ended")
 // st, live ones are staged in live, shared ones in their staged indexes,
 // all checked against TxRows and TxBytes.
 type stateTx struct {
-	s      *State
-	st     StoreTx
-	live   *memTx
-	staged map[string]*stateshared.Staged
+	ctx       context.Context
+	compacted int
+	s         *State
+	st        StoreTx
+	live      *memTx
+	staged    map[string]*stateshared.Staged
 	// touched are the collections written; tombs counts the tombstones
 	// added to each owned one.
 	touched map[string]*collDecl
@@ -41,14 +44,40 @@ func (s *State) Update(ctx context.Context, fn func(Tx) error) error {
 // updateTx runs fn in one transaction of the persistent store, staging
 // live and shared writes, then publishes them (spec/state.md, 2.8).
 func (s *State) updateTx(ctx context.Context, fn func(*stateTx) error) error {
+	return s.updatePurpose(ctx, "update", fn)
+}
+
+func (s *State) updatePurpose(ctx context.Context, purpose string, fn func(*stateTx) error) (result error) {
+	var end observe.EndFunc
+	var started time.Time
+	var waited time.Duration
+	var t *stateTx
+	if s.opts.Observer != nil {
+		result = errObservationPanic
+		ctx, end = startObservation(s.opts.Observer, ctx, observe.Op{Name: "state.update", Attrs: []observe.Attr{observe.MS("purpose", purpose)}})
+		started = time.Now()
+		defer func() {
+			e := observationEnd(ctx, result)
+			e.Attrs = append(e.Attrs, observe.D("wait", waited))
+			if errors.Is(result, errRecorded) && !errors.Is(result, ErrIndeterminate) {
+				e.Attrs = append(e.Attrs, observe.B("replayed", true))
+			}
+			if t != nil {
+				e.Attrs = append(e.Attrs, observe.I("compacted", int64(t.compacted)))
+			}
+			end(e)
+		}()
+	}
 	s.update.Lock()
+	if end != nil {
+		waited = time.Since(started)
+	}
 	defer s.update.Unlock()
 	if err := s.stopped(); err != nil {
 		return err
 	}
-	var t *stateTx
 	err := s.store.Update(ctx, func(st StoreTx) error {
-		t = &stateTx{s: s, st: st, touched: map[string]*collDecl{}, now: s.opts.Now()}
+		t = &stateTx{ctx: ctx, s: s, st: st, touched: map[string]*collDecl{}, now: s.opts.Now()}
 		err := fn(t)
 		t.sealNative()
 		if err != nil {
@@ -123,6 +152,7 @@ func (t *stateTx) finish() error {
 			if err := tx.Purge(name, id); err != nil {
 				return err
 			}
+			t.compacted++
 		}
 	}
 	for name := range t.staged {
