@@ -28,13 +28,15 @@ generated: gen wasm
 
 test: test-go test-ts test-examples
 
-# go/state/sqlitestore is a module of its own (so the core requires no
-# SQLite driver); it is tested and linted beside the core.
+# Optional adapters are separate modules so the core requires neither
+# a SQLite driver nor OpenTelemetry; test and lint them beside the core.
 SQLITESTORE := go/state/sqlitestore
+OTEL := go/otel
 
 test-go:
 	cd go && go test -race ./...
 	cd $(SQLITESTORE) && go test -race ./...
+	cd $(OTEL) && go test -race ./...
 
 # test-ts runs in Node, Chromium, WebKit and Firefox; the interop tests
 # build and start the Go peer.
@@ -59,6 +61,7 @@ lint: lint-go lint-ts
 lint-go:
 	cd go && go vet ./... && golangci-lint run ./...
 	cd $(SQLITESTORE) && go vet ./... && golangci-lint run ./...
+	cd $(OTEL) && go vet ./... && golangci-lint run ./...
 	cd go && GOOS=windows GOARCH=amd64 go build ./... && GOOS=linux GOARCH=arm64 go build ./...
 
 lint-ts: wasm
