@@ -10,10 +10,10 @@ option go_package = "github.com/Bowl42/keywire/go/internal/statepb";
 // spec/state.md specifies every rule.
 
 message Envelope {
-  // The first message of each side: 2; every later one: 0.
+  // The first message of each side: 1; every later one: 0.
   uint32 version = 1;
   oneof body {
-    // Requests: the opener's first message.
+    // Requests: after the optional trace message.
     InfoRequest info = 2;
     Subscribe subscribe = 3;
     SubscribeLog subscribe_log = 4;
@@ -48,7 +48,16 @@ message Envelope {
     BlobHead blob_head = 34;
     // Both ways.
     BlobHashes blob_hashes = 35;
+    // The opener's trace context: at most one, before its request.
+    TraceContext trace = 36;
   }
+}
+
+message TraceContext {
+  // W3C traceparent version 00: exactly 55 bytes.
+  string parent = 1;
+  // W3C tracestate: absent, or 1 to 512 bytes.
+  string state = 2;
 }
 
 message InfoRequest {}

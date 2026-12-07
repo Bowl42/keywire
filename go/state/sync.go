@@ -266,7 +266,7 @@ func (s *State) exchange(ctx context.Context, c *keywire.Conn, x *conv, open *st
 		if err := s.purgeLapsed(ctx, mine); err != nil {
 			return err
 		}
-		if err := x.send(&statepb.Envelope{Body: &statepb.Envelope_SyncOpen{SyncOpen: s.summary(mine)}}); err != nil {
+		if err := x.sendRequest(ctx, s.opts.Observer, &statepb.Envelope{Body: &statepb.Envelope_SyncOpen{SyncOpen: s.summary(mine)}}); err != nil {
 			return err
 		}
 		env, err := x.recv(true)

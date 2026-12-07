@@ -1901,7 +1901,8 @@ Decoding is strict; any deviation resets the stream with code 0:
 - Each exchange is a state machine (the table in 5.3): a message not
   allowed in the current state, or from the wrong side, is refused.
 
-The opener's first Envelope carries `version` and a request; the
+The opener's first Envelope carries `version` and either an optional
+`trace` or its request; after a `trace`, the request carries no `version`. The
 responder's first carries `version` too; later Envelopes carry 0. This
 document specifies version **1**, the only version a State speaks.
 
@@ -1912,9 +1913,66 @@ supported}` without reading the body, and closes. The length must still
 be within its frame bound. The opener reports that Failure
 with its `supported` list (Go `*Failure`, TS `Failure`), so a peer of
 another version is told apart from a broken one. The responder waits at most
-RequestTimeout after the service byte for the first Envelope, then resets
+RequestTimeout after the service byte for the request (its head for a
+command, query or channel open), including any preceding `trace`, then resets
 with code 0; the opener bounds its own wait by the call's context. There
 is no connection-level hello.
+
+**Trace context: order.** The opener may send one `trace` Envelope as its
+first message,
+with `version`; its request follows as the second message, without
+`version`. Without a `trace`, the exchange is as before. Anything else
+resets the stream with code 0: a `trace` from the responder, a `trace`
+anywhere but first, a second one, a second message that is not a request,
+or a request that carries `version` after a `trace`. A responder never
+waits to learn that a `trace` is not followed: the stream ending, a reset,
+the deadline below or an invalid next message ends it.
+
+**Reading.** The responder checks the first message's length against its
+frame bound and reads the Envelope's `version` before anything else, as
+now: another version is answered `Failure{version}`
+without reading the rest. Then, if the next tag is field 36:
+
+- the Envelope's length must be at most **578** bytes (version 2, tag 2,
+  length 2, `parent` 57, `state` 515), else it resets with code 0 before
+  allocating or reading the rest;
+- nested lengths are checked before any copy, and decoding is as strict as
+  for every Envelope (one occurrence of each field, ascending order,
+  shortest varints, no default value written, no unknown field);
+- then the request is read as a first message is (5.1), its head read in
+  the same way but with `version` forbidden instead of required (a head
+  reader with an explicit mode for each, decoding as strictly).
+
+One deadline covers both: RequestTimeout from the service byte to the
+request (its head for a command, query or channel open); a `trace` does
+not restart it. The payload's read timeout and the route's deadline start
+at admission, as now.
+
+**Trace context checks.** Any failure resets with code 0. The responder
+applies these checks whether or not it has an Observer:
+
+- `parent` is `00-` + 32 + `-` + 16 + `-` + 2 lowercase hex digits,
+  55 bytes, the trace id and the parent id not all zeros. A traceparent of
+  another version is refused: a later version comes with a later State.
+- `state`, present only with `parent`, is 1 to 512 bytes: at most 32
+  list members separated by `,`, with optional spaces and tabs around
+  each, each `key=value` as in W3C Trace Context Level 1, 3.3.1; no key
+  repeats.
+
+A malformed trace context refuses the request, as any malformed field
+does: every input is checked strictly. This puts tracing in a request's
+path; an opener avoids it by checking its own (below).
+
+**Sending.** A client sends `trace` only if its Observer's `Inject`
+returns a `Parent`. It checks `Parent` and `State` as above first; if
+either fails, it omits the `trace` and sends the request alone, as
+without one. Only as a request's first message, `sync_open` included; never on answers,
+later messages or other services. Nothing is sent without an Observer.
+
+**Receiving.** With an Observer, the responder passes it to `Extract`
+with the peer before `state.serve` starts; without one, it drops it. A
+guest's is accepted alike and is untrusted (spec/observe.md, section 1); accepting one
+changes nothing else a guest may do (a guest still may not `sync_open`).
 
 **Requests read up to their payload.** Every field of every message
 comes in ascending order of its number, in the one form above, and an
@@ -1922,7 +1980,8 @@ Envelope ends with its body; so does a `command`, `query` or
 `open_channel` with its payload (`payload`, `args`), the last field of
 each (`Command`: id 1, name 2, payload 3; `Query`: name 1, args 2;
 `OpenChannel`: name 1, payload 2). A Node reads such a first message in
-order: the length, `version`, the body's tag and length, which must end
+order: the length, `version` (required without a trace, forbidden after
+one), the body's tag and length, which must end
 where the message does, the fields before the payload (a command's id, of
 exactly 16 bytes, and the name, valid UTF-8 of at most MaxName bytes),
 and the payload's tag and length, which must end where the message does
@@ -2063,7 +2122,7 @@ package keywire.state.v1;
 message Envelope {
   uint32 version = 1;          // first message of each side: 1; later 0
   oneof body {
-    // requests, opener's first message
+    // requests, after any optional trace
     InfoRequest info = 2;
     Subscribe subscribe = 3;
     SubscribeLog subscribe_log = 4;
@@ -2092,7 +2151,13 @@ message Envelope {
     OutcomeResult outcome_result = 33;
     BlobHead blob_head = 34;
     BlobHashes blob_hashes = 35;  // both ways
+    TraceContext trace = 36;      // opener only, before its request
   }
+}
+
+message TraceContext {
+  string parent = 1;  // W3C traceparent version 00, exactly 55 bytes
+  string state = 2;   // absent, or W3C tracestate of 1 to 512 bytes
 }
 
 message InfoRequest {}
@@ -2174,6 +2239,10 @@ message SyncBatch { string collection = 1; repeated SharedEntry entries = 2; }
 ```
 
 ### 5.3 Exchanges
+
+An opener may precede any request below with one `trace` as specified in
+5.1. The table starts at the request, after that optional message. A
+responder never sends `trace`; neither side sends it later in an exchange.
 
 | Request | Then |
 |---|---|

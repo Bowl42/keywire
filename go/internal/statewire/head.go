@@ -17,6 +17,7 @@ const (
 	BodyCommand     = 6
 	BodyQuery       = 7
 	BodyOpenChannel = 10
+	BodyTrace       = 36
 )
 
 // headRoom bounds a head beside its name: the version, the body's tag and
@@ -24,15 +25,26 @@ const (
 // each varint at most 10 bytes.
 const headRoom = 96
 
-// Head is an opener's first message read up to the payload of a command,
+// MaxTraceEnvelope bounds a trace Envelope before its body is read.
+const MaxTraceEnvelope = 578
+
+// VersionMode states whether the request head must carry a version.
+type VersionMode uint8
+
+const (
+	VersionRequired VersionMode = iota
+	VersionForbidden
+)
+
+// Head is an opener's trace or request read up to the payload of a command,
 // query or channel open (ReadHead): the request's form and declared length
 // are known, and none of the payload is read or allocated yet.
 type Head struct {
 	r *Reader
 	n int
 	b []byte // the bytes read
-	// Version is the Envelope's version: 0 if it carries none. A head of
-	// another version than Version holds nothing more.
+	// Version is the Envelope's version: 0 if it carries none. In
+	// VersionRequired mode, a missing or unsupported version holds nothing more.
 	Version uint32
 	// Body is the body's field number in Envelope.
 	Body int
@@ -53,15 +65,17 @@ type Head struct {
 // command, query or channel open.
 func (h *Head) Deferred() bool { return h.env == nil }
 
-// ReadHead reads an opener's first message as far as its request's form
+// ReadHead reads an opener's trace or request as far as its form
 // is known: for a command, query or channel open, the version, the body's
 // tag and length, the fields before the payload and the payload's tag and
 // length, in order, in at most 96 + maxName bytes; for any other request,
-// all of it. The rest of a deferred head is read by Rest. Fields come in
+// all of it (a trace is bounded separately by MaxTraceEnvelope). mode
+// requires the version on the first Envelope and forbids
+// it on the request following a trace. The rest of a deferred head is read by Rest. Fields come in
 // ascending order and in their one form, as Decode takes them; a name
 // past maxName bytes or not UTF-8, or a command id of another size than
 // 16, is malformed.
-func (r *Reader) ReadHead(maxName int) (*Head, error) {
+func (r *Reader) ReadHead(maxName int, mode VersionMode) (*Head, error) {
 	var header [4]byte
 	if n, err := io.ReadFull(r.r, header[:]); err != nil {
 		if n > 0 && errors.Is(err, io.EOF) {
@@ -74,7 +88,7 @@ func (r *Reader) ReadHead(maxName int) (*Head, error) {
 		return nil, ErrFrame
 	}
 	p := &headParser{r: r, n: int(n), most: headRoom + maxName, b: make([]byte, 0, 64)}
-	h, err := p.parse(maxName)
+	h, err := p.parse(maxName, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +200,7 @@ func (p *headParser) length() (int, error) {
 	return int(l), nil
 }
 
-func (p *headParser) parse(maxName int) (*Head, error) {
+func (p *headParser) parse(maxName int, mode VersionMode) (*Head, error) {
 	h := &Head{r: p.r, n: p.n}
 	if p.n == 0 {
 		return nil, ErrMalformed
@@ -196,6 +210,9 @@ func (p *headParser) parse(maxName int) (*Head, error) {
 		return nil, err
 	}
 	if num == 1 {
+		if mode == VersionForbidden {
+			return nil, ErrMalformed
+		}
 		v, err := p.varint()
 		if err != nil {
 			return nil, err
@@ -214,12 +231,25 @@ func (p *headParser) parse(maxName int) (*Head, error) {
 			return nil, err
 		}
 	}
-	if h.Version == 0 {
+	if h.Version == 0 && mode == VersionRequired {
 		return h, nil
 	}
 	h.Body = num
 	var fields []int // the body's fields before its payload, then the payload's
 	switch num {
+	case BodyTrace:
+		if p.n > MaxTraceEnvelope {
+			return nil, ErrFrame
+		}
+		if mode == VersionForbidden || wire != 2 {
+			return nil, ErrMalformed
+		}
+		if err := p.trace(); err != nil {
+			return nil, err
+		}
+		env, err := p.r.dec.Decode(p.b)
+		h.env = env
+		return h, err
 	case BodyCommand:
 		fields = []int{1, 2, 3}
 	case BodyQuery, BodyOpenChannel:
@@ -295,4 +325,42 @@ func (p *headParser) parse(maxName int) (*Head, error) {
 		return nil, ErrMalformed
 	}
 	return h, nil
+}
+
+// trace checks each nested length before copying its bounded string. The
+// outer frame bound was checked as soon as its body tag was known.
+func (p *headParser) trace() error {
+	body, err := p.varint()
+	if err != nil {
+		return err
+	}
+	if body != uint64(p.left()) {
+		return ErrMalformed
+	}
+	previous := 0
+	for p.left() > 0 {
+		num, wire, err := p.tag()
+		if err != nil {
+			return err
+		}
+		if wire != 2 || num <= previous || num > 2 {
+			return ErrMalformed
+		}
+		previous = num
+		n, err := p.length()
+		if err != nil {
+			return err
+		}
+		limit := 55
+		if num == 2 {
+			limit = 512
+		}
+		if n > limit {
+			return ErrMalformed
+		}
+		if _, err := p.take(n); err != nil {
+			return err
+		}
+	}
+	return nil
 }
