@@ -640,6 +640,31 @@ describe("two Go Nodes of one Network", () => {
 });
 
 describe("a shared collection through a Go Node", () => {
+  test("a Go-opened traced sync delivers the Go replica's writes", async () => {
+    // A fresh key keeps this peer's count independent of previous tests.
+    const index = devices.length;
+    devices.push(await paired("Traced State device"));
+    const d = await device(index);
+    await connected(d.node);
+    const peer = text.encode(hexOf(devices[index]!.keypair.publicKey));
+    const completed = async () => {
+      const count = fromText.decode(await d.node.query("trace-syncs", peer));
+      expect(count).toMatch(/^[0-9]+$/);
+      return Number(count);
+    };
+    const before = await completed();
+    const id = unique("traced-sync");
+    expect(await d.node.command("put", payload("shared", id, "from-go"))).toEqual({
+      accepted: true,
+    });
+    await until(() => decode(d.state.get("shared", id)?.data) === "from-go", "the Go row");
+    // Convergence alone could come from a TypeScript-opened exchange.
+    // This counter only advances when Go's traced opener completes a sync
+    // successfully with this particular TypeScript peer.
+    await expect.poll(completed, { timeout: 10_000 }).toBeGreaterThan(before);
+    expect(decode(d.state.get("shared", id)?.data)).toBe("from-go");
+  }, 30_000);
+
   test("two TypeScript devices share it, each a Client with the State's extension", async () => {
     const a = await device(0);
     const b = await device(1);

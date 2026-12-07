@@ -183,10 +183,11 @@ describe("trace vectors", () => {
         value: { parent: v.parent, state: v.state },
       });
       expect(v.hex.startsWith(hex(encodeEnvelope(trace!)))).toBe(true);
-      expect((await conv.recv())?.body.case).toBe("info");
+      const expectedRequest = await conv.recv();
+      expect(expectedRequest?.body.case).toBe(v.request === "sync_open" ? "syncOpen" : "info");
       expect(await conv.recv()).toBeNull();
       const request = conversation(v.hex);
-      expect((await request.conv.recvRequest())?.body.case).toBe("info");
+      expect(await request.conv.recvRequest()).toEqual(expectedRequest);
     });
   for (const v of traces.refused)
     test(v.why, async () => {

@@ -458,6 +458,32 @@ const traceBody = {
 } as const;
 
 describe("trace requests", () => {
+  test.each([[0x08], [0xa2, 0x02]])(
+    "a forbidden post-trace prefix resets an open stream promptly: %j",
+    async (...tag) => {
+      const a = await device({ ...opts, requestTimeoutMs: 10_000 }, "owner");
+      await a.state.ready();
+      const p = raw(a, "owner");
+      try {
+        const c = p.open();
+        await c.send(traceBody);
+        const prefix = new Uint8Array(4 + tag.length);
+        new DataView(prefix.buffer).setUint32(
+          0,
+          tag[0] === 0x08 ? a.state.settings.frameBound : 62,
+        );
+        prefix.set(tag, 4);
+        await c.stream.write(prefix);
+        // Leave the write side open and send no field contents. The test's
+        // deadline is much shorter than RequestTimeout.
+        expect(await resetCode(c)).toBe(CODE_INVALID);
+      } finally {
+        p.end();
+      }
+    },
+    2000,
+  );
+
   test("trace refusals reset the stream with code zero", async () => {
     const a = await device(opts, "owner");
     await a.state.ready();

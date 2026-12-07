@@ -288,6 +288,9 @@ func (s *State) serveObserved(c *keywire.Conn, st *keywire.Stream, report *serve
 		}
 		if readErr == nil {
 			h, readErr = x.r.ReadHead(s.limits.MaxName, statewire.VersionForbidden)
+			if readErr == nil && (h.Body < 2 || h.Body > 12) {
+				readErr = errInvalid
+			}
 		}
 		if readErr != nil {
 			if report != nil {

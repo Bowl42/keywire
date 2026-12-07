@@ -15,6 +15,7 @@ import (
 	"time"
 
 	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/observe"
 	"github.com/Bowl42/keywire/go/state"
 )
 
@@ -29,13 +30,19 @@ var sharedCollection = state.Collection{
 // newState opens a Node's State for interop: owned collections in memory
 // (those named coll-…, multi-… and counters), logs, blobs, a query and a channel, and a few commands that
 // change them (as the TypeScript tests expect).
-func newState() *state.State {
+func newState(tracing bool) *state.State {
+	var observer observe.Observer
+	var traces *stateTraceObserver
+	if tracing {
+		traces = new(stateTraceObserver)
+		observer = traces
+	}
 	store, err := state.NewMemStore(state.MemLimits{})
 	if err != nil {
 		log.Fatal(err)
 	}
 	st, err := state.Open(context.Background(), state.Options{
-		Store: store,
+		Store: store, Observer: observer,
 		Collections: []state.Collection{
 			{Name: "coll-", Prefix: true, Mode: state.Owned, Access: state.Members},
 			{Name: "multi-", Prefix: true, Mode: state.Owned, Access: state.Members},
@@ -64,6 +71,11 @@ func newState() *state.State {
 	must(st.HandleQuery("upper", upper{}, state.Members))
 	must(st.HandleQuery("shared-get", sharedGet{st}, state.Members))
 	must(st.HandleChannel("echo", echoChannel, state.Members))
+	if traces != nil {
+		must(st.HandleQuery("trace-syncs", queryFunc(func(_ context.Context, _ keywire.Peer, args []byte) ([]byte, error) {
+			return strconv.AppendUint(nil, traces.completed(string(args)), 10), nil
+		}), state.Members))
+	}
 	register(st, logs)
 	admitted(st)
 	return st
@@ -408,4 +420,64 @@ func echoChannel(ctx context.Context, _ keywire.Peer, payload []byte, ch state.C
 			return err
 		}
 	}
+}
+
+// stateTraceObserver is the optional interop propagator. A successful opener
+// sync necessarily sent its valid trace before sync_open. The query counts
+// those exchanges for one hex peer key, or all peers for empty args.
+type stateTraceObserver struct {
+	mu    sync.Mutex
+	peers [256]struct {
+		key   string
+		count uint64
+	}
+}
+
+const interopTraceParent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+
+func (o *stateTraceObserver) Start(ctx context.Context, op observe.Op) (context.Context, observe.EndFunc) {
+	if op.Name != "state.sync" {
+		return ctx, func(observe.End) {}
+	}
+	var peer, side string
+	for _, a := range op.Attrs {
+		switch a.Key {
+		case "peer":
+			peer = a.Value.AsString()
+		case "side":
+			side = a.Value.AsString()
+		}
+	}
+	return ctx, func(end observe.End) {
+		if side != "opener" || end.Class != observe.ClassOK || len(peer) != 64 {
+			return
+		}
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		for i := range o.peers {
+			if o.peers[i].key == peer || o.peers[i].key == "" {
+				o.peers[i].key = peer
+				o.peers[i].count++
+				return
+			}
+		}
+	}
+}
+func (*stateTraceObserver) Event(context.Context, observe.Event) {}
+func (*stateTraceObserver) Inject(context.Context) observe.TraceContext {
+	return observe.TraceContext{Parent: interopTraceParent, State: "keywire=interop"}
+}
+func (*stateTraceObserver) Extract(ctx context.Context, _ observe.TraceContext, _ observe.Peer) context.Context {
+	return ctx
+}
+func (o *stateTraceObserver) completed(peer string) uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var n uint64
+	for _, p := range o.peers {
+		if peer == "" || p.key == peer {
+			n += p.count
+		}
+	}
+	return n
 }

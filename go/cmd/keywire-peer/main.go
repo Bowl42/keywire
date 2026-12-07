@@ -31,6 +31,7 @@ import (
 const Greeting = "hello from node"
 
 func main() {
+	traceState := flag.Bool("state-trace", false, "inject trace context on outbound State sync; trace-syncs query counts successful exchanges by peer")
 	allow := flag.String("allow", "", "hex X25519 public key of the admitted client")
 	invite := flag.String("invite", "", "hex pairing secret")
 	extraRelay := flag.String("relay", "", "another relay the forward target registers at")
@@ -124,7 +125,7 @@ func main() {
 	// The main Node serves a State: owned collections, logs, blobs, a
 	// query, a channel and commands, and a shared collection its devices
 	// replicate through it.
-	shared := newState()
+	shared := newState(*traceState)
 	// The main Node takes the widest windows, which a TypeScript client
 	// must honour.
 	widest := keywire.DefaultLimits()
@@ -189,7 +190,7 @@ func main() {
 	forward.Guests, forward.GuestRosters = echoGuests{}, keywire.MemoryGuestRosterStore()
 	// It serves a State of its own too: a second Node of the Network whose
 	// owned collections are its own.
-	forward.Extensions = []keywire.Extension{guestEcho(), newState().Extension()}
+	forward.Extensions = []keywire.Extension{guestEcho(), newState(*traceState).Extension()}
 	// Every test environment and crypto backend pairs through the relays
 	// with this Node at once.
 	forward.Limits.RelayPairings = 64
