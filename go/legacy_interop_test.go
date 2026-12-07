@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +38,9 @@ func (interopGuests) Accept(context.Context, kw.AcceptRequest) ([]byte, error) {
 
 func TestPublishedLegacyRelayInterop(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "legacy-peer")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".")
 	build.Dir = "../interop/legacy"
 	// Dependencies are setup inputs; the tests themselves never fetch them.
