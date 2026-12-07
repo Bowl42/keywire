@@ -70,8 +70,21 @@ func Discover(ctx context.Context, service string, wait time.Duration) ([]Found,
 // found1 reads an answer, which may be for any service: the library passes
 // on all it hears.
 func found1(e *mdns.ServiceEntry, service string, local []netip.Prefix) (Found, bool) {
-	fields := e.InfoFields
-	if !strings.HasSuffix(e.Name, "."+service+".local.") || e.Port <= 0 || e.Port > 65535 || len(fields) == 0 || fields[0] != txtVersion {
+	if !strings.HasSuffix(e.Name, "."+service+".local.") {
+		return Found{}, false
+	}
+	var resolved netip.Addr
+	if a, ok := netip.AddrFromSlice(e.AddrV4.To4()); ok {
+		resolved = a
+	}
+	return readFields(e.InfoFields, unescape, e.Port, resolved, local)
+}
+
+// readFields reads an advertisement's TXT entries, each value through
+// value, for a Node taking knocks at port; resolved, when valid, is the
+// address it was heard from or resolved to, one more beside those listed.
+func readFields(fields []string, value func(string) string, port int, resolved netip.Addr, local []netip.Prefix) (Found, bool) {
+	if port <= 0 || port > 65535 || len(fields) == 0 || fields[0] != txtVersion {
 		return Found{}, false
 	}
 	values := map[string]string{}
@@ -84,7 +97,7 @@ func found1(e *mdns.ServiceEntry, service string, local []netip.Prefix) (Found, 
 			return Found{}, false
 		}
 		// Keys this version does not know are left for later ones.
-		values[k] = unescape(v)
+		values[k] = value(v)
 	}
 	network, ok1 := hexKey(values["net"])
 	key, ok2 := hexKey(values["key"])
@@ -106,11 +119,11 @@ func found1(e *mdns.ServiceEntry, service string, local []netip.Prefix) (Found, 
 		addrs = append(addrs, a)
 	}
 	// The address resolved is one of those listed, or another.
-	if a, ok := netip.AddrFromSlice(e.AddrV4.To4()); ok {
-		addrs = append(addrs, a)
+	if resolved.IsValid() {
+		addrs = append(addrs, resolved)
 	}
 	addr, ok := reachable(addrs, local)
-	url := "ws://" + net.JoinHostPort(addr.String(), strconv.Itoa(e.Port)) + path
+	url := "ws://" + net.JoinHostPort(addr.String(), strconv.Itoa(port)) + path
 	if !ok || !keywire.ValidEndpoint(url) {
 		return Found{}, false
 	}

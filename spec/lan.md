@@ -1,6 +1,6 @@
 # LAN discovery
 
-<!-- Source: go/nodekit/lan/advertise.go, go/nodekit/lan/discover.go -->
+<!-- Source: go/nodekit/lan/advertise.go, go/nodekit/lan/discover.go, go/nodekit/lan/datagram.go -->
 
 A Node may advertise itself on its local network over multicast DNS
 (RFC 6762) as a DNS-SD service (RFC 6763), for devices there to find it and
@@ -46,3 +46,41 @@ takes the first on one of its own IPv4 networks (not that network's own
 address, unless its prefix is /31 or /32), or else the first local one, and
 knocks at `ws://addr:port` + `path`. It reports at most 32 Nodes from one
 search, one per static key.
+
+## Datagram discovery
+
+Where multicast DNS does not get through, a device may also ask by UDP.
+The application names an IPv4 multicast group, in 224.0.0.0/24 or
+239.0.0.0/8, and the UDP port a Node answers at; keywire names neither. A
+Node that answers listens at that port on every address, joined to the
+group on each interface that takes multicast.
+
+### Query
+
+Exactly 1024 bytes: `kwq1`, a 16-byte random nonce, the service type's
+length in one byte and the service type, then zeros. A device sends it once
+by multicast (TTL 1) to the group at the port on each of its interfaces, and
+once by unicast to each host of each of its local IPv4 networks: the whole
+network when its prefix is /22 or longer, else the /24 holding the device's
+address, never a network's own or broadcast address, nor any of a /31 or
+/32; 1024 hosts in all at most. It sends at most 64 before pausing, and may
+ask at up to 4 ports.
+
+### Answer
+
+A Node answers a query only if it is 1024 to 1500 bytes, starts `kwq1` and
+names its service type, and only if it came from a local network address
+(see Reading one) or loopback. It answers to the query's source alone, at
+most 4 times a second to one source and 256 times a second in all. The
+answer is never larger than the query: `kwa1`, the query's nonce, the port
+at which the Node takes knocks as two bytes big-endian, then the
+advertisement's TXT entries above, in that order, each as a DNS character
+string (its length in one byte, then its bytes), with no escapes; 1024
+bytes in all at most.
+
+A device reads an answer only if it carries its query's nonce and every
+entry is whole, at most 16 entries, and came from a local network address
+or loopback. It reads the entries as an advertisement's, with the answer's
+source address as the address the A record resolved, and reports Nodes as
+from a search, one per static key; one also found by multicast DNS is
+reported as that found it.
