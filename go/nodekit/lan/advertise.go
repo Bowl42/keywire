@@ -3,6 +3,7 @@ package lan
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -46,6 +47,9 @@ type Advert struct {
 	// Addrs are the IPv4 local network addresses at which it does: 1 to
 	// MaxAddrs distinct ones. A device takes one on a network it is on.
 	Addrs []netip.Addr
+	// Datagrams, when set, is where the Node also answers datagram
+	// queries; see Scan.
+	Datagrams *Datagrams
 }
 
 // check refuses an advertisement that discovery would not take.
@@ -67,6 +71,9 @@ func (a Advert) check() error {
 		return errors.New("lan: Advert.Port and Path must make URLs keywire takes")
 	case len(addrs) == 0 || len(addrs) > MaxAddrs || len(slices.Compact(addrs)) != len(a.Addrs) || slices.ContainsFunc(addrs, func(addr netip.Addr) bool { return !addr.Is4() || !Local(addr) }):
 		return errors.New("lan: Advert.Addrs must be 1 to 12 distinct IPv4 local network addresses")
+	}
+	if a.Datagrams != nil {
+		return a.Datagrams.check()
 	}
 	return nil
 }
@@ -95,6 +102,7 @@ type Advertiser struct {
 	closed  bool
 	current []string
 	server  *mdns.Server
+	answers *answerer
 }
 
 // Set advertises ad in place of what was.
@@ -104,6 +112,9 @@ func (a *Advertiser) Set(ad Advert) error {
 	}
 	txt := ad.txt()
 	key := append([]string{ad.Service}, txt...)
+	if d := ad.Datagrams; d != nil {
+		key = append(key, fmt.Sprintf("datagrams=%s:%d", d.Group, d.Port))
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
@@ -126,6 +137,16 @@ func (a *Advertiser) Set(ad Advert) error {
 		return err
 	}
 	a.server, a.current = server, key
+	if ad.Datagrams == nil {
+		return nil
+	}
+	// Multicast DNS goes on advertising if datagrams cannot be answered,
+	// as when another process holds the port.
+	answers, err := answer(ad, *ad.Datagrams)
+	if err != nil {
+		return fmt.Errorf("lan: answering datagrams: %w", err)
+	}
+	a.answers = answers
 	return nil
 }
 
@@ -148,5 +169,9 @@ func (a *Advertiser) stopLocked() {
 	if a.server != nil {
 		_ = a.server.Shutdown()
 		a.server, a.current = nil, nil
+	}
+	if a.answers != nil {
+		a.answers.close()
+		a.answers = nil
 	}
 }
