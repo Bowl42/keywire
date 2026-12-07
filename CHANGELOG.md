@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.4
+
+- LAN discovery by datagram, for networks where multicast DNS does not get
+  through: `lan.Scan` asks by UDP multicast to a group the application names
+  and by unicast to each host of the device's own local networks (its /24 of
+  a larger one, 1024 hosts at most); a Node whose `Advert` sets `Datagrams`
+  answers with what its advertisement holds. `lan.Look` asks both ways at
+  once. Answers are never larger than queries, go only to local sources and
+  are rate limited. spec/lan.md gives the wire format.
+
 ## 0.6.3
 
 - Use a pure TypeScript X25519 where WebCrypto lacks it (older WebKit, such as
