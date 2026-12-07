@@ -170,6 +170,10 @@ func (x *conv) recv(first bool) (*statepb.Envelope, error) {
 	if err != nil {
 		return nil, err
 	}
+	if env.GetTrace() != nil {
+		x.st.Reset(codeInvalid)
+		return nil, errUnexpected
+	}
 	if first != (env.Version != 0) || first && env.Version != statewire.Version {
 		return env, errVersion
 	}
@@ -248,8 +252,7 @@ func (s *State) serveObserved(c *keywire.Conn, st *keywire.Stream, report *serve
 	// query or channel open: what admits it is decided before any of the
 	// payload is read (spec/state.md, 5.1).
 	_ = st.SetReadDeadline(time.Now().Add(s.opts.RequestTimeout))
-	h, err := x.r.ReadHead(s.limits.MaxName)
-	_ = st.SetReadDeadline(time.Time{})
+	h, err := x.r.ReadHead(s.limits.MaxName, statewire.VersionRequired)
 	// A first message of another version is answered whatever its body:
 	// the version comes first, and is read before the rest.
 	if err == nil && h.Version != 0 && h.Version != statewire.Version {
@@ -275,10 +278,44 @@ func (s *State) serveObserved(c *keywire.Conn, st *keywire.Stream, report *serve
 		st.Reset(codeInvalid)
 		return
 	}
-	// env is the whole first message, unless its payload is still to read.
+	// A trace and its request share the deadline established above.
+	var tc observe.TraceContext
+	if h.Body == statewire.BodyTrace {
+		trace, readErr := h.Rest()
+		if readErr == nil {
+			tc = observe.TraceContext{Parent: trace.GetTrace().GetParent(), State: trace.GetTrace().GetState()}
+			readErr = observe.CheckTrace(tc)
+		}
+		if readErr == nil {
+			h, readErr = x.r.ReadHead(s.limits.MaxName, statewire.VersionForbidden)
+		}
+		if readErr != nil {
+			if report != nil {
+				report.err = readErr
+			}
+			st.Reset(codeInvalid)
+			return
+		}
+	}
+	_ = st.SetReadDeadline(time.Time{})
+	// env is the whole request, unless its payload is still to read.
 	var env *statepb.Envelope
 	if !h.Deferred() {
 		env, _ = h.Rest()
+	}
+	if s.opts.Observer != nil && tc.Parent != "" {
+		peer := c.Peer()
+		role := ""
+		switch peer.Role {
+		case keywire.RoleOwner:
+			role = "owner"
+		case keywire.RoleMember:
+			role = "member"
+		case keywire.RoleGuest:
+			role = "guest"
+		}
+		ctx = s.opts.Observer.Extract(ctx, tc, observe.Peer{Key: peer.Key, Role: role})
+		report.trace = true
 	}
 	if report != nil {
 		ctx = report.received(ctx, h, env)
@@ -674,4 +711,18 @@ func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer
 	actx, cancel := withDue(x.gctx, due)
 	defer cancel()
 	return overdue(actx, x.sendBy(actx, due, &statepb.Envelope{Body: &statepb.Envelope_CommandResult{CommandResult: res}}), nil)
+}
+
+// sendRequest emits optional validated propagation only on an opener's first
+// message. sendNow assigns version to that message and none to the request.
+func (x *conv) sendRequest(ctx context.Context, observer observe.Observer, req *statepb.Envelope) error {
+	if observer != nil {
+		tc := observer.Inject(ctx)
+		if tc.Parent != "" && observe.CheckTrace(tc) == nil {
+			if err := x.send(&statepb.Envelope{Body: &statepb.Envelope_Trace{Trace: &statepb.TraceContext{Parent: tc.Parent, State: tc.State}}}); err != nil {
+				return err
+			}
+		}
+	}
+	return x.send(req)
 }

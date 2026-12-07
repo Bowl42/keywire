@@ -1,0 +1,145 @@
+package statewire
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"testing"
+
+	"github.com/Bowl42/keywire/go/internal/statepb"
+	"github.com/Bowl42/keywire/go/observe"
+)
+
+type traceVector struct {
+	Why, Hex, Side, Parent, State string
+	MaxRead                       int
+}
+type traceVectors struct {
+	Bound, PageEntries, MaxCollections int
+	Valid, Refused                     []traceVector
+}
+
+func readTraceVectors(t *testing.T) traceVectors {
+	t.Helper()
+	b, err := os.ReadFile("../../../testdata/vectors/state/trace.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v traceVectors
+	if err = json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+func traceSequence(r *Reader, side string) error {
+	if side == "responder" {
+		for {
+			e, _, err := r.Read()
+			if err != nil {
+				return err
+			}
+			if e.GetTrace() != nil {
+				return ErrMalformed
+			}
+		}
+	}
+	h, err := r.ReadHead(testMaxName, VersionRequired)
+	if err != nil {
+		return err
+	}
+	if h.Version != Version {
+		return ErrMalformed
+	}
+	if h.Body == BodyTrace {
+		e, err := h.Rest()
+		if err != nil {
+			return err
+		}
+		if err = observe.CheckTrace(observe.TraceContext{Parent: e.GetTrace().GetParent(), State: e.GetTrace().GetState()}); err != nil {
+			return err
+		}
+		h, err = r.ReadHead(testMaxName, VersionForbidden)
+		if err != nil {
+			return err
+		}
+	}
+	if h.Body < 2 || h.Body > 12 {
+		return ErrMalformed
+	}
+	if _, err = h.Rest(); err != nil {
+		return err
+	}
+	for {
+		e, _, err := r.Read()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if e.GetTrace() != nil {
+			return ErrMalformed
+		}
+	}
+}
+func TestTraceVectors(t *testing.T) {
+	v := readTraceVectors(t)
+	for _, group := range []struct {
+		valid bool
+		cases []traceVector
+	}{{true, v.Valid}, {false, v.Refused}} {
+		for _, tc := range group.cases {
+			t.Run(tc.Why, func(t *testing.T) {
+				b, err := hex.DecodeString(tc.Hex)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cr := &counting{r: bytes.NewReader(b)}
+				r := NewReader(cr, v.Bound, NewDecoder(Counts{v.PageEntries, v.MaxCollections}))
+				err = traceSequence(r, tc.Side)
+				if (err == nil) != group.valid {
+					t.Fatalf("accepted=%v, error=%v", group.valid, err)
+				}
+				if tc.MaxRead != 0 && (cr.n > tc.MaxRead || cap(r.buf) != 0) {
+					t.Fatalf("read %d, allocated frame %d", cr.n, cap(r.buf))
+				}
+				if group.valid {
+					expected := append(Encode(&statepb.Envelope{Version: Version, Body: &statepb.Envelope_Trace{Trace: &statepb.TraceContext{Parent: tc.Parent, State: tc.State}}}), Encode(&statepb.Envelope{Body: &statepb.Envelope_Info{Info: &statepb.InfoRequest{}}})...)
+					if !bytes.Equal(b, expected) {
+						t.Fatal("trace encoding differs")
+					}
+				}
+			})
+		}
+	}
+}
+func TestTraceHeadDefersPayloadWithoutVersion(t *testing.T) {
+	e := &statepb.Envelope{Body: &statepb.Envelope_Command{Command: &statepb.Command{Id: bytes.Repeat([]byte{1}, 16), Name: "run", Payload: bytes.Repeat([]byte{2}, 1024)}}}
+	b := Encode(e)
+	cr := &counting{r: bytes.NewReader(b)}
+	r := NewReader(cr, 4096, NewDecoder(testCounts))
+	h, err := r.ReadHead(64, VersionForbidden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.Deferred() || h.Payload != 1024 || cr.n != len(b)-1024 {
+		t.Fatalf("payload read: %+v %d", h, cr.n)
+	}
+	if _, err = h.Rest(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTraceVersionBeforeBodyBound(t *testing.T) {
+	// The declared frame is within the frame bound but over the trace bound;
+	// version 2 is returned after six bytes without reading its trace tag.
+	cr := &counting{r: bytes.NewReader([]byte{0, 0, 2, 67, 8, 2, 0xa2, 2})}
+	r := NewReader(cr, 4096, NewDecoder(testCounts))
+	h, err := r.ReadHead(64, VersionRequired)
+	if err != nil || h.Version != 2 || cr.n != 6 || cap(r.buf) != 0 {
+		t.Fatalf("head %v, read %d, err %v", h, cr.n, err)
+	}
+}

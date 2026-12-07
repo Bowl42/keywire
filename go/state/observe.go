@@ -251,6 +251,7 @@ func (r *requestObservation) batch(err error, rows, entries, bytes int64) {
 }
 
 type serverObservation struct {
+	trace           bool
 	wireMu          sync.Mutex
 	wireErr         error
 	refusalReported bool
@@ -326,7 +327,7 @@ func (r *serverObservation) received(ctx context.Context, h *statewire.Head, env
 		return ctx
 	}
 	r.attrs = append(r.attrs, observe.MS("kind", kind), observe.S("name", name))
-	r.end(observe.End{Class: observe.ClassOK, Attrs: append(r.attrs, observe.B("trace", false))})
+	r.end(observe.End{Class: observe.ClassOK, Attrs: append(r.attrs, observe.B("trace", r.trace))})
 	id := h.ID
 	if req := env.GetReadOutcome(); req != nil {
 		id = req.GetId()

@@ -128,7 +128,7 @@ func (cl *Client) open(ctx context.Context, req *statepb.Envelope) (*conv, error
 	// The request may wait on flow control; ctx ending resets the stream
 	// so the write gives up.
 	stop := context.AfterFunc(ctx, func() { st.Reset(keywire.CodeCancel) })
-	err = x.send(req)
+	err = x.sendRequest(ctx, cl.observer, req)
 	stop()
 	if err != nil {
 		st.Reset(codeInvalid)

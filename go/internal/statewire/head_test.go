@@ -31,7 +31,7 @@ func (c *counting) Read(p []byte) (int, error) {
 // headOf reads b, a message with its length, through ReadHead and Rest.
 func headOf(b []byte, bound int) (*Head, *statepb.Envelope, error) {
 	r := NewReader(bytes.NewReader(b), bound, NewDecoder(testCounts))
-	h, err := r.ReadHead(testMaxName)
+	h, err := r.ReadHead(testMaxName, VersionRequired)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -102,7 +102,7 @@ func TestHeadStopsBeforeThePayload(t *testing.T) {
 		b := request(c.env)
 		cr := &counting{r: bytes.NewReader(b)}
 		r := NewReader(cr, testBound, NewDecoder(testCounts))
-		h, err := r.ReadHead(testMaxName)
+		h, err := r.ReadHead(testMaxName, VersionRequired)
 		if err != nil {
 			t.Fatalf("%s: %v", c.why, err)
 		}
@@ -143,7 +143,7 @@ func TestHeadAllocatesNothingForThePayload(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		h, err := r.ReadHead(testMaxName)
+		h, err := r.ReadHead(testMaxName, VersionRequired)
 		runtime.ReadMemStats(&after)
 		if err != nil {
 			t.Fatal(err)
@@ -215,7 +215,7 @@ func TestHeadRefusesWhatDecodeRefuses(t *testing.T) {
 	} {
 		// Refused by the head itself, before anything of a payload is read.
 		r := NewReader(bytes.NewReader(frame(m)), testBound, NewDecoder(testCounts))
-		if _, err := r.ReadHead(testMaxName); !errors.Is(err, ErrMalformed) {
+		if _, err := r.ReadHead(testMaxName, VersionRequired); !errors.Is(err, ErrMalformed) {
 			t.Errorf("%s: %v", why, err)
 		}
 	}
@@ -228,7 +228,7 @@ func TestHeadRefusesWhatDecodeRefuses(t *testing.T) {
 	}
 	// Another version is told at once, the rest unread.
 	cr := &counting{r: bytes.NewReader(frame(append([]byte{0x08, 2}, lenField(BodyQuery, lenField(1, []byte("q")))...)))}
-	h, err := NewReader(cr, testBound, NewDecoder(testCounts)).ReadHead(testMaxName)
+	h, err := NewReader(cr, testBound, NewDecoder(testCounts)).ReadHead(testMaxName, VersionRequired)
 	if err != nil || h.Version != 2 || cr.n != 6 {
 		t.Errorf("another version: %+v %v, %d bytes read", h, err, cr.n)
 	}
@@ -238,13 +238,13 @@ func TestHeadRefusesWhatDecodeRefuses(t *testing.T) {
 // and a message cut short fails as a cut stream.
 func TestHeadBoundsAndCuts(t *testing.T) {
 	b := binary.BigEndian.AppendUint32(nil, uint32(testBound+1))
-	if _, err := NewReader(bytes.NewReader(b), testBound, NewDecoder(testCounts)).ReadHead(testMaxName); !errors.Is(err, ErrFrame) {
+	if _, err := NewReader(bytes.NewReader(b), testBound, NewDecoder(testCounts)).ReadHead(testMaxName, VersionRequired); !errors.Is(err, ErrFrame) {
 		t.Fatalf("past the bound: %v", err)
 	}
 	whole := request(&statepb.Envelope{Body: &statepb.Envelope_Query{Query: &statepb.Query{Name: "sum", Args: []byte("abc")}}})
 	for cut := 1; cut < len(whole); cut++ {
 		r := NewReader(bytes.NewReader(whole[:cut]), testBound, NewDecoder(testCounts))
-		h, err := r.ReadHead(testMaxName)
+		h, err := r.ReadHead(testMaxName, VersionRequired)
 		if err == nil {
 			_, err = h.Rest()
 		}
@@ -256,7 +256,7 @@ func TestHeadBoundsAndCuts(t *testing.T) {
 
 // What the head and Rest take, Decode takes alike; what Decode takes as a
 // first message, the head takes, unless a name is past maxName or a
-// command's id is not 16 bytes.
+// command's id is not 16 bytes, or a trace exceeds its frame/string bounds.
 func FuzzReadHead(f *testing.F) {
 	v := generate()
 	for _, c := range append(v.Valid, v.Refused...) {
@@ -278,6 +278,9 @@ func FuzzReadHead(f *testing.F) {
 			return
 		}
 		if derr != nil || want.Version != Version {
+			return
+		}
+		if tr := want.GetTrace(); tr != nil && (len(b) > MaxTraceEnvelope || len(tr.Parent) > 55 || len(tr.State) > 512) {
 			return
 		}
 		name, id := "", []byte(nil)

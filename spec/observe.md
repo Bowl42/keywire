@@ -1,6 +1,6 @@
 # Observation
 
-<!-- Source: go/observe/, go/observe.go, go/internal/mux/observe.go, go/state/observe.go, go/state/observe_client.go, go/state/sqlitestore/observe.go, go/otel/. Section 6 is not yet implemented. -->
+<!-- Source: go/observe/, go/observe.go, go/internal/mux/observe.go, go/state/observe.go, go/state/observe_client.go, go/state/sqlitestore/observe.go, go/otel/. -->
 
 keywire tells an application what it does, so that the application can
 trace and measure it: what a caller waited for and why, over which path a
@@ -369,83 +369,10 @@ already carries the span. A store of the application's own
 
 ## 6. Trace context on State requests (wire)
 
-A change to spec/state.md 5.1 to 5.3, at version **1**: before 1.0, a
-Network's devices are updated together rather than told apart (section 10).
-
-A new body in `Envelope`:
-
-```proto
-// The opener's trace context: at most one, before its request.
-TraceContext trace = 36;
-
-message TraceContext {
-  // W3C traceparent, version 00: exactly 55 bytes.
-  string parent = 1;
-  // W3C tracestate: absent, or 1 to 512 bytes.
-  string state = 2;
-}
-```
-
-**Order.** The opener may send one `trace` Envelope as its first message,
-with `version`; its request follows as the second message, without
-`version`. Without a `trace`, the exchange is as before. Anything else
-resets the stream with code 0: a `trace` from the responder, a `trace`
-anywhere but first, a second one, a second message that is not a request,
-or a request that carries `version` after a `trace`. A responder never
-waits to learn that a `trace` is not followed: the stream ending, a reset,
-the deadline below or an invalid next message ends it.
-
-**Reading.** The responder checks the first message's length against its
-frame bound and reads the Envelope's `version` before anything else, as
-now: another version is answered `Failure{version}`
-without reading the rest. Then, if the next tag is field 36:
-
-- the Envelope's length must be at most **578** bytes (version 2, tag 2,
-  length 2, `parent` 57, `state` 515), else it resets with code 0 before
-  allocating or reading the rest;
-- nested lengths are checked before any copy, and decoding is as strict as
-  for every Envelope (one occurrence of each field, ascending order,
-  shortest varints, no default value written, no unknown field);
-- then the request is read as a first message is (5.1), its head read in
-  the same way but with `version` forbidden instead of required (a head
-  reader with an explicit mode for each, decoding as strictly).
-
-One deadline covers both: RequestTimeout from the service byte to the
-request (its head for a command, query or channel open); a `trace` does
-not restart it. The payload's read timeout and the route's deadline start
-at admission, as now.
-
-**Checks**, any failure resetting with code 0, the responder applying them
-whether or not it has an Observer:
-
-- `parent` is `00-` + 32 + `-` + 16 + `-` + 2 lowercase hex digits,
-  55 bytes, the trace id and the parent id not all zeros. A traceparent of
-  another version is refused: a later version comes with a later State.
-- `state`, present only with `parent`, is 1 to 512 bytes: at most 32
-  list members separated by `,`, with optional spaces and tabs around
-  each, each `key=value` as in W3C Trace Context Level 1, 3.3.1; no key
-  repeats.
-
-A malformed trace context refuses the request, as any malformed field
-does: every input is checked strictly. This puts tracing in a request's
-path; an opener avoids it by checking its own (below).
-
-**Sending.** A client sends `trace` only if its Observer's `Inject`
-returns a `Parent`. It checks `Parent` and `State` as above first; if
-either fails, it omits the `trace` and sends the request alone, as
-without one. Only as a request's first message, `sync_open` included; never on answers,
-later messages or other services. Nothing is sent without an Observer.
-
-**Receiving.** With an Observer, the responder passes it to `Extract`
-with the peer before `state.serve` starts; without one, it drops it. A
-guest's is accepted alike and is untrusted (section 1); accepting one
-changes nothing else a guest may do (a guest still may not `sync_open`).
-
-**Implementations.** Go, TypeScript and Rust accept and check it as
-responders; Go sends it as an opener; TypeScript and Rust send none until
-they have an Observer of their own. `testdata/vectors/state` gains the
-encoding and the refusals.
-
+State defines the optional `trace` message, its strict validation,
+ordering and single request deadline in [state.md, 5.1–5.3](state.md#51-streams-and-framing).
+Go sends it through `Inject` and receives it through `Extract`; without
+an Observer it sends none and validates then drops received context.
 Applications carry trace context in their own extension protocols
 themselves; keywire adds nothing to mux streams.
 
