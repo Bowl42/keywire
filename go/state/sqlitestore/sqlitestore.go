@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 
 	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/observe"
 	"github.com/Bowl42/keywire/go/state"
 )
 
@@ -111,6 +112,10 @@ const maxPrefix = 32
 
 // Options configure Open.
 type Options struct {
+	// Observer reports store operations; nil disables observation.
+	Observer observe.Observer
+	// Busy identifies driver busy errors for observation, never by error text.
+	Busy func(error) bool
 	// Prefix starts the names of the store's tables and indexes, so that
 	// one database may hold several stores, each under its own prefix:
 	// DefaultPrefix if empty, else 1 to 32 bytes of lowercase ASCII
@@ -134,8 +139,10 @@ func validPrefix(p string) bool {
 
 // Store is a state.Store in a SQLite database it borrows.
 type Store struct {
-	db     *sql.DB
-	prefix string
+	observer observe.Observer
+	busy     func(error) bool
+	db       *sql.DB
+	prefix   string
 	// queries holds the store's statements under its prefix, written
 	// once per statement: the statements are this package's constants,
 	// so it holds a fixed number of them.
@@ -222,7 +229,7 @@ func open(ctx context.Context, db *sql.DB, opts Options, h hooks) (*Store, error
 	if db.Stats().MaxOpenConnections == 1 {
 		return nil, errors.New("keywire: sqlitestore needs a pool of at least two connections: an Update holds one and reads take another")
 	}
-	s := &Store{db: db, prefix: prefix, limits: l, hooks: h}
+	s := &Store{db: db, prefix: prefix, limits: l, hooks: h, observer: opts.Observer, busy: opts.Busy}
 	c, err := db.Conn(ctx)
 	if err != nil {
 		return nil, err
@@ -355,7 +362,7 @@ var errClosed = errors.New("keywire: sqlitestore closed")
 
 // Usage is what the store holds against its Limits as of its last commit.
 // Inside an Update, Tx.Usage counts that Update's own writes too.
-func (s *Store) Usage(ctx context.Context) (Usage, error) {
+func (s *Store) usage(ctx context.Context) (Usage, error) {
 	// Not under the write lock: an Update holds it for as long as its
 	// function runs, and the committed counts need no wait.
 	if s.shut.Load() {
@@ -371,9 +378,15 @@ func (s *Store) Usage(ctx context.Context) (Usage, error) {
 }
 
 // Update runs fn in one IMMEDIATE transaction on a connection of its own.
-func (s *Store) Update(ctx context.Context, fn func(state.StoreTx) error) error {
+func (s *Store) update(ctx context.Context, fn func(state.StoreTx) error, obs *updateObservation) error {
+	if obs != nil {
+		obs.startPhase()
+	}
 	s.write.Lock()
 	defer s.write.Unlock()
+	if obs != nil {
+		obs.stopPhase(0)
+	}
 	switch {
 	case s.closed:
 		return errClosed
@@ -383,7 +396,13 @@ func (s *Store) Update(ctx context.Context, fn func(state.StoreTx) error) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if obs != nil {
+		obs.startPhase()
+	}
 	c, err := s.db.Conn(ctx)
+	if obs != nil {
+		obs.stopPhase(1)
+	}
 	if err != nil {
 		return err
 	}
@@ -391,32 +410,64 @@ func (s *Store) Update(ctx context.Context, fn func(state.StoreTx) error) error 
 		_ = c.Close()
 		return err
 	}
-	if _, err := c.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if obs != nil {
+		obs.startPhase()
+	}
+	_, err = c.ExecContext(ctx, "BEGIN IMMEDIATE")
+	if obs != nil {
+		obs.stopPhase(2)
+	}
+	if err != nil {
 		_ = c.Close()
 		return err
+	}
+	if obs != nil {
+		obs.action = "rollback"
+		obs.startPhase()
 	}
 	t := &tx{s: s, ctx: ctx, c: c, native: &Tx{conn: c}}
 	t.native.counts = t
 	err = t.load()
 	if err == nil {
 		err = fn(t)
+		if obs != nil {
+			obs.callbackErr = err
+		}
 	}
 	t.SealNative()
 	if err == nil {
 		err = t.save()
 	}
+	if obs != nil {
+		obs.stopPhase(3)
+	}
 	t.close()
 	// Ending the transaction must not be cut short by ctx: an abandoned
 	// one would hold the write lock.
 	end := context.WithoutCancel(ctx)
+	if obs != nil {
+		obs.startPhase()
+	}
 	if err != nil {
-		if rerr := s.hooks.end(end, c, "ROLLBACK"); rerr != nil {
+		rerr := s.hooks.end(end, c, "ROLLBACK")
+		if obs != nil {
+			obs.stopPhase(4)
+			obs.rolledBack = rerr == nil
+		}
+		if rerr != nil {
 			return s.indeterminate(c, rerr)
 		}
 		_ = c.Close()
 		return err
 	}
-	if err := s.hooks.end(end, c, "COMMIT"); err != nil {
+	if obs != nil {
+		obs.action = "commit"
+	}
+	err = s.hooks.end(end, c, "COMMIT")
+	if obs != nil {
+		obs.stopPhase(4)
+	}
+	if err != nil {
 		return s.indeterminate(c, err)
 	}
 	_ = c.Close()
@@ -434,7 +485,7 @@ func (s *Store) indeterminate(c *sql.Conn, err error) error {
 
 // ReadRows reads rows of collection from one read transaction, a WAL
 // snapshot, on a connection other than an Update's.
-func (s *Store) ReadRows(ctx context.Context, collection string, after uint64, limit, maxBytes int) (state.Page, error) {
+func (s *Store) readRows(ctx context.Context, collection string, after uint64, limit, maxBytes int) (state.Page, error) {
 	var page state.Page
 	if limit < 1 || after > math.MaxInt64 {
 		return page, errors.New("keywire: sqlitestore ReadRows takes a limit of at least 1 and a version in range")
@@ -526,7 +577,7 @@ func scanRow(sc scanner) (state.Row, error) {
 
 // Outcome reads key's committed outcome, in one statement: a snapshot that
 // never waits for an Update in progress.
-func (s *Store) Outcome(ctx context.Context, key state.CommandKey) (state.Outcome, bool, error) {
+func (s *Store) outcome(ctx context.Context, key state.CommandKey) (state.Outcome, bool, error) {
 	return readOutcome(s.db.QueryRowContext(ctx, s.q(outcomeQuery), key.Peer[:], key.ID[:]))
 }
 
