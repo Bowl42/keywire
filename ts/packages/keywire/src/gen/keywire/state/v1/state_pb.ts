@@ -10,14 +10,14 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file keywire/state/v1/state.proto.
  */
 export const file_keywire_state_v1_state: GenFile = /*@__PURE__*/
-  fileDesc("ChxrZXl3aXJlL3N0YXRlL3YxL3N0YXRlLnByb3RvEhBrZXl3aXJlLnN0YXRlLnYxIoULCghFbnZlbG9wZRIPCgd2ZXJzaW9uGAEgASgNEi0KBGluZm8YAiABKAsyHS5rZXl3aXJlLnN0YXRlLnYxLkluZm9SZXF1ZXN0SAASMAoJc3Vic2NyaWJlGAMgASgLMhsua2V5d2lyZS5zdGF0ZS52MS5TdWJzY3JpYmVIABI3Cg1zdWJzY3JpYmVfbG9nGAQgASgLMh4ua2V5d2lyZS5zdGF0ZS52MS5TdWJzY3JpYmVMb2dIABItCghyZWFkX2xvZxgFIAEoCzIZLmtleXdpcmUuc3RhdGUudjEuUmVhZExvZ0gAEiwKB2NvbW1hbmQYBiABKAsyGS5rZXl3aXJlLnN0YXRlLnYxLkNvbW1hbmRIABIoCgVxdWVyeRgHIAEoCzIXLmtleXdpcmUuc3RhdGUudjEuUXVlcnlIABIvCglyZWFkX2Jsb2IYCCABKAsyGi5rZXl3aXJlLnN0YXRlLnYxLlJlYWRCbG9iSAASMQoKd3JpdGVfYmxvYhgJIAEoCzIbLmtleXdpcmUuc3RhdGUudjEuV3JpdGVCbG9iSAASNQoMb3Blbl9jaGFubmVsGAogASgLMh0ua2V5d2lyZS5zdGF0ZS52MS5PcGVuQ2hhbm5lbEgAEjIKCXN5bmNfb3BlbhgLIAEoCzIdLmtleXdpcmUuc3RhdGUudjEuU3luY1N1bW1hcnlIABI1CgxyZWFkX291dGNvbWUYDCABKAsyHS5rZXl3aXJlLnN0YXRlLnYxLlJlYWRPdXRjb21lSAASLQoLaW5mb19yZXN1bHQYFCABKAsyFi5rZXl3aXJlLnN0YXRlLnYxLkluZm9IABIqCgRyb3dzGBUgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5Sb3dCYXRjaEgAEikKA2xvZxgWIAEoCzIaLmtleXdpcmUuc3RhdGUudjEuTG9nQmF0Y2hIABI5Cg5jb21tYW5kX3Jlc3VsdBgXIAEoCzIfLmtleXdpcmUuc3RhdGUudjEuQ29tbWFuZFJlc3VsdEgAEjUKDHF1ZXJ5X3Jlc3VsdBgYIAEoCzIdLmtleXdpcmUuc3RhdGUudjEuUXVlcnlSZXN1bHRIABImCgRibG9iGBkgASgLMhYua2V5d2lyZS5zdGF0ZS52MS5CbG9iSAASMQoKYmxvYl9yZWFkeRgaIAEoCzIbLmtleXdpcmUuc3RhdGUudjEuQmxvYlJlYWR5SAASNQoMYmxvYl93cml0dGVuGBsgASgLMh0ua2V5d2lyZS5zdGF0ZS52MS5CbG9iV3JpdHRlbkgAEjkKDmNoYW5uZWxfb3BlbmVkGBwgASgLMh8ua2V5d2lyZS5zdGF0ZS52MS5DaGFubmVsT3BlbmVkSAASOwoPY2hhbm5lbF9tZXNzYWdlGB0gASgLMiAua2V5d2lyZS5zdGF0ZS52MS5DaGFubmVsTWVzc2FnZUgAEjEKCnN5bmNfYmF0Y2gYHiABKAsyGy5rZXl3aXJlLnN0YXRlLnYxLlN5bmNCYXRjaEgAEjUKDHN5bmNfc3VtbWFyeRgfIAEoCzIdLmtleXdpcmUuc3RhdGUudjEuU3luY1N1bW1hcnlIABIsCgdmYWlsdXJlGCAgASgLMhkua2V5d2lyZS5zdGF0ZS52MS5GYWlsdXJlSAASOQoOb3V0Y29tZV9yZXN1bHQYISABKAsyHy5rZXl3aXJlLnN0YXRlLnYxLk91dGNvbWVSZXN1bHRIABIvCglibG9iX2hlYWQYIiABKAsyGi5rZXl3aXJlLnN0YXRlLnYxLkJsb2JIZWFkSAASMwoLYmxvYl9oYXNoZXMYIyABKAsyHC5rZXl3aXJlLnN0YXRlLnYxLkJsb2JIYXNoZXNIAEIGCgRib2R5Ig0KC0luZm9SZXF1ZXN0Is8CCgRJbmZvEhQKCHZlcnNpb25zGAEgAygNQgIQABITCgtmcmFtZV9ib3VuZBgCIAEoBBIVCg1vdXRjb21lX2Vwb2NoGAMgASgMEhYKDm91dGNvbWVfYWdlX21zGAQgASgEEhQKDG1heF9vdXRjb21lcxgFIAEoBBIQCghtYXhfbmFtZRgGIAEoBBIRCgltYXhfdmFsdWUYByABKAQSEwoLbWF4X3BheWxvYWQYCCABKAQSFAoMcGFnZV9lbnRyaWVzGAkgASgEEhIKCnBhZ2VfYnl0ZXMYCiABKAQSFgoObWF4X3F1ZXJ5X2FyZ3MYCyABKAQSGAoQbWF4X3F1ZXJ5X3Jlc3VsdBgMIAEoBBIbChNtYXhfY2hhbm5lbF9tZXNzYWdlGA0gASgEEhAKCG1heF9ibG9iGA4gASgEEhIKCmNodW5rX3NpemUYDyABKAQiPwoHRmFpbHVyZRIMCgRjb2RlGAEgASgJEg8KB21lc3NhZ2UYAiABKAkSFQoJc3VwcG9ydGVkGAMgAygNQgIQACIkCgZDdXJzb3ISDQoFZXBvY2gYASABKAwSCwoDc2VxGAIgASgEIkkKCVN1YnNjcmliZRISCgpjb2xsZWN0aW9uGAEgASgJEigKBmN1cnNvchgCIAEoCzIYLmtleXdpcmUuc3RhdGUudjEuQ3Vyc29yIkEKA1JvdxIKCgJpZBgBIAEoCRIPCgd2ZXJzaW9uGAIgASgEEgwKBGRhdGEYAyABKAwSDwoHZGVsZXRlZBgEIAEoCCKGAQoIUm93QmF0Y2gSDQoFcmVzZXQYASABKAgSIwoEcm93cxgCIAMoCzIVLmtleXdpcmUuc3RhdGUudjEuUm93EigKBmN1cnNvchgDIAEoCzIYLmtleXdpcmUuc3RhdGUudjEuQ3Vyc29yEg4KBnN5bmNlZBgEIAEoCBIMCgRtb3JlGAUgASgIIkgKDFN1YnNjcmliZUxvZxILCgNsb2cYASABKAkSDQoFZXBvY2gYAiABKAwSDgoGb2Zmc2V0GAMgASgEEgwKBHRhaWwYBCABKAQiRAoHUmVhZExvZxILCgNsb2cYASABKAkSDQoFZXBvY2gYAiABKAwSDgoGYmVmb3JlGAMgASgEEg0KBWxpbWl0GAQgASgEIlkKCExvZ0JhdGNoEg0KBXJlc2V0GAEgASgIEg0KBWVwb2NoGAIgASgMEg4KBm9mZnNldBgDIAEoBBIPCgdlbnRyaWVzGAQgAygMEg4KBnN5bmNlZBgFIAEoCCI0CgdDb21tYW5kEgoKAmlkGAEgASgMEgwKBG5hbWUYAiABKAkSDwoHcGF5bG9hZBgDIAEoDCJ6Cg1Db21tYW5kUmVzdWx0Ei4KCGFjY2VwdGVkGAEgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5BY2NlcHRlZEgAEi4KCHJlamVjdGVkGAIgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5SZWplY3RlZEgAQgkKB291dGNvbWUiCgoIQWNjZXB0ZWQiKQoIUmVqZWN0ZWQSDAoEY29kZRgBIAEoCRIPCgdtZXNzYWdlGAIgASgJIhkKC1JlYWRPdXRjb21lEgoKAmlkGAEgASgMIhAKDk91dGNvbWVQZW5kaW5nIhAKDk91dGNvbWVVbmtub3duIosCCg1PdXRjb21lUmVzdWx0EhUKDW91dGNvbWVfZXBvY2gYASABKAwSDgoGZGlnZXN0GAIgASgMEi4KCGFjY2VwdGVkGAMgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5BY2NlcHRlZEgAEi4KCHJlamVjdGVkGAQgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5SZWplY3RlZEgAEjMKB3BlbmRpbmcYBSABKAsyIC5rZXl3aXJlLnN0YXRlLnYxLk91dGNvbWVQZW5kaW5nSAASMwoHdW5rbm93bhgGIAEoCzIgLmtleXdpcmUuc3RhdGUudjEuT3V0Y29tZVVua25vd25IAEIJCgdvdXRjb21lIiMKBVF1ZXJ5EgwKBG5hbWUYASABKAkSDAoEYXJncxgCIAEoDCIbCgtRdWVyeVJlc3VsdBIMCgRkYXRhGAEgASgMIlsKCFJlYWRCbG9iEgwKBG5hbWUYASABKAkSDwoHdmFyaWFudBgCIAEoDBIMCgRmcm9tGAMgASgEEhIKCmNodW5rX3NpemUYBCABKAQSDgoGZGlnZXN0GAUgASgMIigKCEJsb2JIZWFkEgwKBHNpemUYASABKAQSDgoGZGlnZXN0GAIgASgMIk0KCVdyaXRlQmxvYhIOCgZwcmVmaXgYASABKAkSDAoEc2l6ZRgCIAEoBBISCgpjaHVua19zaXplGAMgASgEEg4KBmRpZ2VzdBgEIAEoDCIZCglCbG9iUmVhZHkSDAoEaGVsZBgBIAEoBCIcCgpCbG9iSGFzaGVzEg4KBmhhc2hlcxgBIAEoDCIUCgRCbG9iEgwKBGRhdGEYASABKAwiGwoLQmxvYldyaXR0ZW4SDAoEbmFtZRgBIAEoCSIsCgtPcGVuQ2hhbm5lbBIMCgRuYW1lGAEgASgJEg8KB3BheWxvYWQYAiABKAwiDwoNQ2hhbm5lbE9wZW5lZCIeCg5DaGFubmVsTWVzc2FnZRIMCgRkYXRhGAEgASgMImsKC1NoYXJlZEVudHJ5EgoKAmlkGAEgASgJEg0KBXZhbHVlGAIgASgMEg8KB2RlbGV0ZWQYAyABKAgSDwoHdGltZV9tcxgEIAEoBBIPCgdjb3VudGVyGAUgASgNEg4KBndyaXRlchgGIAEoDCI4ChFDb2xsZWN0aW9uRGlnZXN0cxISCgpjb2xsZWN0aW9uGAEgASgJEg8KB2J1Y2tldHMYAiADKAwiRwoLU3luY1N1bW1hcnkSOAoLY29sbGVjdGlvbnMYASADKAsyIy5rZXl3aXJlLnN0YXRlLnYxLkNvbGxlY3Rpb25EaWdlc3RzIk8KCVN5bmNCYXRjaBISCgpjb2xsZWN0aW9uGAEgASgJEi4KB2VudHJpZXMYAiADKAsyHS5rZXl3aXJlLnN0YXRlLnYxLlNoYXJlZEVudHJ5Qi9aLWdpdGh1Yi5jb20vQm93bDQyL2tleXdpcmUvZ28vaW50ZXJuYWwvc3RhdGVwYmIGcHJvdG8z");
+  fileDesc("ChxrZXl3aXJlL3N0YXRlL3YxL3N0YXRlLnByb3RvEhBrZXl3aXJlLnN0YXRlLnYxIrYLCghFbnZlbG9wZRIPCgd2ZXJzaW9uGAEgASgNEi0KBGluZm8YAiABKAsyHS5rZXl3aXJlLnN0YXRlLnYxLkluZm9SZXF1ZXN0SAASMAoJc3Vic2NyaWJlGAMgASgLMhsua2V5d2lyZS5zdGF0ZS52MS5TdWJzY3JpYmVIABI3Cg1zdWJzY3JpYmVfbG9nGAQgASgLMh4ua2V5d2lyZS5zdGF0ZS52MS5TdWJzY3JpYmVMb2dIABItCghyZWFkX2xvZxgFIAEoCzIZLmtleXdpcmUuc3RhdGUudjEuUmVhZExvZ0gAEiwKB2NvbW1hbmQYBiABKAsyGS5rZXl3aXJlLnN0YXRlLnYxLkNvbW1hbmRIABIoCgVxdWVyeRgHIAEoCzIXLmtleXdpcmUuc3RhdGUudjEuUXVlcnlIABIvCglyZWFkX2Jsb2IYCCABKAsyGi5rZXl3aXJlLnN0YXRlLnYxLlJlYWRCbG9iSAASMQoKd3JpdGVfYmxvYhgJIAEoCzIbLmtleXdpcmUuc3RhdGUudjEuV3JpdGVCbG9iSAASNQoMb3Blbl9jaGFubmVsGAogASgLMh0ua2V5d2lyZS5zdGF0ZS52MS5PcGVuQ2hhbm5lbEgAEjIKCXN5bmNfb3BlbhgLIAEoCzIdLmtleXdpcmUuc3RhdGUudjEuU3luY1N1bW1hcnlIABI1CgxyZWFkX291dGNvbWUYDCABKAsyHS5rZXl3aXJlLnN0YXRlLnYxLlJlYWRPdXRjb21lSAASLQoLaW5mb19yZXN1bHQYFCABKAsyFi5rZXl3aXJlLnN0YXRlLnYxLkluZm9IABIqCgRyb3dzGBUgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5Sb3dCYXRjaEgAEikKA2xvZxgWIAEoCzIaLmtleXdpcmUuc3RhdGUudjEuTG9nQmF0Y2hIABI5Cg5jb21tYW5kX3Jlc3VsdBgXIAEoCzIfLmtleXdpcmUuc3RhdGUudjEuQ29tbWFuZFJlc3VsdEgAEjUKDHF1ZXJ5X3Jlc3VsdBgYIAEoCzIdLmtleXdpcmUuc3RhdGUudjEuUXVlcnlSZXN1bHRIABImCgRibG9iGBkgASgLMhYua2V5d2lyZS5zdGF0ZS52MS5CbG9iSAASMQoKYmxvYl9yZWFkeRgaIAEoCzIbLmtleXdpcmUuc3RhdGUudjEuQmxvYlJlYWR5SAASNQoMYmxvYl93cml0dGVuGBsgASgLMh0ua2V5d2lyZS5zdGF0ZS52MS5CbG9iV3JpdHRlbkgAEjkKDmNoYW5uZWxfb3BlbmVkGBwgASgLMh8ua2V5d2lyZS5zdGF0ZS52MS5DaGFubmVsT3BlbmVkSAASOwoPY2hhbm5lbF9tZXNzYWdlGB0gASgLMiAua2V5d2lyZS5zdGF0ZS52MS5DaGFubmVsTWVzc2FnZUgAEjEKCnN5bmNfYmF0Y2gYHiABKAsyGy5rZXl3aXJlLnN0YXRlLnYxLlN5bmNCYXRjaEgAEjUKDHN5bmNfc3VtbWFyeRgfIAEoCzIdLmtleXdpcmUuc3RhdGUudjEuU3luY1N1bW1hcnlIABIsCgdmYWlsdXJlGCAgASgLMhkua2V5d2lyZS5zdGF0ZS52MS5GYWlsdXJlSAASOQoOb3V0Y29tZV9yZXN1bHQYISABKAsyHy5rZXl3aXJlLnN0YXRlLnYxLk91dGNvbWVSZXN1bHRIABIvCglibG9iX2hlYWQYIiABKAsyGi5rZXl3aXJlLnN0YXRlLnYxLkJsb2JIZWFkSAASMwoLYmxvYl9oYXNoZXMYIyABKAsyHC5rZXl3aXJlLnN0YXRlLnYxLkJsb2JIYXNoZXNIABIvCgV0cmFjZRgkIAEoCzIeLmtleXdpcmUuc3RhdGUudjEuVHJhY2VDb250ZXh0SABCBgoEYm9keSItCgxUcmFjZUNvbnRleHQSDgoGcGFyZW50GAEgASgJEg0KBXN0YXRlGAIgASgJIg0KC0luZm9SZXF1ZXN0Is8CCgRJbmZvEhQKCHZlcnNpb25zGAEgAygNQgIQABITCgtmcmFtZV9ib3VuZBgCIAEoBBIVCg1vdXRjb21lX2Vwb2NoGAMgASgMEhYKDm91dGNvbWVfYWdlX21zGAQgASgEEhQKDG1heF9vdXRjb21lcxgFIAEoBBIQCghtYXhfbmFtZRgGIAEoBBIRCgltYXhfdmFsdWUYByABKAQSEwoLbWF4X3BheWxvYWQYCCABKAQSFAoMcGFnZV9lbnRyaWVzGAkgASgEEhIKCnBhZ2VfYnl0ZXMYCiABKAQSFgoObWF4X3F1ZXJ5X2FyZ3MYCyABKAQSGAoQbWF4X3F1ZXJ5X3Jlc3VsdBgMIAEoBBIbChNtYXhfY2hhbm5lbF9tZXNzYWdlGA0gASgEEhAKCG1heF9ibG9iGA4gASgEEhIKCmNodW5rX3NpemUYDyABKAQiPwoHRmFpbHVyZRIMCgRjb2RlGAEgASgJEg8KB21lc3NhZ2UYAiABKAkSFQoJc3VwcG9ydGVkGAMgAygNQgIQACIkCgZDdXJzb3ISDQoFZXBvY2gYASABKAwSCwoDc2VxGAIgASgEIkkKCVN1YnNjcmliZRISCgpjb2xsZWN0aW9uGAEgASgJEigKBmN1cnNvchgCIAEoCzIYLmtleXdpcmUuc3RhdGUudjEuQ3Vyc29yIkEKA1JvdxIKCgJpZBgBIAEoCRIPCgd2ZXJzaW9uGAIgASgEEgwKBGRhdGEYAyABKAwSDwoHZGVsZXRlZBgEIAEoCCKGAQoIUm93QmF0Y2gSDQoFcmVzZXQYASABKAgSIwoEcm93cxgCIAMoCzIVLmtleXdpcmUuc3RhdGUudjEuUm93EigKBmN1cnNvchgDIAEoCzIYLmtleXdpcmUuc3RhdGUudjEuQ3Vyc29yEg4KBnN5bmNlZBgEIAEoCBIMCgRtb3JlGAUgASgIIkgKDFN1YnNjcmliZUxvZxILCgNsb2cYASABKAkSDQoFZXBvY2gYAiABKAwSDgoGb2Zmc2V0GAMgASgEEgwKBHRhaWwYBCABKAQiRAoHUmVhZExvZxILCgNsb2cYASABKAkSDQoFZXBvY2gYAiABKAwSDgoGYmVmb3JlGAMgASgEEg0KBWxpbWl0GAQgASgEIlkKCExvZ0JhdGNoEg0KBXJlc2V0GAEgASgIEg0KBWVwb2NoGAIgASgMEg4KBm9mZnNldBgDIAEoBBIPCgdlbnRyaWVzGAQgAygMEg4KBnN5bmNlZBgFIAEoCCI0CgdDb21tYW5kEgoKAmlkGAEgASgMEgwKBG5hbWUYAiABKAkSDwoHcGF5bG9hZBgDIAEoDCJ6Cg1Db21tYW5kUmVzdWx0Ei4KCGFjY2VwdGVkGAEgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5BY2NlcHRlZEgAEi4KCHJlamVjdGVkGAIgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5SZWplY3RlZEgAQgkKB291dGNvbWUiCgoIQWNjZXB0ZWQiKQoIUmVqZWN0ZWQSDAoEY29kZRgBIAEoCRIPCgdtZXNzYWdlGAIgASgJIhkKC1JlYWRPdXRjb21lEgoKAmlkGAEgASgMIhAKDk91dGNvbWVQZW5kaW5nIhAKDk91dGNvbWVVbmtub3duIosCCg1PdXRjb21lUmVzdWx0EhUKDW91dGNvbWVfZXBvY2gYASABKAwSDgoGZGlnZXN0GAIgASgMEi4KCGFjY2VwdGVkGAMgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5BY2NlcHRlZEgAEi4KCHJlamVjdGVkGAQgASgLMhoua2V5d2lyZS5zdGF0ZS52MS5SZWplY3RlZEgAEjMKB3BlbmRpbmcYBSABKAsyIC5rZXl3aXJlLnN0YXRlLnYxLk91dGNvbWVQZW5kaW5nSAASMwoHdW5rbm93bhgGIAEoCzIgLmtleXdpcmUuc3RhdGUudjEuT3V0Y29tZVVua25vd25IAEIJCgdvdXRjb21lIiMKBVF1ZXJ5EgwKBG5hbWUYASABKAkSDAoEYXJncxgCIAEoDCIbCgtRdWVyeVJlc3VsdBIMCgRkYXRhGAEgASgMIlsKCFJlYWRCbG9iEgwKBG5hbWUYASABKAkSDwoHdmFyaWFudBgCIAEoDBIMCgRmcm9tGAMgASgEEhIKCmNodW5rX3NpemUYBCABKAQSDgoGZGlnZXN0GAUgASgMIigKCEJsb2JIZWFkEgwKBHNpemUYASABKAQSDgoGZGlnZXN0GAIgASgMIk0KCVdyaXRlQmxvYhIOCgZwcmVmaXgYASABKAkSDAoEc2l6ZRgCIAEoBBISCgpjaHVua19zaXplGAMgASgEEg4KBmRpZ2VzdBgEIAEoDCIZCglCbG9iUmVhZHkSDAoEaGVsZBgBIAEoBCIcCgpCbG9iSGFzaGVzEg4KBmhhc2hlcxgBIAEoDCIUCgRCbG9iEgwKBGRhdGEYASABKAwiGwoLQmxvYldyaXR0ZW4SDAoEbmFtZRgBIAEoCSIsCgtPcGVuQ2hhbm5lbBIMCgRuYW1lGAEgASgJEg8KB3BheWxvYWQYAiABKAwiDwoNQ2hhbm5lbE9wZW5lZCIeCg5DaGFubmVsTWVzc2FnZRIMCgRkYXRhGAEgASgMImsKC1NoYXJlZEVudHJ5EgoKAmlkGAEgASgJEg0KBXZhbHVlGAIgASgMEg8KB2RlbGV0ZWQYAyABKAgSDwoHdGltZV9tcxgEIAEoBBIPCgdjb3VudGVyGAUgASgNEg4KBndyaXRlchgGIAEoDCI4ChFDb2xsZWN0aW9uRGlnZXN0cxISCgpjb2xsZWN0aW9uGAEgASgJEg8KB2J1Y2tldHMYAiADKAwiRwoLU3luY1N1bW1hcnkSOAoLY29sbGVjdGlvbnMYASADKAsyIy5rZXl3aXJlLnN0YXRlLnYxLkNvbGxlY3Rpb25EaWdlc3RzIk8KCVN5bmNCYXRjaBISCgpjb2xsZWN0aW9uGAEgASgJEi4KB2VudHJpZXMYAiADKAsyHS5rZXl3aXJlLnN0YXRlLnYxLlNoYXJlZEVudHJ5Qi9aLWdpdGh1Yi5jb20vQm93bDQyL2tleXdpcmUvZ28vaW50ZXJuYWwvc3RhdGVwYmIGcHJvdG8z");
 
 /**
  * @generated from message keywire.state.v1.Envelope
  */
 export type Envelope = Message<"keywire.state.v1.Envelope"> & {
   /**
-   * The first message of each side: 2; every later one: 0.
+   * The first message of each side: 1; every later one: 0.
    *
    * @generated from field: uint32 version = 1;
    */
@@ -28,7 +28,7 @@ export type Envelope = Message<"keywire.state.v1.Envelope"> & {
    */
   body: {
     /**
-     * Requests: the opener's first message.
+     * Requests: after the optional trace message.
      *
      * @generated from field: keywire.state.v1.InfoRequest info = 2;
      */
@@ -204,6 +204,14 @@ export type Envelope = Message<"keywire.state.v1.Envelope"> & {
      */
     value: BlobHashes;
     case: "blobHashes";
+  } | {
+    /**
+     * The opener's trace context: at most one, before its request.
+     *
+     * @generated from field: keywire.state.v1.TraceContext trace = 36;
+     */
+    value: TraceContext;
+    case: "trace";
   } | { case: undefined; value?: undefined };
 };
 
@@ -213,6 +221,32 @@ export type Envelope = Message<"keywire.state.v1.Envelope"> & {
  */
 export const EnvelopeSchema: GenMessage<Envelope> = /*@__PURE__*/
   messageDesc(file_keywire_state_v1_state, 0);
+
+/**
+ * @generated from message keywire.state.v1.TraceContext
+ */
+export type TraceContext = Message<"keywire.state.v1.TraceContext"> & {
+  /**
+   * W3C traceparent version 00: exactly 55 bytes.
+   *
+   * @generated from field: string parent = 1;
+   */
+  parent: string;
+
+  /**
+   * W3C tracestate: absent, or 1 to 512 bytes.
+   *
+   * @generated from field: string state = 2;
+   */
+  state: string;
+};
+
+/**
+ * Describes the message keywire.state.v1.TraceContext.
+ * Use `create(TraceContextSchema)` to create a new message.
+ */
+export const TraceContextSchema: GenMessage<TraceContext> = /*@__PURE__*/
+  messageDesc(file_keywire_state_v1_state, 1);
 
 /**
  * @generated from message keywire.state.v1.InfoRequest
@@ -225,7 +259,7 @@ export type InfoRequest = Message<"keywire.state.v1.InfoRequest"> & {
  * Use `create(InfoRequestSchema)` to create a new message.
  */
 export const InfoRequestSchema: GenMessage<InfoRequest> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 1);
+  messageDesc(file_keywire_state_v1_state, 2);
 
 /**
  * @generated from message keywire.state.v1.Info
@@ -316,7 +350,7 @@ export type Info = Message<"keywire.state.v1.Info"> & {
  * Use `create(InfoSchema)` to create a new message.
  */
 export const InfoSchema: GenMessage<Info> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 2);
+  messageDesc(file_keywire_state_v1_state, 3);
 
 /**
  * code: 1 to 64 bytes of [a-z0-9_]; message: at most 256 bytes; supported:
@@ -346,7 +380,7 @@ export type Failure = Message<"keywire.state.v1.Failure"> & {
  * Use `create(FailureSchema)` to create a new message.
  */
 export const FailureSchema: GenMessage<Failure> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 3);
+  messageDesc(file_keywire_state_v1_state, 4);
 
 /**
  * epoch: 16 bytes.
@@ -370,7 +404,7 @@ export type Cursor = Message<"keywire.state.v1.Cursor"> & {
  * Use `create(CursorSchema)` to create a new message.
  */
 export const CursorSchema: GenMessage<Cursor> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 4);
+  messageDesc(file_keywire_state_v1_state, 5);
 
 /**
  * cursor: absent on a first subscription.
@@ -394,7 +428,7 @@ export type Subscribe = Message<"keywire.state.v1.Subscribe"> & {
  * Use `create(SubscribeSchema)` to create a new message.
  */
 export const SubscribeSchema: GenMessage<Subscribe> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 5);
+  messageDesc(file_keywire_state_v1_state, 6);
 
 /**
  * @generated from message keywire.state.v1.Row
@@ -426,7 +460,7 @@ export type Row = Message<"keywire.state.v1.Row"> & {
  * Use `create(RowSchema)` to create a new message.
  */
 export const RowSchema: GenMessage<Row> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 6);
+  messageDesc(file_keywire_state_v1_state, 7);
 
 /**
  * rows: at most PageEntries.
@@ -465,7 +499,7 @@ export type RowBatch = Message<"keywire.state.v1.RowBatch"> & {
  * Use `create(RowBatchSchema)` to create a new message.
  */
 export const RowBatchSchema: GenMessage<RowBatch> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 7);
+  messageDesc(file_keywire_state_v1_state, 8);
 
 /**
  * epoch: empty or 16 bytes.
@@ -499,7 +533,7 @@ export type SubscribeLog = Message<"keywire.state.v1.SubscribeLog"> & {
  * Use `create(SubscribeLogSchema)` to create a new message.
  */
 export const SubscribeLogSchema: GenMessage<SubscribeLog> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 8);
+  messageDesc(file_keywire_state_v1_state, 9);
 
 /**
  * epoch: 16 bytes; limit: 1 to PageEntries.
@@ -533,7 +567,7 @@ export type ReadLog = Message<"keywire.state.v1.ReadLog"> & {
  * Use `create(ReadLogSchema)` to create a new message.
  */
 export const ReadLogSchema: GenMessage<ReadLog> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 9);
+  messageDesc(file_keywire_state_v1_state, 10);
 
 /**
  * epoch: 16 bytes; entries: at most PageEntries, each at most MaxValue.
@@ -574,7 +608,7 @@ export type LogBatch = Message<"keywire.state.v1.LogBatch"> & {
  * Use `create(LogBatchSchema)` to create a new message.
  */
 export const LogBatchSchema: GenMessage<LogBatch> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 10);
+  messageDesc(file_keywire_state_v1_state, 11);
 
 /**
  * id: 16 bytes; payload: at most MaxPayload.
@@ -603,7 +637,7 @@ export type Command = Message<"keywire.state.v1.Command"> & {
  * Use `create(CommandSchema)` to create a new message.
  */
 export const CommandSchema: GenMessage<Command> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 11);
+  messageDesc(file_keywire_state_v1_state, 12);
 
 /**
  * @generated from message keywire.state.v1.CommandResult
@@ -632,7 +666,7 @@ export type CommandResult = Message<"keywire.state.v1.CommandResult"> & {
  * Use `create(CommandResultSchema)` to create a new message.
  */
 export const CommandResultSchema: GenMessage<CommandResult> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 12);
+  messageDesc(file_keywire_state_v1_state, 13);
 
 /**
  * @generated from message keywire.state.v1.Accepted
@@ -645,7 +679,7 @@ export type Accepted = Message<"keywire.state.v1.Accepted"> & {
  * Use `create(AcceptedSchema)` to create a new message.
  */
 export const AcceptedSchema: GenMessage<Accepted> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 13);
+  messageDesc(file_keywire_state_v1_state, 14);
 
 /**
  * As Failure's code and message.
@@ -669,7 +703,7 @@ export type Rejected = Message<"keywire.state.v1.Rejected"> & {
  * Use `create(RejectedSchema)` to create a new message.
  */
 export const RejectedSchema: GenMessage<Rejected> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 14);
+  messageDesc(file_keywire_state_v1_state, 15);
 
 /**
  * Reads back the outcome of the requester's own command id: 16 bytes.
@@ -688,7 +722,7 @@ export type ReadOutcome = Message<"keywire.state.v1.ReadOutcome"> & {
  * Use `create(ReadOutcomeSchema)` to create a new message.
  */
 export const ReadOutcomeSchema: GenMessage<ReadOutcome> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 15);
+  messageDesc(file_keywire_state_v1_state, 16);
 
 /**
  * @generated from message keywire.state.v1.OutcomePending
@@ -701,7 +735,7 @@ export type OutcomePending = Message<"keywire.state.v1.OutcomePending"> & {
  * Use `create(OutcomePendingSchema)` to create a new message.
  */
 export const OutcomePendingSchema: GenMessage<OutcomePending> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 16);
+  messageDesc(file_keywire_state_v1_state, 17);
 
 /**
  * @generated from message keywire.state.v1.OutcomeUnknown
@@ -714,7 +748,7 @@ export type OutcomeUnknown = Message<"keywire.state.v1.OutcomeUnknown"> & {
  * Use `create(OutcomeUnknownSchema)` to create a new message.
  */
 export const OutcomeUnknownSchema: GenMessage<OutcomeUnknown> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 17);
+  messageDesc(file_keywire_state_v1_state, 18);
 
 /**
  * outcome_epoch: 16 bytes; digest: 32 bytes with accepted or rejected,
@@ -768,7 +802,7 @@ export type OutcomeResult = Message<"keywire.state.v1.OutcomeResult"> & {
  * Use `create(OutcomeResultSchema)` to create a new message.
  */
 export const OutcomeResultSchema: GenMessage<OutcomeResult> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 18);
+  messageDesc(file_keywire_state_v1_state, 19);
 
 /**
  * args: at most MaxQueryArgs.
@@ -792,7 +826,7 @@ export type Query = Message<"keywire.state.v1.Query"> & {
  * Use `create(QuerySchema)` to create a new message.
  */
 export const QuerySchema: GenMessage<Query> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 19);
+  messageDesc(file_keywire_state_v1_state, 20);
 
 /**
  * @generated from message keywire.state.v1.QueryResult
@@ -809,7 +843,7 @@ export type QueryResult = Message<"keywire.state.v1.QueryResult"> & {
  * Use `create(QueryResultSchema)` to create a new message.
  */
 export const QueryResultSchema: GenMessage<QueryResult> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 20);
+  messageDesc(file_keywire_state_v1_state, 21);
 
 /**
  * variant: at most MaxVariant (64) bytes, the application's: which form
@@ -851,7 +885,7 @@ export type ReadBlob = Message<"keywire.state.v1.ReadBlob"> & {
  * Use `create(ReadBlobSchema)` to create a new message.
  */
 export const ReadBlobSchema: GenMessage<ReadBlob> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 21);
+  messageDesc(file_keywire_state_v1_state, 22);
 
 /**
  * size: 0 to MaxBlob; digest: 32 bytes, SHA-256 of the hash list.
@@ -875,7 +909,7 @@ export type BlobHead = Message<"keywire.state.v1.BlobHead"> & {
  * Use `create(BlobHeadSchema)` to create a new message.
  */
 export const BlobHeadSchema: GenMessage<BlobHead> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 22);
+  messageDesc(file_keywire_state_v1_state, 23);
 
 /**
  * prefix: may be empty; size: 0 to MaxBlob; chunk_size: the opener's
@@ -910,7 +944,7 @@ export type WriteBlob = Message<"keywire.state.v1.WriteBlob"> & {
  * Use `create(WriteBlobSchema)` to create a new message.
  */
 export const WriteBlobSchema: GenMessage<WriteBlob> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 23);
+  messageDesc(file_keywire_state_v1_state, 24);
 
 /**
  * held: a chunk boundary, 0 to the size.
@@ -929,7 +963,7 @@ export type BlobReady = Message<"keywire.state.v1.BlobReady"> & {
  * Use `create(BlobReadySchema)` to create a new message.
  */
 export const BlobReadySchema: GenMessage<BlobReady> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 24);
+  messageDesc(file_keywire_state_v1_state, 25);
 
 /**
  * hashes: 1 to 1024 chunk hashes of 32 bytes each, concatenated.
@@ -948,7 +982,7 @@ export type BlobHashes = Message<"keywire.state.v1.BlobHashes"> & {
  * Use `create(BlobHashesSchema)` to create a new message.
  */
 export const BlobHashesSchema: GenMessage<BlobHashes> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 25);
+  messageDesc(file_keywire_state_v1_state, 26);
 
 /**
  * data: 1 to PageBytes bytes, within one chunk.
@@ -967,7 +1001,7 @@ export type Blob = Message<"keywire.state.v1.Blob"> & {
  * Use `create(BlobSchema)` to create a new message.
  */
 export const BlobSchema: GenMessage<Blob> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 26);
+  messageDesc(file_keywire_state_v1_state, 27);
 
 /**
  * @generated from message keywire.state.v1.BlobWritten
@@ -984,7 +1018,7 @@ export type BlobWritten = Message<"keywire.state.v1.BlobWritten"> & {
  * Use `create(BlobWrittenSchema)` to create a new message.
  */
 export const BlobWrittenSchema: GenMessage<BlobWritten> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 27);
+  messageDesc(file_keywire_state_v1_state, 28);
 
 /**
  * payload: at most MaxPayload.
@@ -1008,7 +1042,7 @@ export type OpenChannel = Message<"keywire.state.v1.OpenChannel"> & {
  * Use `create(OpenChannelSchema)` to create a new message.
  */
 export const OpenChannelSchema: GenMessage<OpenChannel> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 28);
+  messageDesc(file_keywire_state_v1_state, 29);
 
 /**
  * @generated from message keywire.state.v1.ChannelOpened
@@ -1021,7 +1055,7 @@ export type ChannelOpened = Message<"keywire.state.v1.ChannelOpened"> & {
  * Use `create(ChannelOpenedSchema)` to create a new message.
  */
 export const ChannelOpenedSchema: GenMessage<ChannelOpened> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 29);
+  messageDesc(file_keywire_state_v1_state, 30);
 
 /**
  * data: at most MaxChannelMessage.
@@ -1040,7 +1074,7 @@ export type ChannelMessage = Message<"keywire.state.v1.ChannelMessage"> & {
  * Use `create(ChannelMessageSchema)` to create a new message.
  */
 export const ChannelMessageSchema: GenMessage<ChannelMessage> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 30);
+  messageDesc(file_keywire_state_v1_state, 31);
 
 /**
  * One write of one id of a shared collection; writer: 32 bytes.
@@ -1084,7 +1118,7 @@ export type SharedEntry = Message<"keywire.state.v1.SharedEntry"> & {
  * Use `create(SharedEntrySchema)` to create a new message.
  */
 export const SharedEntrySchema: GenMessage<SharedEntry> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 31);
+  messageDesc(file_keywire_state_v1_state, 32);
 
 /**
  * buckets: exactly 16, of 32 bytes each.
@@ -1108,7 +1142,7 @@ export type CollectionDigests = Message<"keywire.state.v1.CollectionDigests"> & 
  * Use `create(CollectionDigestsSchema)` to create a new message.
  */
 export const CollectionDigestsSchema: GenMessage<CollectionDigests> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 32);
+  messageDesc(file_keywire_state_v1_state, 33);
 
 /**
  * collections: at most the receiver's MaxCollections, ascending, distinct.
@@ -1127,7 +1161,7 @@ export type SyncSummary = Message<"keywire.state.v1.SyncSummary"> & {
  * Use `create(SyncSummarySchema)` to create a new message.
  */
 export const SyncSummarySchema: GenMessage<SyncSummary> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 33);
+  messageDesc(file_keywire_state_v1_state, 34);
 
 /**
  * entries: 1 to 60.
@@ -1151,5 +1185,5 @@ export type SyncBatch = Message<"keywire.state.v1.SyncBatch"> & {
  * Use `create(SyncBatchSchema)` to create a new message.
  */
 export const SyncBatchSchema: GenMessage<SyncBatch> = /*@__PURE__*/
-  messageDesc(file_keywire_state_v1_state, 34);
+  messageDesc(file_keywire_state_v1_state, 35);
 
