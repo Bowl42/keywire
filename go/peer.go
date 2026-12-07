@@ -9,6 +9,7 @@ import (
 
 	"github.com/Bowl42/keywire/go/internal/compress"
 	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // Stream is a reliable, ordered, flow-controlled byte stream to one peer.
@@ -146,7 +147,13 @@ func (b *inbox) push(st *Stream) bool {
 	defer b.mu.Unlock()
 	key := st.peer.Key
 	q := b.queues[key]
-	if b.closed || st.conn != nil && st.conn.revoking.Load() || len(q) >= b.perPeer || b.total >= b.max {
+	if b.closed || st.conn != nil && st.conn.revoking.Load() {
+		return false
+	}
+	if len(q) >= b.perPeer || b.total >= b.max {
+		if st.conn != nil && st.conn.observer != nil {
+			st.conn.observer.Event(context.Background(), observe.Event{Name: "keywire.limit", Attrs: []observe.Attr{observe.MS("limit", "inbox"), observe.S("peer", key.String())}})
+		}
 		return false
 	}
 	if len(q) == 0 {
@@ -260,6 +267,7 @@ func (n *Network) AcceptStream(ctx context.Context) (*Stream, error) {
 // setupConn readies a connection of the Network to one of its peers.
 func (n *Network) setupConn(c *Conn, cfg *mux.Config) {
 	c.mode = n.cfg.Compression
+	n.observeConn(c, cfg)
 	n.serveStreams(c, cfg)
 	n.withExtensions(c, cfg)
 	if c.sync != nil {
@@ -287,7 +295,12 @@ func (n *Network) serveStreams(c *Conn, cfg *mux.Config) {
 // members through the owners this device is connected to, which reach
 // those connected to them; guests only while they are connected.
 // WithCompression asks for the stream to be compressed.
-func (n *Network) OpenStream(ctx context.Context, key Key, opts ...StreamOption) (*Stream, error) {
+func (n *Network) OpenStream(ctx context.Context, key Key, opts ...StreamOption) (result *Stream, resultErr error) {
+	if n.cfg.Observer != nil {
+		var end func(*Stream, error)
+		ctx, end = n.openObserved(ctx, key, 0)
+		defer func() { end(result, resultErr) }()
+	}
 	return n.openTo(ctx, key, func(c *Conn) (*Stream, error) {
 		st, err := c.openStreamWith(ctx, 0, opts)
 		if err != nil {
@@ -305,7 +318,12 @@ func (n *Network) OpenStream(ctx context.Context, key Key, opts ...StreamOption)
 // share, for an extension that serves guests). Each call chooses again, so
 // a caller that opens a stream per request follows the device across
 // path changes.
-func (n *Network) OpenExtensionStream(ctx context.Context, key Key, service byte, opts ...StreamOption) (*Stream, error) {
+func (n *Network) OpenExtensionStream(ctx context.Context, key Key, service byte, opts ...StreamOption) (result *Stream, resultErr error) {
+	if n.cfg.Observer != nil {
+		var end func(*Stream, error)
+		ctx, end = n.openObserved(ctx, key, service)
+		defer func() { end(result, resultErr) }()
+	}
 	if service < FirstExtensionService {
 		return nil, ErrNotExtension
 	}
@@ -313,7 +331,7 @@ func (n *Network) OpenExtensionStream(ctx context.Context, key Key, service byte
 		return nil, ErrNotExtension
 	}
 	return n.openTo(ctx, key, func(c *Conn) (*Stream, error) {
-		return c.OpenExtensionStream(ctx, service, opts...)
+		return c.openExtensionStream(ctx, service, opts...)
 	})
 }
 
@@ -492,10 +510,16 @@ func (n *Network) retire(c *Conn) {
 			// Better, but taking it would leave too much going away. One
 			// the peer made is the peer's to close; this side's wait.
 			if shared || c.dialer {
+				if c.observer != nil {
+					c.terminalObserved("replaced")
+				}
 				_ = c.Close()
 			}
 		} else {
 			for _, other := range retiring {
+				if other.observer != nil {
+					other.terminalObserved("replaced")
+				}
 				other.sess.GoAway()
 			}
 			if len(retiring) > 0 {
@@ -523,6 +547,10 @@ func (n *Network) capPeer(key Key) {
 				oldest = i
 			}
 		}
+		if n.cfg.Observer != nil {
+			n.limitObserved("PeerConns", key)
+			all[oldest].terminalObserved("replaced")
+		}
 		_ = all[oldest].Close()
 		all = append(all[:oldest], all[oldest+1:]...)
 	}
@@ -531,6 +559,10 @@ func (n *Network) capPeer(key Key) {
 // dialing is one connection attempt to a peer, shared by every caller
 // that needs it.
 type dialing struct {
+	ctx         context.Context
+	acquisition uint64
+	end         observe.EndFunc
+
 	done chan struct{}
 	c    *Conn
 	err  error
@@ -538,25 +570,44 @@ type dialing struct {
 
 // connect makes a connection to key, or joins one being made. The attempt
 // runs to its own bounds, whatever happens to the caller that began it.
-func (n *Network) connect(ctx context.Context, key Key) (*Conn, error) {
+func (n *Network) connect(ctx context.Context, key Key) (result *Conn, resultErr error) {
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
 		return nil, ErrClosed
 	}
 	d := n.dialing[key]
+	shared := d != nil
 	if d == nil {
-		d = &dialing{done: make(chan struct{})}
+		d = &dialing{done: make(chan struct{}), ctx: context.Background()}
+		if n.cfg.Observer != nil {
+			d.acquisition = acquisitionIDs.Add(1)
+			d.ctx, d.end = n.cfg.Observer.Start(d.ctx, observe.Op{Name: "keywire.connect", Root: true, Attrs: []observe.Attr{observe.S("peer", key.String()), observe.MS("reason", "open"), observe.I("acquisition", int64(d.acquisition))}})
+		}
 		n.dialing[key] = d
 		go func() {
-			d.c, d.err = n.dialPeer(key)
-			n.mu.Lock()
-			delete(n.dialing, key)
-			n.mu.Unlock()
-			close(d.done)
+			defer close(d.done)
+			completed := false
+			if d.end != nil {
+				defer func() {
+					e := n.connectEnd(d.ctx, d.err)
+					if !completed {
+						e = observe.End{Class: observe.ClassError}
+					}
+					d.end(e)
+				}()
+			}
+			defer func() { n.mu.Lock(); delete(n.dialing, key); n.mu.Unlock() }()
+			d.c, d.err = n.dialPeerContext(d.ctx, key)
+			completed = true
 		}()
 	}
 	n.mu.Unlock()
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = n.cfg.Observer.Start(ctx, observe.Op{Name: "keywire.connect.wait", Links: []context.Context{d.ctx}, Attrs: []observe.Attr{observe.S("peer", key.String()), observe.B("shared", shared), observe.I("acquisition", int64(d.acquisition))}})
+		defer func() { end(n.waitEnd(ctx, resultErr)) }()
+	}
 	select {
 	case <-d.done:
 		return d.c, d.err
@@ -570,7 +621,12 @@ func (n *Network) connect(ctx context.Context, key Key) (*Conn, error) {
 // Connect connects to the device with key at a WebSocket URL learned
 // outside the roster, such as on the local network, for OpenStream to use.
 // The connection stays only if it outranks those already there.
-func (n *Network) Connect(ctx context.Context, url string, key Key) error {
+func (n *Network) Connect(ctx context.Context, url string, key Key) (resultErr error) {
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = n.cfg.Observer.Start(ctx, observe.Op{Name: "keywire.connect", Attrs: []observe.Attr{observe.S("peer", key.String()), observe.MS("reason", "explicit"), observe.I("acquisition", int64(acquisitionIDs.Add(1)))}})
+		defer func() { end(n.connectEnd(ctx, resultErr)) }()
+	}
 	if key == n.cfg.Keypair.Public {
 		return ErrSelf
 	}

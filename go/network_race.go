@@ -37,9 +37,17 @@ type raceResult[C closer] struct {
 // one here could leave its peer, which ranked it above the first, with
 // neither.
 func race[C closer](ctx context.Context, candidates []candidateOf[C]) (C, error) {
+	return racePaths(ctx, candidates, false)
+}
+
+func racePaths[C closer](ctx context.Context, candidates []candidateOf[C], observing bool) (C, error) {
 	var none C
 	if len(candidates) == 0 {
 		return none, errors.New("keywire: no path to try")
+	}
+	var observation *raceObservation
+	if observing {
+		ctx, observation = observeRace(ctx)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	results := make(chan raceResult[C], len(candidates))
@@ -111,6 +119,9 @@ func race[C closer](ctx context.Context, candidates []candidateOf[C]) (C, error)
 		case r := <-results:
 			pending--
 			if r.err == nil {
+				if observation != nil {
+					observation.won.Store(true)
+				}
 				cancel()
 				return r.conn, nil
 			}

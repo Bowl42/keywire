@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // Services FirstExtensionService to LastExtensionService are kept for
@@ -112,6 +114,9 @@ func (n *Network) extensionTable(guests bool) *mux.ExtensionTable {
 			// count.
 			c := owner.(*Conn)
 			if c.extensionStreams.Add(1) > int32(n.cfg.Limits.ExtensionStreams) {
+				if n.cfg.Observer != nil {
+					n.limitObserved("ExtensionStreams", c.peer.Key)
+				}
 				c.extensionStreams.Add(-1)
 				st.Reset(mux.CodeRefused)
 				return
@@ -226,7 +231,21 @@ func (c *Conn) Admitted() (local, remote Role, ok bool) {
 // connection to a Node, made with a share, it opens any extension service:
 // what the guest speaks is its own choice, and the Node refuses a service
 // it does not serve guests.
-func (c *Conn) OpenExtensionStream(ctx context.Context, service byte, opts ...StreamOption) (*Stream, error) {
+func (c *Conn) OpenExtensionStream(ctx context.Context, service byte, opts ...StreamOption) (result *Stream, resultErr error) {
+	if c.observer != nil {
+		var end observe.EndFunc
+		ctx, end = c.observer.Start(ctx, observe.Op{Name: "keywire.stream.open", Attrs: []observe.Attr{observe.S("peer", c.peer.Key.String()), observe.MS("service", strconv.Itoa(int(service)))}})
+		defer func() {
+			e := observationEnd(ctx, resultErr)
+			if result != nil {
+				e.Attrs = append(e.Attrs, observe.S("stream", result.streamAttr()))
+			}
+			end(e)
+		}()
+	}
+	return c.openExtensionStream(ctx, service, opts...)
+}
+func (c *Conn) openExtensionStream(ctx context.Context, service byte, opts ...StreamOption) (*Stream, error) {
 	if service < FirstExtensionService {
 		return nil, ErrNotExtension
 	}
@@ -269,6 +288,10 @@ var guestLinkExtensions = func() *mux.ExtensionTable {
 			select {
 			case owner.(*Conn).guestExtensions <- guestExtensionStream{service, st}:
 			default:
+				c := owner.(*Conn)
+				if c.observer != nil {
+					c.observer.Event(context.Background(), observe.Event{Name: "keywire.limit", Attrs: []observe.Attr{observe.MS("limit", "ExtensionStreams"), observe.S("peer", c.peer.Key.String())}})
+				}
 				st.Reset(mux.CodeRefused)
 			}
 		})

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Bowl42/keywire/go/internal/peers"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 type peerOptions struct {
@@ -50,6 +51,7 @@ func (n *Network) initPeers() {
 		opts.rtc = n.dialRTC
 	}
 	n.peers = &peerDialer{schedule: peers.New([32]byte(n.cfg.Keypair.Public), opts.now, opts.random), wake: make(chan struct{}, 1), done: make(chan struct{}), options: opts, relayTurn: map[[32]byte]int{}}
+	n.peers.schedule.Observe = n.cfg.Observer != nil
 }
 
 func (n *Network) peersChanged(key Key, resetAll bool) {
@@ -99,6 +101,17 @@ func (n *Network) dialPeers() {
 		p.mu.Unlock()
 		for _, round := range rounds {
 			workers.Go(func() {
+				workCtx := ctx
+				var end observe.EndFunc
+				failure := ErrUnreachable
+				if n.cfg.Observer != nil {
+					late := time.Duration(0)
+					if !round.Due.IsZero() {
+						late = max(0, p.options.now().Sub(round.Due))
+					}
+					workCtx, end = n.cfg.Observer.Start(ctx, observe.Op{Name: "keywire.connect", Attrs: []observe.Attr{observe.S("peer", Key(round.Key).String()), observe.MS("reason", "keep"), observe.I("acquisition", int64(acquisitionIDs.Add(1))), observe.I("attempt", int64(round.Attempt)), observe.D("delay", round.Delay), observe.D("late", late)}})
+					defer func() { end(n.connectEnd(workCtx, failure)) }()
+				}
 				var candidates []candidate
 				for endpoint, ok := round.Next(false); ok; endpoint, ok = round.Next(false) {
 					candidates = append(candidates, candidate{dial: func(ctx context.Context) (*Conn, error) {
@@ -128,7 +141,8 @@ func (n *Network) dialPeers() {
 				}
 				success := false
 				if len(candidates) > 0 {
-					_, err := race(ctx, candidates)
+					_, err := racePaths(workCtx, candidates, n.cfg.Observer != nil)
+					failure = err
 					success = err == nil
 				}
 				p.mu.Lock()
@@ -240,6 +254,9 @@ func (n *Network) upgradeMember(c *Conn) {
 			continue
 		}
 		if n.rtcOffers.Add(1) > rtcSetups {
+			if n.cfg.Observer != nil {
+				n.limitObserved("rtc_setups", key)
+			}
 			n.rtcOffers.Add(-1)
 			continue
 		}
@@ -255,9 +272,20 @@ func (n *Network) upgradeMember(c *Conn) {
 			}
 			cancel()
 		}()
+		var end observe.EndFunc
+		if n.cfg.Observer != nil {
+			ctx, end = n.cfg.Observer.Start(ctx, observe.Op{Name: "keywire.connect", Attrs: []observe.Attr{observe.S("peer", key.String()), observe.MS("reason", "upgrade"), observe.I("acquisition", int64(acquisitionIDs.Add(1)))}})
+		}
 		_, err := p.options.rtc(ctx, c)
+		var outcome observe.End
+		if end != nil {
+			outcome = n.connectEnd(ctx, err)
+		}
 		cancel()
 		n.rtcOffers.Add(-1)
+		if end != nil {
+			end(outcome)
+		}
 		if err == nil {
 			return
 		}

@@ -8,12 +8,12 @@ import (
 	"slices"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/Bowl42/keywire/go/internal/noise"
 	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/strictpb"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/Bowl42/keywire/go/observe"
+	"google.golang.org/protobuf/proto"
 )
 
 // acceptPair runs Noise XXpsk3 against the open invites, or for a knock,
@@ -24,7 +24,7 @@ import (
 // watchPairing), for Config.Approve to answer.
 func acceptPair(ctx, base context.Context, path msgPath, cfg Config, msg []byte, pattern byte, knocks, relayed bool) (*noise.Handshake, Peer, error) {
 	if cfg.Approve == nil {
-		return nil, Peer{}, fmt.Errorf("%w: no pairing taken", errHandshake)
+		return nil, Peer{}, fmt.Errorf("%w: no pairing taken", handshakeError(ctx, observe.ClassRefused, errHandshake))
 	}
 	var (
 		hs      *noise.Handshake
@@ -37,7 +37,7 @@ func acceptPair(ctx, base context.Context, path msgPath, cfg Config, msg []byte,
 	switch pattern {
 	case patternKnock:
 		if !knocks {
-			return nil, Peer{}, fmt.Errorf("%w: no knocks taken here", errHandshake)
+			return nil, Peer{}, fmt.Errorf("%w: no knocks taken here", handshakeError(ctx, observe.ClassRefused, errHandshake))
 		}
 		method = PairKnock
 		hs, payload, binding, err = acceptKnock(ctx, path, cfg, msg)
@@ -45,7 +45,7 @@ func acceptPair(ctx, base context.Context, path msgPath, cfg Config, msg []byte,
 		method = PairInvite
 		hs, payload, binding, invite, err = acceptInvite(ctx, path, cfg, msg)
 	default:
-		return nil, Peer{}, fmt.Errorf("%w: unsupported pattern", errHandshake)
+		return nil, Peer{}, fmt.Errorf("%w: unsupported pattern", handshakeError(ctx, observe.ClassProtocol, errHandshake))
 	}
 	if err != nil {
 		return nil, Peer{}, err
@@ -57,7 +57,7 @@ func acceptPair(ctx, base context.Context, path msgPath, cfg Config, msg []byte,
 	var peer Peer
 	copy(peer.Key[:], hs.RemoteStatic())
 	if !checkPairProof(req, binding, peer.Key, cfg.Domain) {
-		return nil, Peer{}, fmt.Errorf("%w: signing key not proven", errHandshake)
+		return nil, Peer{}, fmt.Errorf("%w: signing key not proven", handshakeError(ctx, observe.ClassRefused, errHandshake))
 	}
 	ctx, cancel := context.WithTimeout(base, cfg.Limits.PairTimeout)
 	defer cancel()
@@ -76,7 +76,7 @@ func acceptPair(ctx, base context.Context, path msgPath, cfg Config, msg []byte,
 	defer func() { unwatch(); <-watched }()
 	approval := cfg.Approve(ctx, Pairing{Method: method, Key: peer.Key, Request: req, Code: pairingCode(hs.Hash()), Relayed: relayed, Invite: invite})
 	if !approval.Allow || ctx.Err() != nil {
-		return nil, Peer{}, fmt.Errorf("%w: pairing of %s refused", errHandshake, peer.Key)
+		return nil, Peer{}, fmt.Errorf("%w: pairing of %s refused", handshakeError(ctx, observe.ClassRefused, errHandshake), peer.Key)
 	}
 	grant, err := pairGrant(peer.Key, req, approval, cfg.Roster.now())
 	if err != nil {

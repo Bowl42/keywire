@@ -5,11 +5,11 @@ import (
 	"errors"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/Bowl42/keywire/go/internal/noise"
 	"github.com/Bowl42/keywire/go/internal/strictpb"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/Bowl42/keywire/go/observe"
+	"google.golang.org/protobuf/proto"
 )
 
 const patternGuest byte = 5
@@ -23,13 +23,16 @@ func acceptDevice(ctx context.Context, path msgPath, cfg Config, msg []byte, pat
 
 func acceptGuest(ctx context.Context, path msgPath, cfg Config, msg []byte) (*noise.Handshake, Peer, error) {
 	if cfg.Guests == nil {
-		return nil, Peer{}, errHandshake
+		return nil, Peer{}, handshakeError(ctx, observe.ClassRefused, errHandshake)
 	}
 	if cfg.guestPending != nil {
 		select {
 		case cfg.guestPending <- struct{}{}:
 			defer func() { <-cfg.guestPending }()
 		default:
+			if cfg.Observer != nil {
+				cfg.Observer.Event(ctx, observe.Event{Name: "keywire.limit", Attrs: []observe.Attr{observe.MS("limit", "GuestHandshakes")}})
+			}
 			return nil, Peer{}, ErrBusy
 		}
 	}
@@ -42,11 +45,11 @@ func acceptGuest(ctx context.Context, path msgPath, cfg Config, msg []byte) (*no
 	}
 	payload, err := hs.ReadMessage(msg)
 	if err != nil {
-		return nil, Peer{}, errHandshake
+		return nil, Peer{}, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 	}
 	var hello wirepb.GuestHello
 	if strictpb.Unmarshal(payload, &hello) != nil {
-		return nil, Peer{}, errHandshake
+		return nil, Peer{}, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 	}
 	peer, err := admitGuest(cfg, &hello, Key(hs.RemoteStatic()), time.Now())
 	if errors.Is(err, ErrShareEnded) {
@@ -58,6 +61,9 @@ func acceptGuest(ctx context.Context, path msgPath, cfg Config, msg []byte) (*no
 		return nil, Peer{}, ErrShareEnded
 	}
 	if err != nil {
+		if cfg.Observer != nil && errors.Is(err, ErrGuestNetworksFull) {
+			cfg.Observer.Event(ctx, observe.Event{Name: "keywire.limit", Attrs: []observe.Attr{observe.MS("limit", "MaxGuestNetworks"), observe.S("peer", Key(hs.RemoteStatic()).String())}})
+		}
 		return nil, Peer{}, err
 	}
 	local := cfg.features()
@@ -107,14 +113,14 @@ func dialGuestHandshake(ctx context.Context, path msgPath, cfg Config, network N
 	}
 	var r wirepb.GuestReply
 	if err := strictpb.Unmarshal(payload, &r); err != nil {
-		return nil, errHandshake
+		return nil, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 	}
 	if r.ShareEnded {
 		return nil, ErrShareEnded
 	}
 	stated := cfg.features()
 	if r.Features != 0 && stated == 0 {
-		return nil, errHandshake
+		return nil, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 	}
 	hs.Features = stated & r.Features
 	return hs, nil

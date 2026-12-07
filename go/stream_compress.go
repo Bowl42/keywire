@@ -88,6 +88,9 @@ func (c *Conn) stream(st *mux.Stream) *Stream {
 	if st.Encoding() == mux.EncodingDeflate {
 		s.rd = compress.NewBoundedReader(st, c.compression)
 		s.wr = compress.NewQueue(compress.NewWriter(st, c.compression), st.CloseWrite)
+		if c.observer != nil {
+			s.wr.ObserveWait = st.QueueWait
+		}
 		// A peer's compressed stream, on a connection this side compresses
 		// nothing on: what it writes goes plain.
 		if !c.compressing() {

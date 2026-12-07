@@ -11,7 +11,11 @@ import (
 // alone. It runs to its own bounds, ending early only if the Network
 // closes.
 func (n *Network) dialPeer(key Key) (*Conn, error) {
-	ctx, cancel := context.WithCancel(context.Background())
+	return n.dialPeerContext(context.Background(), key)
+}
+
+func (n *Network) dialPeerContext(base context.Context, key Key) (*Conn, error) {
+	ctx, cancel := context.WithCancel(base)
 	defer cancel()
 	go func() {
 		select {
@@ -66,7 +70,7 @@ func (n *Network) dialPeer(key Key) (*Conn, error) {
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("%w: %s", ErrUnreachable, node)
 	}
-	c, err := race(ctx, candidates)
+	c, err := racePaths(ctx, candidates, n.cfg.Observer != nil)
 	if err != nil {
 		select {
 		case <-n.done:

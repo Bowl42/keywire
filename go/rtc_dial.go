@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Bowl42/keywire/go/observe"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -27,19 +28,59 @@ func (n *Network) offersRTC(remote Key) bool {
 // dialRTC connects peer to peer to the device at the other end of via,
 // which carries the offer and answer, and dials it there as on any other
 // path.
-func (n *Network) dialRTC(ctx context.Context, via *Conn) (*Conn, error) {
+func (n *Network) dialRTC(ctx context.Context, via *Conn) (result *Conn, resultErr error) {
+	var observation *rtcObservation
+	var contextErr error
+	if n.cfg.Observer != nil {
+		var dialEnd, end observe.EndFunc
+		ctx, dialEnd = n.startObserved(ctx, observe.Op{Name: "keywire.dial", Attrs: []observe.Attr{observe.S("peer", via.peer.Key.String()), observe.MS("route", "direct"), observe.MS("transport", "webrtc"), observe.S("via", via.peer.Key.String())}})
+		defer func() {
+			reported := resultErr
+			if resultErr != nil && contextErr != nil {
+				reported = contextErr
+			}
+			e := n.endObserved(ctx, reported)
+			stage := "transport"
+			if observation.stage == "handshake" {
+				stage = "handshake"
+			}
+			if result != nil {
+				stage = "admission"
+			}
+			e.Attrs = append(e.Attrs, observe.MS("stage", stage))
+			dialEnd(e)
+		}()
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.rtc", Attrs: []observe.Attr{observe.S("peer", via.peer.Key.String()), observe.MS("side", "offer")}})
+		observation = &rtcObservation{stage: "channel"}
+		defer func() {
+			reported := resultErr
+			if resultErr != nil && contextErr != nil {
+				reported = contextErr
+			}
+			e := n.rtcEnd(ctx, reported)
+			e.Attrs = append(e.Attrs, observation.attrs()...)
+			end(e)
+		}()
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, rtcSetupTimeout)
 	defer cancel()
+	if observation != nil {
+		defer func() { contextErr = ctx.Err() }()
+	}
 	remote := via.Peer().Key
 	st, err := via.openServiceStream(ctx, rtcService)
 	if err != nil {
 		return nil, err
 	}
 	signal := newFramedStream(st)
-	path, err := offerRTC(ctx, signal, n.stunServers(), n.portmap)
+	path, err := offerRTCObserved(ctx, signal, n.stunServers(), n.portmap, observation)
 	_ = signal.Close()
 	if err != nil {
 		return nil, err
+	}
+	if observation != nil {
+		observation.stage = "handshake"
 	}
 	hs, err := dialHandshake(ctx, path, n.cfg.App, n.cfg.Network, n.cfg.Keypair, remote, n.cfg.Roster.Credentials(n.cfg.Keypair.Public), n.cfg.features())
 	if err != nil {
@@ -55,6 +96,9 @@ func (n *Network) dialRTC(ctx context.Context, via *Conn) (*Conn, error) {
 
 // offerRTC offers a data channel over signal and returns it once open.
 func offerRTC(ctx context.Context, signal msgPath, ice []webrtc.ICEServer, ports *portMapper) (*rtcPath, error) {
+	return offerRTCObserved(ctx, signal, ice, ports, nil)
+}
+func offerRTCObserved(ctx context.Context, signal msgPath, ice []webrtc.ICEServer, ports *portMapper, o *rtcObservation) (*rtcPath, error) {
 	pc, err := rtcAPI().NewPeerConnection(webrtc.Configuration{ICEServers: ice})
 	if err != nil {
 		return nil, err
@@ -71,10 +115,18 @@ func offerRTC(ctx context.Context, signal msgPath, ice []webrtc.ICEServer, ports
 	if err != nil {
 		return fail(err)
 	}
+	if o != nil {
+		o.pc = pc
+		o.stage = "gather"
+	}
 	if err := gather(ctx, pc, offer); err != nil {
 		return fail(err)
 	}
 	sdp, release := ports.mapPath(ctx, pc.LocalDescription().SDP)
+	if o != nil {
+		o.mapped = sdp != pc.LocalDescription().SDP
+		o.stage = "ice"
+	}
 	fail = func(err error) (*rtcPath, error) {
 		release()
 		_ = pc.Close()
@@ -93,7 +145,7 @@ func offerRTC(ctx context.Context, signal msgPath, ice []webrtc.ICEServer, ports
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: string(answer)}); err != nil {
 		return fail(err)
 	}
-	return rtcOpened(ctx, pc, dc, opened, release)
+	return rtcOpenedObserved(ctx, pc, dc, opened, release, o)
 }
 
 // rtcChannel adds the one data channel both ends agree on to pc.
@@ -142,15 +194,16 @@ func gather(ctx context.Context, pc *webrtc.PeerConnection, local webrtc.Session
 	}
 }
 
-// rtcOpened waits for dc to open and returns the path it carries, which
-// calls release once closed.
-func rtcOpened(ctx context.Context, pc *webrtc.PeerConnection, dc *webrtc.DataChannel, opened <-chan struct{}, release func()) (*rtcPath, error) {
+func rtcOpenedObserved(ctx context.Context, pc *webrtc.PeerConnection, dc *webrtc.DataChannel, opened <-chan struct{}, release func(), o *rtcObservation) (*rtcPath, error) {
 	select {
 	case <-opened:
 	case <-ctx.Done():
 		release()
 		_ = pc.Close()
 		return nil, ctx.Err()
+	}
+	if o != nil {
+		o.stage = "channel"
 	}
 	raw, err := dc.Detach()
 	if err != nil {

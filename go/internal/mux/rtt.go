@@ -65,6 +65,9 @@ func (s *Session) Probe(ctx context.Context, timeout time.Duration) error {
 			return nil
 		default:
 		}
+		if s.cfg.OnTerminal != nil {
+			s.cfg.OnTerminal("ping_timeout")
+		}
 		s.fail(ErrTimeout)
 		return ErrTimeout
 	}

@@ -179,3 +179,34 @@ func TestHangingDirectPathsDoNotQueueIndirectPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestRaceLoserKeepsPlainCancellationCause(t *testing.T) {
+	for _, observing := range []bool{false, true} {
+		started := make(chan struct{})
+		finished := make(chan struct{})
+		var cause error
+		var reportedRace bool
+		winner := &fakeConn{name: "winner"}
+		got, err := racePaths(context.Background(), []candidateOf[*fakeConn]{
+			{dial: func(ctx context.Context) (*fakeConn, error) {
+				close(started)
+				<-ctx.Done()
+				cause = context.Cause(ctx)
+				reportedRace = lostObservedRace(ctx)
+				close(finished)
+				return nil, ctx.Err()
+			}},
+			{dial: func(context.Context) (*fakeConn, error) { <-started; return winner, nil }},
+		}, observing)
+		<-finished
+		if got != winner || err != nil {
+			t.Fatalf("race: %v, %v", got, err)
+		}
+		if cause != context.Canceled {
+			t.Fatalf("observing=%v: loser cause %v, want context.Canceled", observing, cause)
+		}
+		if reportedRace != observing {
+			t.Fatalf("observing=%v: race reporting flag %v", observing, reportedRace)
+		}
+	}
+}
