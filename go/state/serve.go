@@ -9,6 +9,7 @@ import (
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/statepb"
 	"github.com/Bowl42/keywire/go/internal/statewire"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // Reset codes of a State's streams.
@@ -76,10 +77,14 @@ func failInternal(err error) error {
 // conv is one stream of the service as its responder or opener speaks it:
 // the first message each side sends carries the version.
 type conv struct {
-	st    *keywire.Stream
-	r     *statewire.Reader
-	w     *statewire.Writer
-	wrote bool
+	syncCounts  *syncObservation
+	blob        *blobObservation
+	server      *serverObservation
+	observation *requestObservation
+	st          *keywire.Stream
+	r           *statewire.Reader
+	w           *statewire.Writer
+	wrote       bool
 	// g, if set, guards every message sent: a request's guard
 	// (guardRequest), under its context gctx.
 	g    *guard
@@ -98,7 +103,17 @@ func newConv(st *keywire.Stream, bound int, dec *statewire.Decoder) *conv {
 // send sends env; on a guarded request only once its guard is checked at
 // the current revisions, a refusal returning the forbidden failure and
 // sending nothing.
-func (x *conv) send(env *statepb.Envelope) error {
+func (x *conv) send(env *statepb.Envelope) (result error) {
+	if x.server != nil {
+		_, end := x.server.observer.Start(x.server.ctx, observe.Op{Name: "state.answer", Attrs: x.server.attrs})
+		defer func() {
+			x.server.wireFailure(result)
+			end(observationEnd(x.server.ctx, result))
+			if result == nil {
+				x.server.sent(env)
+			}
+		}()
+	}
 	if x.g != nil {
 		return x.g.pass(x.gctx, func() error { return x.sendNow(env) })
 	}
@@ -108,9 +123,14 @@ func (x *conv) send(env *statepb.Envelope) error {
 // sendBy sends env as send does, by due if set: its wait for the guard
 // ends with ctx, which ends at due (withDue), and its write at due. What
 // a request ends with when that fails, overdue tells.
-func (x *conv) sendBy(ctx context.Context, due time.Time, env *statepb.Envelope) error {
+func (x *conv) sendBy(ctx context.Context, due time.Time, env *statepb.Envelope) (result error) {
 	if due.IsZero() {
 		return x.send(env)
+	}
+	if x.server != nil {
+		var end observe.EndFunc
+		ctx, end = x.server.observer.Start(ctx, observe.Op{Name: "state.answer", Attrs: x.server.attrs})
+		defer func() { x.server.wireFailure(result); end(observationEnd(ctx, result)) }()
 	}
 	_ = x.st.SetWriteDeadline(due)
 	defer func() { _ = x.st.SetWriteDeadline(time.Time{}) }()
@@ -132,7 +152,16 @@ func (x *conv) sendNow(env *statepb.Envelope) error {
 	if !x.wrote {
 		env.Version, x.wrote = statewire.Version, true
 	}
-	return x.w.Write(env)
+	err := x.w.Write(env)
+	if err == nil && x.blob != nil {
+		x.blob.frame(env)
+	}
+	if err == nil && x.syncCounts != nil {
+		if b := env.GetSyncBatch(); b != nil {
+			x.syncCounts.sent += int64(len(b.Entries))
+		}
+	}
+	return err
 }
 
 // recv reads the next message, refusing a version where none belongs.
@@ -143,6 +172,14 @@ func (x *conv) recv(first bool) (*statepb.Envelope, error) {
 	}
 	if first != (env.Version != 0) || first && env.Version != statewire.Version {
 		return env, errVersion
+	}
+	if x.blob != nil {
+		x.blob.frame(env)
+	}
+	if x.syncCounts != nil {
+		if b := env.GetSyncBatch(); b != nil {
+			x.syncCounts.received += int64(len(b.Entries))
+		}
 	}
 	return env, nil
 }
@@ -155,6 +192,24 @@ func failureEnv(code, msg string) *statepb.Envelope {
 
 // serve handles a stream a peer opened.
 func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
+	if s.opts.Observer == nil {
+		s.serveObserved(c, st, nil)
+		return
+	}
+	report := newServerObservation(s.opts.Observer, s.ctx, c, st)
+	report.wantBatch = s.observeBatch
+	completed := false
+	defer func() {
+		if !completed {
+			report.err = errObservationPanic
+		}
+		report.finish()
+	}()
+	s.serveObserved(c, st, report)
+	completed = true
+}
+
+func (s *State) serveObserved(c *keywire.Conn, st *keywire.Stream, report *serverObservation) {
 	s.mu.Lock()
 	if s.closed || s.stopErr != nil {
 		s.mu.Unlock()
@@ -167,21 +222,28 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 	defer s.wg.Done()
 	s.serving.Add(1)
 	defer s.serving.Add(-1)
-	ctx, cancel := context.WithCancel(s.ctx)
+	base := s.ctx
+	if report != nil {
+		base = context.WithValue(report.ctx, observationClosingKey{}, s.ctx)
+	}
+	ctx, cancel := context.WithCancel(base)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { st.Reset(codeRefused) })
 	defer stop()
-	go func() {
+	go func(ctx context.Context) {
 		select {
 		case <-c.Done():
 			cancel()
 		case <-ctx.Done():
 		}
-	}()
+	}(ctx)
 	// Nothing this State sends is compressed unless a declaration asks
 	// for it, whatever the opener asked (spec/state.md, 5.5).
 	st.SetWriteCompression(false)
 	x := newConv(st, s.frame, s.dec)
+	if report != nil {
+		x.server = report
+	}
 	// The first message is read up to its payload, if it is a command,
 	// query or channel open: what admits it is decided before any of the
 	// payload is read (spec/state.md, 5.1).
@@ -191,6 +253,9 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 	// A first message of another version is answered whatever its body:
 	// the version comes first, and is read before the rest.
 	if err == nil && h.Version != 0 && h.Version != statewire.Version {
+		if report != nil {
+			report.err = errVersion
+		}
 		if s.opts.OnRefused != nil {
 			s.opts.OnRefused(c.Peer(), "", "version", fmt.Errorf("keywire: a state request of version %d", h.Version))
 		}
@@ -201,6 +266,12 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		return
 	}
 	if err != nil || h.Version == 0 {
+		if report != nil {
+			report.err = err
+			if err == nil {
+				report.err = errInvalid
+			}
+		}
 		st.Reset(codeInvalid)
 		return
 	}
@@ -208,6 +279,13 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 	var env *statepb.Envelope
 	if !h.Deferred() {
 		env, _ = h.Rest()
+	}
+	if report != nil {
+		ctx = report.received(ctx, h, env)
+		if env.GetReadBlob() != nil || env.GetWriteBlob() != nil {
+			x.blob = &blobObservation{from: env.GetReadBlob().GetFrom()}
+			report.blob = x.blob
+		}
 	}
 	peer := c.Peer()
 	var role Access
@@ -229,6 +307,10 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 	}
 	if open := env.GetSyncOpen(); open != nil {
 		if role == Guests {
+			if report != nil {
+				report.err = errForbidden
+				s.refused(ctx, "sync_open", "access", true)
+			}
 			st.Reset(codeRefused)
 			return
 		}
@@ -253,6 +335,19 @@ func (s *State) serve(c *keywire.Conn, st *keywire.Stream) {
 		}
 	}()
 	name, err := s.serveOwned(ctx, c, x, peer, role, h, env)
+	if report != nil {
+		defer func() {
+			if err != nil {
+				report.err = err
+			}
+		}()
+	}
+	if report != nil && err != nil {
+		report.err = err
+		if errors.Is(err, errForbidden) && x.g == nil && !report.refusalReported {
+			s.refused(ctx, report.kind(), "access", role == Guests)
+		}
+	}
 	var f *failure
 	// A refusal since the request's last check answers instead of what it
 	// ended with: a refused peer is told nothing else, a rejection's
@@ -351,6 +446,10 @@ var errInvalid = errors.New("keywire: invalid state request")
 // its payload still to read, any other from env.
 func (s *State) serveOwned(ctx context.Context, c *keywire.Conn, x *conv, peer keywire.Peer, role Access, h *statewire.Head, env *statepb.Envelope) (string, error) {
 	if !s.servesOwned(c, role == Guests) {
+		if s.opts.Observer != nil && x.server != nil {
+			s.refused(ctx, x.server.kind(), "owner", role == Guests)
+			x.server.refusalReported = true
+		}
 		return "", errForbidden
 	}
 	switch h.Body {
@@ -559,6 +658,12 @@ func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer
 	}
 	if out.Rejected && s.opts.OnRefused != nil {
 		s.opts.OnRefused(peer, name, out.Code, &Rejection{Code: out.Code, Message: out.Message})
+	}
+	if x.server != nil {
+		x.server.committed = true
+		if out.Rejected {
+			x.server.err = &Rejection{Code: out.Code, Message: out.Message}
+		}
 	}
 	res := &statepb.CommandResult{Outcome: &statepb.CommandResult_Accepted{Accepted: &statepb.Accepted{}}}
 	if out.Rejected {

@@ -10,11 +10,14 @@ import (
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/statepb"
 	"github.com/Bowl42/keywire/go/internal/statewire"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // ClientOptions configure a Client. A zero field takes its default.
 type ClientOptions struct {
-	Service uint8 // DefaultService if 0
+	// Observer reports client operations; nil disables observation.
+	Observer observe.Observer
+	Service  uint8 // DefaultService if 0
 	// Limits bound what the Client takes; zero fields take defaults.
 	Limits Limits
 	// RequestTimeout bounds opening each request's stream (10 s).
@@ -51,12 +54,14 @@ func (p peer) OpenExtensionStream(ctx context.Context, service byte, opts ...key
 // each through its Opener. It has no outbox: a request whose stream
 // fails is not sent again.
 type Client struct {
-	c       Opener
-	service uint8
-	limits  Limits
-	frame   int
-	dec     *statewire.Decoder
-	timeout time.Duration
+	observer observe.Observer
+	batch    bool
+	c        Opener
+	service  uint8
+	limits   Limits
+	frame    int
+	dec      *statewire.Decoder
+	timeout  time.Duration
 }
 
 // NewClient is a Client opening its streams with c: ForPeer for a device of
@@ -82,7 +87,7 @@ func NewClient(c Opener, o ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{c: c, service: o.Service, limits: l, frame: frame, timeout: o.RequestTimeout,
+	return &Client{observer: o.Observer, batch: observe.Wants(o.Observer, "state.batch"), c: c, service: o.Service, limits: l, frame: frame, timeout: o.RequestTimeout,
 		dec: statewire.NewDecoder(statewire.Counts{PageEntries: l.PageEntries, MaxCollections: l.MaxCollections})}, nil
 }
 
@@ -105,6 +110,21 @@ func (cl *Client) open(ctx context.Context, req *statepb.Envelope) (*conv, error
 	}
 	st.SetWriteCompression(false)
 	x := newConv(st, cl.frame, cl.dec)
+	if cl.observer != nil {
+		if report, ok := ctx.Value(requestObservationKey{}).(*requestObservation); ok {
+			report.stream(st)
+			x.observation = report
+			if req.GetReadBlob() != nil || req.GetWriteBlob() != nil {
+				x.blob = &blobObservation{from: req.GetReadBlob().GetFrom()}
+				report.blob = x.blob
+			}
+			if kind := report.attrs[0].Value.AsString(); kind == "subscribe" || kind == "subscribe_log" || kind == "open_channel" {
+				report.mu.Lock()
+				report.stop = context.AfterFunc(ctx, func() { report.finish(ctx.Err()) })
+				report.mu.Unlock()
+			}
+		}
+	}
 	// The request may wait on flow control; ctx ending resets the stream
 	// so the write gives up.
 	stop := context.AfterFunc(ctx, func() { st.Reset(keywire.CodeCancel) })
@@ -179,9 +199,7 @@ func (cl *Client) ask(ctx context.Context, req *statepb.Envelope) (*statepb.Enve
 
 var errUnexpected = fmt.Errorf("%w: an unexpected answer", ErrInvalidExchange)
 
-// Info asks the Node of itself. It fails if the Node's frame bound
-// exceeds the Client's.
-func (cl *Client) Info(ctx context.Context) (Info, error) {
+func (cl *Client) observedInfo(ctx context.Context) (Info, error) {
 	env, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_Info{Info: &statepb.InfoRequest{}}})
 	if err != nil {
 		return Info{}, err
@@ -205,13 +223,7 @@ func (cl *Client) Info(ctx context.Context) (Info, error) {
 	}, nil
 }
 
-// Command submits command name. Submitting the same id again never runs
-// it twice. It returns a *Rejection if the Node refused the command, a
-// *Failure if it could not take it, and ErrOutcomeUnknown if the
-// connection or ctx ended after it was sent and before the answer, the
-// Node cannot tell whether its commit took effect, or its answer broke the
-// protocol (then also ErrInvalidExchange).
-func (cl *Client) Command(ctx context.Context, id [16]byte, name string, payload []byte) error {
+func (cl *Client) observedCommand(ctx context.Context, id [16]byte, name string, payload []byte) error {
 	x, err := cl.open(ctx, &statepb.Envelope{Body: &statepb.Envelope_Command{Command: &statepb.Command{Id: id[:], Name: name, Payload: payload}}})
 	if errors.Is(err, errSending) {
 		// The whole command may have arrived before the cut.
@@ -248,11 +260,7 @@ func (cl *Client) Command(ctx context.Context, id [16]byte, name string, payload
 	return fmt.Errorf("%w: %w", ErrOutcomeUnknown, errUnexpected)
 }
 
-// Outcome reads back the outcome of this device's command id without
-// sending its payload. Only OutcomeAccepted and OutcomeRejected are
-// definitive; within the outcome window a resend under the same id
-// remains the way to settle a command (spec/state.md, 2.4).
-func (cl *Client) Outcome(ctx context.Context, id [16]byte) (OutcomeStatus, error) {
+func (cl *Client) observedOutcome(ctx context.Context, id [16]byte) (OutcomeStatus, error) {
 	env, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_ReadOutcome{ReadOutcome: &statepb.ReadOutcome{Id: id[:]}}})
 	if err != nil {
 		return OutcomeStatus{}, err
@@ -295,8 +303,7 @@ func (cl *Client) Outcome(ctx context.Context, id [16]byte) (OutcomeStatus, erro
 	return st, nil
 }
 
-// Query asks the Node query name of args and returns its answer.
-func (cl *Client) Query(ctx context.Context, name string, args []byte) ([]byte, error) {
+func (cl *Client) observedQuery(ctx context.Context, name string, args []byte) ([]byte, error) {
 	env, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_Query{Query: &statepb.Query{Name: name, Args: args}}})
 	if err != nil {
 		return nil, err
@@ -308,9 +315,7 @@ func (cl *Client) Query(ctx context.Context, name string, args []byte) ([]byte, 
 	return r.GetData(), nil
 }
 
-// Subscribe follows collection on the Node from cursor from (nil for
-// every live row).
-func (cl *Client) Subscribe(ctx context.Context, collection string, from *Cursor) (*Subscription, error) {
+func (cl *Client) observedSubscribe(ctx context.Context, collection string, from *Cursor) (result *Subscription, resultErr error) {
 	req := &statepb.Subscribe{Collection: collection}
 	if from != nil {
 		req.Cursor = &statepb.Cursor{Epoch: from.Epoch[:], Seq: from.Seq}
@@ -320,7 +325,16 @@ func (cl *Client) Subscribe(ctx context.Context, collection string, from *Cursor
 		return nil, err
 	}
 	first := true
-	next := func(ctx context.Context) (Batch, error) {
+	next := func(ctx context.Context) (result Batch, resultErr error) {
+		if x.observation != nil {
+			defer func() {
+				var bytes int64
+				for _, row := range result.Rows {
+					bytes += int64(len(row.Data))
+				}
+				x.observation.batch(resultErr, int64(len(result.Rows)), 0, bytes)
+			}()
+		}
 		defer context.AfterFunc(ctx, func() { x.st.Reset(keywire.CodeCancel) })()
 		var env *statepb.Envelope
 		var err error
@@ -353,7 +367,13 @@ func (cl *Client) Subscribe(ctx context.Context, collection string, from *Cursor
 		}
 		return b, nil
 	}
-	return &Subscription{next: next, close: func() error { return x.st.Close() }}, nil
+	return &Subscription{next: next, close: func() error {
+		err := x.st.Close()
+		if x.observation != nil {
+			x.observation.finish(err)
+		}
+		return err
+	}}, nil
 }
 
 // LogFrom is where a log subscription starts: at Offset in Epoch, or if
@@ -386,8 +406,7 @@ type LogSubscription struct {
 	first bool
 }
 
-// SubscribeLog follows log on the Node from from.
-func (cl *Client) SubscribeLog(ctx context.Context, log string, from LogFrom) (*LogSubscription, error) {
+func (cl *Client) observedSubscribeLog(ctx context.Context, log string, from LogFrom) (result *LogSubscription, resultErr error) {
 	req := &statepb.SubscribeLog{Log: log, Offset: from.Offset, Tail: from.Tail}
 	if from.Epoch != nil {
 		req.Epoch = from.Epoch[:]
@@ -400,7 +419,16 @@ func (cl *Client) SubscribeLog(ctx context.Context, log string, from LogFrom) (*
 }
 
 // Next returns the next batch of entries.
-func (ls *LogSubscription) Next(ctx context.Context) (LogBatch, error) {
+func (ls *LogSubscription) Next(ctx context.Context) (result LogBatch, resultErr error) {
+	if ls.x.observation != nil {
+		defer func() {
+			var bytes int64
+			for _, e := range result.Entries {
+				bytes += int64(len(e))
+			}
+			ls.x.observation.batch(resultErr, 0, int64(len(result.Entries)), bytes)
+		}()
+	}
 	defer context.AfterFunc(ctx, func() { ls.x.st.Reset(keywire.CodeCancel) })()
 	var env *statepb.Envelope
 	var err error
@@ -423,7 +451,13 @@ func (ls *LogSubscription) Next(ctx context.Context) (LogBatch, error) {
 }
 
 // Close ends the subscription.
-func (ls *LogSubscription) Close() error { return ls.x.st.Close() }
+func (ls *LogSubscription) Close() error {
+	err := ls.x.st.Close()
+	if ls.x.observation != nil {
+		ls.x.observation.finish(err)
+	}
+	return err
+}
 
 func (cl *Client) logBatch(env *statepb.Envelope) (LogBatch, error) {
 	m := env.GetLog()
@@ -438,12 +472,7 @@ func (cl *Client) logBatch(env *statepb.Envelope) (LogBatch, error) {
 	return LogBatch{Reset: m.GetReset_(), Synced: m.GetSynced(), Epoch: [16]byte(m.GetEpoch()), Offset: m.GetOffset(), Entries: m.GetEntries()}, nil
 }
 
-// ReadLog returns up to limit entries of log just before before, under
-// epoch, in one LogBatch in log order: fewer when the log starts later. It
-// fails with Failure "stale" once the log has moved on from epoch or no
-// longer keeps those entries. The Node sends them in pages, the latest
-// first; each must end where the one after it began.
-func (cl *Client) ReadLog(ctx context.Context, log string, epoch [16]byte, before, limit uint64) (LogBatch, error) {
+func (cl *Client) observedReadLog(ctx context.Context, log string, epoch [16]byte, before, limit uint64) (LogBatch, error) {
 	x, err := cl.open(ctx, &statepb.Envelope{Body: &statepb.Envelope_ReadLog{ReadLog: &statepb.ReadLog{Log: log, Epoch: epoch[:], Before: before, Limit: limit}}})
 	if err != nil {
 		return LogBatch{}, err
@@ -491,9 +520,7 @@ func (cl *Client) ReadLog(ctx context.Context, log string, epoch [16]byte, befor
 	return LogBatch{Epoch: epoch, Offset: end, Entries: entries}, nil
 }
 
-// OpenChannel opens channel name with payload. Ending ctx abandons the
-// channel.
-func (cl *Client) OpenChannel(ctx context.Context, name string, payload []byte) (Channel, error) {
+func (cl *Client) observedOpenChannel(ctx context.Context, name string, payload []byte) (result Channel, resultErr error) {
 	x, err := cl.open(ctx, &statepb.Envelope{Body: &statepb.Envelope_OpenChannel{OpenChannel: &statepb.OpenChannel{Name: name, Payload: payload}}})
 	if err != nil {
 		return nil, err
@@ -510,6 +537,9 @@ func (cl *Client) OpenChannel(ctx context.Context, name string, payload []byte) 
 			err = ctx.Err()
 		}
 		return nil, err
+	}
+	if x.observation != nil {
+		x.observation.beginStream()
 	}
 	ch := newChannel(x, true, cl.limits.MaxChannelMessage)
 	go ch.read()

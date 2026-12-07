@@ -268,6 +268,9 @@ func (s *State) serveReadBlob(ctx context.Context, conn *keywire.Conn, x *conv, 
 	case s.reading <- struct{}{}:
 		defer func() { <-s.reading }()
 	default:
+		if s.opts.Observer != nil {
+			s.busy(ctx, "reading", "read_blob")
+		}
 		return errBusy
 	}
 	t := s.newBlobTimer()
@@ -349,6 +352,9 @@ func (s *State) serveReadBlob(ctx context.Context, conn *keywire.Conn, x *conv, 
 		if [32]byte(h.Sum(nil)) != hashes[i] {
 			return failInternal(fmt.Errorf("keywire: chunk %d of blob %s is not its hash", i, name))
 		}
+		if x.blob != nil {
+			x.blob.chunk()
+		}
 		// ReadAt takes no context: a source slower than BlobIdle is
 		// caught here, once its chunk is read.
 		if err := t.done(); err != nil {
@@ -393,6 +399,9 @@ func (s *State) serveWriteBlob(ctx context.Context, conn *keywire.Conn, x *conv,
 	case s.writing <- struct{}{}:
 		defer func() { <-s.writing }()
 	default:
+		if s.opts.Observer != nil {
+			s.busy(ctx, "writing", "write_blob")
+		}
 		return errBusy
 	}
 	t := s.newBlobTimer()
@@ -503,6 +512,9 @@ func (s *State) serveWriteBlob(ctx context.Context, conn *keywire.Conn, x *conv,
 		if sha256.Sum256(buf) != hashes[i] {
 			return &failure{code: "corrupt", msg: fmt.Sprintf("chunk %d is not its hash", i)}
 		}
+		if x.blob != nil {
+			x.blob.chunk()
+		}
 		// The sink has until the earlier deadline: BlobIdle bounds its work
 		// on a chunk as it bounds the chunk's arrival.
 		wctx, wcancel := t.bound(ctx)
@@ -568,12 +580,7 @@ type BlobInfo struct {
 	Next uint64
 }
 
-// ReadBlob writes blob name to w from o.From, one Write per chunk, each
-// verified against the blob's hash list first. On an error the BlobInfo
-// tells where to resume: Next is the chunk boundary after the last chunk
-// w took and Digest the blob's (o.From, if the error came before the Node
-// told them). A Node whose blob changed since o.From answers changed.
-func (cl *Client) ReadBlob(ctx context.Context, name string, w io.Writer, o BlobRead) (BlobInfo, error) {
+func (cl *Client) observedReadBlob(ctx context.Context, name string, w io.Writer, o BlobRead) (BlobInfo, error) {
 	info := o.From
 	most := o.MaxSize
 	if most == 0 {
@@ -691,6 +698,9 @@ func (cl *Client) ReadBlob(ctx context.Context, name string, w io.Writer, o Blob
 			return info, err
 		}
 		info.Next += want
+		if x.blob != nil {
+			x.blob.chunk()
+		}
 	}
 	if env, err := recv(); err != nil {
 		return fail(err)
@@ -700,12 +710,7 @@ func (cl *Client) ReadBlob(ctx context.Context, name string, w io.Writer, o Blob
 	return info, nil
 }
 
-// WriteBlob writes size bytes of r as a blob under prefix and returns the
-// name the Node gave it. It reads r once to hash it, then sends the
-// chunks the Node's sink does not already hold: called again with the
-// same bytes after a cut, it resumes. A chunk of r that changed since it
-// was hashed fails changed before it is sent.
-func (cl *Client) WriteBlob(ctx context.Context, prefix string, r io.ReaderAt, size uint64) (string, error) {
+func (cl *Client) observedWriteBlob(ctx context.Context, prefix string, r io.ReaderAt, size uint64) (string, error) {
 	if size > cl.limits.MaxBlob {
 		return "", &Failure{Code: "too_large", Message: "the blob is larger than this client's MaxBlob"}
 	}
@@ -771,6 +776,9 @@ func (cl *Client) WriteBlob(ctx context.Context, prefix string, r io.ReaderAt, s
 				return answer(err)
 			}
 			p = p[k:]
+		}
+		if x.blob != nil {
+			x.blob.chunk()
 		}
 	}
 	if err := x.st.CloseWrite(); err != nil {

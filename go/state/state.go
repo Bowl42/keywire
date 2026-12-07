@@ -21,6 +21,7 @@ import (
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/stateshared"
 	"github.com/Bowl42/keywire/go/internal/statewire"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // DefaultService is the extension service a State runs on unless
@@ -133,6 +134,8 @@ type Collection struct {
 // Options configure a State. A zero field takes its default; a value out
 // of bounds fails Open.
 type Options struct {
+	// Observer reports State operations; nil disables observation.
+	Observer    observe.Observer
 	Service     uint8 // DefaultService if 0
 	Limits      Limits
 	Collections []Collection
@@ -229,6 +232,7 @@ type sharedColl struct {
 // State is one device's replicated state: owned collections it serves or
 // mirrors, and shared collections it participates in.
 type State struct {
+	observeBatch bool
 	// syncCompress is set when a shared collection is declared
 	// compressed: the sync exchanges this State opens ask for compression.
 	syncCompress bool
@@ -294,7 +298,7 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 		return nil, err
 	}
 	s := &State{
-		opts: opts, limits: limits, store: opts.Store,
+		opts: opts, limits: limits, store: opts.Store, observeBatch: observe.Wants(opts.Observer, "state.batch"),
 		exact: map[string]*collDecl{}, shared: map[string]*sharedColl{},
 		wake: map[string]*waker{}, conns: map[*keywire.Conn]*connSync{},
 		querying: make(chan struct{}, limits.Querying), writing: make(chan struct{}, limits.Writing),

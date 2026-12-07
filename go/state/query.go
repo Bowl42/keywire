@@ -39,6 +39,9 @@ func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer k
 	case s.querying <- struct{}{}:
 		defer func() { <-s.querying }()
 	default:
+		if s.opts.Observer != nil {
+			s.busy(ctx, "querying", "query")
+		}
 		return errBusy
 	}
 	// A refusal before the source starts ends the query, nothing run, as
@@ -55,7 +58,7 @@ func (s *State) serveQuery(ctx context.Context, c *keywire.Conn, x *conv, peer k
 	// ends first.
 	ctx, cancel := context.WithTimeout(dctx, s.opts.QueryTimeout)
 	defer cancel()
-	data, err := reg.src.Query(ctx, peer, req.GetArgs())
+	data, err := s.queryHandler(ctx, reg.src, peer, req.GetArgs())
 	// A source returning past the deadline, a rejection included, is
 	// answered timeout.
 	if pastDue(dctx) {

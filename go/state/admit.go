@@ -10,6 +10,7 @@ import (
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/statepb"
 	"github.com/Bowl42/keywire/go/internal/statewire"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // errTooLarge answers a request whose payload declares more than its
@@ -92,7 +93,7 @@ func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admi
 	}
 	release := func() {}
 	if a.admit != nil {
-		rel, err := a.admit(ctx, peer, route, h.Payload)
+		rel, err := s.callAdmit(ctx, a, peer, route, h.Payload)
 		if rel != nil {
 			release = sync.OnceFunc(rel)
 		}
@@ -119,7 +120,20 @@ func (s *State) admitted(ctx context.Context, x *conv, h *statewire.Head, a admi
 	var env *statepb.Envelope
 	var err error
 	if ctx.Err() == nil {
-		env, err = h.Rest()
+		if s.opts.Observer != nil {
+			pctx, end := startObservation(s.opts.Observer, ctx, observe.Op{Name: "state.payload"})
+			env, err = h.Rest()
+			reported := err
+			if ctx.Err() != nil {
+				reported = ctx.Err()
+				if errors.Is(context.Cause(ctx), errRefusedCheck) {
+					reported = ErrForbidden
+				}
+			}
+			end(observationEnd(pctx, reported))
+		} else {
+			env, err = h.Rest()
+		}
 	}
 	interrupt()
 	if ctx.Err() != nil {

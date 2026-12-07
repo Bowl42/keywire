@@ -11,6 +11,7 @@ import (
 	"github.com/Bowl42/keywire/go/internal/statepb"
 	"github.com/Bowl42/keywire/go/internal/stateshared"
 	"github.com/Bowl42/keywire/go/internal/statewire"
+	"github.com/Bowl42/keywire/go/observe"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -100,7 +101,7 @@ func (s *State) pushAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, cs := range s.conns {
-		cs.runner.ask()
+		cs.runner.askTrigger(syncTriggerChange)
 	}
 }
 
@@ -110,22 +111,41 @@ func (s *State) initiate(c *keywire.Conn, cs *connSync) {
 	case cs.slots <- struct{}{}:
 		defer func() { <-cs.slots }()
 	default:
+		if s.opts.Observer != nil {
+			s.busy(s.ctx, "syncs_per_conn", "sync_open")
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, s.opts.SyncTimeout)
 	defer cancel()
+	var requestEnd observe.EndFunc
+	var requestErr error
+	var requestAttrs []observe.Attr
+	if s.opts.Observer != nil {
+		ctx, requestEnd = s.opts.Observer.Start(ctx, observe.Op{Name: "state.request", Attrs: []observe.Attr{observe.MS("kind", "sync_open"), observe.S("peer", c.Peer().Key.String())}})
+		defer func() {
+			e := observationEnd(ctx, requestErr)
+			e.Attrs = append(e.Attrs, requestAttrs...)
+			requestEnd(e)
+		}()
+	}
 	var opts []keywire.StreamOption
 	if s.syncCompress {
 		opts = append(opts, keywire.WithCompression())
 	}
 	st, err := c.OpenExtensionStream(ctx, s.opts.Service, opts...)
 	if err != nil {
+		requestErr = err
 		return
+	}
+	if requestEnd != nil {
+		requestAttrs = streamAttrs(st)
 	}
 	st.SetWriteCompression(false)
 	stop := context.AfterFunc(ctx, func() { st.Reset(codeRefused) })
 	defer stop()
 	if err := s.exchange(ctx, c, newConv(st, s.frame, s.dec), nil); err != nil {
+		requestErr = err
 		st.Reset(codeInvalid)
 		return
 	}
@@ -143,6 +163,9 @@ func (s *State) serveSync(ctx context.Context, c *keywire.Conn, x *conv, open *s
 	case cs.slots <- struct{}{}:
 		defer func() { <-cs.slots }()
 	default:
+		if s.opts.Observer != nil {
+			s.busy(ctx, "syncs_per_conn", "sync_open")
+		}
 		x.st.Reset(codeRefused)
 		return
 	}
@@ -209,7 +232,33 @@ type digests = [stateshared.Buckets][32]byte
 
 // exchange runs one anti-entropy exchange on x: as its opener if open is
 // nil, else answering open (spec/state.md, 5.3).
-func (s *State) exchange(ctx context.Context, c *keywire.Conn, x *conv, open *statepb.SyncSummary) error {
+func (s *State) exchange(ctx context.Context, c *keywire.Conn, x *conv, open *statepb.SyncSummary) (result error) {
+	if s.opts.Observer != nil {
+		counts := &syncObservation{}
+		x.syncCounts = counts
+		ctx = context.WithValue(ctx, syncObservationKey{}, counts)
+		side, trigger, triggers := "responder", "request", "request"
+		if open == nil {
+			side = "opener"
+			cs := s.conn(c)
+			mask := syncTriggerRound
+			if cs != nil {
+				cs.runner.mu.Lock()
+				mask = cs.runner.active
+				cs.runner.mu.Unlock()
+			}
+			trigger, triggers = syncTriggers(mask)
+		}
+		attrs := append(streamAttrs(x.st), observe.S("peer", c.Peer().Key.String()), observe.MS("side", side), observe.MS("trigger", trigger), observe.S("triggers", triggers))
+		var end observe.EndFunc
+		ctx, end = s.opts.Observer.Start(ctx, observe.Op{Name: "state.sync", Attrs: attrs})
+		ctx = context.WithValue(ctx, observationAttrsKey{}, streamAttrs(x.st))
+		defer func() {
+			e := observationEnd(ctx, result)
+			e.Attrs = append(e.Attrs, observe.I("sent", counts.sent), observe.I("received", counts.received), observe.I("merged", counts.merged), observe.I("purged", counts.purged))
+			end(e)
+		}()
+	}
 	var colls []string
 	var remote map[string]digests
 	if open == nil {
@@ -467,7 +516,8 @@ func (s *State) merge(ctx context.Context, c sharer, d *collDecl, entries []stat
 	if len(entries) == 0 {
 		return nil
 	}
-	return s.updateTx(ctx, func(t *stateTx) error {
+	var merged int64
+	err := s.updatePurpose(ctx, "merge", func(t *stateTx) error {
 		if !s.stillShares(c, d.Name) {
 			return errSync
 		}
@@ -494,22 +544,42 @@ func (s *State) merge(ctx context.Context, c sharer, d *collDecl, entries []stat
 				return err
 			}
 			t.touched[d.Name] = d
+			if s.opts.Observer != nil {
+				merged++
+			}
 		}
 		return nil
 	})
+	if err == nil && s.opts.Observer != nil {
+		if counts, ok := ctx.Value(syncObservationKey{}).(*syncObservation); ok {
+			counts.merged += merged
+		}
+	}
+	return err
 }
 
 // testHookPurge, set only by tests, runs as purgeLapsed starts.
 var testHookPurge func()
 
 // purgeLapsed purges the deletions of collections older than Retention.
-func (s *State) purgeLapsed(ctx context.Context, collections []string) error {
+func (s *State) purgeLapsed(ctx context.Context, collections []string) (result error) {
+	var began time.Time
+	var wait time.Duration
+	if s.opts.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = startObservation(s.opts.Observer, ctx, observe.Op{Name: "state.update", Attrs: []observe.Attr{observe.MS("purpose", "purge")}})
+		began = time.Now()
+		defer func() { e := observationEnd(ctx, result); e.Attrs = append(e.Attrs, observe.D("wait", wait)); end(e) }()
+	}
 	if testHookPurge != nil {
 		testHookPurge()
 	}
 	// The update lock is taken before choosing, so no write can replace a
 	// chosen tombstone before it is purged.
 	s.update.Lock()
+	if s.opts.Observer != nil {
+		wait = time.Since(began)
+	}
 	defer s.update.Unlock()
 	if err := s.stopped(); err != nil {
 		return err
@@ -550,6 +620,11 @@ func (s *State) purgeLapsed(ctx context.Context, collections []string) error {
 		if sc := s.shared[name]; sc.open {
 			for _, id := range ids {
 				sc.index.Remove(id)
+				if s.opts.Observer != nil {
+					if counts, ok := ctx.Value(syncObservationKey{}).(*syncObservation); ok {
+						counts.purged++
+					}
+				}
 			}
 		}
 		keys = append(keys, rowsKey(name))
@@ -563,14 +638,15 @@ func (s *State) purgeLapsed(ctx context.Context, collections []string) error {
 // goroutine while idle. Asks that come while one runs, or before the
 // runner starts, fold into one more run.
 type runner struct {
-	mu       sync.Mutex
-	run      func()
-	due      func() bool
-	interval time.Duration
-	timer    *time.Timer
-	running  bool
-	again    bool
-	stopped  bool
+	pending, active uint8
+	mu              sync.Mutex
+	run             func()
+	due             func() bool
+	interval        time.Duration
+	timer           *time.Timer
+	running         bool
+	again           bool
+	stopped         bool
 }
 
 // start runs run when asked, now if now is set, and every interval while
@@ -583,6 +659,9 @@ func (r *runner) start(run func(), due func() bool, interval time.Duration, now 
 	}
 	r.run, r.due, r.interval = run, due, interval
 	r.timer = time.AfterFunc(interval, r.tick)
+	if now {
+		r.pending |= syncTriggerConnect
+	}
 	if now || r.again {
 		r.again = false
 		r.goLocked()
@@ -598,14 +677,16 @@ func (r *runner) tick() {
 	r.timer.Reset(r.interval)
 	r.mu.Unlock()
 	if r.due() {
-		r.ask()
+		r.askTrigger(syncTriggerRound)
 	}
 }
 
-// ask has the runner run once more, after any run in progress.
-func (r *runner) ask() {
+// askTrigger has the runner run once more, after any run in progress,
+// noting why.
+func (r *runner) askTrigger(trigger uint8) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pending |= trigger
 	switch {
 	case r.stopped:
 	case r.run == nil || r.running:
@@ -617,6 +698,7 @@ func (r *runner) ask() {
 
 func (r *runner) goLocked() {
 	r.running = true
+	r.active, r.pending = r.pending, 0
 	go r.loop()
 }
 
@@ -630,6 +712,7 @@ func (r *runner) loop() {
 			return
 		}
 		r.again = false
+		r.active, r.pending = r.pending, 0
 		r.mu.Unlock()
 	}
 }
@@ -643,3 +726,9 @@ func (r *runner) stop() {
 		r.timer.Stop()
 	}
 }
+
+const (
+	syncTriggerConnect uint8 = 1 << iota
+	syncTriggerChange
+	syncTriggerRound
+)

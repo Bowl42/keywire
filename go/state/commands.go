@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // CommandHandler executes a command inside call.Tx. Returning a
@@ -105,8 +106,8 @@ func (c *commands) meta(s *State) OutcomeMeta {
 }
 
 var (
-	errRecorded = errors.New("recorded")
-	errNoRoom   = errors.New("no room")
+	errRecorded = &controlOutcome{"recorded", observe.ClassOK}
+	errNoRoom   = &controlOutcome{"no room", observe.ClassBusy}
 )
 
 // command runs one command once per key and returns its outcome, or the
@@ -173,9 +174,19 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 		if f.digest != digest {
 			return Outcome{}, errConflict
 		}
+		var keyEnd observe.EndFunc
+		if s.opts.Observer != nil {
+			_, keyEnd = startObservation(s.opts.Observer, hctx, observe.Op{Name: "state.key"})
+		}
 		select {
 		case <-f.done:
+			if keyEnd != nil {
+				keyEnd(observe.End{Class: observe.ClassOK})
+			}
 		case <-hctx.Done():
+			if keyEnd != nil {
+				keyEnd(observationEnd(hctx, hctx.Err()))
+			}
 			// The command in flight may still commit: this one's outcome
 			// is unknown, never timeout, which tells the client nothing
 			// committed.
@@ -194,6 +205,9 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 	}
 	if len(c.inflight) >= s.limits.Commanding {
 		c.mu.Unlock()
+		if s.opts.Observer != nil {
+			s.busy(ctx, "commanding", "command")
+		}
 		return Outcome{}, errBusy
 	}
 	f := &flight{name: name, digest: digest, done: make(chan struct{})}
@@ -232,7 +246,7 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 	failed := false
 	for expired := false; ; expired = true {
 		var recorded Outcome
-		err = s.updateTx(ctx, func(t *stateTx) error {
+		err = s.updatePurpose(ctx, "command", func(t *stateTx) error {
 			o, ok, err := t.st.Outcome(key)
 			if err != nil {
 				return err
@@ -255,7 +269,7 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 				c.mu.Unlock()
 			}
 			call.Tx = t
-			herr := h(hctx, call)
+			herr := s.commandHandler(t.ctx, hctx, h, call)
 			// Nothing the handler kept may write once it returned.
 			t.sealNative()
 			if herr != nil {
@@ -287,6 +301,9 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 			}
 			continue
 		case errors.Is(err, errNoRoom):
+			if s.opts.Observer != nil {
+				s.busy(ctx, "outcomes", "command")
+			}
 			return Outcome{}, errBusy
 		case err == nil:
 			release(true)
@@ -298,7 +315,7 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 	if errors.As(err, &rej) && validCode(rej.Code) && validMessage(rej.Message) {
 		failed = false
 		out = Outcome{Name: call.Name, Digest: digest, Rejected: true, Code: rej.Code, Message: rej.Message}
-		err = s.updateTx(ctx, func(t *stateTx) error {
+		err = s.updatePurpose(ctx, "rejection", func(t *stateTx) error {
 			out.At = c.clock()
 			if err := t.st.PutOutcome(key, out); err != nil {
 				return err
@@ -409,9 +426,18 @@ func (s *State) readOutcome(ctx context.Context, role Access, key CommandKey, au
 }
 
 // expire drops at most 64 expired outcomes, in a transaction of its own.
-func (s *State) expire(ctx context.Context) error {
+func (s *State) expire(ctx context.Context) (result error) {
 	c := &s.cmd
 	dropped := 0
+	if s.opts.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = startObservation(s.opts.Observer, ctx, observe.Op{Name: "state.outcomes.drop"})
+		defer func() {
+			e := observationEnd(ctx, result)
+			e.Attrs = append(e.Attrs, observe.I("dropped", int64(dropped)))
+			end(e)
+		}()
+	}
 	err := s.updateTx(ctx, func(t *stateTx) error {
 		var before uint64
 		if now := c.clock(); now > c.ageMs {

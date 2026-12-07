@@ -7,6 +7,7 @@ import (
 	"time"
 
 	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // Kind is a kind of request Authorize is asked about.
@@ -61,10 +62,11 @@ func forbidden(reason error) error {
 // callbacks at once, each holding its slot until it returns, and at most
 // queue checks waiting for one (spec/state.md, section 6).
 type authorizer struct {
-	fn      func(ctx context.Context, r AuthRequest) error
-	timeout time.Duration
-	slots   chan struct{}
-	queue   int
+	observer observe.Observer
+	fn       func(ctx context.Context, r AuthRequest) error
+	timeout  time.Duration
+	slots    chan struct{}
+	queue    int
 
 	mu      sync.Mutex
 	waiting int
@@ -73,16 +75,38 @@ type authorizer struct {
 }
 
 func newAuthorizer(o *Options, l Limits) *authorizer {
-	return &authorizer{fn: o.Authorize, timeout: o.AuthorizeTimeout, slots: make(chan struct{}, l.Authorizing), queue: l.AuthorizeQueue}
+	return &authorizer{observer: o.Observer, fn: o.Authorize, timeout: o.AuthorizeTimeout, slots: make(chan struct{}, l.Authorizing), queue: l.AuthorizeQueue}
 }
 
 // ask asks Authorize about r: nil if it allows, else the reason it is
 // refused. One deadline, AuthorizeTimeout from now, covers the wait for a
 // slot and the call; at it the check is refused at once, even if the
 // callback still runs.
-func (a *authorizer) ask(ctx context.Context, r AuthRequest) error {
+func (a *authorizer) ask(ctx context.Context, r AuthRequest) (result error) {
 	if a.fn == nil {
 		return nil
+	}
+	var end observe.EndFunc
+	var queued time.Duration
+	var began time.Time
+	if a.observer != nil {
+		op := observe.Op{Name: "state.authorize"}
+		if link, ok := ctx.Value(authorizationLinkKey{}).(context.Context); ok {
+			op.Links = []context.Context{link}
+		}
+		ctx, end = startObservation(a.observer, ctx, op)
+		began = time.Now()
+		defer func() {
+			if queued == 0 {
+				queued = time.Since(began)
+			}
+			e := observationEnd(ctx, result)
+			e.Attrs = append(e.Attrs, observe.D("queued", queued))
+			if e.Class == observe.ClassError {
+				e.Class = observe.ClassRefused
+			}
+			end(e)
+		}()
 	}
 	// The callback's context ends at the deadline, or once ask returns.
 	ctx, cancel := context.WithTimeout(ctx, a.timeout)
@@ -93,6 +117,9 @@ func (a *authorizer) ask(ctx context.Context, r AuthRequest) error {
 		a.mu.Lock()
 		if a.waiting >= a.queue {
 			a.mu.Unlock()
+			if a.observer != nil {
+				a.observer.Event(ctx, observe.Event{Name: "state.busy", Attrs: []observe.Attr{observe.MS("limit", "authorize_queue"), observe.MS("kind", r.Kind.String())}})
+			}
 			return errAuthQueueFull
 		}
 		a.waiting++
@@ -109,6 +136,9 @@ func (a *authorizer) ask(ctx context.Context, r AuthRequest) error {
 		if err != nil {
 			return err
 		}
+	}
+	if end != nil {
+		queued = time.Since(began)
 	}
 	a.mu.Lock()
 	a.running++
@@ -136,8 +166,24 @@ func (a *authorizer) ask(ctx context.Context, r AuthRequest) error {
 
 // call runs Authorize, a panic in it refusing.
 func (a *authorizer) call(ctx context.Context, r AuthRequest) (err error) {
+	var panicked bool
+	if a.observer != nil {
+		var end observe.EndFunc
+		ctx, end = startObservation(a.observer, ctx, observe.Op{Name: "state.authorize.callback", Root: true, Links: []context.Context{ctx}})
+		defer func() {
+			e := observationEnd(ctx, err)
+			if panicked {
+				e.Class, e.Detail = observe.ClassError, "panic"
+			}
+			if err != nil && !panicked {
+				e.Class = observe.ClassRefused
+			}
+			end(e)
+		}()
+	}
 	defer func() {
 		if recover() != nil {
+			panicked = true
 			err = errors.New("keywire: state Authorize panicked")
 		}
 	}()
@@ -192,6 +238,7 @@ type rechecks struct {
 // nothing unless checked at the current revisions (spec/state.md, section
 // 6).
 type guard struct {
+	ctx    context.Context
 	s      *State
 	c      *keywire.Conn
 	st     *keywire.Stream
@@ -220,7 +267,7 @@ type guard struct {
 // stream's ctx ends, with the refusal as cause, when a check refuses it.
 func (s *State) guard(ctx context.Context, c *keywire.Conn, st *keywire.Stream, peer keywire.Peer, kind Kind, name string, access func() Access) (*guard, context.Context) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	g := &guard{s: s, c: c, st: st, peer: peer, now: peer, kind: kind, name: name, access: access, cancel: cancel, changed: make(chan struct{}), ended: make(chan struct{})}
+	g := &guard{ctx: ctx, s: s, c: c, st: st, peer: peer, now: peer, kind: kind, name: name, access: access, cancel: cancel, changed: make(chan struct{}), ended: make(chan struct{})}
 	r := &s.rechecks
 	r.mu.Lock()
 	r.streams[g] = struct{}{}
@@ -279,6 +326,13 @@ func (g *guard) run() {
 		g.mu.Lock()
 		switch {
 		case err != nil:
+			if g.s.opts.Observer != nil {
+				stage := "authorize"
+				if g.passed {
+					stage = "recheck"
+				}
+				g.s.refused(g.ctx, g.kind.String(), stage, g.peer.Role == keywire.RoleGuest)
+			}
 			g.refused, g.checking = err, false
 			g.signalLocked()
 			writing := g.writing
@@ -333,7 +387,7 @@ func (g *guard) check() (keywire.Peer, error) {
 		return keywire.Peer{}, context.Canceled
 	default:
 	}
-	ctx, cancel := context.WithCancel(g.s.ctx)
+	ctx, cancel := context.WithCancel(g.authorizationContext())
 	defer cancel()
 	go func() {
 		select {
@@ -540,4 +594,19 @@ func (s *State) peerNow(c *keywire.Conn, peer keywire.Peer) (keywire.Peer, Acces
 		return peer, Nodes, true
 	}
 	return peer, Members, true
+}
+
+// Authorization retains the State lifetime and values. Link the request without
+// inheriting its cancellation, deadline, or application values.
+type authorizationLinkKey struct{}
+
+func (g *guard) authorizationContext() context.Context {
+	ctx := g.s.ctx
+	if g.s.opts.Observer != nil {
+		ctx = context.WithValue(ctx, authorizationLinkKey{}, g.ctx)
+		if attrs := g.ctx.Value(observationAttrsKey{}); attrs != nil {
+			ctx = context.WithValue(ctx, observationAttrsKey{}, attrs)
+		}
+	}
+	return ctx
 }
