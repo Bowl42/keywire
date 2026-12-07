@@ -61,6 +61,13 @@ func (n *Network) guestSlotLocked(c *Conn) bool {
 			network++
 		}
 	}
+	if n.cfg.Observer != nil {
+		if total >= n.cfg.Limits.GuestConns {
+			n.limitObserved("GuestConns", c.peer.Key)
+		} else if network >= n.cfg.Limits.GuestConnsPerNetwork {
+			n.limitObserved("GuestConnsPerNetwork", c.peer.Key)
+		}
+	}
 	return total < n.cfg.Limits.GuestConns && network < n.cfg.Limits.GuestConnsPerNetwork
 }
 
@@ -83,6 +90,9 @@ func (c *Conn) expireGuest() {
 		defer timer.Stop()
 		select {
 		case <-timer.C:
+			if c.observer != nil {
+				c.terminalObserved("revoked")
+			}
 			_ = c.Close()
 		case <-c.Done():
 		}
@@ -113,6 +123,9 @@ func (n *Network) CloseGuests(share [16]byte) {
 	// Whom the Node admits changed: extensions check their guests again.
 	n.raiseFeeds()
 	for _, c := range conns {
+		if c.observer != nil {
+			c.terminalObserved("revoked")
+		}
 		_ = c.Close()
 	}
 }

@@ -31,6 +31,9 @@ type Owner struct {
 }
 
 type state struct {
+	attempt int
+	waited  time.Duration
+
 	owner  Owner
 	flight bool
 	delay  time.Duration
@@ -40,6 +43,9 @@ type state struct {
 }
 
 type Scheduler struct {
+	// Observe enables acquisition metadata; it is fixed before use.
+	Observe bool
+
 	self     Key
 	now      func() time.Time
 	random   func() float64
@@ -111,13 +117,22 @@ func (s *Scheduler) ResetAll() {
 }
 
 func (s *Scheduler) reset(p *state) {
+	if s.Observe {
+		p.attempt = 0
+		p.waited = 0
+	}
 	p.delay = 0
 	p.due = time.Time{}
 }
 
 func (s *Scheduler) backoff(p *state) {
 	p.delay = min(max(2*time.Second, p.delay*2), 5*time.Minute)
-	p.due = s.now().Add(time.Duration(float64(p.delay) * (0.8 + 0.4*s.random())))
+	delay := time.Duration(float64(p.delay) * (0.8 + 0.4*s.random()))
+	p.due = s.now().Add(delay)
+	if s.Observe {
+		p.attempt++
+		p.waited = delay
+	}
 }
 
 // Due returns rounds in roster order, and the earliest future retry, if any.
@@ -142,7 +157,13 @@ func (s *Scheduler) Due() ([]Round, time.Time) {
 			continue
 		}
 		p.flight = true
-		rounds = append(rounds, Round{Key: key, endpoints: endpoints, Relays: p.owner.Relays})
+		r := Round{Key: key, endpoints: endpoints, Relays: p.owner.Relays}
+		if s.Observe {
+			r.Attempt = p.attempt
+			r.Delay = p.waited
+			r.Due = p.due
+		}
+		rounds = append(rounds, r)
 	}
 	return rounds, next
 }
@@ -158,6 +179,9 @@ func (s *Scheduler) Complete(key Key, success bool) {
 		return
 	}
 	if success {
+		if s.Observe {
+			p.attempt = 0
+		}
 		// The backoff stays until the connection proves stable.
 		p.since = s.now()
 		return
@@ -170,10 +194,18 @@ func (s *Scheduler) upgrade(p *state) {
 }
 
 func (s *Scheduler) retry(p *state, after time.Duration) {
-	p.due = s.now().Add(time.Duration(float64(after) * (0.8 + 0.4*s.random())))
+	delay := time.Duration(float64(after) * (0.8 + 0.4*s.random()))
+	p.due = s.now().Add(delay)
+	if s.Observe {
+		p.waited = delay
+	}
 }
 
 type Round struct {
+	Attempt int
+	Delay   time.Duration
+	Due     time.Time
+
 	Relays    []string
 	Key       Key
 	endpoints []string

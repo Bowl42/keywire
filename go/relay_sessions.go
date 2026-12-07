@@ -38,6 +38,9 @@ func (n *Network) runRelays() {
 					e.cancel()
 				}
 				if e.conn != nil {
+					if e.conn.observer != nil {
+						e.conn.terminalObserved("idle")
+					}
 					_ = e.conn.Close()
 				}
 			}
@@ -65,6 +68,9 @@ func (n *Network) runRelays() {
 			}
 			if !wanted && e.refs == 0 && e.ready == nil && (e.conn == nil || time.Since(e.idle) >= relayIdle && e.conn.sess.StreamCount() == 0) {
 				if e.conn != nil {
+					if e.conn.observer != nil {
+						e.conn.terminalObserved("idle")
+					}
 					_ = e.conn.Close()
 				}
 				delete(r.entries, url)
@@ -85,6 +91,9 @@ func (n *Network) runRelays() {
 					e.cancel()
 				}
 				if e.conn != nil {
+					if e.conn.observer != nil {
+						e.conn.terminalObserved("network_closed")
+					}
 					_ = e.conn.Close()
 				}
 			}
@@ -164,6 +173,9 @@ func (n *Network) startRelayLocked(e *relayEntry, peer bool) {
 		select {
 		case <-n.done:
 			if c != nil {
+				if c.observer != nil {
+					c.terminalObserved("network_closed")
+				}
 				_ = c.Close()
 			}
 		default:

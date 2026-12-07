@@ -129,6 +129,9 @@ func (n *Network) Watch(ctx context.Context, f func([]PeerState)) {
 func (n *Network) peersMoved() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.cfg.Observer != nil {
+		n.pathsObservedLocked()
+	}
 	for w := range n.watchers {
 		select {
 		case w <- struct{}{}:

@@ -37,6 +37,9 @@ var (
 // producing it and the transport sending it. Nothing waits for later
 // writes, and no timer is involved: the gap only chooses who encodes.
 type Queue struct {
+	// ObserveWait, installed before writes, reports queue waits.
+	ObserveWait func(bool, time.Duration)
+
 	w          *Writer
 	closeWrite func() error
 
@@ -149,7 +152,7 @@ func (q *Queue) Write(p []byte) (int, error) {
 			if expired(q.deadline) {
 				return written, os.ErrDeadlineExceeded
 			}
-			q.cond.Wait()
+			q.wait()
 		}
 		switch {
 		case q.err != nil:
@@ -166,7 +169,7 @@ func (q *Queue) Write(p []byte) (int, error) {
 				if expired(q.deadline) {
 					return written, os.ErrDeadlineExceeded
 				}
-				q.cond.Wait()
+				q.wait()
 			}
 			switch {
 			case q.err != nil:
@@ -361,7 +364,7 @@ func (q *Queue) Drain() error {
 		if expired(q.deadline) {
 			return os.ErrDeadlineExceeded
 		}
-		q.cond.Wait()
+		q.wait()
 	}
 	return q.err
 }
@@ -372,7 +375,18 @@ func (q *Queue) Flush() error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for q.running {
-		q.cond.Wait()
+		q.wait()
 	}
 	return q.err
+}
+
+func (q *Queue) wait() {
+	if q.ObserveWait == nil {
+		q.cond.Wait()
+		return
+	}
+	start := time.Now()
+	q.ObserveWait(true, 0)
+	q.cond.Wait()
+	q.ObserveWait(false, time.Since(start))
 }

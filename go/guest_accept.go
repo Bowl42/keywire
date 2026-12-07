@@ -70,6 +70,9 @@ func (n *Network) acceptInvite(ctx context.Context, c *Conn, request *wirepb.Inv
 	n.mu.Lock()
 	if n.inviteBusy[token.Share] || len(n.inviteBusy) >= n.cfg.Limits.GuestConns {
 		n.mu.Unlock()
+		if n.cfg.Observer != nil {
+			n.limitObserved("GuestConns", c.peer.Key)
+		}
 		return nil, ErrBusy
 	}
 	n.inviteBusy[token.Share] = true

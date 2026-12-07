@@ -33,6 +33,9 @@ func (e *ResetError) Error() string {
 // connection surface on later calls. Read and Write may run concurrently;
 // concurrent Writes are serialized. Deadlines work as net.Conn's do.
 type Stream struct {
+	observed          *streamObservation
+	bytesIn, bytesOut int64
+
 	id   uint64
 	s    *Session
 	cond *sync.Cond
@@ -96,6 +99,10 @@ func (st *Stream) Reserve(n int, patient bool) (bool, error) {
 	s := st.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var waitStart time.Time
+	if s.cfg.Observer != nil {
+		defer st.finishCreditObserved(&waitStart)
+	}
 	want := uint64(n)
 	waited := false
 	for (st.sendWindow < want || s.connSend < want) && st.err == nil && !st.closeWrite {
@@ -106,7 +113,15 @@ func (st *Stream) Reserve(n int, patient bool) (bool, error) {
 			s.armStallLocked()
 		}
 		waited = true
-		st.cond.Wait()
+		if s.cfg.Observer != nil {
+			st.beginCreditObserved(&waitStart)
+			st.cond.Wait()
+		} else {
+			st.cond.Wait()
+		}
+	}
+	if s.cfg.Observer != nil {
+		st.finishCreditObserved(&waitStart)
 	}
 	if st.err != nil {
 		return waited, st.err
@@ -200,6 +215,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 	s := st.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var waitStart time.Time
+	if s.cfg.Observer != nil {
+		defer st.finishCreditObserved(&waitStart)
+	}
 	written := 0
 	for len(p) > 0 {
 		for (st.sendWindow == 0 || s.connSend == 0) && st.err == nil && !st.closeWrite {
@@ -209,7 +228,15 @@ func (st *Stream) Write(p []byte) (int, error) {
 			if s.connSend == 0 {
 				s.armStallLocked()
 			}
-			st.cond.Wait()
+			if s.cfg.Observer != nil {
+				st.beginCreditObserved(&waitStart)
+				st.cond.Wait()
+			} else {
+				st.cond.Wait()
+			}
+		}
+		if s.cfg.Observer != nil {
+			st.finishCreditObserved(&waitStart)
 		}
 		if st.err != nil {
 			return written, st.err
@@ -425,6 +452,12 @@ func (st *Stream) OnEnd(f func()) {
 
 func (st *Stream) removeLocked() {
 	st.finishServiceLocked()
+	if st.removed {
+		return
+	}
+	if st.s.cfg.Observer != nil {
+		st.endObserved("")
+	}
 	st.removed = true
 	if f := st.onEnd; f != nil {
 		st.onEnd = nil

@@ -7,9 +7,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // Records is an ordered, reliable record channel. Session calls WriteRecord
@@ -27,6 +30,11 @@ type Records interface {
 }
 
 type Config struct {
+	Observer     observe.Observer
+	ConnID, Peer string
+	// OnTerminal records the first terminal cause at its source.
+	OnTerminal func(string)
+
 	// Services route the core services; they are installed before the read
 	// loop starts.
 	Services [CoreServices]func(*Stream)
@@ -255,6 +263,9 @@ func (s *Session) openStream(ctx context.Context, prefix []byte, encoding byte) 
 		return nil, ErrGoingAway
 	}
 	if len(s.streams) >= s.cfg.MaxStreams {
+		if s.cfg.Observer != nil {
+			s.limitObserved("MaxStreams")
+		}
 		return nil, ErrTooManyStreams
 	}
 	need := uint64(len(prefix))
@@ -280,11 +291,20 @@ func (s *Session) openStream(ctx context.Context, prefix []byte, encoding byte) 
 		return nil, ErrGoingAway
 	}
 	if len(s.streams) >= s.cfg.MaxStreams {
+		if s.cfg.Observer != nil {
+			s.limitObserved("MaxStreams")
+		}
 		return nil, ErrTooManyStreams
 	}
 	st := newStream(s, s.nextID)
 	s.nextID += 2
 	s.streams[st.id] = st
+	if s.cfg.Observer != nil {
+		if len(prefix) > 0 {
+			st.service, st.gotService = prefix[0], true
+		}
+		st.beginObserved("local")
+	}
 	st.needOpen = true
 	st.encoding = encoding
 	st.out.Write(prefix)
@@ -311,6 +331,24 @@ func (s *Session) fail(err error) {
 		s.mu.Unlock()
 		return
 	}
+	if s.cfg.OnTerminal != nil {
+		reason := "transport"
+		switch {
+		case errors.Is(err, ErrClosed):
+			reason = "closed"
+		case errors.Is(err, ErrDrained):
+			reason = "drained"
+		case errors.Is(err, ErrTimeout):
+			reason = "idle"
+		case errors.Is(err, ErrStalled):
+			reason = "stalled"
+		case errors.Is(err, ErrProtocol):
+			reason = "protocol"
+		case errors.Is(err, io.EOF):
+			reason = "remote_closed"
+		}
+		s.cfg.OnTerminal(reason)
+	}
 	// Once this side went away and its streams all ended, nothing of its
 	// own is lost however the path ends: a drained peer closes it as soon
 	// as it has everything, perhaps before this side read the peer's
@@ -319,8 +357,12 @@ func (s *Session) fail(err error) {
 		err = ErrDrained
 	}
 	s.err = err
+
 	s.openCond.Broadcast()
 	for _, st := range s.streams {
+		if s.cfg.Observer != nil {
+			st.endObserved("conn_ended")
+		}
 		if f := st.onEnd; f != nil {
 			st.onEnd = nil
 			go f()
@@ -529,6 +571,9 @@ func (s *Session) fillRecordLocked(b []byte) []byte {
 			p := st.out.Peek(min(quantum-sent, room()-dataHeader))
 			b = appendFrame(b, frame{typ: frameData, stream: st.id, data: p})
 			st.out.Discard(len(p))
+			if s.cfg.Observer != nil {
+				st.bytesOut += int64(len(p))
+			}
 			sent += len(p)
 		}
 		if st.out.Len() == 0 && st.closeWrite && !st.finWritten {
@@ -718,6 +763,9 @@ func (s *Session) handleLocked(f frame) error {
 			return errors.New("data beyond stream window")
 		}
 		st.recvWindow -= uint64(len(f.data))
+		if s.cfg.Observer != nil {
+			st.bytesIn += int64(len(f.data))
+		}
 		if st.serviceTimer != nil && len(f.data) > 0 {
 			// The service byte, then on a session with Encodings the
 			// encoding byte, perhaps in a later frame: the stream is
@@ -725,6 +773,9 @@ func (s *Session) handleLocked(f frame) error {
 			data := f.data
 			if !st.gotService {
 				st.service, st.gotService = data[0], true
+				if s.cfg.Observer != nil {
+					st.eventObserved("keywire.stream.service", nil)
+				}
 				data = data[1:]
 				st.credit++
 				s.creditConnLocked(1)
@@ -786,11 +837,21 @@ func (s *Session) handleOpenLocked(id uint64) error {
 		return errors.New("too many refused streams")
 	}
 	if len(s.streams) >= s.cfg.MaxStreams || len(s.accept)+s.pendingServices >= cap(s.accept) {
+		if s.cfg.Observer != nil {
+			limit := "AcceptBacklog"
+			if len(s.streams) >= s.cfg.MaxStreams {
+				limit = "MaxStreams"
+			}
+			s.limitObserved(limit)
+		}
 		s.queueResetLocked(id, CodeRefused)
 		return nil
 	}
 	st := newStream(s, id)
 	s.streams[id] = st
+	if s.cfg.Observer != nil {
+		st.beginObserved("remote")
+	}
 	if s.cfg.ServiceTimeout > 0 {
 		s.pendingServices++
 		st.serviceTimer = time.AfterFunc(s.cfg.ServiceTimeout, func() {

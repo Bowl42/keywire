@@ -86,7 +86,7 @@ func dialGuestPath(ctx context.Context, path msgPath, cfg Config, network Networ
 	if err != nil {
 		return nil, err
 	}
-	setup := []func(*Conn, *mux.Config){func(c *Conn, _ *mux.Config) { c.mode = cfg.Compression }}
+	setup := []func(*Conn, *mux.Config){func(c *Conn, mc *mux.Config) { c.mode = cfg.Compression; cfg.observeConn(c, mc) }}
 	if share != nil {
 		setup = append(setup, withGuestExtensions(cfg.Limits.ExtensionStreams))
 	}

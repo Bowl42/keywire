@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 func (n *Network) acceptForward(carrier *Conn, st *mux.Stream) {
@@ -24,14 +25,37 @@ func (n *Network) acceptForward(carrier *Conn, st *mux.Stream) {
 	}
 }
 
-func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release func()) *Conn {
-	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.Limits.HandshakeTimeout)
+func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release func()) (result *Conn) {
+	ctx := context.Background()
+	var failure error
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		route := "forwarded"
+		if carrier.relay {
+			route = "relayed"
+		}
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.accept", Attrs: []observe.Attr{observe.MS("route", route), observe.MS("transport", "stream")}})
+		defer func() {
+			e := n.acceptEnd(ctx, failure)
+			if result != nil {
+				e.Attrs = append(e.Attrs, observe.S("peer", result.peer.Key.String()))
+			} else if failure == nil {
+				e.Class = observe.ClassRefused
+			}
+			end(e)
+		}()
+	}
+	ctx, cancel := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
 	defer cancel()
 	path := newFramedStream(st)
 	first, err := path.ReadInto(ctx, nil)
 	// A relay brings devices and guests; a Node, which forwards no guest,
 	// devices alone.
 	if err != nil || len(first) < headerSize || first[0] != wireVersion || first[1] != patternIK && (first[1] != patternGuest || !carrier.relay) {
+		failure = err
+		if failure == nil {
+			failure = mux.ErrProtocol
+		}
 		return nil
 	}
 	cfg := n.cfg
@@ -39,6 +63,7 @@ func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release fu
 	cfg.guestEpoch = n.guestRevocation
 	hs, peer, err := acceptDevice(ctx, path, cfg, first[headerSize:], first[1])
 	if err != nil {
+		failure = err
 		return nil
 	}
 	peer.Forwarded = true

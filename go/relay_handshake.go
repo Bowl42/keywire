@@ -4,12 +4,12 @@ import (
 	"context"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/Bowl42/keywire/go/internal/noise"
 	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/strictpb"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/Bowl42/keywire/go/observe"
+	"google.golang.org/protobuf/proto"
 )
 
 const patternRelay byte = 4
@@ -139,10 +139,10 @@ func dialRelayHello(ctx context.Context, path msgPath, cfg Config, network Netwo
 	}
 	payload, err := hs.ReadMessage(second)
 	if err != nil {
-		return nil, err
+		return nil, handshakeError(ctx, observe.ClassProtocol, err)
 	}
 	if strictpb.Unmarshal(payload, &wirepb.RelayWelcome{}) != nil {
-		return nil, errHandshake
+		return nil, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 	}
 	payload, err = proto.Marshal(hello(hs.Hash()))
 	if err != nil {

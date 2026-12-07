@@ -22,6 +22,9 @@ const rosterRevokeTimeout = 2 * time.Second
 // connection's session, linkMu, the inbox's and the Network's, each
 // briefly. revoke is not called with any of them held.
 func (c *Conn) revoke() {
+	if c.observer != nil {
+		c.terminalObserved("revoked")
+	}
 	done := c.revokedChan()
 	if !c.revoking.CompareAndSwap(false, true) {
 		<-done

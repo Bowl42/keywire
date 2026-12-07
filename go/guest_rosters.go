@@ -446,6 +446,9 @@ func (n *Network) closeGuestNetwork(network NetworkID, refuse func(*Conn) bool) 
 	closed := false
 	for _, c := range conns {
 		if refuse(c) {
+			if c.observer != nil {
+				c.terminalObserved("revoked")
+			}
 			_ = c.Close()
 			closed = true
 		}

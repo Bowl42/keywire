@@ -2,11 +2,13 @@ package keywire
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 
 	"github.com/Bowl42/keywire/go/internal/mux"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // directNode is the connection new streams to the owner Node target open
@@ -38,6 +40,32 @@ func (n *Network) carrier(key Key) *Conn {
 }
 
 func (n *Network) serveForward(requester *Conn, st *mux.Stream) {
+	n.serveForwardSlot(requester, st, nil)
+}
+
+func (n *Network) serveForwardSlot(requester *Conn, st *mux.Stream, slot <-chan struct{}) {
+	var end observe.EndFunc
+	var operation context.Context
+	var carrier *Conn
+	var bytesIn, bytesOut int64
+	var pipeErr error
+	if n.cfg.Observer != nil {
+		defer func() {
+			if end == nil {
+				return
+			}
+			e := n.endObserved(operation, pipeErr)
+			if requester.revoking.Load() || carrier != nil && carrier.revoking.Load() {
+				e.Class = observe.ClassRefused
+			}
+			e.Attrs = append(e.Attrs, observe.I("bytes_in", bytesIn), observe.I("bytes_out", bytesOut))
+			end(e)
+		}()
+	}
+
+	if slot != nil {
+		defer func() { <-slot; n.forward.active.Add(-1) }()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), serviceTimeout)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { st.Reset(CodeCancel) })
@@ -51,13 +79,13 @@ func (n *Network) serveForward(requester *Conn, st *mux.Stream) {
 	_, _, ok := n.cfg.Roster.Admit(target)
 	if !ok || target == n.cfg.Keypair.Public || target == requester.Peer().Key {
 		stop()
-		st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_NOT_ADMITTED))
+		n.replyForward(requester, st, target, wirepb.ForwardStatus_FORWARD_STATUS_NOT_ADMITTED)
 		return
 	}
-	carrier := n.carrier(target)
+	carrier = n.carrier(target)
 	if carrier == nil {
 		stop()
-		st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE))
+		n.replyForward(requester, st, target, wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE)
 		return
 	}
 	// The forward is bound to both ends before its second leg opens: a
@@ -74,19 +102,22 @@ func (n *Network) serveForward(requester *Conn, st *mux.Stream) {
 	unlinkCarrier, ok := carrier.onRevoke(f.end)
 	if !ok {
 		stop()
-		st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE))
+		n.replyForward(requester, st, target, wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE)
 		return
 	}
 	defer unlinkCarrier()
 	path, err := f.open(ctx, carrier)
 	if err != nil {
 		stop()
-		st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE))
+		n.replyForward(requester, st, target, wirepb.ForwardStatus_FORWARD_STATUS_UNREACHABLE)
 		return
 	}
 	defer path.Reset(CodeCancel)
 	if n.forward.opened != nil {
 		n.forward.opened(st, path)
+	}
+	if n.cfg.Observer != nil {
+		n.forwardStatusObserved(requester, target, "ok")
 	}
 	if _, err := st.Write([]byte{byte(wirepb.ForwardStatus_FORWARD_STATUS_OK)}); err != nil {
 		st.Reset(CodeCancel)
@@ -96,7 +127,10 @@ func (n *Network) serveForward(requester *Conn, st *mux.Stream) {
 		st.Reset(CodeCancel)
 		return
 	}
-	n.pipeForward(requester, carrier, st, path)
+	if n.cfg.Observer != nil {
+		operation, end = n.cfg.Observer.Start(context.Background(), observe.Op{Name: "keywire.forward", Attrs: []observe.Attr{observe.S("peer", requester.peer.Key.String()), observe.S("target", target.String())}})
+	}
+	bytesIn, bytesOut, pipeErr = n.pipeForward(requester, carrier, st, path)
 }
 
 // forwardLegs are the streams of one forward through this Node: the
@@ -138,8 +172,74 @@ func (f *forwardLegs) end() {
 	}
 }
 
-func (n *Network) pipeForward(requester, carrier *Conn, a, b *mux.Stream) {
-	pipeForward(requester, carrier, a, b, n.done, n.forward.observe)
+func (n *Network) pipeForward(requester, carrier *Conn, a, b *mux.Stream) (int64, int64, error) {
+	if n.cfg.Observer == nil {
+		pipeForward(requester, carrier, a, b, n.done, n.forward.observe)
+		return 0, 0, nil
+	}
+	return pipeForwardObserved(requester, carrier, a, b, n.done, n.forward.observe)
+}
+
+func pipeForwardObserved(requester, carrier *Conn, a, b *mux.Stream, done <-chan struct{}, observe func([]byte)) (in, out int64, resultErr error) {
+	type copied struct {
+		incoming bool
+		bytes    int64
+		err      error
+	}
+	finished := make(chan copied, 2)
+	copyStream := func(dst, src *mux.Stream, incoming bool) {
+		result := copied{incoming: incoming}
+		defer func() { finished <- result }()
+		buf := make([]byte, 32*1024)
+		for {
+			count, err := src.Read(buf)
+			if count > 0 {
+				if observe != nil {
+					observe(buf[:count])
+				}
+				written, writeErr := dst.Write(buf[:count])
+				result.bytes += int64(written)
+				if writeErr != nil {
+					result.err = writeErr
+					return
+				}
+			}
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					result.err = err
+				}
+				return
+			}
+		}
+	}
+	go copyStream(a, b, false)
+	go copyStream(b, a, true)
+	add := func(r copied) {
+		if r.incoming {
+			in += r.bytes
+		} else {
+			out += r.bytes
+		}
+	}
+	remaining := 2
+	select {
+	case r := <-finished:
+		add(r)
+		resultErr = r.err
+		remaining--
+	case <-requester.Done():
+		resultErr = requester.Err()
+	case <-carrier.Done():
+		resultErr = carrier.Err()
+	case <-done:
+		resultErr = ErrClosed
+	}
+	a.Reset(CodeCancel)
+	b.Reset(CodeCancel)
+	for range remaining {
+		add(<-finished)
+	}
+	return
 }
 
 func pipeForward(requester, carrier *Conn, a, b *mux.Stream, done <-chan struct{}, observe func([]byte)) {

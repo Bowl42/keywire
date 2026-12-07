@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/Bowl42/keywire/go/observe"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -31,25 +32,51 @@ const (
 func (n *Network) registerRTC(c *Conn) {
 	var busy atomic.Bool
 	c.registerService(rtcService, func(st *mux.Stream) {
-		if _, _, ok := n.cfg.Roster.Admit(c.Peer().Key); !ok || !busy.CompareAndSwap(false, true) {
-			st.Reset(CodeCancel)
+		if _, _, ok := n.cfg.Roster.Admit(c.peer.Key); !ok {
+			if n.cfg.Observer != nil {
+				n.refuseRTCObserved(c, st, observe.ClassRefused)
+			} else {
+				st.Reset(CodeCancel)
+			}
+			return
+		}
+		if !busy.CompareAndSwap(false, true) {
+			if n.cfg.Observer != nil {
+				n.refuseRTCObserved(c, st, observe.ClassBusy)
+			} else {
+				st.Reset(CodeCancel)
+			}
 			return
 		}
 		if n.rtcSetups.Add(1) > rtcSetups {
+			if n.cfg.Observer != nil {
+				n.limitObserved("rtc_setups", c.peer.Key)
+			}
 			n.rtcSetups.Add(-1)
 			busy.Store(false)
-			st.Reset(CodeCancel)
+			if n.cfg.Observer != nil {
+				n.refuseRTCObserved(c, st, observe.ClassBusy)
+			} else {
+				st.Reset(CodeCancel)
+			}
 			return
 		}
-		go func() {
-			defer func() { n.rtcSetups.Add(-1); busy.Store(false) }()
-			n.serveRTC(c, st)
-		}()
+		go n.serveRTC(c, st, &busy)
 	})
 }
 
-func (n *Network) serveRTC(signaling *Conn, st *mux.Stream) {
-	ctx, cancel := context.WithTimeout(context.Background(), rtcSetupTimeout)
+func (n *Network) serveRTC(signaling *Conn, st *mux.Stream, busy *atomic.Bool) {
+	ctx := context.Background()
+	var observation *rtcObservation
+	var failure error
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.rtc", Root: true, Attrs: []observe.Attr{observe.S("peer", signaling.peer.Key.String()), observe.S("conn", signaling.connAttr()), observe.MS("side", "answer")}})
+		observation = &rtcObservation{stage: "channel"}
+		defer func() { e := n.rtcEnd(ctx, failure); e.Attrs = append(e.Attrs, observation.attrs()...); end(e) }()
+	}
+	defer func() { n.rtcSetups.Add(-1); busy.Store(false) }()
+	ctx, cancel := context.WithTimeout(ctx, rtcSetupTimeout)
 	defer cancel()
 	go func() {
 		select {
@@ -61,35 +88,92 @@ func (n *Network) serveRTC(signaling *Conn, st *mux.Stream) {
 	signal := newFramedStream(st)
 	offer, err := signal.ReadInto(ctx, nil)
 	if err != nil || len(offer) > maxSDP {
+		failure = err
+		if ctx.Err() != nil {
+			failure = ctx.Err()
+		}
+		if failure == nil {
+			failure = errRTCDescription
+		}
 		_ = signal.Close()
 		return
 	}
-	path, err := answerRTC(ctx, signal, string(offer), n.stunServers(), n.portmap)
+	path, err := answerRTCObserved(ctx, signal, string(offer), n.stunServers(), n.portmap, observation)
 	_ = signal.Close()
 	if err != nil {
+		failure = err
+		if ctx.Err() != nil {
+			failure = ctx.Err()
+		}
 		return
 	}
 	select {
 	case n.pending <- struct{}{}:
 	default:
+		failure = ErrBusy
+		if n.cfg.Observer != nil {
+			n.limitObserved("PendingHandshakes", signaling.peer.Key)
+		}
 		_ = path.Close()
 		return
 	}
-	n.rtcHandshake(ctx, path, signaling.Peer().Key)
+	if observation != nil {
+		observation.stage = "handshake"
+	}
+	if n.rtcHandshakeObserved(ctx, path, signaling.Peer().Key, observation) == nil {
+		failure = ErrRefused
+		if observation != nil {
+			failure = observation.failure
+		}
+	}
 	<-n.pending
 }
 
-// rtcHandshake admits on path only the device that offered it.
-func (n *Network) rtcHandshake(ctx context.Context, path *rtcPath, offered Key) *Conn {
+func (n *Network) rtcHandshakeObserved(ctx context.Context, path *rtcPath, offered Key, o *rtcObservation) (result *Conn) {
+	var failure error
+	if o != nil {
+		defer func() {
+			o.failure = failure
+			if result == nil && failure == nil {
+				o.failure = ErrRefused
+			}
+		}()
+	}
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.accept", Attrs: []observe.Attr{observe.MS("route", "direct"), observe.MS("transport", "webrtc"), observe.S("peer", offered.String())}})
+		defer func() {
+			e := n.acceptEnd(ctx, failure)
+			if result == nil && failure == nil {
+				e.Class = observe.ClassRefused
+			}
+			end(e)
+		}()
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
 	defer cancel()
 	first, err := path.ReadInto(ctx, nil)
 	if err != nil || len(first) < headerSize || first[0] != wireVersion || first[1] != patternIK {
+		failure = err
+		if ctx.Err() != nil {
+			failure = ctx.Err()
+		}
+		if failure == nil {
+			failure = mux.ErrProtocol
+		}
 		_ = path.Close()
 		return nil
 	}
 	hs, peer, err := acceptIK(ctx, path, n.cfg, first[headerSize:])
 	if err != nil || peer.Key != offered || peer.Role == RoleGuest {
+		failure = err
+		if ctx.Err() != nil {
+			failure = ctx.Err()
+		}
+		if failure == nil {
+			failure = ErrRefused
+		}
 		_ = path.Close()
 		return nil
 	}
@@ -101,7 +185,7 @@ func (n *Network) stunServers() []webrtc.ICEServer {
 	return stunServers(stunAddrs(n.relayURLs(), n.cfg.STUN))
 }
 
-func answerRTC(ctx context.Context, signal msgPath, offer string, ice []webrtc.ICEServer, ports *portMapper) (*rtcPath, error) {
+func answerRTCObserved(ctx context.Context, signal msgPath, offer string, ice []webrtc.ICEServer, ports *portMapper, o *rtcObservation) (*rtcPath, error) {
 	pc, err := rtcAPI().NewPeerConnection(webrtc.Configuration{ICEServers: ice})
 	if err != nil {
 		return nil, err
@@ -121,13 +205,21 @@ func answerRTC(ctx context.Context, signal msgPath, offer string, ice []webrtc.I
 	if err != nil {
 		return fail(err)
 	}
+	if o != nil {
+		o.pc = pc
+		o.stage = "gather"
+	}
 	if err := gather(ctx, pc, answer); err != nil {
 		return fail(err)
 	}
 	sdp, release := ports.mapPath(ctx, pc.LocalDescription().SDP)
+	if o != nil {
+		o.mapped = sdp != pc.LocalDescription().SDP
+		o.stage = "ice"
+	}
 	if err := signal.Write(ctx, []byte(sdp)); err != nil {
 		release()
 		return fail(err)
 	}
-	return rtcOpened(ctx, pc, dc, opened, release)
+	return rtcOpenedObserved(ctx, pc, dc, opened, release, o)
 }

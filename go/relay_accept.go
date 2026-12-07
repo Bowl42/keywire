@@ -18,7 +18,7 @@ const (
 func (n *Network) registerRelayIncoming(c *Conn) {
 	slots := make(chan struct{}, forwardedPerConn)
 	pairs := make(chan struct{}, n.cfg.Limits.RelayPairings)
-	c.registerService(2, func(st *mux.Stream) { st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_REFUSED)) })
+	c.registerService(2, func(st *mux.Stream) { n.replyForward(c, st, Key{}, wirepb.ForwardStatus_FORWARD_STATUS_REFUSED) })
 	c.registerService(3, n.relayIncoming(c, slots, relayForwarded))
 	c.registerService(4, n.relayIncoming(c, pairs, relayPair))
 	c.registerService(5, n.relayIncoming(c, pairs, relayKnock))
@@ -36,12 +36,22 @@ func (n *Network) relayIncoming(c *Conn, slots chan struct{}, kind relayIncoming
 		select {
 		case slots <- struct{}{}:
 		default:
+			if n.cfg.Observer != nil {
+				limit := "forward_conn"
+				if kind != relayForwarded {
+					limit = "RelayPairings"
+				}
+				n.limitObserved(limit, c.peer.Key)
+			}
 			st.Reset(CodeCancel)
 			return
 		}
 		select {
 		case n.pending <- struct{}{}:
 		default:
+			if n.cfg.Observer != nil {
+				n.limitObserved("PendingHandshakes", c.peer.Key)
+			}
 			<-slots
 			st.Reset(CodeCancel)
 			return

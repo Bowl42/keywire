@@ -18,6 +18,7 @@ import (
 	"github.com/Bowl42/keywire/go/internal/mux"
 	"github.com/Bowl42/keywire/go/internal/urls"
 	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // Limits bound a Network's work. A zero field takes its default, which
@@ -194,6 +195,9 @@ func DefaultLimits() Limits {
 // are required; every other field is optional, and its zero value is the
 // default its comment states.
 type Config struct {
+	// Observer reports operations and events; nil disables observation.
+	Observer observe.Observer
+
 	// DialPolicy optionally checks resolved TCP destinations before connecting.
 	// It also applies to background reconnects and composes with context policies.
 	DialPolicy dialpolicy.Policy
@@ -338,6 +342,8 @@ type Config struct {
 
 // Network accepts and dials connections for one local device.
 type Network struct {
+	observedPrimary map[Key]*Conn
+
 	cfg   Config
 	hints relayHints
 	// extensions routes the extension services of the connections to
@@ -495,6 +501,9 @@ func (n *Network) serve(w http.ResponseWriter, r *http.Request, knocks bool) {
 	select {
 	case n.pending <- struct{}{}:
 	default:
+		if n.cfg.Observer != nil {
+			n.limitObserved("PendingHandshakes", Key{})
+		}
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
@@ -515,18 +524,37 @@ func (n *Network) serve(w http.ResponseWriter, r *http.Request, knocks bool) {
 	}
 }
 
-func (n *Network) handshake(w http.ResponseWriter, r *http.Request, knocks bool, release func()) *Conn {
+func (n *Network) handshake(w http.ResponseWriter, r *http.Request, knocks bool, release func()) (result *Conn) {
+	var failure error
+	ctx := r.Context()
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.accept", Attrs: []observe.Attr{observe.MS("route", "direct"), observe.MS("transport", "websocket")}})
+		defer func() {
+			e := n.acceptEnd(ctx, failure)
+			if result != nil {
+				e.Attrs = append(e.Attrs, observe.S("peer", result.peer.Key.String()))
+			} else if failure == nil {
+				e.Class = observe.ClassRefused
+			}
+			end(e)
+		}()
+	}
+
 	ws, err := wspath.Accept(w, r, maxWireMessage)
 	if err != nil {
+		failure = err
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), n.cfg.Limits.HandshakeTimeout)
+	base := ctx
+	ctx, cancel := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
 	defer cancel()
 	cfg := n.cfg
 	cfg.guestStarted = release
 	cfg.guestEpoch = n.guestRevocation
-	hs, peer, err := acceptHandshake(ctx, r.Context(), ws, cfg, knocks)
+	hs, peer, err := acceptHandshake(ctx, base, ws, cfg, knocks)
 	if err != nil {
+		failure = err
 		_ = ws.Close()
 		return nil
 	}
@@ -534,7 +562,19 @@ func (n *Network) handshake(w http.ResponseWriter, r *http.Request, knocks bool,
 }
 
 // dial connects to the device with static key remote at a WebSocket URL.
-func (n *Network) dial(ctx context.Context, url string, remote Key) (*Conn, error) {
+func (n *Network) dial(ctx context.Context, url string, remote Key) (result *Conn, resultErr error) {
+	stage := "transport"
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.dial", Attrs: []observe.Attr{observe.S("peer", remote.String()), observe.MS("route", "direct"), observe.MS("transport", "websocket"), observe.S("endpoint", observedEndpoint(url))}})
+		operationCtx := ctx
+		defer func() {
+			e := n.dialEnd(operationCtx, resultErr)
+			e.Attrs = append(e.Attrs, observe.MS("stage", stage))
+			end(e)
+		}()
+	}
+
 	if err := checkURL(url); err != nil {
 		return nil, err
 	}
@@ -544,11 +584,13 @@ func (n *Network) dial(ctx context.Context, url string, remote Key) (*Conn, erro
 	if err != nil {
 		return nil, err
 	}
+	stage = "handshake"
 	hs, err := dialHandshakeOn(ctx, ws, n.cfg.App, n.cfg.Network, n.cfg.Keypair, remote, n.cfg.Roster.Credentials(n.cfg.Keypair.Public), n.cfg.features(), n.cfg.hostSecret)
 	if err != nil {
 		_ = ws.Close()
 		return nil, err
 	}
+	stage = "admission"
 	c := n.track(newConn(ws, hs, n.cfg.Roster.peer(remote), true, n.cfg.Limits, n.cfg.Roster, n.setupConn), false)
 	if c == nil {
 		return nil, ErrClosed
@@ -572,6 +614,9 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 	c.net = n
 	c.since = time.Now()
 	n.conns[c] = accepted || c.Peer().Role != 0
+	if c.observer != nil {
+		c.upObserved()
+	}
 	if c.Peer().Role != RoleGuest && !c.guestLink {
 		n.registerForwarding(c)
 		n.registerRTC(c)
@@ -595,6 +640,9 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 		if _, _, ok := n.cfg.Roster.Admit(c.peer.Key); !ok {
 			switch {
 			case accepted:
+				if c.observer != nil {
+					c.terminalObserved("revoked")
+				}
 				_ = c.Close()
 			case c.peer.Role != 0 || n.cfg.Roster.Revoked(c.peer.Key):
 				c.revoke()
@@ -605,6 +653,9 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 	// Network's tracked, pushed to or forgotten) is judged again, now that
 	// a later change's sweep would find it.
 	if accepted && n.judgedStale(c) && !n.guestAdmitted(c) {
+		if c.observer != nil {
+			c.terminalObserved("revoked")
+		}
 		_ = c.Close()
 	}
 	n.connectExtensions(c)
@@ -626,6 +677,9 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 	c.sess.AfterClose(func() {
 		n.mu.Lock()
 		delete(n.conns, c)
+		if c.observer != nil {
+			c.downObserved()
+		}
 		n.mu.Unlock()
 		// Its streams waiting to be accepted failed with it.
 		n.inbox.drop(c)
@@ -666,6 +720,9 @@ func (n *Network) Close() error {
 	n.endFeeds()
 	<-n.relays.done
 	for c := range conns {
+		if c.observer != nil {
+			c.terminalObserved("network_closed")
+		}
 		_ = c.Close()
 	}
 	if n.peers != nil {

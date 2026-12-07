@@ -3,6 +3,8 @@ package keywire
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,6 +12,9 @@ import (
 	"github.com/Bowl42/keywire/go/internal/compress"
 	"github.com/Bowl42/keywire/go/internal/mux"
 	"github.com/Bowl42/keywire/go/internal/noise"
+	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/Bowl42/keywire/go/observe"
+	"github.com/coder/websocket"
 )
 
 // ResetError reports a stream aborted by either side.
@@ -20,6 +25,12 @@ const CodeCancel = mux.CodeCancel
 
 // Conn is an authenticated, encrypted connection to one Peer.
 type Conn struct {
+	id        uint64
+	observer  observe.Observer
+	transport string
+	terminal  atomic.Pointer[string]
+	endedAt   atomic.Pointer[time.Time]
+
 	// tracked is closed once a Network keeps the connection, sets net and
 	// has told its extensions; a connection it refuses is closed instead.
 	tracked     chan struct{}
@@ -95,8 +106,16 @@ func newConn(path msgPath, hs *noise.Handshake, peer Peer, dialer bool, l Limits
 	rec := &records{path: path, send: send, recv: recv}
 	// A method value made on every read would be allocated on every read.
 	rec.get = rec.borrow
-	c := &Conn{tracked: make(chan struct{}), peer: peer, hash: append([]byte(nil), hs.Hash()...), dialer: dialer,
+	c := &Conn{id: connectionIDs.Add(1), tracked: make(chan struct{}), peer: peer, hash: append([]byte(nil), hs.Hash()...), dialer: dialer,
 		features: hs.Features, loopback: hs.Loopback, compression: compress.NewBudget(l.CompressionMemory, l.CompressionIdle)}
+	switch path.(type) {
+	case *rtcPath:
+		c.transport = "webrtc"
+	case *framedStream:
+		c.transport = "stream"
+	default:
+		c.transport = "websocket"
+	}
 	cfg := mux.Config{
 		Owner:          c,
 		Dialer:         dialer,
@@ -116,6 +135,9 @@ func newConn(path msgPath, hs *noise.Handshake, peer Peer, dialer bool, l Limits
 	}
 	for _, configure := range setup {
 		configure(c, &cfg)
+	}
+	if c.observer != nil {
+		rec.terminal = c.terminalObserved
 	}
 	// The read loop hands c to handlers: it starts only once c holds its
 	// session.
@@ -140,7 +162,19 @@ func (c *Conn) RTT() time.Duration { return c.sess.RTT() }
 
 // OpenStream opens a stream on this connection alone. Connections a
 // Network keeps take Network.OpenStream instead, which chooses among them.
-func (c *Conn) OpenStream(ctx context.Context, opts ...StreamOption) (*Stream, error) {
+func (c *Conn) OpenStream(ctx context.Context, opts ...StreamOption) (result *Stream, resultErr error) {
+	if c.observer != nil {
+		var end observe.EndFunc
+		ctx, end = c.observer.Start(ctx, observe.Op{Name: "keywire.stream.open", Attrs: []observe.Attr{observe.S("peer", c.peer.Key.String()), observe.MS("service", "0")}})
+		defer func() {
+			e := observationEnd(ctx, resultErr)
+			if result != nil {
+				e.Attrs = append(e.Attrs, observe.S("stream", result.streamAttr()))
+			}
+			end(e)
+		}()
+	}
+
 	st, err := c.openStreamWith(ctx, 0, opts)
 	if err != nil {
 		return nil, err
@@ -173,6 +207,9 @@ func (c *Conn) AcceptStream(ctx context.Context) (*Stream, error) {
 // Close closes the connection and its streams at once. It always returns
 // nil.
 func (c *Conn) Close() error {
+	if c.observer != nil {
+		c.terminalObserved("closed")
+	}
 	c.sess.Close()
 	return nil
 }
@@ -187,6 +224,8 @@ func (c *Conn) Err() error { return c.sess.Err() }
 // borrows a read buffer for each record, and gives it back when the next
 // is read: an idle connection holds none.
 type records struct {
+	terminal func(string)
+
 	path       msgPath
 	send, recv *noise.Cipher
 	buf        *[]byte // lent for the last record read
@@ -206,9 +245,25 @@ func (r *records) ReadRecord(ctx context.Context) ([]byte, error) {
 		b, err = r.path.ReadInto(ctx, r.borrow())
 	}
 	if err != nil {
+		if r.terminal != nil {
+			reason := "transport"
+			switch {
+			case errors.Is(err, wspath.ErrReplaced):
+				reason = "replaced"
+			case errors.Is(err, wspath.ErrIncompatibleVersion):
+				reason = "protocol"
+			case errors.Is(err, io.EOF), websocket.CloseStatus(err) == websocket.StatusNormalClosure, websocket.CloseStatus(err) == websocket.StatusGoingAway:
+				reason = "remote_closed"
+			}
+			r.terminal(reason)
+		}
 		return nil, err
 	}
-	return r.recv.Decrypt(b[:0], nil, b)
+	plain, err := r.recv.Decrypt(b[:0], nil, b)
+	if r.terminal != nil && err != nil {
+		r.terminal("protocol")
+	}
+	return plain, err
 }
 
 func (r *records) borrow() []byte {

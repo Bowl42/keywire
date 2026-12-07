@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/Bowl42/keywire/go/dialpolicy"
+	"github.com/Bowl42/keywire/go/internal/mux"
 	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // maxRelayURLs bounds the relays held: this Node's registrations, and the
@@ -127,7 +129,13 @@ func (n *Network) NetworkChanged() {
 	}
 }
 
-func (n *Network) dialRelay(ctx context.Context, url string) (*Conn, error) {
+func (n *Network) dialRelay(ctx context.Context, url string) (result *Conn, resultErr error) {
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.relay.register", Attrs: []observe.Attr{observe.S("endpoint", observedEndpoint(url))}})
+		defer func() { end(n.endObserved(ctx, resultErr)) }()
+	}
+
 	at, err := relayNetworkURL(url, n.cfg.Network)
 	if err != nil {
 		return nil, err
@@ -141,9 +149,14 @@ func (n *Network) dialRelay(ctx context.Context, url string) (*Conn, error) {
 		_ = ws.Close()
 		return nil, err
 	}
-	c := newConn(ws, hs, Peer{Key: Key(hs.RemoteStatic())}, true, n.cfg.Limits, nil)
+	c := newConn(ws, hs, Peer{Key: Key(hs.RemoteStatic())}, true, n.cfg.Limits, nil, func(c *Conn, cfg *mux.Config) { n.observeConn(c, cfg) })
 	c.relay = true
 	c.via = url
+	if c.observer != nil {
+		c.since = time.Now()
+		c.upObserved()
+		c.sess.AfterClose(c.downObserved)
+	}
 	n.registerRelayIncoming(c)
 	return c, nil
 }
@@ -220,16 +233,23 @@ func (n *Network) acquireRelay(ctx context.Context, url string) (*Conn, func(), 
 }
 
 // dialRelayed connects to the owner Node node through the relay at url.
-func (n *Network) dialRelayed(ctx context.Context, url string, node NodeID) (*Conn, error) {
+func (n *Network) dialRelayed(ctx context.Context, url string, node NodeID) (result *Conn, resultErr error) {
 	owner, ok := n.cfg.Roster.Owner(node)
 	if !ok {
 		return nil, fmt.Errorf("%w: Node %s", ErrNotAdmitted, node)
+	}
+	var observation *dialObservation
+	if n.cfg.Observer != nil {
+		var end observe.EndFunc
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.dial", Attrs: []observe.Attr{observe.S("peer", owner.NoiseKey.String()), observe.MS("route", "relayed"), observe.MS("transport", "stream"), observe.S("via", observedEndpoint(url))}})
+		observation = &dialObservation{stage: "transport"}
+		defer func() { end(n.finishDialObserved(ctx, resultErr, observation)) }()
 	}
 	via, release, err := n.acquireRelay(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	c, err := n.dialVia(ctx, via, owner.NoiseKey)
+	c, err := n.dialViaPath(ctx, via, owner.NoiseKey, observation)
 	if err != nil {
 		release()
 		return nil, err

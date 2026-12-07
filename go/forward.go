@@ -35,25 +35,28 @@ func (n *Network) registerForwarding(c *Conn) {
 	c.registerService(2, func(st *mux.Stream) {
 		// Only Nodes forward.
 		if _, _, ok := n.cfg.Roster.Admit(c.Peer().Key); !ok || nodeForwarded(c.Peer()) || !n.isOwner() {
-			st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_REFUSED))
+			n.replyForward(c, st, Key{}, wirepb.ForwardStatus_FORWARD_STATUS_REFUSED)
 			return
 		}
 		select {
 		case forwards <- struct{}{}:
 		default:
-			st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_BUSY))
+			if n.cfg.Observer != nil {
+				n.limitObserved("forward_conn", c.peer.Key)
+			}
+			n.replyForward(c, st, Key{}, wirepb.ForwardStatus_FORWARD_STATUS_BUSY)
 			return
 		}
 		if n.forward.active.Add(1) > forwardsPerNode {
+			if n.cfg.Observer != nil {
+				n.limitObserved("forward_node", c.peer.Key)
+			}
 			n.forward.active.Add(-1)
 			<-forwards
-			st.ReplyAndClose(byte(wirepb.ForwardStatus_FORWARD_STATUS_BUSY))
+			n.replyForward(c, st, Key{}, wirepb.ForwardStatus_FORWARD_STATUS_BUSY)
 			return
 		}
-		go func() {
-			defer func() { <-forwards; n.forward.active.Add(-1) }()
-			n.serveForward(c, st)
-		}()
+		go n.serveForwardSlot(c, st, forwards)
 	})
 	c.registerService(3, func(st *mux.Stream) {
 		role, _, admitted := n.cfg.Roster.Admit(c.Peer().Key)
@@ -64,12 +67,18 @@ func (n *Network) registerForwarding(c *Conn) {
 		select {
 		case forwarded <- struct{}{}:
 		default:
+			if n.cfg.Observer != nil {
+				n.limitObserved("forward_conn", c.peer.Key)
+			}
 			st.Reset(CodeCancel)
 			return
 		}
 		select {
 		case n.pending <- struct{}{}:
 		default:
+			if n.cfg.Observer != nil {
+				n.limitObserved("PendingHandshakes", c.peer.Key)
+			}
 			<-forwarded
 			st.Reset(CodeCancel)
 			return

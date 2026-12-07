@@ -12,6 +12,7 @@ import (
 	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/strictpb"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/Bowl42/keywire/go/observe"
 )
 
 // The dialer's first message is: version | pattern | Noise message. Both
@@ -137,7 +138,7 @@ func dialIKWith(ctx context.Context, path msgPath, app string, network NetworkID
 	// sides have any.
 	payload, err = hs.ReadMessage(reply)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errHandshake, err)
+		return nil, fmt.Errorf("%w: %v", handshakeError(ctx, observe.ClassProtocol, errHandshake), err)
 	}
 	var mine []byte
 	if claim != nil {
@@ -145,7 +146,7 @@ func dialIKWith(ctx context.Context, path msgPath, app string, network NetworkID
 	}
 	theirs, view, proof, err := readIKReply(payload, features, mine)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errHandshake, err)
+		return nil, fmt.Errorf("%w: %v", handshakeError(ctx, observe.ClassProtocol, errHandshake), err)
 	}
 	hs.Features = features & theirs
 	// Loopback: one socket from its two ends, and the responder holds
@@ -165,7 +166,7 @@ func acceptHandshake(ctx, base context.Context, path msgPath, cfg Config, knocks
 		return nil, Peer{}, err
 	}
 	if len(first) < headerSize || first[0] != wireVersion {
-		return nil, Peer{}, fmt.Errorf("%w: unsupported version", errHandshake)
+		return nil, Peer{}, fmt.Errorf("%w: unsupported version", handshakeError(ctx, observe.ClassProtocol, errHandshake))
 	}
 	switch first[1] {
 	case patternIK, patternGuest:
@@ -173,7 +174,7 @@ func acceptHandshake(ctx, base context.Context, path msgPath, cfg Config, knocks
 	case patternPair, patternKnock:
 		return acceptPair(ctx, base, path, cfg, first[headerSize:], first[1], knocks, false)
 	}
-	return nil, Peer{}, fmt.Errorf("%w: unsupported pattern", errHandshake)
+	return nil, Peer{}, fmt.Errorf("%w: unsupported pattern", handshakeError(ctx, observe.ClassProtocol, errHandshake))
 }
 
 func acceptIK(ctx context.Context, path msgPath, cfg Config, msg []byte) (*noise.Handshake, Peer, error) {
@@ -185,19 +186,19 @@ func acceptIK(ctx context.Context, path msgPath, cfg Config, msg []byte) (*noise
 	}
 	payload, err := hs.ReadMessage(msg)
 	if err != nil {
-		return nil, Peer{}, fmt.Errorf("%w: %v", errHandshake, err)
+		return nil, Peer{}, fmt.Errorf("%w: %v", handshakeError(ctx, observe.ClassProtocol, errHandshake), err)
 	}
 	peer := cfg.Roster.peer(Key(hs.RemoteStatic()))
 	var credentials wirepb.Credentials
 	if len(payload) != 0 {
 		if err := strictpb.Unmarshal(payload, &credentials); err != nil || len(credentials.Records) > roster.MaxCredentials {
-			return nil, Peer{}, errHandshake
+			return nil, Peer{}, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 		}
 	}
 	// A loopback view goes only with features, a proof only with a view.
 	if checkLoopbackView(credentials.Loopback) != nil || checkLoopbackProof(credentials.LoopbackProof, credentials.Loopback) != nil ||
 		len(credentials.Loopback) != 0 && credentials.Features == 0 {
-		return nil, Peer{}, errHandshake
+		return nil, Peer{}, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 	}
 	if peer.Role == 0 && len(credentials.Records) != 0 {
 		if _, err := cfg.Roster.Apply(credentials.Records); err != nil {
@@ -206,7 +207,7 @@ func acceptIK(ctx context.Context, path msgPath, cfg Config, msg []byte) (*noise
 		peer = cfg.Roster.peer(peer.Key)
 	}
 	if peer.Role == 0 {
-		return nil, Peer{}, fmt.Errorf("%w: %s not admitted", errHandshake, peer.Key)
+		return nil, Peer{}, fmt.Errorf("%w: %s not admitted", handshakeError(ctx, observe.ClassRefused, errHandshake), peer.Key)
 	}
 	local := cfg.features()
 	// Loopback where the dialer's view is of this side's socket from its
