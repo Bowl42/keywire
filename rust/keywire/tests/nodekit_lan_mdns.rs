@@ -16,6 +16,7 @@ fn advert(service: &str) -> Advert {
         port: 7878,
         path: "/knock".into(),
         addrs: vec!["192.168.1.20".parse().unwrap()],
+        datagrams: None,
     }
 }
 

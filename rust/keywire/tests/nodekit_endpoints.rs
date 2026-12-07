@@ -154,6 +154,7 @@ fn advertisement_validation_and_wire_entries() {
         port: 7000,
         path: "/knock".into(),
         addrs: vec!["192.168.0.9".parse().unwrap()],
+        datagrams: None,
     };
     assert_eq!(ad.instance(), "kw-abababababababab");
     assert_eq!(
@@ -265,6 +266,7 @@ async fn every_go_advert_refusal_is_checked_before_advertising() {
         network_name: "Synthetic home".into(),
         port: 7878,
         path: "/knock".into(),
+        datagrams: None,
         addrs: vec!["192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap()],
     };
     valid.validate().unwrap();

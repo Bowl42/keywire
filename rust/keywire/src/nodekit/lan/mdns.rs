@@ -715,7 +715,7 @@ impl Cache {
         result
     }
 }
-fn parse_txt(
+pub(super) fn parse_txt(
     txt: &[u8],
     port: u16,
     resolved: Option<Ipv4Addr>,
@@ -835,7 +835,7 @@ fn parse_txt(
         url,
     })
 }
-fn local_prefixes() -> Vec<(Ipv4Addr, u8)> {
+pub(super) fn local_prefixes() -> Vec<(Ipv4Addr, u8)> {
     let mut out = Vec::with_capacity(64);
     if let Ok(interfaces) = if_addrs::get_if_addrs() {
         for interface in interfaces {
@@ -951,7 +951,9 @@ impl Advertiser {
             return Err(Error::Closed);
         }
         if self.current.as_ref().is_some_and(|(old, _)| {
-            old.service == advert.service && old.txt().ok() == advert.txt().ok()
+            old.service == advert.service
+                && old.txt().ok() == advert.txt().ok()
+                && old.datagrams == advert.datagrams
         }) {
             return Ok(());
         }
@@ -977,8 +979,21 @@ impl Advertiser {
                 }
             }));
         }
+        // Multicast DNS goes on advertising if datagrams cannot be answered,
+        // as when another process holds the port.
+        let answering = advert
+            .datagrams
+            .map(|d| super::datagram::answer(&advert, d))
+            .transpose();
+        let result = match answering {
+            Ok(task) => {
+                tasks.extend(task);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
         self.current = Some((advert, tasks));
-        Ok(())
+        result
     }
     /// Withdraws the current advertisement.
     pub async fn stop(&mut self) {
@@ -1055,6 +1070,7 @@ mod tests {
             port: 7878,
             path: "/knock".into(),
             addrs: vec!["192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap()],
+            datagrams: None,
         }
     }
     #[tokio::test]
