@@ -4,10 +4,10 @@
 #   scripts/release.sh VERSION
 #
 # On main, after make check passes, it commits the release: the TypeScript
-# packages at version X.Y.Z, and the SQLite store requiring the core at
-# VERSION (its replace of the core by ../.. stays: Go ignores it in a
-# dependency, and it keeps the two in step here). It tags that commit as Go
-# wants the modules tagged, go/VERSION and go/state/sqlitestore/VERSION, and
+# packages at version X.Y.Z, and the SQLite and OpenTelemetry adapters
+# requiring the core at VERSION (their local replaces stay: Go ignores
+# them in dependencies). It tags the commit as Go wants the modules tagged:
+# go/VERSION, go/state/sqlitestore/VERSION and go/otel/VERSION, and
 # VERSION for the release as a whole.
 #
 # Then, from a clean worktree of the tag, scripts/pack.sh builds the zlib
@@ -27,7 +27,7 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 [ "$(git branch --show-current)" = main ] || { echo "release: not on main" >&2; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "release: the tree has changes" >&2; exit 1; }
-for tag in "$version" "go/$version" "go/state/sqlitestore/$version"; do
+for tag in "$version" "go/$version" "go/state/sqlitestore/$version" "go/otel/$version"; do
   ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null || { echo "release: $tag exists" >&2; exit 1; }
 done
 out=$root/release/$version
@@ -45,13 +45,14 @@ for (const file of files) {
 }
 JS
 (cd go/state/sqlitestore && go mod edit -require="github.com/Bowl42/keywire/go@$version")
-git add ts/packages/keywire/package.json ts/packages/relay-cloudflare/package.json go/state/sqlitestore/go.mod
+(cd go/otel && go mod edit -require="github.com/Bowl42/keywire/go@$version")
+git add ts/packages/keywire/package.json ts/packages/relay-cloudflare/package.json go/state/sqlitestore/go.mod go/otel/go.mod
 git commit -q -m "chore(release): $version
 
-The TypeScript packages at ${version#v}, and the SQLite store on the core at $version.
+The TypeScript packages at ${version#v}, and the SQLite and OpenTelemetry adapters on the core at $version.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
-for tag in "$version" "go/$version" "go/state/sqlitestore/$version"; do
+for tag in "$version" "go/$version" "go/state/sqlitestore/$version" "go/otel/$version"; do
   git tag -a "$tag" -m "keywire $version"
 done
 
@@ -62,7 +63,7 @@ git worktree add -q --detach "$work" "$version"
 
 v=${version#v}
 echo "released $version at $(git rev-parse --short "$version^{commit}"), packed in $out; to publish:"
-echo "  git push origin main $version go/$version go/state/sqlitestore/$version"
+echo "  git push origin main $version go/$version go/state/sqlitestore/$version go/otel/$version"
 echo "the $version tag runs the release workflow, which publishes both packages to npm; or by hand:"
 echo "  npm publish --access public $out/bowl42-keywire-$v.tgz"
 echo "  npm publish --access public $out/bowl42-keywire-relay-cloudflare-$v.tgz"

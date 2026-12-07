@@ -32,6 +32,7 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             go/state/sqlitestore/go.sum
+            go/otel/go.sum
             interop/legacy/go.sum
 
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
@@ -50,6 +51,7 @@ jobs:
         run: |
           (cd go && go mod tidy -diff)
           (cd go/state/sqlitestore && go mod tidy -diff)
+          (cd go/otel && go mod tidy -diff)
           (cd interop/legacy && go mod tidy -diff)
 
   ts:
@@ -70,6 +72,7 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             go/state/sqlitestore/go.sum
+            go/otel/go.sum
             interop/legacy/go.sum
             ts/pnpm-lock.yaml
 
@@ -130,6 +133,7 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             go/state/sqlitestore/go.sum
+            go/otel/go.sum
             interop/legacy/go.sum
 
       - name: Test the core
@@ -138,6 +142,10 @@ jobs:
 
       - name: Test the SQLite store
         working-directory: go/state/sqlitestore
+        run: go test ./...
+
+      - name: Test the OpenTelemetry adapter
+        working-directory: go/otel
         run: go test ./...
 
   govulncheck:
@@ -160,4 +168,8 @@ jobs:
 
       - name: Check the SQLite store
         working-directory: go/state/sqlitestore
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+      - name: Check the OpenTelemetry adapter
+        working-directory: go/otel
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

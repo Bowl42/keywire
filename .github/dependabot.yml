@@ -11,7 +11,7 @@ updates:
   # Dependencies change monthly, one pull request per module. The core
   # module's own version in the SQLite store is set by scripts/release.sh.
   - package-ecosystem: gomod
-    directories: [/go, /go/state/sqlitestore]
+    directories: [/go, /go/state/sqlitestore, /go/otel]
     schedule:
       interval: monthly
     ignore:
