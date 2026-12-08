@@ -94,6 +94,7 @@ func TestConformance(t *testing.T) {
 	}
 	storetest.Run(t, open)
 	storetest.RunNative(t, open, probe{})
+	storetest.RunFeeds(t, open)
 }
 
 // A store under another prefix passes the same suite, and two stores in

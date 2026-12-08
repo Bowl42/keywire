@@ -315,7 +315,7 @@ func checkConn(ctx context.Context, c *sql.Conn) error {
 }
 
 func (s *Store) setup(ctx context.Context, c *sql.Conn) error {
-	if _, err := c.ExecContext(ctx, s.q(schema)); err != nil {
+	if _, err := c.ExecContext(ctx, s.q(schema+feedSchema)); err != nil {
 		return err
 	}
 	var version int

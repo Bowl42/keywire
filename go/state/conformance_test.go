@@ -8,7 +8,7 @@ import (
 )
 
 func TestMemStore(t *testing.T) {
-	storetest.Run(t, func(t *testing.T, reopen bool) Store {
+	open := func(t *testing.T, reopen bool) Store {
 		if reopen {
 			return nil
 		}
@@ -17,7 +17,9 @@ func TestMemStore(t *testing.T) {
 			t.Fatal(err)
 		}
 		return s
-	})
+	}
+	storetest.Run(t, open)
+	storetest.RunFeeds(t, open)
 }
 
 func TestLiveStoreConforms(t *testing.T) {
