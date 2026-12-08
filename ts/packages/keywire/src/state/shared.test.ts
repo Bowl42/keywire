@@ -396,7 +396,7 @@ test("syncs once per device: not on an extra path to it", async () => {
   const b = await device(opts, "owner");
   await Promise.all([a.state.ready(), b.state.ready()]);
   const primary = connect(a, b);
-  const extra = connect(a, b, { extra: true });
+  const extra = connect(a, b, { primary: () => false });
   try {
     await expect.poll(() => primary.opened.a).toBe(1);
     await put(a, "n", "k", "v");
@@ -406,6 +406,38 @@ test("syncs once per device: not on an extra path to it", async () => {
   } finally {
     primary.end();
     extra.end();
+  }
+});
+
+test("a change on its way when the primary link ends is synced on the next", async () => {
+  const opts: StateOptions = {
+    debounceMs: 5,
+    collections: [{ name: "n", participants: "admitted" }],
+  };
+  const a = await device(opts, "member");
+  const b = await device(opts, "owner");
+  await Promise.all([a.state.ready(), b.state.ready()]);
+  let first = true;
+  const primary = connect(a, b, { primary: () => first });
+  const next = connect(a, b, { primary: () => !first });
+  try {
+    await expect.poll(() => primary.opened.a).toBe(1);
+    // The primary link ends as it opens the change's exchange.
+    const open = primary.ab.openStream;
+    (primary.ab as { openStream: typeof open }).openStream = (o) => {
+      const st = open(o);
+      queueMicrotask(() => {
+        first = false;
+        primary.end();
+      });
+      return st;
+    };
+    await put(a, "n", "k", "v");
+    await expect.poll(() => value(b, "n", "k")).toBe("v");
+    expect(next.opened.a).toBe(1);
+  } finally {
+    primary.end();
+    next.end();
   }
 });
 
