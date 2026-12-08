@@ -147,9 +147,85 @@
     {
       "why": "a failure",
       "hex": "0000001a08018202150a0776657273696f6e1208737065616b7320311801"
+    },
+    {
+      "why": "an undeclared varint field in a body",
+      "hex": "0000000d08011a090a057461736b734801",
+      "as": "0000000b08011a070a057461736b73"
+    },
+    {
+      "why": "an undeclared field twice in a body",
+      "hex": "0000000f08011a0b0a057461736b7348014800",
+      "as": "0000000b08011a070a057461736b73"
+    },
+    {
+      "why": "undeclared fields of every wire type",
+      "hex": "0000002708011a230a057461736b7349010000000000000055010000005a01086080808080808080808001",
+      "as": "0000000b08011a070a057461736b73"
+    },
+    {
+      "why": "an undeclared field nested two deep",
+      "hex": "0000002308011a1f0a057461736b7312160a100707070707070707070707070707070710091a00",
+      "as": "0000002108011a1d0a057461736b7312140a10070707070707070707070707070707071009"
+    },
+    {
+      "why": "a command's trailer",
+      "hex": "00000026080132220a100707070707070707070707070707070712037075741a0170220468696e742802",
+      "as": "0000001e0801321a0a100707070707070707070707070707070712037075741a0170"
+    },
+    {
+      "why": "a trailer after an absent payload",
+      "hex": "000000210801321d0a10070707070707070707070707070707071203707574220468696e74",
+      "as": "0000001b080132170a10070707070707070707070707070707071203707574"
+    },
+    {
+      "why": "an undeclared field beside a oneof member",
+      "hex": "000000090801ba01040a001801",
+      "as": "000000070801ba01020a00"
+    },
+    {
+      "why": "an undeclared field in a failure",
+      "hex": "00000012080182020d0a046275737922057265747279",
+      "as": "0000000b08018202060a0462757379"
     }
   ],
   "refused": [
+    {
+      "why": "an undeclared Envelope field in a free body slot",
+      "hex": "0000000408016a00"
+    },
+    {
+      "why": "an undeclared field of wire type 3",
+      "hex": "0000000908011a050a01784b00"
+    },
+    {
+      "why": "an undeclared field of wire type 4",
+      "hex": "0000000908011a050a01784c00"
+    },
+    {
+      "why": "an undeclared field of wire type 6",
+      "hex": "0000000908011a050a01784e00"
+    },
+    {
+      "why": "an undeclared field of wire type 7",
+      "hex": "0000000908011a050a01784f00"
+    },
+    {
+      "why": "an undeclared field's varint not in its shortest form",
+      "hex": "0000000a08011a060a0178488100"
+    },
+    {
+      "why": "an undeclared field's length past its message",
+      "hex": "0000000a08011a060a01784a0501"
+    },
+    {
+      "why": "an undeclared field out of order",
+      "hex": "0000000908011a0548010a0178"
+    },
+    {
+      "why": "an undeclared fixed64 field cut short",
+      "hex": "0000000b08011a070a017849010203"
+    },
     {
       "why": "a length past the bound",
       "hex": "0000100108011200"
@@ -163,12 +239,8 @@
       "hex": "00000009080112001a030a0178"
     },
     {
-      "why": "an unknown field",
+      "why": "an undeclared Envelope field",
       "hex": "0000000708011200c00201"
-    },
-    {
-      "why": "an unknown field in a body",
-      "hex": "0000000412022801"
     },
     {
       "why": "a field twice",

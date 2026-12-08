@@ -43,8 +43,13 @@ func Check(b []byte, md protoreflect.MessageDescriptor) error {
 // field of a oneof appears, and each repeated field holds at most Most(fd)
 // elements in each message holding it, counted before anything is
 // allocated.
+//
+// Open, if set, names the messages that are open nonetheless: a field
+// such a message does not declare is checked for being well formed and
+// skipped, as Check does, and never kept.
 type Closed struct {
 	Most func(fd protoreflect.FieldDescriptor) int
+	Open func(md protoreflect.MessageDescriptor) bool
 }
 
 // Unmarshal checks b against m's message in the closed form and decodes it
@@ -53,7 +58,7 @@ func (c *Closed) Unmarshal(b []byte, m proto.Message) error {
 	if err := c.Check(b, m.ProtoReflect().Descriptor()); err != nil {
 		return err
 	}
-	return proto.Unmarshal(b, m)
+	return proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(b, m)
 }
 
 // Check reports whether b is md in the closed form.
@@ -69,6 +74,7 @@ func check(b []byte, md protoreflect.MessageDescriptor, depth int, closed *Close
 	previous := protoreflect.FieldNumber(0)
 	run := 0
 	var oneofs []protoreflect.OneofDescriptor
+	open := closed == nil || closed.Open != nil && closed.Open(md)
 	for len(b) > 0 {
 		tag, n := varint(b)
 		if n == 0 {
@@ -83,10 +89,10 @@ func check(b []byte, md protoreflect.MessageDescriptor, depth int, closed *Close
 		if fd != nil && num == previous && !fd.IsList() {
 			return ErrMalformed
 		}
-		if closed != nil {
-			if fd == nil {
-				return ErrMalformed
-			}
+		if fd == nil && !open {
+			return ErrMalformed
+		}
+		if closed != nil && fd != nil {
 			if num != previous {
 				run = 0
 			}

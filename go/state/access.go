@@ -104,8 +104,8 @@ func WithAdmit(f Admit) HandleOption {
 
 // WithReadTimeout bounds the read of the payload of a command, query
 // (its args) or channel open of the registration at d, from its
-// admission (once its checks passed, if no WithAdmit) to the payload's
-// last byte: 1 s to the State's RequestTimeout, which is the default. A
+// admission (once its checks passed, if no WithAdmit) to the message's
+// last byte, the payload's or a trailer's: 1 s to the State's RequestTimeout, which is the default. A
 // payload not read in time ends the request as one cut short: it is
 // released, its handler never runs and its stream is reset
 // (spec/state.md, 5.1).

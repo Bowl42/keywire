@@ -15,7 +15,9 @@ import (
 
 type traceVector struct {
 	Why, Hex, Side, Parent, State, Request string
-	MaxRead                                int
+	// As is what a valid Hex carrying undeclared fields decodes as.
+	As      string `json:"as"`
+	MaxRead int
 }
 
 // traceReadLimit detects even an attempted read past the refusal boundary.
@@ -140,7 +142,11 @@ func TestTraceVectors(t *testing.T) {
 						request = &statepb.Envelope{Body: &statepb.Envelope_SyncOpen{SyncOpen: &statepb.SyncSummary{}}}
 					}
 					expected := append(Encode(&statepb.Envelope{Version: Version, Body: &statepb.Envelope_Trace{Trace: &statepb.TraceContext{Parent: tc.Parent, State: tc.State}}}), Encode(request)...)
-					if !bytes.Equal(b, expected) {
+					want := b
+					if tc.As != "" {
+						want, _ = hex.DecodeString(tc.As)
+					}
+					if !bytes.Equal(want, expected) {
 						t.Fatal("trace encoding differs")
 					}
 				}

@@ -152,7 +152,7 @@
         "maxCollections": 64,
         "shared": []
       },
-      "bound": 524378
+      "bound": 525402
     },
     {
       "why": "a page at a varint length change: 127",
@@ -168,7 +168,7 @@
         "maxCollections": 64,
         "shared": []
       },
-      "bound": 524634
+      "bound": 525658
     },
     {
       "why": "a value at a varint length change: 128",
@@ -184,7 +184,7 @@
         "maxCollections": 64,
         "shared": []
       },
-      "bound": 524378
+      "bound": 525402
     },
     {
       "why": "a page at a varint length change: 128",
@@ -200,7 +200,7 @@
         "maxCollections": 64,
         "shared": []
       },
-      "bound": 524634
+      "bound": 525658
     },
     {
       "why": "a value at a varint length change: 16383",
@@ -216,7 +216,7 @@
         "maxCollections": 64,
         "shared": []
       },
-      "bound": 524378
+      "bound": 525402
     },
     {
       "why": "a page at a varint length change: 16383",
@@ -232,7 +232,7 @@
         "maxCollections": 64,
         "shared": []
       },
-      "bound": 524634
+      "bound": 525658
     },
     {
       "why": "a value at a varint length change: 16384",
@@ -248,7 +248,7 @@
         "maxCollections": 64,
         "shared": []
       },
-      "bound": 524378
+      "bound": 525402
     },
     {
       "why": "a page at a varint length change: 16384",
@@ -264,7 +264,7 @@
         "maxCollections": 64,
         "shared": []
       },
-      "bound": 524634
+      "bound": 525658
     },
     {
       "why": "a value at a varint length change: 2097151",

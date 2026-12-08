@@ -1,7 +1,14 @@
 // State's framing: a 4-byte big-endian length and an Envelope, at most a
-// bound fixed before any of it is read, decoded in one strict, closed form
-// (spec/state.md, 5.1). Go: internal/statewire.
-import { create, type DescField, type MessageInitShape, toBinary } from "@bufbuild/protobuf";
+// bound fixed before any of it is read, decoded in one strict form: the
+// Envelope closed, every message within a body open to fields it does not
+// declare (spec/state.md, 5.1, 5.6). Go: internal/statewire.
+import {
+  create,
+  type DescField,
+  type DescMessage,
+  type MessageInitShape,
+  toBinary,
+} from "@bufbuild/protobuf";
 import { type Envelope, EnvelopeSchema } from "../gen/keywire/state/v1/state_pb.ts";
 import type { Stream } from "../mux/stream.ts";
 import { type Closed, decodeClosed } from "../strict-proto.ts";
@@ -114,6 +121,9 @@ export function closedForm(c: Counts): Closed {
       }
       return 0;
     },
+    // The Envelope is closed; every message within a body is open
+    // (spec/state.md, 5.6).
+    open: (m: DescMessage) => m.typeName !== EnvelopeSchema.typeName,
   };
 }
 
@@ -254,15 +264,53 @@ export class Conv {
     const prefix = body.subarray(0, off);
     body = new Uint8Array(size);
     body.set(prefix);
+    // skip reads the value of a field TraceContext does not declare, of
+    // wire type wire, checking it is well formed.
+    const skip = async (wire: number): Promise<void> => {
+      let n: number;
+      switch (wire) {
+        case 0:
+          // A shortest-form varint of up to 10 bytes.
+          for (let i = 0; ; i++) {
+            if (i === 10 || off >= size) throw new InvalidExchange("a malformed state varint");
+            await this.#readInto(body.subarray(off, off + 1), false);
+            const c = body[off++]!;
+            if ((i === 9 && c > 1) || (i > 0 && c === 0))
+              throw new InvalidExchange("a malformed state varint");
+            if (c < 128) return;
+          }
+        case 1:
+          n = 8;
+          break;
+        case 5:
+          n = 4;
+          break;
+        case 2:
+          n = await readVarint(size);
+          break;
+        default:
+          throw new InvalidExchange("a malformed trace field");
+      }
+      if (n > size - off) throw new InvalidExchange("an invalid trace field length");
+      await this.#readInto(body.subarray(off, off + n), false);
+      off += n;
+    };
     if (tag === 290) {
       const length = await readVarint(size);
       if (length !== size - off) throw new InvalidExchange("an invalid trace length");
       let previous = 0;
       while (off < size) {
         const field = await readVarint(size);
-        if ((field !== 10 && field !== 18) || field <= previous)
+        const number = Math.floor(field / 8);
+        if (number < 1 || number < previous || (number === previous && number <= 2))
           throw new InvalidExchange("a malformed trace field");
-        previous = field;
+        previous = number;
+        if (number > 2) {
+          // A field TraceContext does not declare, within the bound.
+          await skip(field % 8);
+          continue;
+        }
+        if (field !== 10 && field !== 18) throw new InvalidExchange("a malformed trace field");
         const n = await readVarint(size);
         if (n > size - off || (field === 10 ? n !== 55 : n < 1 || n > 512))
           throw new InvalidExchange("an invalid trace field length");

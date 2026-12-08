@@ -1,6 +1,7 @@
 // Package statewire frames State's messages on a stream: a 4-byte
 // big-endian length and an Envelope, at most a bound fixed before any of
-// it is read, decoded in one strict form. spec/state.md, section 5,
+// it is read, decoded in one strict form: the Envelope closed, every message
+// within a body open to fields it does not declare. spec/state.md, section 5,
 // specifies it.
 package statewire
 
@@ -64,6 +65,11 @@ func NewDecoder(c Counts) *Decoder {
 			return BatchEntries
 		}
 		return 0
+	}
+	// The Envelope is closed; every message within a body is open
+	// (spec/state.md, 5.6).
+	d.closed.Open = func(md protoreflect.MessageDescriptor) bool {
+		return md.FullName() != "keywire.state.v1.Envelope"
 	}
 	return d
 }

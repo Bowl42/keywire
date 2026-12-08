@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/Bowl42/keywire/go/internal/statepb"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 var update = flag.Bool("update", false, "regenerate the envelope vectors")
@@ -31,6 +33,9 @@ type vector struct {
 	Why string `json:"why"`
 	// Hex is the message as it travels: a 4-byte length and its bytes.
 	Hex string `json:"hex"`
+	// As, for a message carrying fields it does not declare, is the
+	// message it decodes as, written again: the same without them.
+	As string `json:"as,omitempty"`
 }
 
 type vectors struct {
@@ -65,7 +70,9 @@ func generate() vectors {
 		Description: "State envelopes as every implementation frames and decodes them under pageEntries, maxCollections and bound: those to take, and those to refuse before or while decoding. Hex, with the 4-byte length.",
 		PageEntries: testCounts.PageEntries, MaxCollections: testCounts.MaxCollections, Bound: testBound,
 	}
-	ok := func(why string, e *statepb.Envelope) { v.Valid = append(v.Valid, vector{why, framed(env(e))}) }
+	ok := func(why string, e *statepb.Envelope) {
+		v.Valid = append(v.Valid, vector{Why: why, Hex: framed(env(e))})
+	}
 	digests := func(name string) *statepb.CollectionDigests {
 		d := &statepb.CollectionDigests{Collection: name}
 		for range 16 {
@@ -111,15 +118,50 @@ func generate() vectors {
 	ok("a sync batch", &statepb.Envelope{Body: &statepb.Envelope_SyncBatch{SyncBatch: &statepb.SyncBatch{Collection: "a", Entries: []*statepb.SharedEntry{{Id: "k", Value: []byte("v"), TimeMs: 5, Writer: bytes.Repeat([]byte{2}, 32)}}}}})
 	ok("a failure", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Failure{Failure: &statepb.Failure{Code: "version", Message: "speaks 1", Supported: []uint32{1}}}})
 
-	bad := func(why string, b []byte) { v.Refused = append(v.Refused, vector{why, framed(b)}) }
+	// Fields a message does not declare, skipped at every depth below the
+	// Envelope (spec/state.md, 5.6).
+	extra := func(why string, b []byte, as *statepb.Envelope) {
+		v.Valid = append(v.Valid, vector{Why: why, Hex: framed(b), As: framed(env(as))})
+	}
+	varintField := func(num protowire.Number, x uint64) []byte {
+		return protowire.AppendVarint(protowire.AppendTag(nil, num, protowire.VarintType), x)
+	}
+	cat := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	version := varintField(1, 1)
+	subscribe := &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Subscribe{Subscribe: &statepb.Subscribe{Collection: "tasks"}}}
+	extra("an undeclared varint field in a body", cat(version, field(3, cat(field(1, []byte("tasks")), varintField(9, 1)))), subscribe)
+	extra("an undeclared field twice in a body", cat(version, field(3, cat(field(1, []byte("tasks")), varintField(9, 1), varintField(9, 0)))), subscribe)
+	extra("undeclared fields of every wire type", cat(version, field(3, cat(field(1, []byte("tasks")),
+		protowire.AppendFixed64(protowire.AppendTag(nil, 9, protowire.Fixed64Type), 1),
+		protowire.AppendFixed32(protowire.AppendTag(nil, 10, protowire.Fixed32Type), 1),
+		field(11, []byte{0x08}), varintField(12, 1<<63)))), subscribe)
+	resumed := &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Subscribe{Subscribe: &statepb.Subscribe{Collection: "tasks", Cursor: &statepb.Cursor{Epoch: epoch, Seq: 9}}}}
+	extra("an undeclared field nested two deep", cat(version, field(3, cat(field(1, []byte("tasks")), field(2, cat(field(1, epoch), varintField(2, 9), field(3, nil)))))), resumed)
+	command := &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Command{Command: &statepb.Command{Id: epoch, Name: "put", Payload: []byte("p")}}}
+	extra("a command's trailer", cat(version, field(6, cat(field(1, epoch), field(2, []byte("put")), field(3, []byte("p")), field(4, []byte("hint")), varintField(5, 2)))), command)
+	bare := &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Command{Command: &statepb.Command{Id: epoch, Name: "put"}}}
+	extra("a trailer after an absent payload", cat(version, field(6, cat(field(1, epoch), field(2, []byte("put")), field(4, []byte("hint"))))), bare)
+	accepted := &statepb.Envelope{Version: 1, Body: &statepb.Envelope_CommandResult{CommandResult: &statepb.CommandResult{Outcome: &statepb.CommandResult_Accepted{Accepted: &statepb.Accepted{}}}}}
+	extra("an undeclared field beside a oneof member", cat(version, field(23, cat(field(1, nil), varintField(3, 1)))), accepted)
+	failure := &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Failure{Failure: &statepb.Failure{Code: "busy"}}}
+	extra("an undeclared field in a failure", cat(version, field(32, cat(field(1, []byte("busy")), field(4, []byte("retry"))))), failure)
+
+	bad := func(why string, b []byte) { v.Refused = append(v.Refused, vector{Why: why, Hex: framed(b)}) }
+	bad("an undeclared Envelope field in a free body slot", cat(version, field(13, nil)))
+	for _, w := range []protowire.Type{protowire.StartGroupType, protowire.EndGroupType, 6, 7} {
+		bad(fmt.Sprintf("an undeclared field of wire type %d", w), cat(version, field(3, cat(field(1, []byte("x")), protowire.AppendTag(nil, 9, w), []byte{0}))))
+	}
+	bad("an undeclared field's varint not in its shortest form", cat(version, field(3, cat(field(1, []byte("x")), protowire.AppendTag(nil, 9, protowire.VarintType), []byte{0x81, 0x00}))))
+	bad("an undeclared field's length past its message", cat(version, field(3, cat(field(1, []byte("x")), protowire.AppendTag(nil, 9, protowire.BytesType), []byte{5, 1}))))
+	bad("an undeclared field out of order", cat(version, field(3, cat(varintField(9, 1), field(1, []byte("x"))))))
+	bad("an undeclared fixed64 field cut short", cat(version, field(3, cat(field(1, []byte("x")), protowire.AppendTag(nil, 9, protowire.Fixed64Type), []byte{1, 2, 3}))))
 	info := env(&statepb.Envelope{Version: 1, Body: &statepb.Envelope_Info{Info: &statepb.InfoRequest{}}})
 	long := make([]byte, 4)
 	binary.BigEndian.PutUint32(long, uint32(testBound+1))
-	v.Refused = append(v.Refused, vector{"a length past the bound", hex.EncodeToString(append(long, info...))})
+	v.Refused = append(v.Refused, vector{Why: "a length past the bound", Hex: hex.EncodeToString(append(long, info...))})
 	bad("no body", env(&statepb.Envelope{Version: 1}))
 	bad("two bodies", append(info, field(3, env2(&statepb.Subscribe{Collection: "x"}))...))
-	bad("an unknown field", append(info, protowire.AppendVarint(protowire.AppendTag(nil, 40, protowire.VarintType), 1)...))
-	bad("an unknown field in a body", field(2, protowire.AppendVarint(protowire.AppendTag(nil, 5, protowire.VarintType), 1)))
+	bad("an undeclared Envelope field", append(info, protowire.AppendVarint(protowire.AppendTag(nil, 40, protowire.VarintType), 1)...))
 	sub := env2(&statepb.Subscribe{Collection: "x"})
 	bad("a field twice", field(3, append(sub, sub...)))
 	bad("invalid UTF-8", field(3, field(1, []byte{0xff, 0xfe})))
@@ -182,8 +224,19 @@ func TestEnvelopeVectors(t *testing.T) {
 		return err
 	}
 	for _, c := range v.Valid {
-		if err := read(c); err != nil {
+		b, _ := hex.DecodeString(c.Hex)
+		r := NewReader(bytes.NewReader(b), v.Bound, NewDecoder(Counts{PageEntries: v.PageEntries, MaxCollections: v.MaxCollections}))
+		e, _, err := r.Read()
+		if err != nil {
 			t.Errorf("%s: %v", c.Why, err)
+			continue
+		}
+		as := c.Hex
+		if c.As != "" {
+			as = c.As
+		}
+		if got := hex.EncodeToString(Encode(e)); got != as {
+			t.Errorf("%s: decodes as %s, not %s", c.Why, got, as)
 		}
 	}
 	for _, c := range v.Refused {
@@ -258,10 +311,42 @@ func FuzzDecode(f *testing.F) {
 		if err != nil {
 			return
 		}
-		// What is taken re-encodes to the same bytes: one form only.
+		// What is taken re-encodes to the same bytes, but for the fields
+		// its messages do not declare: one form only.
 		again, err := proto.MarshalOptions{Deterministic: true}.Marshal(e)
-		if err != nil || !bytes.Equal(again, b) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept := &statepb.Envelope{}
+		if err := proto.Unmarshal(b, kept); err != nil {
+			t.Fatal(err)
+		}
+		if !undeclared(kept.ProtoReflect()) && !bytes.Equal(again, b) {
 			t.Fatalf("taken %x, encodes to %x", b, again)
 		}
+		if e2, err := dec.Decode(again); err != nil || !proto.Equal(e, e2) {
+			t.Fatalf("taken %x, written again as %x: %v", b, again, err)
+		}
 	})
+}
+
+// undeclared tells whether m or a message within it holds fields its
+// message does not declare.
+func undeclared(m protoreflect.Message) bool {
+	if len(m.GetUnknown()) != 0 {
+		return true
+	}
+	found := false
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsList() && fd.Message() != nil:
+			for i := 0; i < v.List().Len(); i++ {
+				found = found || undeclared(v.List().Get(i).Message())
+			}
+		case fd.Message() != nil:
+			found = undeclared(v.Message())
+		}
+		return !found
+	})
+	return found
 }
