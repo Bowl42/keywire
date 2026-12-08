@@ -278,6 +278,12 @@ connections close stays decided by the rules above, both ends alike.
   anyway, sending none while one sent in the last 4 s is unanswered. On
   each connection that is a PING and a PONG of 10 bytes each way every
   2 s, 26 with the Noise tag.
+- **Between paths of one class** the same holds: a side never moves new
+  streams at once to a path no better by class, however much faster its
+  one probe, but keeps it as an alternate to measure. A device that runs
+  no owner Node, where only it retires the connections it makes, may keep
+  relayed ones too (TypeScript keeps those it finds while looking for a
+  better path for one in use).
 - *Informative:* the thresholds are an application's (Go
   `Config.PathRTT`, TypeScript `ClientOptions.pathRtt`): how many
   alternates (at most 4), the gain in ms and in percent (at most 90), and

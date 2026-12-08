@@ -35,6 +35,10 @@ export interface LinkHooks {
   live: () => Conn | undefined;
   // better says a better path is ready: the next connect returns it.
   better: () => void;
+  // measure offers an indirect path found no better by class, for its
+  // round trip to be measured beside the one in use; it says whether it
+  // was taken. One not taken is closed.
+  measure?: (result: NodeConnection) => boolean;
 }
 
 // NodeLink keeps the paths to one Node: it connects over the best path it
@@ -169,8 +173,12 @@ export class NodeLink {
   }
 
   #improve(current: NodeConnection, result: NodeConnection, signal: AbortSignal): void {
-    if (signal.aborted || this.hooks.live() !== current.conn || !improvesPath(current, result)) {
+    if (signal.aborted || this.hooks.live() !== current.conn) {
       result.conn.close();
+      return;
+    }
+    if (!improvesPath(current, result)) {
+      if (isDirect(result.path) || !this.hooks.measure?.(result)) result.conn.close();
       return;
     }
     this.#ready = result;

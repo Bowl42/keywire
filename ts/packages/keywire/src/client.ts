@@ -47,7 +47,7 @@ import {
   RttWindow,
 } from "./paths/measured.ts";
 import { NodePaths } from "./paths/node-paths.ts";
-import { improvesPath, isDirect, type NodeConnection, type NodePath } from "./paths/path.ts";
+import { improvesPath, type NodeConnection, type NodePath, pathRank } from "./paths/path.ts";
 import type { Dialers } from "./paths/race.ts";
 import { type NetworkEvents, watchNetwork } from "./paths/upgrades.ts";
 import { RelayHints } from "./relay-hints.ts";
@@ -187,9 +187,8 @@ const FORWARDED_PER_CONN = 32;
 // classChoice is the class rule's choice among a device's usable
 // connections: the most direct, and of equal ones the newest.
 function classChoice(usable: NodeConnection[]): NodeConnection | undefined {
-  const rank = (r: NodeConnection) => (isDirect(r.path) ? 3 : r.path === "forwarded" ? 2 : 1);
   let best: NodeConnection | undefined;
-  for (const r of usable) if (!best || rank(r) >= rank(best)) best = r;
+  for (const r of usable) if (!best || pathRank(r.path) >= pathRank(best.path)) best = r;
   return best;
 }
 
@@ -566,6 +565,7 @@ export class Client {
         via: () => this.#carriers(id),
         live: () => this.#peers.get(id)?.current?.conn,
         better: () => void this.#upgrade(this.#peers.get(id)!),
+        measure: (result) => this.#measure(this.#peers.get(id)!, result),
       });
       peer = new Peer(remote, link);
       this.#peers.set(id, peer);
@@ -942,17 +942,22 @@ export class Client {
     return !this.#pathRtt.disabled && now - peer.used < IN_USE_MS;
   }
 
-  // #keepsAlternate says result, which new streams to peer no longer take,
-  // stays as an alternate rather than going away: a forwarded connection
+  // #measure keeps result, an indirect path the link found of no better
+  // class than the one in use, as an alternate to be measured, if there is
+  // room for it.
+  #measure(peer: Peer, result: NodeConnection): boolean {
+    if (this.#closed) return false;
+    this.#dialed.add(result.conn);
+    if (!this.#keepsAlternate(peer, result)) return false;
+    this.#track(peer, result);
+    return true;
+  }
+
+  // #keepsAlternate says result, which new streams to peer do not take,
+  // stays as an alternate rather than going away: an indirect connection
   // this device made, while it uses peer, within pathRtt.alternates.
   #keepsAlternate(peer: Peer, result: NodeConnection): boolean {
-    if (
-      result.path !== "forwarded" ||
-      !this.#dialed.has(result.conn) ||
-      result.conn.goingAway ||
-      !this.#inUse(peer)
-    )
-      return false;
+    if (!this.#alternate(result) || !this.#inUse(peer)) return false;
     let mine = 0;
     for (const [conn, r] of peer.conns) {
       if (conn !== result.conn && conn !== peer.current?.conn && this.#alternate(r)) mine++;
@@ -960,10 +965,11 @@ export class Client {
     return mine < this.#pathRtt.alternates;
   }
 
-  // #alternate says result is a forwarded connection this device made
-  // that is not going away.
+  // #alternate says result is an indirect connection this device made
+  // that is not going away: forwarded, or relayed (only this device
+  // retires those it makes to a device, as it runs no owner Node).
   #alternate(result: NodeConnection): boolean {
-    return result.path === "forwarded" && this.#dialed.has(result.conn) && !result.conn.goingAway;
+    return pathRank(result.path) < 3 && this.#dialed.has(result.conn) && !result.conn.goingAway;
   }
 
   // #measurePaths takes each device's new round-trip samples, has new

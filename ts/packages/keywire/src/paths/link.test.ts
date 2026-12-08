@@ -97,3 +97,50 @@ it("drops a better path found for a connection no longer in use", async () => {
   link.close();
   paths.close();
 });
+
+it("offers an indirect path of no better class to be measured, not to take over at once", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  const relayed = connection();
+  const faster = { ...connection(), rtt: () => 5 } as unknown as Conn;
+  // The first race reaches only relay a; the next round, relay b, faster.
+  let round = false;
+  const paths = new NodePaths({
+    direct: vi.fn().mockRejectedValue(new Error("offline")),
+    relay: vi.fn(async (url: string) => {
+      if (url.includes("b.test") && !round) throw new Error("offline");
+      return connection();
+    }),
+    forwarded: vi.fn(),
+    relayed: vi.fn(async () => (round ? faster : relayed)),
+    rtc: vi.fn().mockRejectedValue(new Error("no path")),
+  });
+  const better = vi.fn();
+  const measure = vi.fn(() => true);
+  let live: Conn | undefined;
+  const link = paths.link({
+    target: () => ({
+      endpoints: [],
+      relays: ["wss://a.test/ws", "wss://b.test/ws"],
+      node: new Uint8Array(16),
+    }),
+    dialOptions: () => ({ remote: new Uint8Array(32) }) as DialOptions,
+    via: () => [],
+    live: () => live,
+    better,
+    measure,
+  });
+  const first = link.connect();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await first).toMatchObject({ conn: relayed, path: "relayed" });
+  live = relayed;
+  round = true;
+  link.connected();
+  await vi.advanceTimersByTimeAsync(2_000);
+  // Of the same class, though faster: measured, not moved to.
+  expect(better).not.toHaveBeenCalled();
+  expect(measure).toHaveBeenCalledWith(expect.objectContaining({ conn: faster, path: "relayed" }));
+  expect(faster.close).not.toHaveBeenCalled();
+  link.close();
+  paths.close();
+});
