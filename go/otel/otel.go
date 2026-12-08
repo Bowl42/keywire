@@ -37,7 +37,8 @@ func WithTracerProvider(p trace.TracerProvider) Option { return func(c *config) 
 // WithMeterProvider selects the meter provider. Nil uses the global at New.
 func WithMeterProvider(p metric.MeterProvider) Option { return func(c *config) { c.mp = p } }
 
-// WithPropagation controls outgoing trace context (enabled by default).
+// WithPropagation controls outgoing trace context; off by default, since a
+// responder of a release before trace contexts refuses a request carrying one.
 func WithPropagation(v bool) Option { return func(c *config) { c.propagation = v } }
 
 // WithRemoteParent selects peers allowed to supply a parent. Nil uses the
@@ -73,7 +74,7 @@ type observer struct {
 // operations still produce spans, but cannot create metric instruments.
 // Instrument creation failures disable that instrument only.
 func New(opts ...Option) observe.Observer {
-	c := config{propagation: true}
+	c := config{}
 	for _, opt := range opts {
 		opt(&c)
 	}
