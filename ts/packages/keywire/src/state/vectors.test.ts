@@ -225,6 +225,18 @@ describe("trace vectors", () => {
         }
       }
   });
+  test("a request's name not UTF-8 is refused before its payload is read", async () => {
+    // A query named 0xff, declaring 100 bytes of args, of which none come.
+    const m = [0x08, VERSION, 0x3a, 105, 0x0a, 1, 0xff, 0x12, 100];
+    const b = new Uint8Array([0, 0, 0, m.length + 100, ...m]);
+    let read = 0;
+    const stream = {
+      read: async () => (read < b.length ? b.subarray(read, ++read) : new Promise<never>(() => {})),
+    } as unknown as Stream;
+    const conv = new Conv(stream, traces.bound, closedForm(traces));
+    await expect(conv.recvRequest()).rejects.toThrow(InvalidExchange);
+    expect(read).toBeLessThanOrEqual(4 + 7);
+  });
   test("trace strings reject trailing newlines and non-ASCII values", () => {
     const parent = traces.valid[0]!.parent;
     for (const value of [
