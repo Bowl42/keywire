@@ -2670,7 +2670,9 @@ lasts at most SyncTimeout. A side opens exchanges only on its primary
 connection to a peer, the one its new streams to the peer take (paths.md,
 Measured paths), so that sync runs once per peer: none on an extra path,
 such as an alternate being measured. It answers those the peer opens on
-any.
+any. When the primary connection to a peer ends, the side opens an
+exchange on the one that takes the peer's new streams next, if any: a
+change on its way over the one that ended is not lost.
 
 ### 5.4 Frame bound
 

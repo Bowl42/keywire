@@ -778,6 +778,9 @@ export class State implements RemoteHost {
     s.closed = true;
     clearInterval(s.interval);
     for (const st of s.active) st.reset(CODE_REFUSED);
+    // What it carried, or was to, may be lost: the link that now carries
+    // the device's new streams catches up, once the Client has chosen it.
+    setTimeout(() => this.#syncPrimary(link.peer), 0);
   }
 
   // links are the current links to the device with key, latest last.
@@ -793,9 +796,21 @@ export class State implements RemoteHost {
     }, this.settings.debounceMs);
   }
 
+  // #syncPrimary syncs on the link to the device with key that new
+  // streams take, if any.
+  #syncPrimary(key: Uint8Array): void {
+    if (this.#stopped) return;
+    for (const [l, ls] of this.#links)
+      if (compareBytes(l.peer, key) === 0 && l.primary?.() !== false) {
+        void this.#sync(l, ls);
+        return;
+      }
+  }
+
   // #sync runs one more exchange this device opens on link, after any in
   // progress; asks that come meanwhile fold into one. Sync runs once per
-  // device, on the link new streams to it take: none on an extra path.
+  // device, on the link new streams to it take: none on an extra path,
+  // as every ask goes to that one too.
   #sync(link: ExtensionLink, s: LinkSync): Promise<void> {
     if (s.closed || !this.#ready || link.primary?.() === false) return Promise.resolve();
     s.requested = true;

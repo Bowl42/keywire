@@ -61,6 +61,30 @@ func (s *State) ended(c *keywire.Conn) {
 	s.mu.Unlock()
 	if cs != nil {
 		cs.runner.stop()
+		// What it carried, or was to, may be lost: the connection that
+		// now carries the peer's new streams catches up.
+		s.syncPrimary(c.Peer().Key)
+	}
+}
+
+// syncPrimary has the connection to key that new streams take run one
+// more exchange, for a change an extra path or one that ended was to
+// carry.
+func (s *State) syncPrimary(key keywire.Key) {
+	s.mu.Lock()
+	var conns []*keywire.Conn
+	var syncs []*connSync
+	for c, cs := range s.conns {
+		if c.Peer().Key == key {
+			conns, syncs = append(conns, c), append(syncs, cs)
+		}
+	}
+	s.mu.Unlock()
+	for i, c := range conns {
+		if c.Primary() {
+			syncs[i].runner.askTrigger(syncTriggerChange)
+			return
+		}
 	}
 }
 
@@ -107,7 +131,7 @@ func (s *State) pushAll() {
 
 // initiate opens one exchange on c, unless as many as it takes run, or c
 // is an extra path to its peer: sync runs once per peer, on the
-// connection new streams to it take.
+// connection new streams to it take, which every change asks too.
 func (s *State) initiate(c *keywire.Conn, cs *connSync) {
 	if !c.Primary() {
 		return
