@@ -223,7 +223,7 @@ rules decide which connections carry them.
 
 ### Measured paths
 
-<!-- Source: go/path_rtt.go, go/peer.go (retire, primaryLocked), go/features.go -->
+<!-- Source: go/path_rtt.go, go/peer.go (retire, primaryLocked), go/features.go, ts/packages/keywire/src/paths/measured.ts, ts/packages/keywire/src/client.ts -->
 
 A direct path is not always the fastest: a slow direct path may lose to
 one forwarded through a Node both ends reach quickly. So a side measures

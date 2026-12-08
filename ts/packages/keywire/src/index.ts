@@ -57,6 +57,7 @@ export { importKeypair } from "./noise/import.ts";
 export { generateSealedKeypair, openKeypair, type SealedKeypair } from "./noise/sealed.ts";
 export { type PairResult, pair } from "./pair.ts";
 export { pairRelay } from "./pair-relay.ts";
+export type { PathRtt } from "./paths/measured.ts";
 export { isDirect, type NodePath } from "./paths/path.ts";
 export type { Dialers } from "./paths/race.ts";
 export { type NetworkEvents, watchNetwork } from "./paths/upgrades.ts";
