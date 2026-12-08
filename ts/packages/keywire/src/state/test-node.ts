@@ -5,7 +5,7 @@
 import { create } from "@bufbuild/protobuf";
 import type { StreamOptions } from "../conn.ts";
 import type { ExtensionLink } from "../extension.ts";
-import type { Envelope } from "../gen/keywire/state/v1/state_pb.ts";
+import type { Envelope, ReadFeed, SubscribeFeed } from "../gen/keywire/state/v1/state_pb.ts";
 import { EnvelopeSchema } from "../gen/keywire/state/v1/state_pb.ts";
 import type { GuestConn } from "../guest-conn.ts";
 import type { Compression } from "../mux/codec.ts";
@@ -13,7 +13,7 @@ import type { Session } from "../mux/session.ts";
 import type { Stream } from "../mux/stream.ts";
 import { testPair } from "../mux/test-pair.ts";
 import { stateLimits } from "./limits.ts";
-import { type Body, Conv, closedForm, encodeEnvelope } from "./wire.ts";
+import { type Body, CODE_INVALID, Conv, closedForm, encodeEnvelope } from "./wire.ts";
 
 const sha256 = async (b: Uint8Array): Promise<Uint8Array> =>
   new Uint8Array(await crypto.subtle.digest("SHA-256", b as Uint8Array<ArrayBuffer>));
@@ -77,6 +77,19 @@ export class TestNode {
   discard = false;
   // refuseVersion, if set, answers every request as a Node of version 2.
   refuseVersion = false;
+  // noFeeds, if set, has the Node know no feeds, as one that predates
+  // them: a feed request is malformed to it, its stream reset with code 0.
+  noFeeds = false;
+  // feedHook, if set, answers every feed request once received, sending
+  // what it likes; without it a feed is not_found.
+  feedHook?:
+    | ((
+        c: Conv,
+        req:
+          | { case: "subscribeFeed"; value: SubscribeFeed }
+          | { case: "readFeed"; value: ReadFeed },
+      ) => Promise<void>)
+    | undefined;
   // queries answer, before the built-in upper, with data or a Failure code.
   readonly queries = new Map<
     string,
@@ -371,6 +384,11 @@ export class TestNode {
         await st.closeWrite();
         return;
       }
+      case "subscribeFeed":
+      case "readFeed":
+        if (this.noFeeds) return st.reset(CODE_INVALID);
+        if (!this.feedHook) return fail("not_found", "no such feed");
+        return this.feedHook(c, b);
       case "subscribeLog":
         return this.#log(c, b.value.log, b.value.epoch, b.value.offset, b.value.tail);
       case "readLog": {

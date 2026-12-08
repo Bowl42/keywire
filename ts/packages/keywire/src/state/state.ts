@@ -84,6 +84,9 @@ export interface StateOptions {
   maxRemotes?: number;
   maxMirrors?: number;
   maxLogs?: number;
+  // maxFeeds bounds the feed subscriptions of one Remote, as maxLogs its
+  // log subscriptions: 64 by default, 1 to 1024.
+  maxFeeds?: number;
   mirrorRows?: number;
   mirrorBytes?: number;
   maxQuerying?: number;
@@ -155,6 +158,7 @@ export interface Settings {
   maxRemotes: number;
   maxMirrors: number;
   maxLogs: number;
+  maxFeeds: number;
   mirrorRows: number;
   mirrorBytes: number;
   maxQuerying: number;
@@ -242,6 +246,7 @@ function settings(opts: StateOptions): Settings {
     maxRemotes: b(opts.maxRemotes, 64, 1, 1024, "maxRemotes"),
     maxMirrors: b(opts.maxMirrors, 64, 1, 1024, "maxMirrors"),
     maxLogs: b(opts.maxLogs, 64, 1, 1024, "maxLogs"),
+    maxFeeds: b(opts.maxFeeds, 64, 1, 1024, "maxFeeds"),
     mirrorRows: b(opts.mirrorRows, 65536, 1, 1 << 24, "mirrorRows"),
     mirrorBytes: b(opts.mirrorBytes, 64 * MIB, 1024, GIB, "mirrorBytes"),
     maxQuerying: b(opts.maxQuerying, 4, 1, 1024, "maxQuerying"),

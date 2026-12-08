@@ -11,6 +11,9 @@ import {
 import {
   type BlobRead,
   type BlobStreamSource,
+  type FeedCursor,
+  type FeedEntry,
+  type FeedHandler,
   Mirror,
   newCommandId,
   type PendingCommand,
@@ -19,7 +22,7 @@ import {
 import type { StateOptions } from "./state.ts";
 import { type Device, device, fromText, text } from "./test-links.ts";
 import { hashList, TestNode } from "./test-node.ts";
-import { MAX_VARIANT } from "./wire.ts";
+import { type Body, CODE_SLOW, MAX_VARIANT } from "./wire.ts";
 
 const payload = (...f: string[]) => text.encode(f.join("\0"));
 const unique = (p: string) => `${p}-${crypto.randomUUID()}`;
@@ -307,6 +310,338 @@ describe("logs", () => {
     expect(() => r.mirror("n")).toThrow(StateFull);
     l.close();
     r.log("b", { entries: () => {} });
+  });
+});
+
+describe("feeds", () => {
+  const E1 = new Uint8Array(16).fill(1);
+  const E2 = new Uint8Array(16).fill(2);
+  const C: FeedCursor = { epoch: E1, seq: 10n };
+  interface BatchInit {
+    reset?: boolean;
+    epoch?: Uint8Array;
+    entries?: { seq: bigint; timeMs?: bigint; data?: Uint8Array }[];
+    next: bigint;
+    missed?: bigint;
+    synced?: boolean;
+  }
+  const batch = (b: BatchInit): Body => ({
+    case: "feed",
+    value: {
+      reset: b.reset ?? false,
+      epoch: b.epoch ?? E1,
+      entries: (b.entries ?? []).map((e) => ({
+        seq: e.seq,
+        timeMs: e.timeMs ?? 1000n,
+        data: e.data ?? text.encode(`e${e.seq}`),
+      })),
+      next: b.next,
+      missed: b.missed ?? 0n,
+      synced: b.synced ?? false,
+    },
+  });
+  // A step sends a batch, ends the stream, cuts it off as stalled, or
+  // waits for a promise.
+  type Step = Body | "end" | "stall" | Promise<unknown>;
+
+  // script has the Node answer each feed request with the next steps, then
+  // hold the stream until the client ends it: requests are those asked,
+  // ended counts the streams the client reset or closed.
+  function script(node: TestNode, ...steps: Step[][]) {
+    const requests: { epoch: Uint8Array; after: bigint; limit?: bigint }[] = [];
+    const seen = { ended: 0 };
+    node.feedHook = async (c, req) => {
+      requests.push(req.value);
+      for (const s of steps.shift() ?? []) {
+        if (s === "end") return c.stream.closeWrite();
+        if (s === "stall") return c.stream.reset(CODE_SLOW);
+        if (s instanceof Promise) await s;
+        else await c.send(s);
+      }
+      try {
+        while (await c.stream.read());
+      } catch {
+        // Reset by the client.
+      }
+      seen.ended++;
+    };
+    return { requests, seen };
+  }
+
+  // follow records a subscription's calls.
+  function follow(r: Remote, name: string, from?: FeedCursor) {
+    const got = {
+      resets: [] as Uint8Array[],
+      batches: [] as {
+        entries: FeedEntry[];
+        cursor: FeedCursor;
+        missed: bigint;
+        synced: boolean;
+      }[],
+      stalled: 0,
+    };
+    const sub = r.feed(
+      name,
+      {
+        reset: (epoch) => got.resets.push(epoch),
+        entries: (entries, cursor, info) => got.batches.push({ entries, cursor, ...info }),
+        stalled: () => got.stalled++,
+      },
+      from ? { from } : {},
+    );
+    return { sub, got };
+  }
+
+  test("follow a feed: entries pushed with seq and time, resumed from the cursor on a new link", async () => {
+    const { node, d, r } = await setup();
+    const { requests } = script(
+      node,
+      [batch({ reset: true, next: 2n, synced: true, entries: [{ seq: 1n }, { seq: 2n }] })],
+      [batch({ next: 4n, synced: true, entries: [{ seq: 4n, timeMs: 5000n }] })],
+    );
+    const { sub, got } = follow(r, "f");
+    expect(sub.cursor).toBeUndefined();
+    await expect.poll(() => got.batches.length).toBe(1);
+    expect(got.resets).toEqual([E1]);
+    expect(got.batches[0]!.entries.map((e) => [e.seq, e.timeMs, fromText.decode(e.data)])).toEqual([
+      [1n, 1000, "e1"],
+      [2n, 1000, "e2"],
+    ]);
+    expect(sub.cursor).toEqual({ epoch: E1, seq: 2n });
+    expect(requests[0]).toMatchObject({ feed: "f", epoch: new Uint8Array(0), after: 0n });
+    node.drop();
+    node.link(d.ext);
+    await expect.poll(() => got.batches.length).toBe(2);
+    expect(requests[1]).toMatchObject({ feed: "f", epoch: E1, after: 2n });
+    // Only what came after, no reset; the gap at 3 is an entry withheld.
+    expect(got.resets).toHaveLength(1);
+    expect(got.batches[1]).toMatchObject({ missed: 0n, synced: true, cursor: { seq: 4n } });
+    expect(got.batches[1]!.entries.map((e) => [e.seq, e.timeMs])).toEqual([[4n, 5000]]);
+    expect(sub.error).toBeUndefined();
+  });
+
+  test("batches past a cursor: missed told, withheld entries passed, news without entries, a reset", async () => {
+    const { node, r } = await setup();
+    script(node, [
+      batch({ missed: 3n, next: 15n, entries: [{ seq: 14n }, { seq: 15n }] }),
+      batch({ next: 20n, synced: true }),
+      batch({ next: 25n, entries: [{ seq: 22n }] }),
+      batch({ reset: true, epoch: E2, next: 0n, synced: true }),
+    ]);
+    const { sub, got } = follow(r, "f", C);
+    expect(sub.cursor).toEqual(C);
+    await expect.poll(() => got.batches.length).toBe(4);
+    expect(got.batches.map((b) => [b.missed, b.synced, b.cursor.seq, b.entries.length])).toEqual([
+      [3n, false, 15n, 2],
+      [0n, true, 20n, 0],
+      [0n, false, 25n, 1],
+      [0n, true, 0n, 0],
+    ]);
+    expect(got.resets).toEqual([E2]);
+    expect(sub.cursor).toEqual({ epoch: E2, seq: 0n });
+  });
+
+  test("FeedBatchChecked: a batch out of order breaks the protocol and is never told", async () => {
+    const { node, r } = await setup({ limits: { maxValue: 1024 } });
+    const cases: { why: string; from?: FeedCursor; batches: Body[] }[] = [
+      { why: "no reset with no cursor", batches: [batch({ next: 0n, synced: true })] },
+      { why: "a reset that missed", batches: [batch({ reset: true, missed: 1n, next: 3n })] },
+      {
+        why: "another epoch without a reset",
+        from: C,
+        batches: [batch({ epoch: E2, next: 11n, entries: [{ seq: 11n }] })],
+      },
+      {
+        why: "an epoch not 16 bytes",
+        batches: [batch({ reset: true, epoch: new Uint8Array(15), next: 0n })],
+      },
+      {
+        why: "a cursor behind what was missed",
+        from: C,
+        batches: [batch({ missed: 5n, next: 14n })],
+      },
+      {
+        why: "an entry at the cursor",
+        from: C,
+        batches: [batch({ next: 11n, entries: [{ seq: 10n }] })],
+      },
+      {
+        why: "an entry within what was missed",
+        from: C,
+        batches: [batch({ missed: 2n, next: 13n, entries: [{ seq: 12n }] })],
+      },
+      {
+        why: "entries not ascending",
+        from: C,
+        batches: [batch({ next: 12n, entries: [{ seq: 12n }, { seq: 12n }] })],
+      },
+      {
+        why: "an entry past the batch's cursor",
+        from: C,
+        batches: [batch({ next: 11n, entries: [{ seq: 12n }] })],
+      },
+      {
+        why: "an entry at time 0",
+        from: C,
+        batches: [batch({ next: 11n, entries: [{ seq: 11n, timeMs: 0n }] })],
+      },
+      {
+        why: "an entry past 2^53-1 ms",
+        from: C,
+        batches: [batch({ next: 11n, entries: [{ seq: 11n, timeMs: 1n << 53n }] })],
+      },
+      {
+        why: "an entry past maxValue",
+        from: C,
+        batches: [batch({ next: 11n, entries: [{ seq: 11n, data: new Uint8Array(1025) }] })],
+      },
+      { why: "a cursor past 2^63-1", batches: [batch({ reset: true, next: 1n << 63n })] },
+      {
+        why: "a later batch with neither entries nor news",
+        from: C,
+        batches: [batch({ next: 10n }), batch({ next: 10n })],
+      },
+      {
+        why: "the old epoch after a reset",
+        from: C,
+        batches: [
+          batch({ reset: true, epoch: E2, next: 1n, entries: [{ seq: 1n }] }),
+          batch({ next: 2n, entries: [{ seq: 2n }] }),
+        ],
+      },
+      { why: "not a feed batch", batches: [{ case: "log", value: { epoch: E1 } }] },
+    ];
+    for (const c of cases) {
+      const { seen } = script(node, c.batches);
+      const { sub, got } = follow(r, unique("f"), c.from);
+      await expect.poll(() => seen.ended, { message: c.why }).toBe(1);
+      expect(got.batches.length, c.why).toBe(c.batches.length - 1);
+      expect(sub.error, c.why).toBeUndefined();
+      sub.close();
+    }
+    // At the limits, each is taken.
+    script(node, [
+      batch({
+        reset: true,
+        next: (1n << 63n) - 1n,
+        entries: [{ seq: (1n << 63n) - 1n, timeMs: (1n << 53n) - 1n, data: new Uint8Array(1024) }],
+      }),
+    ]);
+    const { got } = follow(r, unique("f"));
+    await expect.poll(() => got.batches.length).toBe(1);
+    expect(got.batches[0]!.entries[0]!.timeMs).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  test("FeedStallResumes: a subscription the Node cut off, code 3, resumes from its cursor", async () => {
+    const { node, r } = await setup();
+    const taken = Promise.withResolvers<void>();
+    const { requests } = script(
+      node,
+      [
+        batch({ reset: true, next: 1n, synced: true, entries: [{ seq: 1n }] }),
+        taken.promise,
+        "stall",
+      ],
+      [batch({ next: 2n, synced: true, entries: [{ seq: 2n }] })],
+    );
+    const { sub, got } = follow(r, "f");
+    await expect.poll(() => got.batches.length).toBe(1);
+    taken.resolve();
+    await expect.poll(() => got.stalled, { timeout: 5000 }).toBe(1);
+    expect(sub.stalls).toBe(1);
+    await expect.poll(() => got.batches.length, { timeout: 5000 }).toBe(2);
+    expect(requests[1]).toMatchObject({ epoch: E1, after: 1n });
+    expect(got.resets).toHaveLength(1);
+    expect(sub.error).toBeUndefined();
+  });
+
+  test("a feed refused, or asked of a Node that knows no feeds, ends in error, never resumed", async () => {
+    const { r } = await setup();
+    const sub = r.feed("f", { entries: () => {} });
+    await expect.poll(() => (sub.error as Failure | undefined)?.code).toBe("not_found");
+    await expect(r.readFeed("f", undefined, 1)).rejects.toMatchObject({ code: "not_found" });
+    // A Node from before feeds resets the request as malformed, code 0.
+    const old = new TestNode();
+    old.noFeeds = true;
+    const d = await client();
+    const o = d.state.node(old.key);
+    old.link(d.ext);
+    await expect.poll(() => o.state).toBe("connected");
+    const v = o.feed("f", { entries: () => {} });
+    await expect.poll(() => v.error).toBeInstanceOf(InvalidExchange);
+    expect(v.error?.message).toMatch(/serve no feeds/);
+    await expect(o.readFeed("f", undefined, 1)).rejects.toThrow(/serve no feeds/);
+    // Past the retry delay the subscription asked once only.
+    await new Promise((res) => setTimeout(res, 1500));
+    expect(old.served.filter((x) => x.request === "subscribeFeed")).toHaveLength(1);
+    expect(o.state).toBe("connected");
+  });
+
+  test("read a feed once: one batch, checked against the cursor given", async () => {
+    const { node, r } = await setup();
+    const { requests } = script(
+      node,
+      [
+        batch({
+          reset: true,
+          next: 3n,
+          synced: true,
+          entries: [1n, 2n, 3n].map((seq) => ({ seq })),
+        }),
+        "end",
+      ],
+      [batch({ next: 12n, entries: [{ seq: 12n }] }), "end"],
+      [batch({ reset: true, next: 1n, entries: [{ seq: 1n }] }), batch({ next: 1n }), "end"],
+      [batch({ reset: true, next: 2n, entries: [{ seq: 1n }, { seq: 2n }] }), "end"],
+      [batch({ next: 12n, entries: [{ seq: 12n }] }), "end"],
+    );
+    const all = await r.readFeed("f", undefined, 3);
+    expect(all).toMatchObject({
+      reset: true,
+      missed: 0n,
+      synced: true,
+      cursor: { epoch: E1, seq: 3n },
+    });
+    expect(all.entries.map((e) => e.seq)).toEqual([1n, 2n, 3n]);
+    expect(requests[0]).toMatchObject({ epoch: new Uint8Array(0), after: 0n, limit: 3n });
+    const after = await r.readFeed("f", C, 2);
+    expect(after.entries.map((e) => e.seq)).toEqual([12n]);
+    expect(requests[1]).toMatchObject({ epoch: E1, after: 10n, limit: 2n });
+    // More than one batch, more entries than the limit, or not past the
+    // cursor given breaks the protocol.
+    await expect(r.readFeed("f", undefined, 1)).rejects.toThrow(InvalidExchange);
+    await expect(r.readFeed("f", undefined, 1)).rejects.toThrow(InvalidExchange);
+    await expect(r.readFeed("f", undefined, 1)).rejects.toThrow(InvalidExchange);
+    for (const [from, limit] of [
+      [undefined, 0],
+      [undefined, 1025],
+      [undefined, 1.5],
+      [{ epoch: new Uint8Array(15), seq: 0n }, 1],
+      [{ epoch: E1, seq: -1n }, 1],
+      [{ epoch: E1, seq: 1n << 63n }, 1],
+      [{ epoch: E1, seq: 1 }, 1],
+    ] as [FeedCursor | undefined, number][])
+      await expect(r.readFeed("f", from, limit)).rejects.toThrow(RangeError);
+    await expect(r.readFeed("", undefined, 1)).rejects.toThrow(RangeError);
+    expect(requests).toHaveLength(5);
+  });
+
+  test("FeedsPerRemoteBounded, apart from logs; a cursor given is checked and copied", async () => {
+    const { r } = await setup({ maxFeeds: 1, maxLogs: 1 });
+    const f = r.feed("a", { entries: () => {} });
+    expect(() => r.feed("b", { entries: () => {} })).toThrow(StateFull);
+    r.log("l", { entries: () => {} });
+    f.close();
+    const epoch = new Uint8Array(E1);
+    const g = r.feed("b", { entries: () => {} }, { from: { epoch, seq: 5n } });
+    epoch.fill(9);
+    expect(g.cursor).toEqual({ epoch: E1, seq: 5n });
+    g.close();
+    expect(() => r.feed("c", { entries: () => {} }, { from: { epoch: E1, seq: -1n } })).toThrow(
+      RangeError,
+    );
+    expect(() => r.feed("c", {} as FeedHandler)).toThrow(TypeError);
+    expect(() => r.feed("", { entries: () => {} })).toThrow(RangeError);
   });
 });
 

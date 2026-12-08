@@ -1,5 +1,5 @@
 // A TypeScript State against the Go keywire-peer's: owned collections,
-// logs, commands, queries, blobs and channels the Go Nodes serve, and a
+// logs, feeds, commands, queries, blobs and channels the Go Nodes serve, and a
 // shared collection TypeScript and Go replicate together.
 import { afterEach, beforeAll, describe, expect, inject, test } from "vitest";
 import { Client } from "../client.ts";
@@ -10,7 +10,14 @@ import { generateKeypair, type Keypair, pair, Roster } from "../index.ts";
 import { fromHex } from "../noise/testutil.ts";
 import { Stopped } from "./errors.ts";
 import { MAX_TRAILER, stateLimits } from "./limits.ts";
-import { type BlobRead, type LogSubscription, newCommandId, type Remote } from "./remote.ts";
+import {
+  type BlobRead,
+  type FeedCursor,
+  type FeedEntry,
+  type LogSubscription,
+  newCommandId,
+  type Remote,
+} from "./remote.ts";
 import { type CollectionSpec, DEFAULT_SERVICE, State, type StateOptions } from "./state.ts";
 import { Conv, closedForm, VERSION } from "./wire.ts";
 
@@ -613,6 +620,159 @@ describe("a TypeScript State with a Go Node", () => {
     expect(info.outcomeAgeMs).toBe(7 * 86_400_000);
     expect(info.maxOutcomes).toBe(100_000);
   });
+});
+
+describe("feeds of a Go Node", () => {
+  // follow records a feed subscription's entries since its last reset.
+  function follow(node: Remote, feed: string, from?: FeedCursor, onEntries?: () => void) {
+    const got = {
+      entries: [] as FeedEntry[],
+      resets: [] as Uint8Array[],
+      missed: [] as bigint[],
+    };
+    const sub = node.feed(
+      feed,
+      {
+        reset: (epoch) => {
+          got.resets.push(epoch);
+          got.entries.length = 0;
+        },
+        entries: (entries, _cursor, { missed }) => {
+          if (missed > 0n) got.missed.push(missed);
+          got.entries.push(...entries);
+          if (entries.length > 0) onEntries?.();
+        },
+      },
+      from ? { from } : {},
+    );
+    const texts = () => got.entries.map((e) => fromText.decode(e.data));
+    return { sub, got, texts };
+  }
+  const seqs = (es: FeedEntry[]) => es.map((e) => e.seq);
+
+  test("follows a feed: entries pushed with seq and time, resumed from the cursor after the link drops", async () => {
+    const d = await device();
+    await connected(d.node);
+    const feed = unique("feed");
+    const t0 = Date.now();
+    await d.node.command("feed-append", payload(feed, "a", "b"));
+    const { sub, got, texts } = follow(d.node, feed);
+    await until(() => got.entries.length === 2, "the feed");
+    expect(texts()).toEqual(["a", "b"]);
+    expect(seqs(got.entries)).toEqual([1n, 2n]);
+    for (const e of got.entries) {
+      expect(e.timeMs).toBeGreaterThanOrEqual(t0 - 5_000);
+      expect(e.timeMs).toBeLessThanOrEqual(Date.now() + 5_000);
+    }
+    await d.node.command("feed-append", payload(feed, "c"));
+    await until(() => got.entries.length === 3, "a pushed entry");
+    expect(sub.cursor?.seq).toBe(3n);
+    d.drop();
+    await d.node.command("feed-append", payload(feed, "d", "e"));
+    await until(() => got.entries.length === 5, "entries after the link came back");
+    expect(texts()).toEqual(["a", "b", "c", "d", "e"]);
+    expect(seqs(got.entries)).toEqual([1n, 2n, 3n, 4n, 5n]);
+    expect(got.resets).toHaveLength(1);
+    expect(got.missed).toEqual([]);
+    expect(sub.cursor).toEqual({ epoch: got.resets[0], seq: 5n });
+  });
+
+  test("a reader fallen below the floor is told what it missed, and gets the entries from the start", async () => {
+    const d = await device();
+    const feed = unique("feed");
+    await d.node.command("feed-append", payload(feed, "0", "1"));
+    const first = follow(d.node, feed);
+    await until(() => first.sub.cursor?.seq === 2n, "the feed");
+    const cursor = first.sub.cursor!;
+    first.sub.close();
+    // The Node keeps the last 5: 6 to 10 of 10.
+    await d.node.command("feed-append", payload(feed, ..."23456789"));
+    const later = follow(d.node, feed, cursor);
+    await until(() => later.got.entries.length === 5, "the entries kept");
+    expect(later.got.missed).toEqual([3n]);
+    expect(later.got.resets).toEqual([]);
+    expect(seqs(later.got.entries)).toEqual([6n, 7n, 8n, 9n, 10n]);
+    expect(later.texts()).toEqual(["5", "6", "7", "8", "9"]);
+  });
+
+  test("entries the Node's filter withholds never come; the cursor passes them", async () => {
+    const d = await device();
+    const feed = unique("feed");
+    await d.node.command("feed-append", payload(feed, "a", "hidden:1", "b"));
+    const { sub, got, texts } = follow(d.node, feed);
+    await until(() => sub.cursor?.seq === 3n, "the feed");
+    expect(texts()).toEqual(["a", "b"]);
+    expect(seqs(got.entries)).toEqual([1n, 3n]);
+    await d.node.command("feed-append", payload(feed, "hidden:2"));
+    await d.node.command("feed-append", payload(feed, "c"));
+    await until(() => got.entries.length === 3, "the entry after one withheld");
+    expect(seqs(got.entries)).toEqual([1n, 3n, 5n]);
+    expect(texts().some((t) => t.startsWith("hidden:"))).toBe(false);
+    expect(sub.cursor?.seq).toBe(5n);
+    // A read withholds them too.
+    const read = await d.node.readFeed(feed, undefined, 5);
+    expect(read.entries.map((e) => fromText.decode(e.data))).toEqual(["a", "b", "c"]);
+    expect(read.cursor.seq).toBe(5n);
+  });
+
+  test("reads a feed once, page by page from a cursor", async () => {
+    const d = await device();
+    await connected(d.node);
+    const feed = unique("feed");
+    await d.node.command("feed-append", payload(feed, "a", "b", "c"));
+    const first = await d.node.readFeed(feed, undefined, 2);
+    expect(first).toMatchObject({ reset: true, missed: 0n, synced: false });
+    expect(seqs(first.entries)).toEqual([1n, 2n]);
+    expect(first.cursor.seq).toBe(2n);
+    const next = await d.node.readFeed(feed, first.cursor, 2);
+    expect(next).toMatchObject({ reset: false, missed: 0n, synced: true });
+    expect(next.entries.map((e) => fromText.decode(e.data))).toEqual(["c"]);
+    expect(next.cursor).toEqual({ epoch: first.cursor.epoch, seq: 3n });
+    // Another epoch starts over.
+    const other = await d.node.readFeed(feed, { epoch: new Uint8Array(16), seq: 2n }, 5);
+    expect(other.reset).toBe(true);
+    expect(seqs(other.entries)).toEqual([1n, 2n, 3n]);
+  });
+
+  test("a feed dropped resets its readers, written again under a new epoch", async () => {
+    const d = await device();
+    const feed = unique("feed");
+    await d.node.command("feed-append", payload(feed, "a", "b"));
+    const { sub, got, texts } = follow(d.node, feed);
+    await until(() => got.entries.length === 2, "the feed");
+    const epoch = sub.cursor!.epoch;
+    await d.node.command("feed-drop", text.encode(feed));
+    await until(() => got.resets.length >= 2, "the reset");
+    await d.node.command("feed-append", payload(feed, "z"));
+    await until(() => texts().join() === "z", "the feed written again");
+    expect(seqs(got.entries)).toEqual([1n]);
+    expect(hexOf(sub.cursor!.epoch)).not.toBe(hexOf(epoch));
+    expect(got.missed).toEqual([]);
+  });
+
+  test("a subscriber that takes no batch for the Node's FeedStall is cut off and resumes from its cursor", async () => {
+    const d = await device();
+    const feed = unique("feed");
+    // Five entries of 480 KB, one a batch: far past the stream's window
+    // while the subscriber takes none.
+    const big = (i: number) => `${i}:`.padEnd(480_000, "x");
+    for (let i = 0; i < 5; i++) await d.node.command("feed-append", payload(feed, big(i)));
+    let blocked = false;
+    const { sub, got } = follow(d.node, feed, undefined, () => {
+      if (blocked) return;
+      blocked = true;
+      // Hold the thread past FeedStall (2 s): nothing is read meanwhile.
+      const end = Date.now() + 4_000;
+      while (Date.now() < end);
+    });
+    await until(() => got.entries.length === 5, "every entry", 20_000);
+    expect(sub.stalls).toBeGreaterThan(0);
+    expect(seqs(got.entries)).toEqual([1n, 2n, 3n, 4n, 5n]);
+    expect(got.entries.map((e) => fromText.decode(e.data))).toEqual([0, 1, 2, 3, 4].map(big));
+    expect(got.resets).toHaveLength(1);
+    expect(got.missed).toEqual([]);
+    expect(sub.error).toBeUndefined();
+  }, 30_000);
 });
 
 describe("two Go Nodes of one Network", () => {
