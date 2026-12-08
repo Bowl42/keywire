@@ -29,10 +29,14 @@ export function usableEndpoints(endpoints: string[]): string[] {
   });
 }
 
+// pathRank ranks a path by class, as both ends see it (spec/paths.md):
+// direct above forwarded, forwarded above relayed.
+export const pathRank = (path: NodePath): number =>
+  isDirect(path) ? 3 : path === "forwarded" ? 2 : 1;
+
+// improvesPath says candidate is of a better class than current. Among
+// paths of a class, new streams move by measured round trip alone, once
+// one is clearly faster through a window (measured.ts): never at once.
 export function improvesPath(current: NodeConnection, candidate: NodeConnection): boolean {
-  if (isDirect(current.path)) return false;
-  if (isDirect(candidate.path)) return true;
-  const before = current.conn.rtt();
-  const after = candidate.conn.rtt();
-  return before > 0 && after > 0 && after < before * 0.7 && before - after > 20;
+  return pathRank(candidate.path) > pathRank(current.path);
 }

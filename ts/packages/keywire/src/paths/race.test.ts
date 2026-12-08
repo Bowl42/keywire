@@ -276,19 +276,17 @@ it("lets direct displace an indirect candidate while RTTs are being collected", 
   expect(indirect.close).toHaveBeenCalledOnce();
 });
 
-it("requires both hysteresis thresholds and always prefers direct", () => {
+it("improves a path by class alone: round trips are measured through a window instead", () => {
   const path = (rtt: number, path: "direct" | "relayed" | "forwarded" = "relayed") => ({
     conn: connection(rtt),
     path,
   });
-  expect(improvesPath(path(100), path(80))).toBe(false);
-  expect(improvesPath(path(100), path(70))).toBe(false);
-  expect(improvesPath(path(50), path(30))).toBe(false);
-  expect(improvesPath(path(100), path(48, "forwarded"))).toBe(true);
+  expect(improvesPath(path(100), path(20))).toBe(false);
+  expect(improvesPath(path(100, "forwarded"), path(20, "forwarded"))).toBe(false);
+  expect(improvesPath(path(20), path(100, "forwarded"))).toBe(true);
   expect(improvesPath(path(3), path(200, "direct"))).toBe(true);
+  expect(improvesPath(path(3, "forwarded"), path(200, "direct"))).toBe(true);
   expect(improvesPath(path(200, "direct"), path(3))).toBe(false);
-  expect(improvesPath(path(0), path(48))).toBe(false);
-  expect(improvesPath(path(100), path(0))).toBe(false);
 });
 
 it("does not select an indirect connection that closes while other paths are still racing", async () => {
