@@ -202,3 +202,31 @@ func TestTrailerUnreadWhenRefused(t *testing.T) {
 		}
 	}
 }
+
+// A command's trailer is not part of it: resent without one, or with
+// another, under the same id, it replays the recorded outcome, its digest
+// the same, and runs once.
+func TestTrailerLeavesTheCommandAlone(t *testing.T) {
+	var runs atomic.Int32
+	p := newPair(t, nodeWith(t, Options{}, func(s *State) {
+		must(s.Handle("put", func(context.Context, Call) error {
+			runs.Add(1)
+			return &Rejection{Code: "no", Message: "recorded"}
+		}, Members))
+	}))
+	id := newID()
+	fields := bytes.Join([][]byte{lenField(1, id[:]), lenField(2, []byte("put")), lenField(3, []byte("payload"))}, nil)
+	for i, tr := range [][]byte{trailerOf(4, 100), nil, trailerOf(7, 30)} {
+		x := raw(t, p.member, p.node, nil)
+		if _, err := x.st.Write(withTrailer(statewire.BodyCommand, fields, tr)); err != nil {
+			t.Fatal(err)
+		}
+		env, _, err := x.r.Read()
+		if err != nil || env.GetCommandResult().GetRejected().GetMessage() != "recorded" {
+			t.Fatalf("send %d: %v %v", i, env, err)
+		}
+	}
+	if n := runs.Load(); n != 1 {
+		t.Fatalf("ran %d times", n)
+	}
+}

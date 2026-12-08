@@ -58,7 +58,21 @@ func readTraceVectors(t *testing.T) traceVectors {
 	}
 	return v
 }
-func traceSequence(r *Reader, side string) error {
+
+// traceDecoded reads a trace sequence as a responder or opener does and
+// returns the messages it decoded, an opener's trace and request among
+// them.
+func traceDecoded(r *Reader, side string) (decoded []*statepb.Envelope, err error) {
+	defer func() {
+		if err != nil {
+			decoded = nil
+		}
+	}()
+	err = traceRead(r, side, func(e *statepb.Envelope) { decoded = append(decoded, e) })
+	return decoded, err
+}
+
+func traceRead(r *Reader, side string, got func(*statepb.Envelope)) error {
 	if side == "responder" {
 		for {
 			e, _, err := r.Read()
@@ -82,6 +96,7 @@ func traceSequence(r *Reader, side string) error {
 		if err != nil {
 			return err
 		}
+		got(e)
 		if err = observe.CheckTrace(observe.TraceContext{Parent: e.GetTrace().GetParent(), State: e.GetTrace().GetState()}); err != nil {
 			return err
 		}
@@ -93,9 +108,11 @@ func traceSequence(r *Reader, side string) error {
 	if h.Body < 2 || h.Body > 12 {
 		return ErrMalformed
 	}
-	if _, err = h.Rest(); err != nil {
+	e, err := h.Rest()
+	if err != nil {
 		return err
 	}
+	got(e)
 	for {
 		e, _, err := r.Read()
 		if errors.Is(err, io.EOF) {
@@ -129,7 +146,7 @@ func TestTraceVectors(t *testing.T) {
 				}
 				cr := &counting{r: source}
 				r := NewReader(cr, v.Bound, NewDecoder(Counts{v.PageEntries, v.MaxCollections}))
-				err = traceSequence(r, tc.Side)
+				decoded, err := traceDecoded(r, tc.Side)
 				if (err == nil) != group.valid {
 					t.Fatalf("accepted=%v, error=%v", group.valid, err)
 				}
@@ -148,6 +165,15 @@ func TestTraceVectors(t *testing.T) {
 					}
 					if !bytes.Equal(want, expected) {
 						t.Fatal("trace encoding differs")
+					}
+					// What was decoded, written again, is that sequence:
+					// nothing undeclared kept, nothing changed.
+					var again []byte
+					for _, e := range decoded {
+						again = append(again, Encode(e)...)
+					}
+					if !bytes.Equal(again, want) {
+						t.Fatalf("decoded as %x, want %x", again, want)
 					}
 				}
 			})
