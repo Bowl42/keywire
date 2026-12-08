@@ -261,6 +261,14 @@ func FuzzReadHead(f *testing.F) {
 		b, _ := hex.DecodeString(c.Hex)
 		f.Add(b[4:])
 	}
+	// Trailers at and past their bound, after a payload and without one.
+	for _, n := range []int{MaxTrailer, MaxTrailer + 1} {
+		tr := protowire.AppendBytes(protowire.AppendTag(nil, 3, protowire.BytesType), make([]byte, n-3))
+		for _, fields := range [][]byte{{0x0a, 1, 'q', 0x12, 1, 1}, {0x0a, 1, 'q'}} {
+			body := append(append([]byte{}, fields...), tr...)
+			f.Add(protowire.AppendBytes(protowire.AppendTag([]byte{0x08, Version}, BodyQuery, protowire.BytesType), body))
+		}
+	}
 	dec := NewDecoder(testCounts)
 	f.Fuzz(func(t *testing.T, b []byte) {
 		if len(b) > testBound {
@@ -282,16 +290,21 @@ func FuzzReadHead(f *testing.F) {
 			return
 		}
 		name, id := "", []byte(nil)
+		var inner proto.Message
 		switch m := want.Body.(type) {
 		case *statepb.Envelope_Command:
-			name, id = m.Command.GetName(), m.Command.GetId()
+			name, id, inner = m.Command.GetName(), m.Command.GetId(), m.Command
 			if len(id) != 16 {
 				return
 			}
 		case *statepb.Envelope_Query:
-			name = m.Query.GetName()
+			name, inner = m.Query.GetName(), m.Query
 		case *statepb.Envelope_OpenChannel:
-			name = m.OpenChannel.GetName()
+			name, inner = m.OpenChannel.GetName(), m.OpenChannel
+		}
+		if inner != nil && trailerOfBody(b) > MaxTrailer {
+			// Decode takes any trailer; the head bounds it.
+			return
 		}
 		if len(name) <= testMaxName {
 			t.Fatalf("Decode took %x, the head: %v", b, err)
@@ -349,6 +362,36 @@ func TestHeadBoundsTheTrailer(t *testing.T) {
 			t.Fatalf("%s: %v", c.why, err)
 		}
 	}
+	// Without a payload, the trailer counts from its first tag, here of
+	// two bytes: at its bound it is taken, one byte past refused, with only
+	// that tag read beyond the head and no frame allocated.
+	wide := func(n int) []byte {
+		for l := n - 3; l >= 0; l-- {
+			if f := lenField(1000, make([]byte, l)); len(f) == n {
+				return f
+			}
+		}
+		panic(n)
+	}
+	for _, n := range []int{MaxTrailer, MaxTrailer + 1} {
+		b := frame(BodyQuery, lenField(1, []byte("q")), wide(n))
+		cr := &counting{r: bytes.NewReader(b)}
+		r := NewReader(cr, testBound, NewDecoder(testCounts))
+		h, err := r.ReadHead(testMaxName, VersionRequired)
+		if read := len(b) - n + 2; cr.n != read || cap(r.buf) != 0 {
+			t.Fatalf("an absent payload's trailer of %d: read %d, want %d; frame %d", n, cr.n, read, cap(r.buf))
+		}
+		if n == MaxTrailer {
+			if err != nil || h.Payload != 0 || h.Trailer != n {
+				t.Fatalf("a trailer of %d: %v %+v", n, err, h)
+			}
+			if _, err := h.Rest(); err != nil {
+				t.Fatal(err)
+			}
+		} else if !errors.Is(err, ErrMalformed) {
+			t.Fatalf("a trailer of %d: %v", n, err)
+		}
+	}
 	// One byte more is refused before any of the payload is read.
 	b := frame(BodyCommand, lenField(1, id), lenField(2, []byte("c")), lenField(3, payload), trailer(MaxTrailer+1))
 	cr := &counting{r: bytes.NewReader(b)}
@@ -374,4 +417,25 @@ func TestHeadBoundsTheTrailer(t *testing.T) {
 			t.Errorf("%s: taken", why)
 		}
 	}
+}
+
+// trailerOfBody is the length of the trailer of b, a command, query or
+// channel open Decode took: its body's bytes past the fields it declares,
+// which it writes again in the same form.
+func trailerOfBody(b []byte) int {
+	_, _, n := protowire.ConsumeField(b) // version
+	_, _, m := protowire.ConsumeTag(b[n:])
+	body, _ := protowire.ConsumeBytes(b[n+m:])
+	env := &statepb.Envelope{}
+	_ = proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(b, env)
+	var size int
+	switch x := env.Body.(type) {
+	case *statepb.Envelope_Command:
+		size = proto.Size(x.Command)
+	case *statepb.Envelope_Query:
+		size = proto.Size(x.Query)
+	case *statepb.Envelope_OpenChannel:
+		size = proto.Size(x.OpenChannel)
+	}
+	return len(body) - size
 }

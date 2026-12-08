@@ -13,10 +13,17 @@ import {
 } from "../gen/keywire/state/v1/state_pb.ts";
 import type { Stream } from "../mux/stream.ts";
 import { decode } from "../strict-proto.ts";
-import { frameBoundOf, type SharedLimits, sharedLimits, stateLimits } from "./limits.ts";
+import { InvalidExchange } from "./errors.ts";
+import {
+  frameBoundOf,
+  MAX_TRAILER,
+  type SharedLimits,
+  sharedLimits,
+  stateLimits,
+} from "./limits.ts";
 import { bucket, compare, compareNames, type Entry, hash, Index, validEntry } from "./shared.ts";
 import { hashList } from "./test-node.ts";
-import { Conv, closedForm, decodeEnvelope, encodeEnvelope } from "./wire.ts";
+import { Conv, closedForm, decodeEnvelope, encodeEnvelope, VERSION } from "./wire.ts";
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 const limits: SharedLimits = sharedLimits({}, stateLimits());
@@ -157,6 +164,52 @@ describe("trace vectors", () => {
     } as unknown as Stream;
     return { conv: new Conv(stream, traces.bound, closedForm(traces)), read: () => read };
   }
+  test("a request's trailer is taken up to MAX_TRAILER bytes, after a trace too", async () => {
+    // A length-delimited field; lengths here stay under 2^14.
+    const field = (num: number, b: Uint8Array): number[] => {
+      const tag = num < 16 ? [num * 8 + 2] : [((num * 8 + 2) & 127) | 128, (num * 8 + 2) >> 7];
+      const len = b.length < 128 ? [b.length] : [(b.length & 127) | 128, b.length >> 7];
+      return [...tag, ...len, ...b];
+    };
+    const trailer = (num: number, n: number): number[] => {
+      for (let l = n - 2; l >= 0; l--) {
+        const f = field(num, new Uint8Array(l));
+        if (f.length === n) return f;
+      }
+      throw new Error(String(n));
+    };
+    const framed = (version: boolean, body: number, fields: number[]): string => {
+      const m = [...(version ? [0x08, VERSION] : []), ...field(body, new Uint8Array(fields))];
+      return hex(new Uint8Array([0, 0, m.length >> 8, m.length & 255, ...m]));
+    };
+    const name = field(1, new TextEncoder().encode("q"));
+    const id = field(1, new Uint8Array(16).fill(7));
+    // The first frame of a valid trace sequence: its trace.
+    const first = traces.valid[0]!.hex;
+    const traced = first.slice(0, 8 + 2 * Number.parseInt(first.slice(0, 8), 16));
+    for (const n of [MAX_TRAILER, MAX_TRAILER + 1])
+      for (const [why, h] of [
+        [
+          "a query's args",
+          framed(true, 7, [...name, ...field(2, new Uint8Array([1])), ...trailer(9, n)]),
+        ],
+        ["an absent payload", framed(true, 7, [...name, ...trailer(1000, n)])],
+        [
+          "a command",
+          framed(true, 6, [
+            ...id,
+            ...field(2, new Uint8Array([99])),
+            ...field(3, new Uint8Array([1])),
+            ...trailer(4, n),
+          ]),
+        ],
+        ["a channel open after a trace", traced + framed(false, 10, [...name, ...trailer(3, n)])],
+      ] as const) {
+        const got = conversation(h).conv.recvRequest();
+        if (n === MAX_TRAILER) expect((await got)?.body.case, `${why}: ${n}`).toBeDefined();
+        else await expect(got, `${why}: ${n}`).rejects.toThrow(InvalidExchange);
+      }
+  });
   test("trace strings reject trailing newlines and non-ASCII values", () => {
     const parent = traces.valid[0]!.parent;
     for (const value of [

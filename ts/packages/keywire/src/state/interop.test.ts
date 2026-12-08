@@ -759,6 +759,18 @@ describe("compatibility with the Go Node (spec/state.md, 5.6)", () => {
     await expect(
       ask(d, framed(7, name, field(2, args), trailer(MAX_TRAILER + 1))),
     ).rejects.toThrow();
+    // Refused by its Admit (a declared length of 13) or its cap (16) with
+    // only its head sent: neither its args nor its trailer is read.
+    for (const [size, code] of [
+      [13, "over_quota"],
+      [17, "too_large"],
+    ] as const) {
+      const whole = framed(7, name, field(2, new Uint8Array(size)), trailer(MAX_TRAILER));
+      const head = whole.subarray(0, whole.length - size - MAX_TRAILER);
+      const refused = await ask(d, head);
+      expect(refused?.body.case, code).toBe("failure");
+      expect(refused?.body.value, code).toMatchObject({ code });
+    }
   }, 30_000);
 });
 

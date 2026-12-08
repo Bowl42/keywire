@@ -9,10 +9,17 @@ import {
   type MessageInitShape,
   toBinary,
 } from "@bufbuild/protobuf";
-import { type Envelope, EnvelopeSchema } from "../gen/keywire/state/v1/state_pb.ts";
+import {
+  CommandSchema,
+  type Envelope,
+  EnvelopeSchema,
+  OpenChannelSchema,
+  QuerySchema,
+} from "../gen/keywire/state/v1/state_pb.ts";
 import type { Stream } from "../mux/stream.ts";
 import { type Closed, decodeClosed } from "../strict-proto.ts";
 import { InvalidExchange } from "./errors.ts";
+import { MAX_TRAILER } from "./limits.ts";
 import { BATCH_ENTRIES, BUCKETS } from "./shared.ts";
 
 export const VERSION = 1;
@@ -160,6 +167,8 @@ export class Conv {
   #chunk: Uint8Array = new Uint8Array(0);
   #offset = 0;
   #wrote = false;
+  // #last is the message read last, as it came.
+  #last: Uint8Array = new Uint8Array(0);
   #read = false;
   receivedTrace = false;
   // lastSize is the length of the message read last.
@@ -203,6 +212,8 @@ export class Conv {
   }
 
   // recvRequest consumes optional context under the caller's existing deadline.
+  // A command, query or channel open whose trailer is past MAX_TRAILER is
+  // refused, as a Go Node refuses it reading its head (spec/state.md, 5.1).
   async recvRequest(): Promise<Envelope | null> {
     let env = await this.recv(true);
     if (env?.body.case === "trace") {
@@ -211,6 +222,8 @@ export class Conv {
       if (!env || !requests.has(env.body.case!))
         throw new InvalidExchange("no request after trace context");
     }
+    if (env && trailerOf(env, this.#last) > MAX_TRAILER)
+      throw new InvalidExchange("a request's trailer past its bound");
     return env;
   }
 
@@ -320,6 +333,7 @@ export class Conv {
     } else {
       await this.#readInto(body.subarray(off), false);
     }
+    this.#last = body;
     return decodeEnvelope(body, this.closed);
   }
 
@@ -343,6 +357,43 @@ export class Conv {
     }
     return true;
   }
+}
+
+// trailerOf is the length of the trailer of env, a request decoded from
+// bytes b: for a command, query or channel open, its body's bytes past the
+// fields it declares, which it writes again in the same form; else 0.
+function trailerOf(env: Envelope, b: Uint8Array): number {
+  let inner: Uint8Array;
+  switch (env.body.case) {
+    case "command":
+      inner = toBinary(CommandSchema, env.body.value);
+      break;
+    case "query":
+      inner = toBinary(QuerySchema, env.body.value);
+      break;
+    case "openChannel":
+      inner = toBinary(OpenChannelSchema, env.body.value);
+      break;
+    default:
+      return 0;
+  }
+  // The version, if any, then the body's tag (one byte for these) and
+  // length, each a shortest-form varint the decoder already checked.
+  let off = 0;
+  const varint = (): number => {
+    let v = 0;
+    for (let i = 0; ; i++) {
+      const c = b[off++]!;
+      v += (c & 127) * 2 ** (7 * i);
+      if (c < 128) return v;
+    }
+  };
+  if (b[0] === 0x08) {
+    off = 1;
+    varint();
+  }
+  off++;
+  return varint() - inner.length;
 }
 
 // VersionError is a message of a version the other side does not speak.
