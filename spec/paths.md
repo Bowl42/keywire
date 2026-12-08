@@ -250,10 +250,18 @@ connections close stays decided by the rules above, both ends alike.
   in use.
 - **Alternates:** a Node-forwarded connection (Forwarding through a Node)
   a side dialed itself, below the best, is an **alternate** while its peer
-  is in use: the side keeps at most **2** to a peer, the newest, rather
-  than retire them, and retires the others as above. It has an alternate
-  go away once that carries no stream and has been neither chosen nor the
-  connection new streams take for **30 s** (the window and 20 s more).
+  is in use: the side keeps at most **2** to a peer, rather than retire
+  them, and retires the others as above: the one new streams take, if an
+  alternate, counts among them and is kept whatever else comes, then the
+  newest. It has an alternate go away once that carries no stream and has
+  been neither chosen nor the connection new streams take for **30 s**
+  (the window and 20 s more).
+- *Informative (Go):* with both ends' alternates, the best and the 2
+  going away, a side may hold 1 + 2×2 + 2 = 7 connections to a peer;
+  `Config.PathRTT` is refused unless that fits `Limits.PeerConns`
+  (default 8). Past `PeerConns`, the connections carrying no stream close
+  first, oldest first, then those carrying streams, and the best and the
+  one new streams take last.
 - **Between two owner Nodes**, alternates are kept only on connections
   with feature bit 1, measured paths (compression.md), which both sides
   state: on such a connection, a Node-forwarded connection below the best

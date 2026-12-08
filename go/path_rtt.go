@@ -24,8 +24,10 @@ type PathRTT struct {
 	// older than this field.
 	Disabled bool
 	// Alternates bounds the Node-forwarded connections this device keeps
-	// of its own to one peer beside the best: default 2, at most 4, and
-	// below Limits.PeerConns.
+	// of its own to one peer beside the best, the one new streams take
+	// included: default 2, at most 4. Both ends may keep as many, beside
+	// the best and the 2 a peer may have going away, so 1 + 2×Alternates +
+	// 2 must be at most Limits.PeerConns.
 	Alternates int
 	// MinGain and MinPercent are how much faster a path must be measured
 	// than the one in use for new streams to move to it: by both MinGain
@@ -85,8 +87,8 @@ func (p *PathRTT) normalize(peerConns int) error {
 	if p.Window == 0 {
 		p.Window = d.Window
 	}
-	if p.Alternates > maxAlternates || p.Alternates >= peerConns {
-		return errors.New("keywire: PathRTT.Alternates must be at most 4, and below Limits.PeerConns")
+	if p.Alternates > maxAlternates || 1+2*p.Alternates+maxDraining > peerConns {
+		return errors.New("keywire: PathRTT.Alternates must be at most 4, and 1 + 2×Alternates + 2 at most Limits.PeerConns")
 	}
 	if p.MinPercent > maxMinPercent {
 		return errors.New("keywire: PathRTT.MinPercent must be at most 90")
@@ -290,7 +292,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 			continue
 		}
 		cur.pathUsed = now
-		if len(usable) > 1 {
+		if inUse && len(usable) > 1 {
 			for _, c := range usable {
 				if keepAliveFor(c.peer, n.cfg.Limits.KeepAlive) > measureEvery {
 					measure = append(measure, c)
@@ -303,10 +305,11 @@ func (n *Network) measurePathsOnce(now time.Time) {
 		anchor := anchorOf(usable)
 		mine := 0
 		for _, c := range conns {
-			if !c.dialer || c == anchor || c == p.chosen || !n.alternate(c, false) {
+			// The chosen one counts too, as retire counts it.
+			if !c.dialer || c == anchor || c.sess.GoingAway() || !n.alternate(c, false) {
 				continue
 			}
-			if !c.sess.GoingAway() && now.Sub(c.pathUsed) >= pr.Window+alternateIdle && c.sess.StreamCount() == 0 {
+			if c != p.chosen && now.Sub(c.pathUsed) >= pr.Window+alternateIdle && c.sess.StreamCount() == 0 {
 				release = append(release, c)
 				continue
 			}

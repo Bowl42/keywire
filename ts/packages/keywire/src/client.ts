@@ -964,9 +964,13 @@ export class Client {
   // this device made, while it uses peer, within pathRtt.alternates.
   #keepsAlternate(peer: Peer, result: NodeConnection): boolean {
     if (!this.#alternate(result) || !this.#inUse(peer)) return false;
+    // As Go: the alternates below the class rule's choice, the one new
+    // streams take among them.
+    const usable = [...peer.conns.values()].filter((r) => !r.conn.goingAway);
+    const anchor = classChoice(usable);
     let mine = 0;
-    for (const [conn, r] of peer.conns) {
-      if (conn !== result.conn && conn !== peer.current?.conn && this.#alternate(r)) mine++;
+    for (const r of usable) {
+      if (r.conn !== result.conn && r !== anchor && this.#alternate(r)) mine++;
     }
     return mine < this.#pathRtt.alternates;
   }
@@ -1007,7 +1011,7 @@ export class Client {
       const measured = this.#measured.get(cur.conn);
       if (measured) measured.used = now;
       busy ||= inUse || peer.chosen;
-      if (usable.length > 1) {
+      if (inUse && usable.length > 1) {
         busy = true;
         for (const r of usable) r.conn.measure(2 * MEASURE_MS);
       }
@@ -1015,9 +1019,14 @@ export class Client {
       const anchor = classChoice(usable);
       let mine = 0;
       for (const r of usable) {
-        if (r === peer.current || r === anchor || !this.#alternate(r)) continue;
+        // The one new streams take counts too, but is not let go.
+        if (r === anchor || !this.#alternate(r)) continue;
         const used = this.#measured.get(r.conn)?.used ?? 0;
-        if (now - used >= s.windowMs + ALTERNATE_IDLE_MS && r.conn.streams() === 0) {
+        if (
+          r !== peer.current &&
+          now - used >= s.windowMs + ALTERNATE_IDLE_MS &&
+          r.conn.streams() === 0
+        ) {
           r.conn.goAway();
           continue;
         }
@@ -1121,8 +1130,11 @@ export class Client {
               conn.close();
               return;
             }
+            // Within the bound, whatever else came meanwhile.
+            const result: NodeConnection = { conn, path: "forwarded", carrier: via.c };
             this.#dialed.add(conn);
-            this.#track(peer, { conn, path: "forwarded", carrier: via.c });
+            if (this.#keepsAlternate(peer, result)) this.#track(peer, result);
+            else conn.close();
           },
           () => {},
         )

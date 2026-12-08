@@ -178,6 +178,65 @@ func TestPathJitterMovesOnce(t *testing.T) {
 	})
 }
 
+// The chosen alternate stays when more are made: it counts among the
+// alternates, and is the last of them retired.
+func TestPathChosenAlternateOutlastsNewOnes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, key := pathTarget(t)
+		n.pathUsed(key)
+		direct, _ := latencyConn(t, n, Peer{Key: key, Role: RoleOwner}, 150*time.Millisecond, "")
+		n.track(direct, false)
+		chosen, _ := latencyConn(t, n, Peer{Key: key, Role: RoleOwner, Forwarded: true}, 20*time.Millisecond, viaKey(9))
+		n.track(chosen, false)
+		if _, last := primaryChanges(n, key, 30*time.Second); last != chosen {
+			t.Fatal("did not move to the faster path")
+		}
+		n.pathUsed(key)
+		var later []*Conn
+		for i := range 2 {
+			c, _ := latencyConn(t, n, Peer{Key: key, Role: RoleOwner, Forwarded: true}, 30*time.Millisecond, viaKey(byte(10+i)))
+			n.track(c, false)
+			later = append(later, c)
+			settleLatency(30 * time.Millisecond)
+		}
+		if chosen.sess.GoingAway() || chosen.Err() != nil || n.primary(key) != chosen {
+			t.Fatal("the chosen alternate was retired")
+		}
+		if !later[0].sess.GoingAway() || later[1].sess.GoingAway() {
+			t.Fatal("not the oldest of the others retired")
+		}
+	})
+}
+
+// Past PeerConns, connections carrying nothing are closed first, and the
+// best and the one new streams take last, however old.
+func TestPathCapKeepsTheBusyBest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, key := pathTarget(t)
+		direct, _ := latencyConn(t, n, Peer{Key: key, Role: RoleOwner}, time.Millisecond, "")
+		n.track(direct, false)
+		st, err := direct.OpenStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var others []*Conn
+		for i := range n.cfg.Limits.PeerConns {
+			c, _ := latencyConn(t, n, Peer{Key: key, Role: RoleOwner, Forwarded: true}, time.Millisecond, viaKey(byte(10+i)))
+			c.dialer = false // the peer's, so that nothing retires them
+			n.track(c, true)
+			others = append(others, c)
+			settleLatency(time.Millisecond)
+		}
+		if direct.Err() != nil {
+			t.Fatal("the best connection, carrying a stream, was closed")
+		}
+		if others[0].Err() == nil {
+			t.Fatal("the oldest idle connection was kept")
+		}
+		st.Reset(CodeCancel)
+	})
+}
+
 func TestPathChoiceLapsesWhenUnused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, key := pathTarget(t)
@@ -207,11 +266,15 @@ func TestPathRTTConfig(t *testing.T) {
 	}
 	for _, bad := range []PathRTT{
 		{Alternates: -1}, {MinGain: -1}, {MinPercent: -1}, {Window: -1},
-		{Alternates: 5}, {Alternates: 8}, {MinPercent: 91}, {Window: time.Second},
+		{Alternates: 5}, {Alternates: 3}, {MinPercent: 91}, {Window: time.Second},
 	} {
 		if err := bad.normalize(8); err == nil {
 			t.Fatalf("%+v taken", bad)
 		}
+	}
+	// Both ends' alternates, the best and two going away fit PeerConns.
+	if err := (&PathRTT{Alternates: 3}).normalize(9); err != nil {
+		t.Fatal(err)
 	}
 	if !d.faster(70*time.Millisecond, 100*time.Millisecond) || d.faster(71*time.Millisecond, 100*time.Millisecond) || d.faster(20*time.Millisecond, 39*time.Millisecond) || !d.faster(20*time.Millisecond, 40*time.Millisecond) {
 		t.Fatal("thresholds")
@@ -454,7 +517,11 @@ func TestPathProbeOverhead(t *testing.T) {
 		synctest.Wait()
 		start := [2]int64{records[0].Load(), records[1].Load()}
 		const span = 10 * time.Minute
-		time.Sleep(span)
+		// Kept in use throughout.
+		for range int(span / time.Minute) {
+			n.pathUsed(key)
+			time.Sleep(time.Minute)
+		}
 		synctest.Wait()
 		// From the peer: a PONG every 2 s, its own keepalive PING every
 		// 15 s, and little else. Each is one record of 10 bytes of frame,
@@ -464,6 +531,18 @@ func TestPathProbeOverhead(t *testing.T) {
 			t.Logf("%s path: %.1f records a minute from the peer", name, perMinute)
 			if perMinute > 40 {
 				t.Fatalf("%s path: %.1f records a minute", name, perMinute)
+			}
+		}
+		// No longer in use, the peer is pinged as any other: its own
+		// keepalive every 15 s, ours as often, and nothing more.
+		time.Sleep(inUseFor)
+		synctest.Wait()
+		start = [2]int64{records[0].Load(), records[1].Load()}
+		time.Sleep(span)
+		synctest.Wait()
+		for i, name := range []string{"direct", "forwarded"} {
+			if perMinute := float64(records[i].Load()-start[i]) / span.Minutes(); perMinute > 9 {
+				t.Fatalf("%s path, not in use: %.1f records a minute", name, perMinute)
 			}
 		}
 		hold.Reset(CodeCancel)
