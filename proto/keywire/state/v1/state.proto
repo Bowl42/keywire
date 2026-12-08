@@ -26,6 +26,9 @@ message Envelope {
     // Shared anti-entropy.
     SyncSummary sync_open = 11;
     ReadOutcome read_outcome = 12;
+    // Feeds.
+    SubscribeFeed subscribe_feed = 13;
+    ReadFeed read_feed = 14;
     // Answers and later messages.
     Info info_result = 20;
     RowBatch rows = 21;
@@ -50,6 +53,8 @@ message Envelope {
     BlobHashes blob_hashes = 35;
     // The opener's trace context: at most one, before its request.
     TraceContext trace = 36;
+    // A feed's entries.
+    FeedBatch feed = 37;
   }
 }
 
@@ -143,6 +148,45 @@ message LogBatch {
   uint64 offset = 3;
   repeated bytes entries = 4;
   bool synced = 5;
+}
+
+// epoch: empty or 16 bytes; after: the last sequence number
+// the reader has passed, 0 for none.
+message SubscribeFeed {
+  string feed = 1;
+  bytes epoch = 2;
+  uint64 after = 3;
+}
+
+// epoch: empty or 16 bytes; limit: 1 to PageEntries.
+message ReadFeed {
+  string feed = 1;
+  bytes epoch = 2;
+  uint64 after = 3;
+  uint64 limit = 4;
+}
+
+// seq: 1 to 2^63-1; time_ms: Unix milliseconds, 1 to 2^53-1; data: at
+// most MaxValue.
+message FeedEntry {
+  uint64 seq = 1;
+  uint64 time_ms = 2;
+  bytes data = 3;
+}
+
+// epoch: 16 bytes; entries: at most PageEntries, ascending,
+// each seq within (from, next], from the reader's position plus missed
+// (after a reset, the feed's start less one). next: the position after
+// the batch, every seq up to it sent or withheld. missed: entries the
+// feed dropped past the reader's position before it read them. synced:
+// next reaches the feed's head as the Node read it.
+message FeedBatch {
+  bool reset = 1;
+  bytes epoch = 2;
+  repeated FeedEntry entries = 3;
+  uint64 next = 4;
+  uint64 missed = 5;
+  bool synced = 6;
 }
 
 // id: 16 bytes; payload: at most MaxPayload.

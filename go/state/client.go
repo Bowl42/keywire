@@ -101,7 +101,8 @@ func (cl *Client) open(ctx context.Context, req *statepb.Envelope) (*conv, error
 	var opts []keywire.StreamOption
 	switch req.GetBody().(type) {
 	case *statepb.Envelope_Subscribe, *statepb.Envelope_SubscribeLog, *statepb.Envelope_ReadLog,
-		*statepb.Envelope_ReadBlob, *statepb.Envelope_Query, *statepb.Envelope_OpenChannel:
+		*statepb.Envelope_ReadBlob, *statepb.Envelope_Query, *statepb.Envelope_OpenChannel,
+		*statepb.Envelope_SubscribeFeed, *statepb.Envelope_ReadFeed:
 		opts = append(opts, keywire.WithCompression())
 	}
 	st, err := cl.c.OpenExtensionStream(octx, cl.service, opts...)
@@ -118,7 +119,7 @@ func (cl *Client) open(ctx context.Context, req *statepb.Envelope) (*conv, error
 				x.blob = &blobObservation{from: req.GetReadBlob().GetFrom()}
 				report.blob = x.blob
 			}
-			if kind := report.attrs[0].Value.AsString(); kind == "subscribe" || kind == "subscribe_log" || kind == "open_channel" {
+			if kind := report.attrs[0].Value.AsString(); kind == "subscribe" || kind == "subscribe_log" || kind == "subscribe_feed" || kind == "open_channel" {
 				report.mu.Lock()
 				report.stop = context.AfterFunc(ctx, func() { report.finish(ctx.Err()) })
 				report.mu.Unlock()

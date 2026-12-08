@@ -19,6 +19,10 @@ import (
 // Version is the State protocol version spoken.
 const Version = 1
 
+// Request reports whether body is a request's field number in Envelope:
+// 2 to 14.
+func Request(body int) bool { return body >= 2 && body <= 14 }
+
 // Fixed protocol bounds.
 const (
 	MaxCode     = 64
@@ -55,7 +59,7 @@ func NewDecoder(c Counts) *Decoder {
 		switch fd.FullName() {
 		case "keywire.state.v1.Info.versions", "keywire.state.v1.Failure.supported":
 			return MaxVersions
-		case "keywire.state.v1.RowBatch.rows", "keywire.state.v1.LogBatch.entries":
+		case "keywire.state.v1.RowBatch.rows", "keywire.state.v1.LogBatch.entries", "keywire.state.v1.FeedBatch.entries":
 			return c.PageEntries
 		case "keywire.state.v1.CollectionDigests.buckets":
 			return Buckets

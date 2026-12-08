@@ -173,6 +173,10 @@ export function frameBoundOf(l: StateLimits, shared: readonly SharedLimits[]): n
   const logs = env(
     2 * u + f(16) + l.pageEntries * (2 + varintLen(l.maxValue)) + Math.max(l.pageBytes, l.maxValue),
   );
+  // A feed batch: its entries' overhead is under a row's, so it never
+  // raises the bound past rows (spec/state.md, 5.4).
+  const fe = 2 * u + 2 * (2 + varintLen(l.maxValue + 2 * u + 12));
+  const feeds = env(4 * u + f(16) + l.pageEntries * fe + Math.max(l.pageBytes, l.maxValue));
   const request = env(64 + name + f(Math.max(l.maxPayload, l.maxQueryArgs)) + MAX_TRAILER);
   const answer = env(u + f(Math.max(l.maxQueryResult, l.maxChannelMessage, l.pageBytes)));
   let sync = 0;
@@ -181,7 +185,7 @@ export function frameBoundOf(l: StateLimits, shared: readonly SharedLimits[]): n
     sync = Math.max(sync, env(Math.max(65536, name + f(entry))));
   }
   const summary = env(l.maxCollections * f(name + 16 * f(32)));
-  const bound = Math.max(65536, rows, logs, request, answer, sync, summary);
+  const bound = Math.max(65536, rows, logs, feeds, request, answer, sync, summary);
   if (!Number.isSafeInteger(bound) || bound > MAX_FRAME)
     throw new RangeError("keywire: the state limits derive a frame bound past 2^31-1 bytes");
   return bound;

@@ -89,6 +89,12 @@ func generate() vectors {
 	ok("a log subscription", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_SubscribeLog{SubscribeLog: &statepb.SubscribeLog{Log: "out", Tail: 10}}})
 	ok("a log read", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_ReadLog{ReadLog: &statepb.ReadLog{Log: "out", Epoch: epoch, Before: 30, Limit: 4}}})
 	ok("log entries", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Log{Log: &statepb.LogBatch{Reset_: true, Epoch: epoch, Offset: 3, Entries: [][]byte{[]byte("one"), {}}, Synced: true}}})
+	ok("a first feed subscription", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_SubscribeFeed{SubscribeFeed: &statepb.SubscribeFeed{Feed: "events"}}})
+	ok("a feed subscription resuming", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_SubscribeFeed{SubscribeFeed: &statepb.SubscribeFeed{Feed: "events", Epoch: epoch, After: 9}}})
+	ok("a feed read", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_ReadFeed{ReadFeed: &statepb.ReadFeed{Feed: "events", Epoch: epoch, After: 9, Limit: 4}}})
+	ok("feed entries", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Feed{Feed: &statepb.FeedBatch{Epoch: epoch, Entries: []*statepb.FeedEntry{{Seq: 12, TimeMs: 1700000000000, Data: []byte("one")}, {Seq: 14, TimeMs: 1700000000001}}, Next: 15, Missed: 2, Synced: true}}})
+	ok("a feed reset", &statepb.Envelope{Body: &statepb.Envelope_Feed{Feed: &statepb.FeedBatch{Reset_: true, Epoch: epoch, Next: 3, Synced: true}}})
+	ok("feed entries at pageEntries", &statepb.Envelope{Body: &statepb.Envelope_Feed{Feed: &statepb.FeedBatch{Epoch: epoch, Entries: []*statepb.FeedEntry{{Seq: 1, TimeMs: 1}, {Seq: 2, TimeMs: 1}, {Seq: 3, TimeMs: 1}, {Seq: 4, TimeMs: 1}}, Next: 4}}})
 	ok("a command", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Command{Command: &statepb.Command{Id: epoch, Name: "put", Payload: []byte("p")}}})
 	ok("accepted", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_CommandResult{CommandResult: &statepb.CommandResult{Outcome: &statepb.CommandResult_Accepted{Accepted: &statepb.Accepted{}}}}})
 	ok("rejected", &statepb.Envelope{Version: 1, Body: &statepb.Envelope_CommandResult{CommandResult: &statepb.CommandResult{Outcome: &statepb.CommandResult_Rejected{Rejected: &statepb.Rejected{Code: "no_room", Message: "full"}}}}})
@@ -153,7 +159,9 @@ func generate() vectors {
 	bad("two members of a oneof beside an undeclared field", cat(version, field(23, cat(field(1, nil), field(2, field(1, []byte("no"))), varintField(3, 1)))))
 	rowsExtra := cat(field(1, []byte("a")), varintField(2, 1), varintField(9, 1))
 	bad("rows past pageEntries among undeclared fields", field(21, cat(field(2, rowsExtra), field(2, rowsExtra), field(2, rowsExtra), field(2, rowsExtra), field(2, rowsExtra), varintField(9, 1))))
-	bad("an undeclared Envelope field in a free body slot", cat(version, field(13, nil)))
+	bad("an undeclared Envelope field in a free body slot", cat(version, field(15, nil)))
+	feedEntry := cat(varintField(1, 1), varintField(2, 1))
+	bad("feed entries past pageEntries", field(37, cat(field(2, epoch), field(3, feedEntry), field(3, feedEntry), field(3, feedEntry), field(3, feedEntry), field(3, feedEntry))))
 	for _, w := range []protowire.Type{protowire.StartGroupType, protowire.EndGroupType, 6, 7} {
 		bad(fmt.Sprintf("an undeclared field of wire type %d", w), cat(version, field(3, cat(field(1, []byte("x")), protowire.AppendTag(nil, 9, w), []byte{0}))))
 	}

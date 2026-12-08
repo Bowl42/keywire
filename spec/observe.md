@@ -260,8 +260,8 @@ operation once its stream exists, whichever Observer reports it, and
 absent only for a Client whose Opener gives a stream without them; `peer`; `kind` (metric: a request body name of
 spec/state.md 5.2, `info`, `subscribe`, `subscribe_log`, `read_log`,
 `command`, `read_outcome`, `query`, `read_blob`, `write_blob`,
-`open_channel`, `sync_open`); `name` (the route, collection, log, blob or
-channel); `command_id` (hex); `guest` (metric: bool).
+`open_channel`, `sync_open`, `subscribe_feed`, `read_feed`); `name` (the
+route, collection, log, feed, blob or channel); `command_id` (hex); `guest` (metric: bool).
 
 ### 3.1 Client
 
@@ -277,7 +277,7 @@ Its life is then:
 
 | Name | Spans | Attributes | Classes |
 |---|---|---|---|
-| `state.stream` | a subscription, log subscription or channel, from the end of its `state.request` to its end; client and server alike, linked to its `state.request` or `state.serve` | `peer`, `kind`, `name`; at the end `batches`, `rows` (subscribe), `entries` (logs), `messages` (channel), `bytes` | `ok` (ended by either side), `canceled`, `timeout`, `refused` (a revocation), `transport`, `protocol`, `error` |
+| `state.stream` | a subscription, log or feed subscription or channel, from the end of its `state.request` to its end; client and server alike, linked to its `state.request` or `state.serve` | `peer`, `kind`, `name`; at the end `batches`, `rows` (subscribe), `entries` (logs, feeds), `messages` (channel), `bytes` | `ok` (ended by either side), `canceled`, `timeout`, `refused` (a revocation), `transport`, `protocol`, `error` |
 
 | Event | When | Attributes |
 |---|---|---|
@@ -303,7 +303,7 @@ through it:
 | `state.admit` | the registration's `Admit` | `ok`, `rejected`, `error` |
 | `state.payload` | reading the payload after admission | `ok`, `timeout`, `transport`, `protocol`, `refused` |
 | `state.key` | a command waiting for another run in flight under the same peer, id and digest; its class is the wait's, not the command's (an `ok` wait may still leave the outcome unknown) | `ok`, `timeout`, `canceled` |
-| `state.update` | one State transaction: `wait` (time waiting for the State's update lock, as an end attribute), the store's transaction (section 5) with the handler in it, and the publication of its writes; `purpose` (metric: `command`, `rejection` for a rejected command's second transaction recording it, `merge`, `purge` for shared tombstones past retention, `update` for an application's own); a command finding its outcome already recorded ends `ok` with `replayed` true, and one finding no room for an outcome ends `busy`, not `error` | `ok`, `rejected`, `busy`, `error`, `unknown` (indeterminate commit) |
+| `state.update` | one State transaction: `wait` (time waiting for the State's update lock, as an end attribute), the store's transaction (section 5) with the handler in it, and the publication of its writes; `purpose` (metric: `command`, `rejection` for a rejected command's second transaction recording it, `merge`, `purge` for shared tombstones past retention, `sweep` for feeds' age retention, `update` for an application's own); a command finding its outcome already recorded ends `ok` with `replayed` true, and one finding no room for an outcome ends `busy`, not `error` | `ok`, `rejected`, `busy`, `error`, `unknown` (indeterminate commit) |
 | `state.handler` | the application's command, query or channel handler | `ok`, `rejected`, `error`, `timeout` (the route's deadline) |
 | `state.answer` | writing the answer, including its wait for authorization revisions to be checked | `ok`, `refused`, `transport`, `timeout` |
 
@@ -354,7 +354,7 @@ between chunks).
 | Name | Spans | Attributes | Classes |
 |---|---|---|---|
 | `store.update` | one `Update`, from the call to its return | at the end `write_wait` (waiting for the store's write mutex), `pool_wait` (acquiring a database connection), `begin` (`BEGIN IMMEDIATE`, which includes the driver's busy wait), `run` (load, the function, save), `finish` (`COMMIT` or `ROLLBACK`), and `action` (metric: `commit`, `rollback`) only once `BEGIN` succeeded. The phases do not sum to the span: the connection check and cleanup are in neither | `ok`, `rejected` (the function's rejection, rolled back), `busy` (by `Options.Busy`, below), `canceled`, `closed`, `unknown` (indeterminate: the store must be reopened), `error` |
-| `store.read` | one read method of the store: `op` (metric) `rows` for `ReadRows`, `outcome` for `Outcome`, `usage` for `Usage`; reads inside an update are part of it | at the end `returned` (rows returned, for `rows`) | `ok`, `canceled`, `closed`, `error` |
+| `store.read` | one read method of the store: `op` (metric) `rows` for `ReadRows`, `feed` for `ReadFeed`, `outcome` for `Outcome`, `usage` for `Usage`; reads inside an update are part of it | at the end `returned` (rows or entries returned, for `rows` and `feed`) | `ok`, `canceled`, `closed`, `error` |
 
 `sqlitestore.Options.Busy func(error) bool`, optional, says whether a
 driver's error is SQLite's busy; sqlitestore accepts any `database/sql`

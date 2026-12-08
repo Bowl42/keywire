@@ -235,6 +235,10 @@ func frameBound(l Limits, shared []SharedLimits) (int, error) {
 	ro := c.add(2*u, c.mul(3, c.add(2, v(c.add(maxName, maxValue, 64)))))
 	rows := env(c.add(4*u, f(c.add(f(16), u)), c.mul(pageEntries, ro), max(pageBytes, c.add(maxName, maxValue))))
 	logs := env(c.add(2*u, f(16), c.mul(pageEntries, c.add(2, v(maxValue))), max(pageBytes, maxValue)))
+	// A feed batch: its entries' overhead is under a row's, so it never
+	// raises the bound past rows (spec/state.md, 5.4).
+	fe := c.add(2*u, c.mul(2, c.add(2, v(c.add(maxValue, 2*u+12)))))
+	feeds := env(c.add(4*u, f(16), c.mul(pageEntries, fe), max(pageBytes, maxValue)))
 	request := env(c.add(64, name, f(max(uint64(l.MaxPayload), uint64(l.MaxQueryArgs))), statewire.MaxTrailer))
 	answer := env(c.add(u, f(max(uint64(l.MaxQueryResult), uint64(l.MaxChannelMessage), pageBytes))))
 	var sync uint64
@@ -243,7 +247,7 @@ func frameBound(l Limits, shared []SharedLimits) (int, error) {
 		sync = max(sync, env(max(65536, c.add(name, f(entry)))))
 	}
 	summary := env(c.mul(uint64(l.MaxCollections), f(c.add(name, c.mul(16, f(32))))))
-	bound := max(65536, rows, logs, request, answer, sync, summary)
+	bound := max(65536, rows, logs, feeds, request, answer, sync, summary)
 	if c.over || bound > maxFrame {
 		return 0, errors.New("keywire: the state limits derive a frame bound past 2^31-1 bytes")
 	}

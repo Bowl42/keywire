@@ -159,6 +159,16 @@ type Tx interface {
 	// TxRows and TxBytes do not bound it: its cost is in proportion to
 	// the rows it removes (spec/state.md, 4.1).
 	Drop(collection string) error
+	// Append appends data to a declared feed, copying it, at the feed's
+	// next sequence number: it commits with the update or not at all,
+	// and its subscribers learn of it once committed. Retention trims
+	// the feed in the same transaction. ErrFull past TxRows or TxBytes
+	// (it counts as a row of its data) or the store's limits.
+	Append(feed string, data []byte) (FeedEntry, error)
+	// DropFeed removes a declared feed whole; its readers reset, and
+	// written again it starts over under a new epoch. Nothing on a feed
+	// the store does not hold.
+	DropFeed(feed string) error
 	// Native returns the store's own transaction handle, or nil if the
 	// store has none. It is valid only until the function given the Tx
 	// returns; then every call on it fails ErrTxDone.

@@ -64,6 +64,8 @@ const requests = new Set([
   "writeBlob",
   "openChannel",
   "syncOpen",
+  "subscribeFeed",
+  "readFeed",
 ]);
 export const MAX_CODE = 64;
 export const MAX_MESSAGE = 256;
@@ -106,6 +108,9 @@ export function rejection(code: string, message: string): { code: string; messag
 export const CODE_INVALID = 0;
 export const CODE_REFUSED = 1;
 export const CODE_NOT_READY = 2;
+// CODE_SLOW cuts off a feed subscriber that took no batch for the Node's
+// FeedStall: it resumes from its cursor.
+export const CODE_SLOW = 3;
 
 // Counts bound the repeated fields a receiver takes.
 export interface Counts {
@@ -122,6 +127,7 @@ export function closedForm(c: Counts): Closed {
           return MAX_VERSIONS;
         case "keywire.state.v1.RowBatch.rows":
         case "keywire.state.v1.LogBatch.entries":
+        case "keywire.state.v1.FeedBatch.entries":
           return c.pageEntries;
         case "keywire.state.v1.CollectionDigests.buckets":
           return BUCKETS;
