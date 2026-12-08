@@ -187,9 +187,22 @@
       "why": "an undeclared field in a failure",
       "hex": "00000012080182020d0a046275737922057265747279",
       "as": "0000000b08018202060a0462757379"
+    },
+    {
+      "why": "an undeclared field of a shared entry, dropped",
+      "hex": "00000035f201320a0161122d0a016b1201762005322002020202020202020202020202020202020202020202020202020202020202023a0178",
+      "as": "00000032f2012f0a0161122a0a016b120176200532200202020202020202020202020202020202020202020202020202020202020202"
     }
   ],
   "refused": [
+    {
+      "why": "two members of a oneof beside an undeclared field",
+      "hex": "0000000f0801ba010a0a0012040a026e6f1801"
+    },
+    {
+      "why": "rows past pageEntries among undeclared fields",
+      "hex": "00000032aa012f12070a01611001480112070a01611001480112070a01611001480112070a01611001480112070a0161100148014801"
+    },
     {
       "why": "an undeclared Envelope field in a free body slot",
       "hex": "0000000408016a00"

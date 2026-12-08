@@ -146,7 +146,13 @@ func generate() vectors {
 	failure := &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Failure{Failure: &statepb.Failure{Code: "busy"}}}
 	extra("an undeclared field in a failure", cat(version, field(32, cat(field(1, []byte("busy")), field(4, []byte("retry"))))), failure)
 
+	batch1 := &statepb.Envelope{Body: &statepb.Envelope_SyncBatch{SyncBatch: &statepb.SyncBatch{Collection: "a", Entries: []*statepb.SharedEntry{{Id: "k", Value: []byte("v"), TimeMs: 5, Writer: bytes.Repeat([]byte{2}, 32)}}}}}
+	extra("an undeclared field of a shared entry, dropped", field(30, cat(field(1, []byte("a")), field(2, cat(field(1, []byte("k")), field(2, []byte("v")), varintField(4, 5), field(6, bytes.Repeat([]byte{2}, 32)), field(7, []byte("x")))))), batch1)
+
 	bad := func(why string, b []byte) { v.Refused = append(v.Refused, vector{Why: why, Hex: framed(b)}) }
+	bad("two members of a oneof beside an undeclared field", cat(version, field(23, cat(field(1, nil), field(2, field(1, []byte("no"))), varintField(3, 1)))))
+	rowsExtra := cat(field(1, []byte("a")), varintField(2, 1), varintField(9, 1))
+	bad("rows past pageEntries among undeclared fields", field(21, cat(field(2, rowsExtra), field(2, rowsExtra), field(2, rowsExtra), field(2, rowsExtra), field(2, rowsExtra), varintField(9, 1))))
 	bad("an undeclared Envelope field in a free body slot", cat(version, field(13, nil)))
 	for _, w := range []protowire.Type{protowire.StartGroupType, protowire.EndGroupType, 6, 7} {
 		bad(fmt.Sprintf("an undeclared field of wire type %d", w), cat(version, field(3, cat(field(1, []byte("x")), protowire.AppendTag(nil, 9, w), []byte{0}))))
