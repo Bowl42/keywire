@@ -994,21 +994,20 @@ func TestDeadlineDrainsACompressedReply(t *testing.T) {
 }
 
 // A compressed channel whose tail the encoder still holds once its
-// handler returned, a peer never reading, waits for that tail by its
+// handler returned, a peer no longer reading, waits for that tail by its
 // deadline: a refusal, just before that wait or during it, resets the
 // stream at once, and the channel is released once, well before its
 // deadline of 20 s.
 func TestRefusalEndsAChannelDrain(t *testing.T) {
-	burst := make([][]byte, 0, 1080/4)
-	for range cap(burst) {
-		burst = append(burst, noise(4<<10))
-	}
+	tail := noise(2 << 20)
 	for _, when := range []string{"before", "during"} {
 		t.Run(when, func(t *testing.T) {
 			a := newAuthz()
 			s := newStamps()
 			var node *State
 			var returned atomic.Bool
+			writing := make(chan struct{})
+			writeDone := make(chan error, 1)
 			var refusedAt atomic.Int64
 			refuse := func() {
 				a.setDeny("r", true)
@@ -1020,10 +1019,33 @@ func TestRefusalEndsAChannelDrain(t *testing.T) {
 			node, p := compressedDeadlineNode(t, s, routes{
 				query: func(context.Context, []byte) ([]byte, error) { return nil, nil },
 				channel: func(ctx context.Context, ch Channel) error {
-					for _, m := range burst {
-						if err := ch.Send(ctx, m); err != nil {
-							return err
-						}
+					// Inject an encoder tail directly: ordinary Send calls
+					// can switch to synchronous writes between messages and
+					// block the handler before it ever reaches Drain. The
+					// peer only reads a byte to acknowledge this raw tail.
+					st := ch.(*channel).x.st
+					if err := st.Drain(); err != nil {
+						return err
+					}
+					// Establish a quiet encoder (its quiet gap is 20 us), so
+					// this write runs synchronously. It exceeds the stream
+					// window and cannot finish once the peer stops reading.
+					time.Sleep(time.Millisecond)
+					go func() {
+						_, err := st.Write(tail)
+						writeDone <- err
+					}()
+					// The peer has read the first byte of that write: the
+					// encoder is running, with a tail larger than its credit.
+					select {
+					case <-writing:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+					// A small message queues behind the blocked encoder,
+					// regardless of how long the scheduler pauses here.
+					if err := ch.Send(ctx, []byte("tail")); err != nil {
+						return err
 					}
 					if when == "before" {
 						refuse()
@@ -1036,6 +1058,13 @@ func TestRefusalEndsAChannelDrain(t *testing.T) {
 			if _, err := x.st.Write(append(headOf("channel", 1), 'a')); err != nil {
 				t.Fatal(err)
 			}
+			if env, err := x.recv(true); err != nil || env.GetChannelOpened() == nil {
+				t.Fatalf("channel opened: %v, %v", env, err)
+			}
+			if _, err := io.ReadFull(x.st, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			close(writing)
 			waitFor(t, returned.Load)
 			if when == "during" {
 				time.Sleep(300 * time.Millisecond)
@@ -1050,6 +1079,14 @@ func TestRefusalEndsAChannelDrain(t *testing.T) {
 			s.mu.Unlock()
 			if took > 3*time.Second {
 				t.Fatalf("released %v after the refusal", took)
+			}
+			select {
+			case err := <-writeDone:
+				if err == nil {
+					t.Fatal("blocked write completed without a reset")
+				}
+			case <-testCtx(t).Done():
+				t.Fatal("blocked write did not end")
 			}
 			s.q.settled(t, 1)
 			if code := resetCode(t, x); code != codeRefused {
