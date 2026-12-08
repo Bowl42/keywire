@@ -72,6 +72,16 @@ export const MAX_VERSIONS = 16;
 export const MAX_VARIANT = 64;
 
 const utf8 = new TextEncoder();
+const strictUTF8 = new TextDecoder("utf-8", { fatal: true });
+
+function validUTF8(b: Uint8Array): boolean {
+  try {
+    strictUTF8.decode(b);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // validCode reports whether code is a Failure or rejection code: 1 to
 // MAX_CODE bytes of [a-z0-9_].
@@ -287,6 +297,8 @@ export class Conv {
         if (off + n > most) throw new InvalidExchange("a request's head past its bound");
         grow(off + n);
         await this.#readInto(body.subarray(off, off + n), false);
+        if (!(command && number === 1) && !validUTF8(body.subarray(off, off + n)))
+          throw new InvalidExchange("a request's name not UTF-8");
         off += n;
       }
       if (off > most || trailer > MAX_TRAILER)
