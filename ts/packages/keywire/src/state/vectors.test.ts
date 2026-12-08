@@ -208,6 +208,21 @@ describe("trace vectors", () => {
         const got = conversation(h).conv.recvRequest();
         if (n === MAX_TRAILER) expect((await got)?.body.case, `${why}: ${n}`).toBeDefined();
         else await expect(got, `${why}: ${n}`).rejects.toThrow(InvalidExchange);
+        if (n > MAX_TRAILER) {
+          // With the stream silent after the trailer's first two bytes (its
+          // tag, or the tag and the first of a two-byte one), the trailer is
+          // refused at once, nothing past them read.
+          const b = hexToBytes(h);
+          const sent = b.length - n + 2;
+          let read = 0;
+          const stream = {
+            read: async () =>
+              read < sent ? b.subarray(read, ++read) : new Promise<never>(() => {}),
+          } as unknown as Stream;
+          const conv = new Conv(stream, traces.bound, closedForm(traces));
+          await expect(conv.recvRequest(), `${why}: head only`).rejects.toThrow(InvalidExchange);
+          expect(read, why).toBeLessThanOrEqual(sent);
+        }
       }
   });
   test("trace strings reject trailing newlines and non-ASCII values", () => {

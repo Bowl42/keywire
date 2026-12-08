@@ -842,7 +842,12 @@ export class State implements RemoteHost {
     // Nothing is compressed unless a declaration asks for it, whatever
     // the opener asked.
     stream.setWriteCompression(false);
-    const conv = new Conv(stream, this.settings.frameBound, this.settings.closed);
+    const conv = new Conv(
+      stream,
+      this.settings.frameBound,
+      this.settings.closed,
+      this.settings.limits.maxName,
+    );
     const timer = setTimeout(() => stream.reset(CODE_INVALID), this.settings.requestTimeoutMs);
     let env: Awaited<ReturnType<Conv["recv"]>>;
     try {

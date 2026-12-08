@@ -9,13 +9,7 @@ import {
   type MessageInitShape,
   toBinary,
 } from "@bufbuild/protobuf";
-import {
-  CommandSchema,
-  type Envelope,
-  EnvelopeSchema,
-  OpenChannelSchema,
-  QuerySchema,
-} from "../gen/keywire/state/v1/state_pb.ts";
+import { type Envelope, EnvelopeSchema } from "../gen/keywire/state/v1/state_pb.ts";
 import type { Stream } from "../mux/stream.ts";
 import { type Closed, decodeClosed } from "../strict-proto.ts";
 import { InvalidExchange } from "./errors.ts";
@@ -167,8 +161,6 @@ export class Conv {
   #chunk: Uint8Array = new Uint8Array(0);
   #offset = 0;
   #wrote = false;
-  // #last is the message read last, as it came.
-  #last: Uint8Array = new Uint8Array(0);
   #read = false;
   receivedTrace = false;
   // lastSize is the length of the message read last.
@@ -177,10 +169,12 @@ export class Conv {
   // not, if it came first in it as every Envelope's does; else undefined.
   lastVersion: number | undefined;
 
+  // maxName bounds the name in a request's head (spec/state.md, 5.1).
   constructor(
     readonly stream: Stream,
     readonly bound: number,
     readonly closed: Closed,
+    readonly maxName = 65535,
   ) {}
 
   // send writes one message.
@@ -212,8 +206,6 @@ export class Conv {
   }
 
   // recvRequest consumes optional context under the caller's existing deadline.
-  // A command, query or channel open whose trailer is past MAX_TRAILER is
-  // refused, as a Go Node refuses it reading its head (spec/state.md, 5.1).
   async recvRequest(): Promise<Envelope | null> {
     let env = await this.recv(true);
     if (env?.body.case === "trace") {
@@ -222,8 +214,6 @@ export class Conv {
       if (!env || !requests.has(env.body.case!))
         throw new InvalidExchange("no request after trace context");
     }
-    if (env && trailerOf(env, this.#last) > MAX_TRAILER)
-      throw new InvalidExchange("a request's trailer past its bound");
     return env;
   }
 
@@ -241,10 +231,18 @@ export class Conv {
     // The prefix is fixed-size; identify trace before allocating its frame.
     let body = new Uint8Array(16);
     let off = 0;
+    // grow makes room in body for n bytes, keeping what was read.
+    const grow = (n: number) => {
+      if (n <= body.length) return;
+      const b = new Uint8Array(Math.min(size, Math.max(n, 2 * body.length)));
+      b.set(body.subarray(0, off));
+      body = b;
+    };
     const readVarint = async (end: number): Promise<number> => {
       let value = 0;
       for (let i = 0; i < 5; i++) {
         if (off >= end) throw new InvalidExchange("a state message cut short");
+        grow(off + 1);
         await this.#readInto(body.subarray(off, off + 1), false);
         const byte = body[off++]!;
         value += (byte & 127) * 2 ** (7 * i);
@@ -255,6 +253,44 @@ export class Conv {
         }
       }
       throw new InvalidExchange("a malformed state varint");
+    };
+    // requestHead reads a command's, query's or channel open's head, as a
+    // Go Node does (spec/state.md, 5.1): the body's length, which ends
+    // the message, its fields before the payload, and the payload's tag
+    // and length, at most 96 + maxName bytes; what follows the payload, or
+    // the fields before it when it is absent, is its trailer, refused past
+    // MAX_TRAILER before any of the rest is read or the frame allocated.
+    const requestHead = async (payload: number, command: boolean) => {
+      const most = 96 + this.maxName;
+      if ((await readVarint(size)) !== size - off)
+        throw new InvalidExchange("a request's body not ending its message");
+      let previous = 0;
+      let trailer = 0;
+      while (off < size) {
+        const at = off;
+        const field = await readVarint(size);
+        const number = Math.floor(field / 8);
+        if (number > payload) {
+          trailer = size - at;
+          break;
+        }
+        if (field % 8 !== 2 || number <= previous) throw new InvalidExchange("a malformed request");
+        previous = number;
+        const n = await readVarint(size);
+        if (n === 0 || n > size - off) throw new InvalidExchange("a malformed request");
+        if (number === payload) {
+          trailer = size - off - n;
+          break;
+        }
+        if (command && number === 1 ? n !== 16 : n > this.maxName)
+          throw new InvalidExchange("a malformed request");
+        if (off + n > most) throw new InvalidExchange("a request's head past its bound");
+        grow(off + n);
+        await this.#readInto(body.subarray(off, off + n), false);
+        off += n;
+      }
+      if (off > most || trailer > MAX_TRAILER)
+        throw new InvalidExchange("a request's head or trailer past its bound");
     };
     let tag = await readVarint(size);
     if (mode === "afterTrace" && (tag >>> 3 === 1 || tag >>> 3 === 36))
@@ -270,6 +306,8 @@ export class Conv {
         throw new VersionError(create(EnvelopeSchema, { version: this.lastVersion }));
       tag = await readVarint(size);
     }
+    if (mode !== "message" && (tag === 50 || tag === 58 || tag === 82))
+      await requestHead(tag === 50 ? 3 : 2, tag === 50);
     if (tag >>> 3 === 36) {
       if (size > MAX_TRACE) throw new InvalidExchange("a trace message past its bound");
       if (tag !== 290) throw new InvalidExchange("a malformed trace tag");
@@ -333,7 +371,6 @@ export class Conv {
     } else {
       await this.#readInto(body.subarray(off), false);
     }
-    this.#last = body;
     return decodeEnvelope(body, this.closed);
   }
 
@@ -357,43 +394,6 @@ export class Conv {
     }
     return true;
   }
-}
-
-// trailerOf is the length of the trailer of env, a request decoded from
-// bytes b: for a command, query or channel open, its body's bytes past the
-// fields it declares, which it writes again in the same form; else 0.
-function trailerOf(env: Envelope, b: Uint8Array): number {
-  let inner: Uint8Array;
-  switch (env.body.case) {
-    case "command":
-      inner = toBinary(CommandSchema, env.body.value);
-      break;
-    case "query":
-      inner = toBinary(QuerySchema, env.body.value);
-      break;
-    case "openChannel":
-      inner = toBinary(OpenChannelSchema, env.body.value);
-      break;
-    default:
-      return 0;
-  }
-  // The version, if any, then the body's tag (one byte for these) and
-  // length, each a shortest-form varint the decoder already checked.
-  let off = 0;
-  const varint = (): number => {
-    let v = 0;
-    for (let i = 0; ; i++) {
-      const c = b[off++]!;
-      v += (c & 127) * 2 ** (7 * i);
-      if (c < 128) return v;
-    }
-  };
-  if (b[0] === 0x08) {
-    off = 1;
-    varint();
-  }
-  off++;
-  return varint() - inner.length;
 }
 
 // VersionError is a message of a version the other side does not speak.
