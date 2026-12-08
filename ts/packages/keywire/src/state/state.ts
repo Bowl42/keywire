@@ -794,9 +794,10 @@ export class State implements RemoteHost {
   }
 
   // #sync runs one more exchange this device opens on link, after any in
-  // progress; asks that come meanwhile fold into one.
+  // progress; asks that come meanwhile fold into one. Sync runs once per
+  // device, on the link new streams to it take: none on an extra path.
   #sync(link: ExtensionLink, s: LinkSync): Promise<void> {
-    if (s.closed || !this.#ready) return Promise.resolve();
+    if (s.closed || !this.#ready || link.primary?.() === false) return Promise.resolve();
     s.requested = true;
     s.outgoing ??= (async () => {
       while (s.requested && !s.closed) {

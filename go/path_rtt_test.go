@@ -348,6 +348,10 @@ func TestPathBringsUpAFasterForwardedPath(t *testing.T) {
 		if forwarded == nil || !forwarded.peer.Forwarded || a.Path(d[1].kp.Public).Kind != "forwarded" {
 			t.Fatalf("new streams stayed on %+v", a.Path(d[1].kp.Public))
 		}
+		// Each end's primary is its own choice; the others are extra paths.
+		if !forwarded.Primary() || direct.Primary() || !directIn.Primary() {
+			t.Fatal("Primary does not follow the choice")
+		}
 		// Both ends keep both connections; the peer, which opened nothing,
 		// still sends on its best.
 		if direct.sess.GoingAway() || directIn.sess.GoingAway() || forwarded.sess.GoingAway() {
