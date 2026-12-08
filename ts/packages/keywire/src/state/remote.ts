@@ -12,6 +12,7 @@ import type {
   RowBatch,
 } from "../gen/keywire/state/v1/state_pb.ts";
 import type { GuestConn } from "../guest-conn.ts";
+import { ResetError } from "../mux/errors.ts";
 import type { Stream } from "../mux/stream.ts";
 import {
   Failure,
@@ -23,7 +24,7 @@ import {
 } from "./errors.ts";
 import { compareBytes, utf8Len, validName } from "./shared.ts";
 import type { Row, RowChanges, Settings } from "./state.ts";
-import { CODE_INVALID, Conv, MAX_VARIANT, rejection, VersionError } from "./wire.ts";
+import { CODE_INVALID, CODE_SLOW, Conv, MAX_VARIANT, rejection, VersionError } from "./wire.ts";
 
 // RETRY_MS is how long a request that failed waits to start again on the
 // same link.
@@ -181,6 +182,68 @@ export interface LogHandler {
   entries(offset: bigint, entries: Uint8Array[], synced: boolean): void;
 }
 
+// FeedCursor is a reader's position in a feed: every entry up to seq, in
+// the feed's life named by epoch, was read or withheld from it.
+export interface FeedCursor {
+  epoch: Uint8Array;
+  seq: bigint;
+}
+
+// FeedEntry is one entry of a feed: its sequence number, the wall time
+// it was appended in ms, and its data.
+export interface FeedEntry {
+  seq: bigint;
+  timeMs: number;
+  data: Uint8Array;
+}
+
+// FeedBatch is a reader's next entries of a feed.
+export interface FeedBatch {
+  // reset: the feed is not the one the cursor named (a new store, a
+  // dropped feed, or no cursor yet): what the reader holds of it is gone,
+  // and the entries follow from the feed's start.
+  reset: boolean;
+  // missed counts the entries retention dropped past the cursor before
+  // the reader read them; never silent. The entries follow from the
+  // feed's start.
+  missed: bigint;
+  // synced: cursor reaches the feed's head as the Node read it.
+  synced: boolean;
+  // entries are those the Node lets this device see, ascending; those it
+  // withheld leave only a gap the cursor passes.
+  entries: FeedEntry[];
+  // cursor is where the reader is after the batch, to resume from.
+  cursor: FeedCursor;
+}
+
+// FeedHandler is told of a feed subscription's batches, in order.
+export interface FeedHandler {
+  // reset drops every entry received so far: the feed starts over under
+  // epoch, its entries following in the same batch and later ones.
+  reset?(epoch: Uint8Array): void;
+  // entries is called for every batch, after reset if the batch is one:
+  // the entries, cursor where the subscription is after them, missed
+  // the entries retention dropped before they were read (the entries
+  // then follow from the feed's start), and synced whether cursor reaches
+  // the feed's head. entries may be empty: the first batch, or one that
+  // brings only news or moves the cursor past entries withheld.
+  entries(
+    entries: FeedEntry[],
+    cursor: FeedCursor,
+    info: { missed: bigint; synced: boolean },
+  ): void;
+  // stalled is told the Node cut the subscription off for taking no batch
+  // within its FeedStall: it resumes from its cursor on its own.
+  stalled?(): void;
+}
+
+// FeedOptions say where a feed subscription starts.
+export interface FeedOptions {
+  // from resumes after a cursor a batch gave; the feed's start, with a
+  // reset, if absent.
+  from?: FeedCursor;
+}
+
 // ReadBlobOptions say how to read a blob (Remote.readBlob).
 export interface ReadBlobOptions {
   // variant is the form to read, the application's, at most MAX_VARIANT
@@ -261,6 +324,8 @@ const COMPRESSIBLE = new Set([
   "readBlob",
   "query",
   "openChannel",
+  "subscribeFeed",
+  "readFeed",
 ]);
 
 // openFor opens a stream on link for a request of body: asking for
@@ -388,6 +453,7 @@ export class Remote {
   readonly #subs = new Set<Subscription>();
   #mirrors = 0;
   #logs = 0;
+  #feeds = 0;
   readonly outbox: Outbox;
   readonly #queries: Queue;
   readonly #reads: Queue;
@@ -699,6 +765,41 @@ export class Remote {
     return this.#add(l);
   }
 
+  // feed follows feed from its start, or after opts.from, resuming from
+  // its cursor on every new link and after the Node cut it off for
+  // stalling. The Node's refusal ends it, in error: a Failure (forbidden,
+  // not_found), or an InvalidExchange from a Node that knows no feeds and
+  // resets the request as malformed (code 0).
+  feed(name: string, handler: FeedHandler, opts: FeedOptions = {}): FeedSubscription {
+    this.#check();
+    if (!validName(name, this.#s.limits.maxName))
+      throw new RangeError("keywire: a feed name is a name (spec/state.md, 2.1)");
+    if (typeof handler?.entries !== "function")
+      throw new TypeError("keywire: a feed handler has entries");
+    if (this.#feeds >= this.#s.maxFeeds)
+      throw new StateFull(`at most ${this.#s.maxFeeds} feed subscriptions per Remote`);
+    const f = new FeedSubscription(this, this.#s, name, handler, feedCursor(opts.from));
+    this.#feeds++;
+    return this.#add(f);
+  }
+
+  // readFeed reads once the entries of feed after from (undefined: from its
+  // start) that the Node lets this device see, looking at at most limit
+  // entries, 1 to limits.pageEntries: the batch may hold fewer, even none,
+  // its cursor past those withheld. Read on from its cursor until synced.
+  // It fails while there is no link.
+  async readFeed(feed: string, from: FeedCursor | undefined, limit: number): Promise<FeedBatch> {
+    this.#check();
+    if (!validName(feed, this.#s.limits.maxName))
+      throw new RangeError("keywire: a feed name is a name (spec/state.md, 2.1)");
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > this.#s.limits.pageEntries)
+      throw new RangeError(`keywire: a feed read takes 1 to ${this.#s.limits.pageEntries} entries`);
+    const cur = feedCursor(from);
+    const c = this.#current();
+    if (!c) throw new Failure("unreachable", "not connected to the Node");
+    return readFeed(c.link, this.#s, feed, cur, limit);
+  }
+
   #add<S extends Subscription>(s: S): S {
     this.#subs.add(s);
     if (this.#link) s.start(this.#link);
@@ -709,6 +810,7 @@ export class Remote {
   remove(s: Subscription): void {
     if (!this.#subs.delete(s)) return;
     if (s instanceof Mirror) this.#mirrors--;
+    else if (s instanceof FeedSubscription) this.#feeds--;
     else this.#logs--;
   }
 
@@ -1061,6 +1163,11 @@ export abstract class Subscription {
   protected abstract request(): Body;
   protected abstract apply(env: Envelope, link: Link): void;
   protected linkedTo(_link: Link): void {}
+  // interrupted is told why a stream ended before the subscription
+  // resumes; an error it returns ends the subscription with it instead.
+  protected interrupted(_e: unknown): Error | undefined {
+    return undefined;
+  }
 
   start(link: Link): void {
     if (this.#closed || this.#error || !this.#remote.linkIs(link)) return;
@@ -1111,8 +1218,14 @@ export abstract class Subscription {
       }
     } catch (e) {
       // A message breaking the protocol resets the stream; the link or the
-      // stream ended otherwise. Either way it resumes later.
+      // stream ended otherwise. Either way it resumes later, unless the
+      // subscription finds the end final.
       if (e instanceof InvalidExchange) st.reset(CODE_INVALID);
+      const fatal = this.interrupted(e);
+      if (fatal) {
+        this.#error = fatal;
+        return;
+      }
     } finally {
       st.reset(CODE_CANCEL);
       if (this.#stream === st) {
@@ -1418,6 +1531,188 @@ export class LogSubscription extends Subscription {
     if (b.entries.length === 0 && !b.synced) return;
     this.#handler.entries(b.offset, b.entries, b.synced);
     this.#offset += BigInt(b.entries.length);
+  }
+}
+
+// MAX_FEED_SEQ bounds a feed's sequence numbers: 2^63-1.
+const MAX_FEED_SEQ = (1n << 63n) - 1n;
+// MAX_FEED_TIME bounds a feed entry's timeMs on the wire: 2^53-1.
+const MAX_FEED_TIME = BigInt(Number.MAX_SAFE_INTEGER);
+
+// refusedAsMalformed reports whether the Node reset a feed stream as
+// breaking the protocol (code 0), as one that knows no feeds does with a
+// feed request: final, never resumed.
+const refusedAsMalformed = (e: unknown): e is ResetError =>
+  e instanceof ResetError && e.remote && e.code === CODE_INVALID;
+
+const notServed = (e: ResetError) =>
+  new InvalidExchange(
+    `the Node refused the feed request as malformed (${e.message}): it may serve no feeds`,
+  );
+
+// feedCursor checks and copies a cursor the application gave.
+function feedCursor(c: FeedCursor | undefined): FeedCursor | undefined {
+  if (c === undefined) return undefined;
+  if (
+    !(c?.epoch instanceof Uint8Array) ||
+    c.epoch.length !== 16 ||
+    typeof c.seq !== "bigint" ||
+    c.seq < 0n ||
+    c.seq > MAX_FEED_SEQ
+  )
+    throw new RangeError("keywire: a feed cursor is a 16-byte epoch and a seq from 0 to 2^63-1");
+  return { epoch: new Uint8Array(c.epoch), seq: c.seq };
+}
+
+const copyCursor = (c: FeedCursor): FeedCursor => ({ epoch: new Uint8Array(c.epoch), seq: c.seq });
+
+// feedBatch checks a feed batch against the cursor it follows (none if
+// cur is undefined), as Go's client does: a reset when there is none, or
+// as the first answer to any; an epoch that changes only with a reset;
+// entries ascending, past the cursor and what was missed, up to the
+// batch's own cursor; and, but first, a batch carrying entries or news.
+function feedBatch(
+  env: Envelope,
+  maxValue: number,
+  cur: FeedCursor | undefined,
+  first: boolean,
+): FeedBatch {
+  if (env.body.case !== "feed") throw new InvalidExchange("not a feed batch");
+  const m = env.body.value;
+  if (m.epoch.length !== 16) throw new InvalidExchange("a malformed feed batch");
+  const order = () => new InvalidExchange("a feed batch out of order");
+  let from = 0n;
+  if (m.reset) {
+    if (m.missed !== 0n) throw order();
+  } else if (!cur || compareBytes(m.epoch, cur.epoch) !== 0) {
+    throw order();
+  } else {
+    from = cur.seq + m.missed;
+    if (m.next < from) throw order();
+  }
+  if (!first && !m.reset && m.entries.length === 0 && m.missed === 0n && !m.synced) throw order();
+  if (m.next > MAX_FEED_SEQ) throw order();
+  const entries: FeedEntry[] = [];
+  let last = from;
+  for (const e of m.entries) {
+    if (
+      e.seq <= last ||
+      e.seq > m.next ||
+      e.timeMs === 0n ||
+      e.timeMs > MAX_FEED_TIME ||
+      e.data.length > maxValue
+    )
+      throw order();
+    entries.push({ seq: e.seq, timeMs: Number(e.timeMs), data: e.data });
+    last = e.seq;
+  }
+  return {
+    reset: m.reset,
+    missed: m.missed,
+    synced: m.synced,
+    entries,
+    cursor: { epoch: m.epoch, seq: m.next },
+  };
+}
+
+// FeedSubscription follows a feed, resuming from its cursor.
+export class FeedSubscription extends Subscription {
+  readonly feed: string;
+  readonly #handler: FeedHandler;
+  #cursor: FeedCursor | undefined;
+  // first: the next batch is the first on its stream.
+  #first = true;
+  #stalls = 0;
+
+  constructor(
+    remote: Remote,
+    s: Settings,
+    feed: string,
+    handler: FeedHandler,
+    from: FeedCursor | undefined,
+  ) {
+    super(remote, s);
+    this.feed = feed;
+    this.#handler = handler;
+    this.#cursor = from;
+  }
+
+  // cursor is where the subscription is: the cursor it was opened with
+  // until its first batch, then the last batch's; undefined before any.
+  get cursor(): FeedCursor | undefined {
+    return this.#cursor && copyCursor(this.#cursor);
+  }
+
+  // stalls counts the times the Node cut the subscription off for taking
+  // no batch within its FeedStall; each time it resumed from its cursor.
+  get stalls(): number {
+    return this.#stalls;
+  }
+
+  protected override linkedTo(): void {
+    this.#first = true;
+  }
+
+  protected request(): Body {
+    return {
+      case: "subscribeFeed",
+      value: {
+        feed: this.feed,
+        epoch: this.#cursor?.epoch ?? new Uint8Array(0),
+        after: this.#cursor?.seq ?? 0n,
+      },
+    };
+  }
+
+  protected apply(env: Envelope): void {
+    const b = feedBatch(env, this.s.limits.maxValue, this.#cursor, this.#first);
+    if (b.reset) this.#handler.reset?.(new Uint8Array(b.cursor.epoch));
+    this.#handler.entries(b.entries, copyCursor(b.cursor), { missed: b.missed, synced: b.synced });
+    this.#first = false;
+    this.#cursor = b.cursor;
+  }
+
+  protected override interrupted(e: unknown): Error | undefined {
+    if (refusedAsMalformed(e)) return notServed(e);
+    if (!(e instanceof ResetError && e.remote && e.code === CODE_SLOW)) return undefined;
+    this.#stalls++;
+    try {
+      this.#handler.stalled?.();
+    } catch {
+      // The handler's failure is its own.
+    }
+    return undefined;
+  }
+}
+
+// readFeed reads one batch of feed after from: the Node answers exactly
+// one, then ends the stream.
+async function readFeed(
+  link: Link,
+  s: Settings,
+  feed: string,
+  from: FeedCursor | undefined,
+  limit: number,
+): Promise<FeedBatch> {
+  const { conv, first } = await request(link, s, {
+    case: "readFeed",
+    value: {
+      feed,
+      epoch: from?.epoch ?? new Uint8Array(0),
+      after: from?.seq ?? 0n,
+      limit: BigInt(limit),
+    },
+  }).catch((e: unknown) => {
+    throw refusedAsMalformed(e) ? notServed(e) : e;
+  });
+  try {
+    const b = feedBatch(first, s.limits.maxValue, from, true);
+    if (b.entries.length > limit) throw new InvalidExchange("a feed batch out of order");
+    if ((await conv.recv()) !== null)
+      throw new InvalidExchange("more than one batch for a feed read");
+    return b;
+  } finally {
+    conv.stream.reset(CODE_CANCEL);
   }
 }
 
