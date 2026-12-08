@@ -22,6 +22,27 @@ func (s *Session) RTT() time.Duration {
 	return s.rtt
 }
 
+// RTTSample returns the last round-trip sample and how many have been
+// taken, so that a caller polling it sees each new one once: zero and 0
+// before the first pong.
+func (s *Session) RTTSample() (time.Duration, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sample, s.samples
+}
+
+// Measure sends a PING for a round-trip sample unless one is queued, or
+// outstanding for less than stale, which then gives it. It neither waits
+// nor fails the session.
+func (s *Session) Measure(stale time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil || s.ping != nil && (s.ping.queued || time.Since(s.ping.sent) < stale) {
+		return
+	}
+	s.queuePingLocked()
+}
+
 // Silence is how long ago anything last arrived from the peer.
 func (s *Session) Silence() time.Duration {
 	return time.Since(time.Unix(0, s.lastRecv.Load()))
@@ -93,6 +114,8 @@ func (s *Session) receivePongLocked(payload []byte) {
 		return
 	}
 	sample := max(time.Nanosecond, time.Since(p.sent))
+	s.sample = sample
+	s.samples++
 	if s.rtt == 0 {
 		s.rtt = sample
 	} else {
