@@ -23,6 +23,7 @@ import {
   extensionLink,
   RoleFeeds,
 } from "./extension.ts";
+import { dialVia } from "./forward.ts";
 import { FramedStream } from "./framed-stream.ts";
 import type { Compression } from "./mux/codec.ts";
 import { GoingAway, SessionClosed } from "./mux/errors.ts";
@@ -30,8 +31,23 @@ import { CODE_CANCEL, CODE_REFUSED } from "./mux/frame.ts";
 import type { Stream } from "./mux/stream.ts";
 import type { Bytes, Keypair } from "./noise/crypto.ts";
 import type { NodeLink, NodeTarget } from "./paths/link.ts";
+import {
+  ALTERNATE_IDLE_MS,
+  below,
+  EXPLORE_FIRST_MS,
+  EXPLORE_MAX_MS,
+  faster,
+  IN_USE_MS,
+  jittered,
+  MAX_PATH_DIALS,
+  MEASURE_MS,
+  type PathRtt,
+  type PathRttSettings,
+  pathRttSettings,
+  RttWindow,
+} from "./paths/measured.ts";
 import { NodePaths } from "./paths/node-paths.ts";
-import { improvesPath, type NodeConnection, type NodePath } from "./paths/path.ts";
+import { improvesPath, isDirect, type NodeConnection, type NodePath } from "./paths/path.ts";
 import type { Dialers } from "./paths/race.ts";
 import { type NetworkEvents, watchNetwork } from "./paths/upgrades.ts";
 import { RelayHints } from "./relay-hints.ts";
@@ -109,6 +125,11 @@ export interface ClientOptions {
   // connections Nodes forward to this device, all Nodes together, as Go's
   // Limits.PendingHandshakes: 64 by default. Past it, a forward is reset.
   pendingHandshakes?: number;
+  // pathRtt tunes how new streams to a device move between its paths by
+  // measured round-trip time (PathRtt, spec/paths.md, Measured paths):
+  // while a device is in use, forwarded paths to it are brought up beside
+  // the one in use, and new streams move to one measured clearly faster.
+  pathRtt?: PathRtt;
 }
 
 // PeerState is a device this one is connected to, a Node or a member, and
@@ -163,6 +184,15 @@ const ROSTER_DEBOUNCE_MS = 500;
 // over one connection at once, handshakes included.
 const FORWARDED_PER_CONN = 32;
 
+// classChoice is the class rule's choice among a device's usable
+// connections: the most direct, and of equal ones the newest.
+function classChoice(usable: NodeConnection[]): NodeConnection | undefined {
+  const rank = (r: NodeConnection) => (isDirect(r.path) ? 3 : r.path === "forwarded" ? 2 : 1);
+  let best: NodeConnection | undefined;
+  for (const r of usable) if (!best || rank(r) >= rank(best)) best = r;
+  return best;
+}
+
 const hex = (b: Bytes) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 const equal = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && a.every((x, i) => x === b[i]);
@@ -177,6 +207,18 @@ function positive(value: number | undefined, fallback: number, name: string): nu
 class Peer {
   current: NodeConnection | undefined;
   since = 0;
+  // used is when this device last opened a stream to the device.
+  used = 0;
+  // chosen says current was chosen by measured round trip, rather than by
+  // the class rule.
+  chosen = false;
+  // rival has been measured clearly faster than current since rivalSince.
+  rival: Conn | undefined;
+  rivalSince = 0;
+  // Forwarded paths are looked for again from exploreAfter, after a wait
+  // of exploreWait.
+  exploreAfter = 0;
+  exploreWait = EXPLORE_FIRST_MS;
   dialing: { promise: Promise<Conn>; demand: number } | undefined;
   kept = false;
   // conns are every connection to the device until it closes, made by
@@ -236,6 +278,15 @@ export class Client {
   #queued = 0;
   #moved = false;
   #closed = false;
+  readonly #pathRtt: PathRttSettings;
+  // #measured is what the Client measured of each connection it keeps,
+  // and when that last carried new streams, or was made.
+  readonly #measured = new WeakMap<Conn, { rtts: RttWindow; used: number }>();
+  // #measuring runs #measurePaths while a device is in use or has several
+  // paths.
+  #measuring: ReturnType<typeof setInterval> | undefined;
+  #pathDials = 0;
+  readonly #pathAbort = new AbortController();
 
   constructor(opts: ClientOptions) {
     if (resolveDomain(opts.domain) !== opts.roster.domain)
@@ -252,6 +303,7 @@ export class Client {
     this.#acceptQueue = positive(opts.acceptQueue, 256, "acceptQueue");
     this.#acceptPerPeer = positive(opts.acceptPerPeer, 32, "acceptPerPeer");
     this.#pendingHandshakes = positive(opts.pendingHandshakes, 64, "pendingHandshakes");
+    this.#pathRtt = pathRttSettings(opts.pathRtt);
     this.#paths = new NodePaths(opts.dialers, opts.stun);
     this.#unwatch =
       opts.events === null ? () => {} : watchNetwork(() => this.#networkChanged(), opts.events);
@@ -341,6 +393,7 @@ export class Client {
   // options.compress asks for the stream to be compressed (StreamOptions).
   async openStream(key: Bytes, signal?: AbortSignal, options?: StreamOptions): Promise<Stream> {
     const peer = this.#peer(key);
+    this.#use(peer);
     for (let attempt = 0; ; attempt++) {
       const conn = await this.#connect(peer, signal);
       try {
@@ -368,6 +421,7 @@ export class Client {
     if (!this.#extensions.some((e) => e.service === service))
       throw new KeywireError("not-extension", `service ${service}`);
     const peer = this.#peer(key);
+    this.#use(peer);
     for (let attempt = 0; ; attempt++) {
       const conn = await this.#connect(peer, signal);
       if (!this.#roles(peer.key))
@@ -455,6 +509,8 @@ export class Client {
     this.#closed = true;
     this.#unwatch();
     clearInterval(this.#standing);
+    clearInterval(this.#measuring);
+    this.#pathAbort.abort();
     this.#feeds.end();
     this.#watchers.clear();
     for (const peer of this.#peers.values()) {
@@ -763,11 +819,14 @@ export class Client {
     peer.current = result;
     peer.since = Date.now();
     peer.failures = 0;
+    peer.chosen = false;
+    peer.rival = undefined;
     if (!accepted) this.#dialed.add(result.conn);
     this.#track(peer, result);
     if (accepted) peer.link.accepted(result);
     peer.link.connected();
-    if (old) this.#retire(peer, old.conn);
+    if (old && old.conn !== result.conn && !this.#keepsAlternate(peer, old))
+      this.#retire(peer, old.conn);
     this.#changed();
   }
 
@@ -777,6 +836,7 @@ export class Client {
     const { conn } = result;
     if (peer.conns.has(conn)) return;
     peer.conns.set(conn, result);
+    this.#measured.set(conn, { rtts: new RttWindow(), used: Date.now() });
     void this.#serve(peer, conn);
     this.#serveNetwork(peer, conn, this.#dialed.has(conn));
     // As Go, on every connection: whether the peer is an owner, and so may
@@ -869,6 +929,195 @@ export class Client {
     if (this.#dialed.has(conn)) conn.goAway();
   }
 
+  // #use notes that this device opens a stream to peer, which has its
+  // paths measured.
+  #use(peer: Peer): void {
+    if (this.#pathRtt.disabled) return;
+    peer.used = Date.now();
+    this.#measuring ??= setInterval(() => this.#measurePaths(), MEASURE_MS);
+  }
+
+  // #inUse says this device opened a stream to peer within IN_USE_MS.
+  #inUse(peer: Peer, now = Date.now()): boolean {
+    return !this.#pathRtt.disabled && now - peer.used < IN_USE_MS;
+  }
+
+  // #keepsAlternate says result, which new streams to peer no longer take,
+  // stays as an alternate rather than going away: a forwarded connection
+  // this device made, while it uses peer, within pathRtt.alternates.
+  #keepsAlternate(peer: Peer, result: NodeConnection): boolean {
+    if (
+      result.path !== "forwarded" ||
+      !this.#dialed.has(result.conn) ||
+      result.conn.goingAway ||
+      !this.#inUse(peer)
+    )
+      return false;
+    let mine = 0;
+    for (const [conn, r] of peer.conns) {
+      if (conn !== result.conn && conn !== peer.current?.conn && this.#alternate(r)) mine++;
+    }
+    return mine < this.#pathRtt.alternates;
+  }
+
+  // #alternate says result is a forwarded connection this device made
+  // that is not going away.
+  #alternate(result: NodeConnection): boolean {
+    return result.path === "forwarded" && this.#dialed.has(result.conn) && !result.conn.goingAway;
+  }
+
+  // #measurePaths takes each device's new round-trip samples, has new
+  // streams move to a path measured clearly faster for long enough,
+  // releases idle alternates, and looks for forwarded paths to devices in
+  // use with room for them. It stops once no device is in use or has
+  // several paths.
+  #measurePaths(): void {
+    if (this.#closed) return;
+    const now = Date.now();
+    const s = this.#pathRtt;
+    let busy = false;
+    for (const peer of this.#peers.values()) {
+      const usable: NodeConnection[] = [];
+      for (const [conn, result] of peer.conns) {
+        this.#measured.get(conn)?.rtts.take(conn.rttSample());
+        if (!conn.goingAway) usable.push(result);
+      }
+      const inUse = this.#inUse(peer, now);
+      if (peer.chosen && !inUse) {
+        // Unused for long, the choice lapses and the alternates idle out;
+        // a device in use again is looked at at once.
+        peer.exploreAfter = 0;
+        peer.exploreWait = EXPLORE_FIRST_MS;
+        this.#lapse(peer, usable);
+      }
+      const cur = peer.current;
+      if (!cur) continue;
+      const measured = this.#measured.get(cur.conn);
+      if (measured) measured.used = now;
+      busy ||= inUse || peer.chosen;
+      if (usable.length > 1) {
+        busy = true;
+        for (const r of usable) r.conn.measure(2 * MEASURE_MS);
+      }
+      if (inUse) this.#compare(peer, cur, usable, now);
+      const anchor = classChoice(usable);
+      let mine = 0;
+      for (const r of usable) {
+        if (r === peer.current || r === anchor || !this.#alternate(r)) continue;
+        const used = this.#measured.get(r.conn)?.used ?? 0;
+        if (now - used >= s.windowMs + ALTERNATE_IDLE_MS && r.conn.streams() === 0) {
+          r.conn.goAway();
+          continue;
+        }
+        mine++;
+        busy = true;
+      }
+      if (inUse) this.#explore(peer, mine, usable, now);
+    }
+    if (!busy) {
+      clearInterval(this.#measuring);
+      this.#measuring = undefined;
+    }
+  }
+
+  // #compare has new streams to peer move from cur to the fastest of
+  // usable once it has been measured clearly faster than cur through the
+  // window.
+  #compare(peer: Peer, cur: NodeConnection, usable: NodeConnection[], now: number): void {
+    const slow = this.#measured.get(cur.conn)?.rtts.estimate();
+    let best: NodeConnection | undefined;
+    let fast = 0;
+    if (slow !== undefined) {
+      for (const r of usable) {
+        const rtt = this.#measured.get(r.conn)?.rtts.estimate();
+        if (r !== cur && rtt !== undefined && (!best || rtt < fast)) {
+          best = r;
+          fast = rtt;
+        }
+      }
+    }
+    if (!best || slow === undefined || !faster(this.#pathRtt, fast, slow)) {
+      peer.rival = undefined;
+      return;
+    }
+    if (peer.rival !== best.conn) {
+      peer.rival = best.conn;
+      peer.rivalSince = now;
+      return;
+    }
+    if (now - peer.rivalSince < this.#pathRtt.windowMs) return;
+    // New streams move; those open stay where they are. The link looks
+    // for no better path meanwhile: this one was measured better.
+    peer.rival = undefined;
+    peer.exploreWait = EXPLORE_FIRST_MS;
+    peer.current = best;
+    peer.since = now;
+    peer.chosen = true;
+    const measured = this.#measured.get(best.conn);
+    if (measured) measured.used = now;
+    peer.link.accepted(best);
+    peer.link.disconnected();
+    this.#changed();
+  }
+
+  // #lapse has new streams to peer go back to the class rule's choice.
+  #lapse(peer: Peer, usable: NodeConnection[]): void {
+    peer.chosen = false;
+    peer.rival = undefined;
+    const next = classChoice(usable);
+    if (!next || next === peer.current) return;
+    const old = peer.current;
+    const measured = old && this.#measured.get(old.conn);
+    if (measured) measured.used = Date.now();
+    peer.current = next;
+    peer.since = Date.now();
+    peer.link.accepted(next);
+    peer.link.connected();
+    this.#changed();
+  }
+
+  // #explore dials peer through the Nodes reached fastest, other than
+  // those its paths already go through, as many as it has room for
+  // alternates, each reached faster than would be clearly faster than the
+  // path in use: a path through a Node takes at least the round trip to
+  // it.
+  #explore(peer: Peer, mine: number, usable: NodeConnection[], now: number): void {
+    const s = this.#pathRtt;
+    const cur = peer.current;
+    if (!cur || now < peer.exploreAfter || mine >= s.alternates) return;
+    const slow = this.#measured.get(cur.conn)?.rtts.estimate();
+    if (slow === undefined) return;
+    const limit = below(s, slow);
+    if (limit <= 0) return;
+    const avoid = new Set(usable.flatMap((r) => (r.carrier ? [r.carrier] : [])));
+    const vias = this.#carriers(hex(peer.key))
+      .filter((c) => !avoid.has(c))
+      .map((c) => ({ c, rtt: this.#measured.get(c)?.rtts.estimate() ?? c.rtt() }))
+      .filter((v) => v.rtt > 0 && v.rtt < limit)
+      .sort((a, b) => a.rtt - b.rtt)
+      .slice(0, s.alternates - mine);
+    peer.exploreAfter = now + jittered(peer.exploreWait);
+    peer.exploreWait = Math.min(2 * peer.exploreWait, EXPLORE_MAX_MS);
+    const dial = this.#opts.dialers?.forwarded ?? dialVia;
+    for (const via of vias) {
+      if (this.#pathDials >= MAX_PATH_DIALS) return;
+      this.#pathDials++;
+      dial(via.c, { ...this.#dialOptions(peer.key), signal: this.#pathAbort.signal })
+        .then(
+          (conn) => {
+            if (this.#closed) {
+              conn.close();
+              return;
+            }
+            this.#dialed.add(conn);
+            this.#track(peer, { conn, path: "forwarded", carrier: via.c });
+          },
+          () => {},
+        )
+        .finally(() => this.#pathDials--);
+    }
+  }
+
   // #lost forgets a connection that new streams can no longer take; another
   // that the peer made and that is still up takes them instead.
   #lost(peer: Peer, conn: Conn): void {
@@ -880,8 +1129,10 @@ export class Client {
     peer.link.disconnected();
     this.#changed();
     let next: NodeConnection | undefined;
+    // Those this device made and has not retired, as alternates, serve
+    // too.
     for (const [other, result] of peer.conns) {
-      if (other === conn || other.goingAway || this.#dialed.has(other)) continue;
+      if (other === conn || other.goingAway) continue;
       if (!next || improvesPath(next, result)) next = result;
     }
     if (next) this.#adopt(peer, next, true);

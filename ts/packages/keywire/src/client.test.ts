@@ -29,7 +29,10 @@ interface FakeConn extends Conn {
   peerGoesAway(): void;
 }
 
-function fakeConn(peer: Uint8Array): FakeConn {
+// rtt gives each round-trip sample the fake's session takes, one each time
+// it is asked: 10 ms by default.
+function fakeConn(peer: Uint8Array, rtt: () => number = () => 10): FakeConn {
+  let samples = 0;
   const closed = Promise.withResolvers<Error>();
   const away = Promise.withResolvers<void>();
   const takers: ((st: Stream) => void)[] = [];
@@ -48,6 +51,9 @@ function fakeConn(peer: Uint8Array): FakeConn {
     close: vi.fn(() => closed.resolve(new Error("closed"))),
     probe: vi.fn().mockResolvedValue(undefined),
     rtt: () => 10,
+    rttSample: () => ({ sample: rtt(), count: ++samples }),
+    measure: vi.fn(),
+    streams: () => 0,
     openStream: vi.fn(() => {
       if (going) throw new GoingAway();
       return { id: 1 } as unknown as Stream;
@@ -495,5 +501,136 @@ test("tells what carries a forwarded path", async () => {
   const via = c.peers().find((p) => p.key[0] === 3)?.via;
   expect(via).toEqual({ carrier: keyA });
   expect(c.reaching()).toEqual([]);
+  c.close();
+});
+
+// Measured paths (spec/paths.md): node0 (keyA) is reached directly over a
+// path of direct ms, and node1 (keyB) over a fast one, through which
+// keyA is forwarded over a path of forwarded ms.
+function measuredClient(
+  direct: () => number,
+  forwarded: () => number,
+  options: Partial<ClientOptions> = {},
+) {
+  const conns = { direct: [] as FakeConn[], forwarded: [] as FakeConn[], carriers: [] as Conn[] };
+  const c = client(
+    async (url) => {
+      const conn = url.includes("node0") ? fakeConn(keyA, direct) : fakeConn(keyB, () => 5);
+      if (url.includes("node0")) conns.direct.push(conn);
+      return conn;
+    },
+    1000,
+    async (carrier, opts) => {
+      expect(opts.remote).toEqual(keyA);
+      conns.carriers.push(carrier);
+      const conn = fakeConn(keyA, forwarded);
+      conns.forwarded.push(conn);
+      return conn;
+    },
+    true,
+    undefined,
+    options,
+  );
+  return { c, conns };
+}
+
+const pathOf = (c: Client, key: Uint8Array) =>
+  c.peers().find((p) => p.key.every((x, i) => x === key[i]))?.path;
+
+test("moves new streams to a forwarded path measured clearly faster, keeping the direct one", async () => {
+  vi.useFakeTimers();
+  const { c, conns } = measuredClient(
+    () => 150,
+    () => 20,
+  );
+  await c.ready(keyB);
+  await c.openStream(keyA);
+  expect(pathOf(c, keyA)).toBe("direct");
+  await vi.advanceTimersByTimeAsync(60_000);
+  // Brought up through the other Node, measured, and moved to once.
+  expect(conns.forwarded).toHaveLength(1);
+  expect(conns.carriers[0]!.peer).toEqual(keyB);
+  expect(pathOf(c, keyA)).toBe("forwarded");
+  expect(conns.direct[0]!.goAway).not.toHaveBeenCalled();
+  expect(conns.direct[0]!.measure).toHaveBeenCalled();
+  await c.openStream(keyA);
+  expect(conns.forwarded[0]!.openStream).toHaveBeenCalledOnce();
+  expect(conns.direct[0]!.openStream).toHaveBeenCalledOnce();
+  // When the faster path ends, new streams go back to the direct one.
+  conns.forwarded[0]!.close();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(pathOf(c, keyA)).toBe("direct");
+  c.close();
+});
+
+test.each([
+  // 50 ms faster, but only 25%.
+  ["under 30 percent", 200, 150],
+  // 45% faster, but only by 18 ms.
+  ["under 20 ms", 40, 22],
+])(
+  "stays on the path in use when another is %s faster, and lets that go",
+  async (_, direct, forwarded) => {
+    vi.useFakeTimers();
+    const { c, conns } = measuredClient(
+      () => direct,
+      () => forwarded,
+    );
+    await c.ready(keyB);
+    await c.openStream(keyA);
+    const paths: (string | undefined)[] = [];
+    c.watch(() => paths.push(pathOf(c, keyA)));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(conns.forwarded).toHaveLength(1);
+    expect(new Set(paths)).toEqual(new Set(["direct"]));
+    // Neither faster nor carrying anything, the alternate went away.
+    expect(conns.forwarded[0]!.goAway).toHaveBeenCalled();
+    c.close();
+  },
+);
+
+test("jitter does not move new streams back and forth", async () => {
+  vi.useFakeTimers();
+  // As fast on average, each sample up to 25% either way, and for 8 s in
+  // every 40 much faster: less than the window.
+  let seed = 1;
+  const jitter = () => {
+    seed = (seed * 1103515245 + 12345) % 2 ** 31;
+    return 75 + (seed % 51);
+  };
+  const { c } = measuredClient(
+    () => 100,
+    () => (Date.now() % 40_000 >= 30_000 && Date.now() % 40_000 < 38_000 ? 20 : jitter()),
+  );
+  await c.ready(keyB);
+  let changes = 0;
+  let last: string | undefined;
+  c.watch(() => {
+    const path = pathOf(c, keyA);
+    if (last !== undefined && path !== last) changes++;
+    last = path;
+  });
+  // Kept in use throughout.
+  for (let i = 0; i < 18; i++) {
+    await c.openStream(keyA);
+    await vi.advanceTimersByTimeAsync(10_000);
+  }
+  expect(last).toBe("direct");
+  expect(changes).toBe(0);
+  c.close();
+});
+
+test("with pathRtt disabled, brings up no other path", async () => {
+  vi.useFakeTimers();
+  const { c, conns } = measuredClient(
+    () => 150,
+    () => 20,
+    { pathRtt: { disabled: true } },
+  );
+  await c.ready(keyB);
+  await c.openStream(keyA);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(conns.forwarded).toHaveLength(0);
+  expect(pathOf(c, keyA)).toBe("direct");
   c.close();
 });

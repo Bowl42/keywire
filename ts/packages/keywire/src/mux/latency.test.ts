@@ -96,3 +96,25 @@ it("rejects pending probes and clears their timer on local close", async () => {
   expect(records).toHaveLength(1);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("measures on demand, leaving a recent ping to answer and replacing a stale one", async () => {
+  await vi.advanceTimersByTimeAsync(0);
+  expect(records).toHaveLength(1);
+  session.measure(1000);
+  expect(records).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(30);
+  pong();
+  expect(session.rttSample()).toEqual({ sample: 30, count: 1 });
+  session.measure(1000);
+  expect(records).toHaveLength(2);
+  const unanswered = parseFrame(records[1]!, 0)[0].data!;
+  await vi.advanceTimersByTimeAsync(2000);
+  session.measure(1000);
+  expect(records).toHaveLength(3);
+  // The stale ping's pong no longer counts; the new one's does.
+  pong(unanswered);
+  await vi.advanceTimersByTimeAsync(50);
+  pong();
+  expect(session.rttSample()).toEqual({ sample: 50, count: 2 });
+  expect(session.err).toBeUndefined();
+});

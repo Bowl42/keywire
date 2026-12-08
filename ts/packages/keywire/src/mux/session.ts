@@ -130,6 +130,9 @@ export class Session {
   #lastRecv = Date.now();
   #timer: ReturnType<typeof setInterval> | undefined;
   #rtt: number | undefined;
+  // #sample is the last round trip measured, and #samples how many were.
+  #sample = 0;
+  #samples = 0;
   #ping: { data: Bytes; sent: number } | undefined;
   #probe:
     | {
@@ -249,6 +252,22 @@ export class Session {
 
   rtt(): number {
     return this.#rtt ?? 0;
+  }
+
+  // rttSample is the last round trip measured, in ms, and how many were,
+  // so that a caller polling it sees each sample once.
+  rttSample(): { sample: number; count: number } {
+    return { sample: this.#sample, count: this.#samples };
+  }
+
+  // measure sends a PING for a round-trip sample unless one is outstanding
+  // for less than staleMs, which then gives it. It neither waits nor fails
+  // the session, as probe does.
+  measure(staleMs: number): void {
+    if (this.#err || this.#probe) return;
+    if (this.#ping && performance.now() - this.#ping.sent < staleMs) return;
+    this.#ping = undefined;
+    this.#sendPing();
   }
 
   probe(timeoutMs: number): Promise<void> {
@@ -568,6 +587,8 @@ export class Session {
           // measured path must still count as measured.
           const sample = Math.max(performance.now() - this.#ping.sent, 0.01);
           this.#rtt = this.#rtt === undefined ? sample : this.#rtt + (sample - this.#rtt) / 8;
+          this.#sample = sample;
+          this.#samples++;
           this.#ping = undefined;
           clearTimeout(this.#probe?.timer);
           this.#probe?.resolve();

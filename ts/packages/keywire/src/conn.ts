@@ -788,6 +788,17 @@ export class Conn {
     return this.#session.rtt();
   }
 
+  // rttSample is the last round trip measured, in ms, and how many were.
+  rttSample(): { sample: number; count: number } {
+    return this.#session.rttSample();
+  }
+
+  // measure sends a PING for a round-trip sample unless one is outstanding
+  // for less than staleMs; it neither waits nor fails the connection.
+  measure(staleMs: number): void {
+    this.#session.measure(staleMs);
+  }
+
   // streams counts the connection's open streams.
   streams(): number {
     return this.#session.streams;
