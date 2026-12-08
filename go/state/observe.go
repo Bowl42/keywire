@@ -320,6 +320,10 @@ func (r *serverObservation) received(ctx context.Context, h *statewire.Head, env
 			kind, name = "write_blob", b.WriteBlob.GetPrefix()
 		case *statepb.Envelope_SyncOpen:
 			kind = "sync_open"
+		case *statepb.Envelope_SubscribeFeed:
+			kind, name = "subscribe_feed", b.SubscribeFeed.GetFeed()
+		case *statepb.Envelope_ReadFeed:
+			kind, name = "read_feed", b.ReadFeed.GetFeed()
 		}
 	}
 	if kind == "" {
@@ -439,6 +443,19 @@ func (r *serverObservation) sent(env *statepb.Envelope) {
 		entries = int64(len(b.Log.Entries))
 		for _, e := range b.Log.Entries {
 			bytes += int64(len(e))
+		}
+	case *statepb.Envelope_Feed:
+		for _, a := range r.attrs {
+			if a.Key == "kind" && a.Value.AsString() == "subscribe_feed" {
+				kind = "subscribe_feed"
+			}
+		}
+		if kind == "" {
+			return
+		}
+		entries = int64(len(b.Feed.Entries))
+		for _, e := range b.Feed.Entries {
+			bytes += int64(len(e.Data))
 		}
 	case *statepb.Envelope_ChannelOpened:
 		kind = "open_channel"

@@ -139,6 +139,9 @@ type Options struct {
 	Service     uint8 // DefaultService if 0
 	Limits      Limits
 	Collections []Collection
+	// Feeds declares the feeds this Node keeps (spec/state.md, 2.10);
+	// they need a Store that is a FeedStore.
+	Feeds []Feed
 	// Store keeps the persistent rows and outcomes; required.
 	Store Store
 	// Now is the wall clock, time.Now if nil.
@@ -153,6 +156,11 @@ type Options struct {
 	QueryTimeout, BlobTimeout, BlobIdle time.Duration
 	// RequestTimeout bounds the wait for a stream's first message (10 s).
 	RequestTimeout time.Duration
+	// FeedSweep is how often feeds are trimmed by MaxAge (1 min, 1 s to
+	// 1 h); FeedStall how long a feed subscriber may leave a batch
+	// untaken before it is cut off, to resume from its cursor (30 s, 1 s
+	// to 10 min).
+	FeedSweep, FeedStall time.Duration
 	// Authorize, if set, is asked of every request Access admits, for every
 	// role, and again for every open subscription, log subscription and
 	// channel when the roster changes or Reauthorize is called; nil
@@ -197,6 +205,8 @@ func (o *Options) withDefaults() error {
 		{"BlobIdle", &o.BlobIdle, 30 * time.Second, time.Second, 10 * time.Minute},
 		{"RequestTimeout", &o.RequestTimeout, 10 * time.Second, time.Second, 5 * time.Minute},
 		{"AuthorizeTimeout", &o.AuthorizeTimeout, 5 * time.Second, time.Millisecond, time.Minute},
+		{"FeedSweep", &o.FeedSweep, time.Minute, time.Second, time.Hour},
+		{"FeedStall", &o.FeedStall, 30 * time.Second, time.Second, 10 * time.Minute},
 	} {
 		if err := duration(d.name, d.v, d.d, d.lo, d.hi); err != nil {
 			return err
@@ -247,6 +257,8 @@ type State struct {
 	prefixs      []*collDecl // owned prefixes, longest first
 	shared       map[string]*sharedColl
 	names        []string // shared collection names, ascending
+	feeds        feeds
+	tails        tails
 	// wireLimits bound the shape of any shared entry a peer sends.
 	wireLimits stateshared.Limits
 
@@ -312,6 +324,9 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 	if err := s.declare(opts.Collections); err != nil {
 		return nil, err
 	}
+	if err := s.declareFeeds(opts.Feeds); err != nil {
+		return nil, err
+	}
 	var sharedLimits []SharedLimits
 	for _, name := range s.names {
 		sharedLimits = append(sharedLimits, s.shared[name].decl.Shared)
@@ -331,6 +346,10 @@ func Open(ctx context.Context, opts Options) (*State, error) {
 		return nil, err
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	if s.feeds.aged {
+		s.wg.Add(1)
+		go s.sweepFeeds()
+	}
 	return s, nil
 }
 
@@ -493,6 +512,7 @@ func (s *State) Extension() keywire.Extension {
 	for _, d := range s.prefixs {
 		guests = guests || d.Access&Guests != 0
 	}
+	guests = guests || s.feedsGuests()
 	return keywire.Extension{Service: s.opts.Service, Attach: s.attach, Serve: s.serve, Connected: s.connected, Ended: s.ended, Guests: guests}
 }
 

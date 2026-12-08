@@ -27,6 +27,16 @@ var sharedCollection = state.Collection{
 	Shared: state.SharedLimits{MaxValue: 256 << 10, MaxBytes: 4 << 20},
 }
 
+// peerFeeds are the interop feeds, feed-…: each keeps its last 5
+// entries, and withholds from every reader an entry starting "hidden:",
+// as the TypeScript tests expect.
+var peerFeeds = state.Feed{
+	Name: "feed-", Prefix: true, Access: state.Members, MaxEntries: 5,
+	Filter: func(_ keywire.Peer, _ string, e state.FeedEntry) bool {
+		return !bytes.HasPrefix(e.Data, []byte("hidden:"))
+	},
+}
+
 // newState opens a Node's State for interop: owned collections in memory
 // (those named coll-…, multi-… and counters), logs, blobs, a query and a channel, and a few commands that
 // change them (as the TypeScript tests expect).
@@ -49,8 +59,11 @@ func newState(tracing bool) *state.State {
 			{Name: "counters", Mode: state.Owned, Access: state.Members},
 			sharedCollection,
 		},
+		Feeds:    []state.Feed{peerFeeds},
 		Limits:   state.Limits{ChunkSize: blobChunk, MaxBlob: maxPeerBlob},
 		Debounce: 10 * time.Millisecond,
+		// A feed subscriber TypeScript tests stall is cut off soon.
+		FeedStall: 2 * time.Second,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -193,6 +206,20 @@ func register(st *state.State, logs *state.MemLogs) {
 			n, _ = strconv.Atoi(string(v))
 		}
 		return c.Tx.Put("counters", id, []byte(strconv.Itoa(n+1)))
+	}, state.Members))
+	// feed-append: feed, entries...; appended with a row counting them, in
+	// the command's transaction. feed-drop: feed.
+	must(st.Handle("feed-append", func(_ context.Context, c state.Call) error {
+		f := bytes.Split(c.Payload, []byte{0})
+		for _, e := range f[1:] {
+			if _, err := c.Tx.Append(string(f[0]), e); err != nil {
+				return err
+			}
+		}
+		return c.Tx.Put("counters", "feed:"+string(f[0]), []byte(strconv.Itoa(len(f)-1)))
+	}, state.Members))
+	must(st.Handle("feed-drop", func(_ context.Context, c state.Call) error {
+		return c.Tx.DropFeed(string(c.Payload))
 	}, state.Members))
 	must(st.Handle("refuse", func(context.Context, state.Call) error {
 		return &state.Rejection{Code: "refused", Message: "always"}

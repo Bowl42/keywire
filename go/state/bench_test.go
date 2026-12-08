@@ -1,9 +1,13 @@
 package state
 
 import (
+	"context"
 	"io"
 	"strconv"
+	"sync/atomic"
 	"testing"
+
+	keywire "github.com/Bowl42/keywire/go"
 )
 
 // BenchmarkLogStream measures tailing a log: one small entry per append,
@@ -79,5 +83,91 @@ func BenchmarkWriteBlob(b *testing.B) {
 			b.StopTimer()
 			b.ReportMetric(float64(peakHeap(b)>>20), "MiB-heap")
 		})
+	}
+}
+
+// BenchmarkFeedFanOut measures one append reaching n subscribers of a
+// feed, end to end over a connection: one op is an Update appending one
+// entry, done once every subscriber has received it. With "filtered",
+// the feed's filter is asked for every entry and subscriber.
+func BenchmarkFeedFanOut(b *testing.B) {
+	for _, filtered := range []bool{false, true} {
+		for _, n := range []int{1, 16, 256} {
+			name := "n=" + strconv.Itoa(n)
+			if filtered {
+				name += "/filtered"
+			}
+			b.Run(name, func(b *testing.B) { benchFanOut(b, n, filtered) })
+		}
+	}
+}
+
+func benchFanOut(b *testing.B, n int, filtered bool) {
+	f := Feed{Name: "events", Access: Members, MaxEntries: 1 << 16}
+	var asked atomic.Int64
+	if filtered {
+		f.Filter = func(peer keywire.Peer, _ string, e FeedEntry) bool {
+			asked.Add(1)
+			return len(e.Data) > 0 && e.Data[0] != 'x'
+		}
+	}
+	s := feedState(b, Options{}, f)
+	appendTo(b, s, "events", "start")
+	// At most 32 subscriptions a member: a connection carries at most 64
+	// extension streams.
+	w := newWorld(b)
+	node := w.start(w.owner("Node"), s)
+	var clients []*Client
+	for i := 0; i < n; i += 32 {
+		m := w.start(w.member("m"+strconv.Itoa(i)), openState(b, Options{}))
+		connect(b, m, node)
+		clients = append(clients, client(b, m, node))
+	}
+	got := make([]chan uint64, n)
+	for i := range got {
+		got[i] = make(chan uint64, 1)
+		fs, err := clients[i/32].SubscribeFeed(testCtx(b), "events", nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { _ = fs.Close() })
+		go func(ch chan uint64) {
+			for {
+				batch, err := fs.Next(context.Background())
+				if err != nil {
+					return
+				}
+				// Keep only the latest position: the bencher waits for it.
+				select {
+				case <-ch:
+				default:
+				}
+				ch <- batch.Cursor.Seq
+			}
+		}(got[i])
+	}
+	wait := func(seq uint64) {
+		for _, ch := range got {
+			for at := uint64(0); at < seq; {
+				at = <-ch
+			}
+		}
+	}
+	wait(1)
+	entry := []byte("an entry of some 32 bytes......")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if err := s.Update(context.Background(), func(tx Tx) error {
+			_, err := tx.Append("events", entry)
+			return err
+		}); err != nil {
+			b.Fatal(err)
+		}
+		wait(uint64(i) + 2)
+	}
+	b.StopTimer()
+	if filtered {
+		b.ReportMetric(float64(asked.Load())/float64(b.N), "filter-calls/op")
 	}
 }

@@ -4,8 +4,8 @@
 go/internal/stateshared, ts/packages/keywire/src/state, proto/keywire/state/v1/state.proto -->
 
 **State** replicates application data between a Network's devices: rows
-grouped in **collections**, append-only **logs**, **commands**, **queries**,
-**blobs** and **channels**. It is an **extension** (mux.md): optional,
+grouped in **collections**, append-only **logs** and **feeds**,
+**commands**, **queries**, **blobs** and **channels**. It is an **extension** (mux.md): optional,
 carried only by applications that import it (`go/state` in Go,
 `@bowl42/keywire/state` in TypeScript), on one extension service, **16** unless the
 application names another from 16 to 255.
@@ -27,7 +27,8 @@ one service, and the same role checks.
 
 The library provides: framing and bounds, subscriptions with cursors and
 resets, command dedup (the outcome commits with the handler's store
-writes), the TypeScript client outbox, logs, queries, streamed and
+writes), the TypeScript client outbox, logs, feeds (appended in the
+store's transactions, retained, pushed and filtered per reader), queries, streamed and
 verified blobs and channels (owned only), anti-entropy and merge (shared only), stores, the store
 conformance suite, and role checks.
 
@@ -40,7 +41,8 @@ The application keeps:
   (section 2.4);
 - deciding about commands the client marks `uncertain` (section 2.4);
 - persisting a client's mirror copies and pending commands across restarts;
-- what each peer may see (sources handed the peer, section 6).
+- what each peer may see (sources handed the peer, a feed's filter,
+  section 6).
 
 TypeScript is a client and a shared participant; it serves no owned
 collection. Go is all three.
@@ -91,7 +93,7 @@ A collection is declared once per State (`Collection`, section 3):
 | offline | TypeScript commands wait in a bounded outbox (2.4) | writes commit locally; sync carries them later |
 | storage | Node: its store; client: the mirrors it subscribes to, bounded, in memory | full replica on every participant, bounded, persistent |
 | storage class | persistent or live (2.8) | persistent only |
-| logs, queries, blobs, channels, commands | yes (on the Node) | no |
+| logs, feeds, queries, blobs, channels, commands | yes (on the Node) | no |
 | guests | per application policy (6) | never |
 | tombstones dropped | past the collection's Tombstones count, oldest first | Retention after `time_ms` |
 | removed whole | by `Tx.Drop` (4.1) | never: `Drop` refuses it |
@@ -211,7 +213,8 @@ Execution on the Node, in order:
    a commit it becomes one of `stored`; on any failure it is dropped.
 
 The handler's `Call` carries the command's key (`Peer` and `ID`), name and
-payload. Only `Tx` writes commit with the outcome. Log appends, blob writes
+payload. Only `Tx` writes commit with the outcome, feed appends
+(`Tx.Append`, 2.10) included. Log appends, blob writes
 and any effect outside the store happen outside the transaction: a crash
 or failed commit may keep them without the outcome, and a resend runs the
 handler again, so they must be idempotent by the key or written as rows.
@@ -761,6 +764,117 @@ than being renewed by the chunk.
 Either one passing fails the attempt with `timeout`. The next attempt
 resumes from where this one ended, so a slow link still makes progress.
 
+### 2.10 Feeds (owned)
+
+A **feed** is an append-only log a Node keeps in its own persistent store
+and writes in its own transactions, served to each reader through a
+filter. Unlike a log (2.5), whose entries live outside the store, a
+feed's entries commit with the update that appends them: an application
+recording what happened beside the state change it made appends in that
+change's transaction (`Tx.Append`), so an entry is never kept without
+its change, nor the change without its entry, and entries are in the
+order the updates committed. Each Node keeps only its own feeds; nothing
+replicates them. A client reaches another Node's feed over any
+connection to that Node, a Node-forwarded one included (paths.md): the
+connection is end to end, so the Node keeping the feed authorizes and
+filters, and the forwarding Node sees only ciphertext.
+
+**Entries.** An entry is `(seq, time_ms, data)`: `seq` its sequence
+number, 1 for a feed's first entry and one more for each next, up to
+2^63-1; `time_ms` the Node's clock (Unix ms, at least 1) at the update
+that appended it, raised to the previous entry's if the clock stepped
+back, so times never decrease within a feed; `data` the application's
+bytes, at most MaxValue. Within an update, appends take consecutive
+numbers in the order made. An update that fails or rolls back (an error
+from its function, a command handler's error or `*Rejection`, a failed
+commit) keeps none of its entries and takes no number: the next append
+takes the number the lost one took.
+
+**Epoch.** A feed's life is named by its **epoch**, 16 bytes:
+`SHA-256("keywire state feed epoch" 0x00 | store epoch | nonce)`, first
+16 bytes, where `nonce` is 16 random bytes the store draws when it
+creates the feed (its first append, and its first after a `DropFeed`),
+16 zero bytes for a feed the store does not hold. A store restored or
+replaced takes a new epoch (2.1), so every feed in it does; a feed
+dropped and written again does. A cursor is `(epoch, seq)`: every entry
+up to `seq` of that life was read or withheld.
+
+**Retention.** A feed keeps its last MaxEntries entries (the
+declaration's, default 10000) and, if MaxAge is set, none appended longer
+ago. The application sets both; keywire's default keeps 10000 entries
+and no age limit, and the store's limits bound all feeds together
+(4.1). Trimming drops a prefix: `start`, the lowest number kept, rises;
+`head` is the last number appended; `start = head + 1` when none is kept.
+Retention by count runs inside each update that appends, after its
+function returns, so an entry past MaxEntries never commits. Retention by
+age runs there too, and every FeedSweep (1 min) in transactions of the
+State's own, at most 64 feeds each, so a quiet feed ages out as well: an
+entry may be served up to FeedSweep after passing MaxAge. `DropFeed`
+removes a feed whole; written again, it starts at 1 under a new epoch.
+
+**Reading.** A reader asks for the entries after its cursor; with none,
+from the feed's start. Each answer is a **batch**: `reset`, `epoch`,
+`entries`, `next` (the cursor's new `seq`), `missed` and `synced`. The
+Node reads one page from one committed snapshot (at most PageEntries
+entries and PageBytes of data, at least one entry if any), then:
+
+- `reset` if the reader has no cursor, its epoch is not the feed's, or
+  its `seq` is past the head: the reader drops what it held of the feed,
+  and entries follow from the start. `missed` is 0.
+- Otherwise, if the cursor's `seq + 1` is below `start`, the entries
+  between were trimmed before the reader read them: `missed = start -
+  seq - 1`, and entries follow from the start. A reader that fell behind
+  is told how far, never silently.
+- Each entry of the page is offered to the feed's **filter**, on the
+  Node, with the reader as the roster admits it now; an entry it refuses
+  is **withheld**: not sent, its number passed. A reader never receives an
+  entry the filter refused it.
+- `next` is the last number the page looked at (with no entry, the
+  greater of the cursor's `seq` and `start - 1`), and `synced` is set when
+  `next` reaches the head as the Node read it.
+
+So entries in a batch are ascending, each above the cursor's `seq` plus
+`missed` and at most `next`. What a reader can learn of what it does not
+see is how many numbers passed, never their entries; a reader that
+must not learn even that reads a feed of its own.
+
+**Subscribing.** A subscription is pushed: the Node reads and sends
+batches until the reader is synced, then waits for an update that
+changes the feed, reads again, and sends what the reader may see. It
+sends a batch when it holds entries, or news: the first batch (even
+empty, so a reader learns it is synced), a reset, a loss (`missed`), or
+`synced` after a batch that was not. Entries the filter withholds while
+the reader follows the head send nothing, so the reader does not learn
+when they come; its position moves on at the Node, and a reader that
+resumes later from its own cursor is read past them again. A reader
+resumes from its cursor on any new connection or path, and is sent only
+what follows it.
+
+The Node keeps no queue per subscriber, as for rows (2.2): woken, a
+subscription reads its next page, from the store or from the feed's tail
+in memory (below), so a slow reader costs the batch in hand and nothing
+more, and an append never waits for any reader. A subscriber that leaves
+a batch untaken for FeedStall (30 s) is cut off: the Node resets the
+stream with code 3, and the reader subscribes again from its cursor.
+
+**Tails.** The State keeps, for each feed some subscription follows, the
+feed's meta and last entries as its last committed update left them, set
+after the commit and before the feed's subscribers are woken: at most 64
+feeds, each its last 256 entries and 256 KiB of their data (an entry
+larger is not kept), 16 MiB in all; a feed past 64 is read from the store.
+A page wholly within a tail is read from it, and equals what the store
+would read; any other from the store. So subscribers at a feed's head
+cost no store read each.
+
+**Authorization.** A feed request names the feed; Access (by role) and
+then `Authorize` (`KindSubscribeFeed`, `KindReadFeed`) admit the reader to
+the feed at all, on every request and again for every open subscription
+when they are re-checked (section 6); the filter then decides each entry.
+A guest asking for a feed not declared gets `forbidden`, a member or owner
+`not_found`. The filter runs on the reader's goroutine, outside the
+State's locks, once per entry per reader read: it must be quick and must
+not block.
+
 ## 3. API
 
 ### 3.1 Go (`go/state`)
@@ -820,13 +934,15 @@ type Options struct {
 	Service     uint8 // DefaultService if 0
 	Limits      Limits
 	Collections []Collection
-	Store       Store // persistent; required
+	Feeds       []Feed // 2.10; need a Store that is a FeedStore
+	Store       Store  // persistent; required
 	Now         func() time.Time
 	Debounce, Interval, SyncTimeout       time.Duration // shared sync
 	QueryTimeout, BlobTimeout, BlobIdle   time.Duration // BlobTimeout: one blob attempt; BlobIdle: between its chunks (2.9)
 	RequestTimeout                        time.Duration // first message of a stream
+	FeedSweep, FeedStall                  time.Duration // 2.10: age retention's period (1 min); a feed subscriber's untaken batch (30 s)
 	// Authorize, if set, is asked for every request after Access admits it,
-	// and again for every open subscription, log subscription and channel
+	// and again for every open subscription, log or feed subscription and channel
 	// when the roster changes or Reauthorize is called (section 6). nil
 	// allows; any error, AuthorizeTimeout passing, or a full queue refuses
 	// (forbidden).
@@ -839,11 +955,11 @@ type Options struct {
 	OnSubscribed func(peer keywire.Peer, name string)
 }
 
-type Kind uint8 // KindSubscribe, KindSubscribeLog, KindReadLog, KindCommand, KindReadOutcome, KindQuery, KindReadBlob, KindWriteBlob, KindOpenChannel
+type Kind uint8 // KindSubscribe, KindSubscribeLog, KindReadLog, KindCommand, KindReadOutcome, KindQuery, KindReadBlob, KindWriteBlob, KindOpenChannel, KindSubscribeFeed, KindReadFeed
 type AuthRequest struct {
 	Peer keywire.Peer // as the roster admits it now
 	Kind Kind
-	Name string // the collection, log, command, query, blob, write prefix or channel; for ReadOutcome the command's name, or empty when the id is unknown
+	Name string // the collection, log, feed, command, query, blob, write prefix or channel; for ReadOutcome the command's name, or empty when the id is unknown
 }
 
 func Open(ctx context.Context, opts Options) (*State, error) // opens the store; shared collections closed
@@ -984,6 +1100,41 @@ func (s *State) ViewsChanged()           // wakes every subscription, of rows an
 type MemLogsLimits struct{ Logs, Entries, Bytes int }
 func NewMemLogs(l MemLogsLimits, changed func(log string)) (*MemLogs, error)
 
+// Feeds (2.10).
+type Feed struct {
+	Name       string // exact; or a prefix if Prefix (longest matching wins)
+	Prefix     bool
+	Access     Access // required: who may read; NoPeers for local use only
+	// Filter decides on this Node whether peer sees e: asked for each
+	// entry each reader is about to be sent, on the reader's goroutine,
+	// outside the State's locks; quick, never blocking. nil shows all.
+	Filter     func(peer keywire.Peer, feed string, e FeedEntry) bool
+	MaxEntries int           // kept: 0 takes DefaultFeedEntries (10000); 1 to 2^31-1
+	MaxAge     time.Duration // 0: no age limit; else at least 1 s
+	Compress   bool          // 5.5
+}
+const DefaultFeedEntries = 10000
+type FeedEntry struct {
+	Seq    uint64 // 1 to 2^63-1, one more than the entry before
+	TimeMs uint64 // Unix ms at the append, never below the entry before
+	Data   []byte
+}
+type FeedCursor struct {
+	Epoch [16]byte
+	Seq   uint64 // every entry up to it read or withheld
+}
+type FeedBatch struct {
+	Reset   bool   // the cursor's feed is gone: drop what is held; entries from the start
+	Missed  uint64 // entries trimmed past the cursor before it read them; entries from the start
+	Synced  bool   // Cursor reaches the head as the Node read it
+	Entries []FeedEntry
+	Cursor  FeedCursor // to resume from
+}
+// Tx (4.1) appends and drops: Append(feed, data) (FeedEntry, error), DropFeed(feed) error.
+// ReadFeed reads a feed on this Node, unfiltered: from nil starts at its
+// start; limit 1 to PageEntries.
+func (s *State) ReadFeed(ctx context.Context, feed string, from *FeedCursor, limit int) (FeedBatch, error)
+
 // A client of another device's State: it opens one stream per request
 // through its Opener and has no outbox; a request whose stream fails is
 // not sent again.
@@ -1004,6 +1155,12 @@ func (cl *Client) Query(ctx context.Context, name string, args []byte) ([]byte, 
 func (cl *Client) Subscribe(ctx context.Context, collection string, from *Cursor) (*Subscription, error)
 func (cl *Client) SubscribeLog(ctx context.Context, log string, from LogFrom) (*LogSubscription, error)
 func (cl *Client) ReadLog(ctx context.Context, log string, epoch [16]byte, before, limit uint64) (LogBatch, error) // pages collected, in log order
+// SubscribeFeed follows a feed from from (nil: its start, with a reset),
+// on any connection to the Node, a forwarded one included; a Node of a
+// release without feeds resets the stream (5.6). ReadFeed reads
+// one batch, looking at at most limit entries (1 to PageEntries).
+func (cl *Client) SubscribeFeed(ctx context.Context, feed string, from *FeedCursor) (*FeedSubscription, error)
+func (cl *Client) ReadFeed(ctx context.Context, feed string, from *FeedCursor, limit int) (FeedBatch, error)
 // ReadBlob writes the blob to w from o.From, one Write per verified
 // chunk. On an error the BlobInfo tells where to resume: Next is the
 // chunk boundary after the last chunk w took, and Digest the blob's (o.From
@@ -1029,6 +1186,12 @@ func (s *Subscription) Next(ctx context.Context) (Batch, error) // Batch{Reset, 
 func (s *Subscription) Close() error
 func (ls *LogSubscription) Next(ctx context.Context) (LogBatch, error) // LogBatch{Reset, Synced, Epoch, Offset, Entries}
 func (ls *LogSubscription) Close() error
+// An error ends a feed subscription: ErrFeedStalled (wrapped) when the
+// Node cut it off after FeedStall; subscribe again from Cursor.
+func (fs *FeedSubscription) Next(ctx context.Context) (FeedBatch, error)
+func (fs *FeedSubscription) Cursor() (FeedCursor, bool)
+func (fs *FeedSubscription) Close() error
+var ErrFeedStalled error
 
 type OutcomeState uint8
 
@@ -1154,6 +1317,7 @@ export interface StateOptions {
   maxRemotes?: number;                    // 64
   maxMirrors?: number;                    // 64, per Remote
   maxLogs?: number;                       // 64, log subscriptions per Remote
+  maxFeeds?: number;                      // 64, feed subscriptions per Remote (2.10)
   mirrorRows?: number;                    // 65_536, per mirror
   mirrorBytes?: number;                   // 64 MiB, per mirror
   maxQuerying?: number;                   // 4
@@ -1211,6 +1375,17 @@ export class Remote {
   mirror(collection: string, onChange?: (c: RowChanges) => void, copy?: MirrorCopy): Mirror;
   log(name: string, handler: LogHandler, opts?: LogOptions): LogSubscription;
   readLog(log: string, epoch: Uint8Array, before: bigint, limit: number): Promise<LogRange>; // pages collected, in log order
+  // feed follows a feed (2.10) from its start (a reset) or after opts.from,
+  // resuming from its cursor on every new link and after the Node cut it
+  // off for stalling (code 3: handler.stalled, then again after 1 s). A
+  // Failure (forbidden, not_found) ends it in error, as a log's; so does a
+  // Node of a release without feeds, which resets the request as malformed
+  // (code 0): InvalidExchange.
+  feed(name: string, handler: FeedHandler, opts?: { from?: FeedCursor }): FeedSubscription;
+  // readFeed reads one batch after from (undefined: from the start),
+  // looking at at most limit entries, 1 to limits.pageEntries; fails while
+  // there is no link.
+  readFeed(feed: string, from: FeedCursor | undefined, limit: number): Promise<FeedBatch>;
   readBlob(name: string, opts?: ReadBlobOptions): Promise<BlobRead>; // resolves once the head and hash list are verified
   writeBlob(prefix: string, source: Blob | BlobStreamSource): Promise<string>; // source kept by reference, not copied
   query(name: string, args: Uint8Array, opts?: { signal?: AbortSignal }): Promise<Uint8Array>; // abort: below
@@ -1269,6 +1444,18 @@ export interface BlobStreamSource {
   // with a RangeError). It is called again for each pass: once from 0 to
   // hash, then from the Node's Held on each attempt.
   open(offset: number): ReadableStream<Uint8Array>;
+}
+export interface FeedCursor { epoch: Uint8Array; seq: bigint }  // seq 0 to 2^63-1, else RangeError
+export interface FeedEntry { seq: bigint; timeMs: number; data: Uint8Array }
+export interface FeedBatch { reset: boolean; missed: bigint; synced: boolean; entries: FeedEntry[]; cursor: FeedCursor }
+export interface FeedHandler {
+  reset?(epoch: Uint8Array): void;        // drop what was held; entries follow from the start
+  // every batch, after reset if it is one; entries may be empty (the
+  // first batch, or only news: missed, synced, a cursor past withheld ones)
+  entries(entries: FeedEntry[], cursor: FeedCursor, info: { missed: bigint; synced: boolean }): void;
+  stalled?(): void;                       // cut off after FeedStall; it resumes on its own
+}
+export class FeedSubscription {           // feed, cursor (a copy), stalls, error, close()
 }
 export interface LogHandler {
   reset?(offset: bigint, epoch: Uint8Array): void;      // drop what was held; the log goes on from offset
@@ -1442,7 +1629,7 @@ dropped, and the others are still told.
 throws `StateFull`. `node(key)` returns the open Remote for that key if
 there is one, so a Node has at most one; each `guest()` makes a new one.
 A Remote owns its mirrors (at most maxMirrors), log subscriptions (at most
-maxLogs) and outbox. While it has no link they wait holding only their
+maxLogs), feed subscriptions (at most maxFeeds) and outbox. While it has no link they wait holding only their
 rows and pending commands, all within those bounds, and resume on the next
 link. `Remote.close()` ends them all (pending commands: withdrawn if never
 sent, else `Uncertain`) and frees the slot; `State.close()` closes every
@@ -1563,6 +1750,13 @@ type Tx interface {
 	// nothing on one the store does not hold. Not bound by TxRows or
 	// TxBytes.
 	Drop(collection string) error
+	// Append appends data, copied, to a declared feed at its next number;
+	// it commits with the update or not at all, retention trims the feed
+	// in the same transaction, and subscribers learn of it once committed.
+	// It counts toward TxRows as a row and TxBytes as its data. DropFeed
+	// removes a declared feed whole (a row and its name's bytes).
+	Append(feed string, data []byte) (FeedEntry, error)
+	DropFeed(feed string) error
 	// Native returns the store's own transaction handle (below), or nil
 	// if the store has none. Valid only until the function given the Tx
 	// returns.
@@ -1573,6 +1767,56 @@ type Tx interface {
 // that type: state.NativeTx[*sqlitestore.Tx](call.Tx).
 func NativeTx[T any](tx Tx) (T, bool)
 ```
+
+**Feeds.** A store keeping feeds (2.10) is a `FeedStore`, its
+transactions `FeedStoreTx`s; a State declaring a feed fails Open on a
+store that is not one. The store holds no policy: retention and clocks
+are the State's.
+
+```go
+type FeedStore interface {
+	Store
+	// ReadFeed returns the entries of feed with Seq > after, ascending,
+	// from one committed snapshot, with its meta: at most limit, stopping
+	// before their data exceeds maxBytes, at least one if any. It never
+	// waits for an Update in progress. A feed not held reads as a zero
+	// FeedMeta with Start 1.
+	ReadFeed(ctx context.Context, feed string, after uint64, limit, maxBytes int) (FeedPage, error)
+}
+type FeedStoreTx interface {
+	StoreTx
+	AppendFeed(feed string, data []byte, nowMs uint64) (FeedEntry, error) // Seq Head+1, TimeMs max(nowMs, LastMs); creates the feed with a new Nonce and Start 1 if not held; ErrFull past a limit or at 2^63-1
+	TrimFeed(feed string, before, beforeMs uint64) (int, error)           // drops Seq < before and TimeMs < beforeMs (a prefix); Start rises past them
+	DropFeed(feed string) error                                           // removes it whole; nothing if not held
+	FeedMeta(feed string) (FeedMeta, bool, error)                         // as of the transaction's own writes
+	Feeds(after string, limit int) ([]string, error)                      // names held, ascending, after after
+}
+type FeedMeta struct {
+	Nonce       [16]byte // drawn at creation, again after a DropFeed
+	Start, Head uint64   // Start = Head+1 when no entry is held
+	LastMs      uint64
+}
+type FeedPage struct {
+	FeedMeta
+	Entries []FeedEntry
+}
+```
+
+A feed counts toward the store's limits as a collection, and each entry
+as a row of its data's bytes, exactly, so the store's Rows, Bytes and
+Collections bound all feeds together: an append past one fails `ErrFull`,
+a trim or drop gives the room back. Entries read back byte for byte;
+meta, entries and nonce survive reopening a persistent store; an Update
+that fails keeps none of its appends, trims or drops. `MemStore` and the
+SQLite store keep feeds. The SQLite store keeps them in two tables of its
+prefix, `feeds` (name, nonce, start, head, last time) and `entries`
+(feed, seq, time, data; without rowid, keyed by feed and seq, indexed by
+feed and time), created at Open if absent, within schema 1: a store
+opened by a release without feeds keeps working, its counts including
+the entries. In an Update it reads a feed's meta once and writes it once
+at commit; a trim deletes by key range and sums the sizes it removes in
+SQL, and `ReadFeed`, like `ReadRows`, reads the sizes of at most limit
+entries before the page's entries, in one read transaction.
 
 **Native transactions.** A store's `StoreTx` may also implement
 
@@ -1873,6 +2117,18 @@ error)`):
 | NativeEndsWithUpdate | after `SealNative`, and after the Update returns, the handle fails `ErrTxDone`; a handler's goroutine that kept it cannot write between the handler's return and the commit |
 | NativeNotInReadRows | records never appear in pages, versions or counts |
 
+`storetest.RunFeeds(t, open)` checks a `FeedStore`:
+
+| Case | Checks |
+|---|---|
+| FeedAppendsInOrder | each append takes the next number; times never decrease; entries read back exactly, an empty one empty, not absent; a feed not held reads empty at Start 1 with a zero nonce |
+| FeedPagesAreBounded | limit and maxBytes, at least one entry |
+| FeedFailedUpdateKeepsNothing | an erroring fn keeps no append, trim or new feed; the next append takes the lost number |
+| FeedTrimRaisesStart | by number and by time, a prefix; within the transaction and after; trimmed whole, Start = Head+1 and appends go on; appended and trimmed in one transaction, never kept |
+| FeedDropStartsOver | DropFeed removes the feed; written again it starts at 1 under a new nonce; Feeds lists those held, after a name, at most limit |
+| FeedReadIsSnapshot | ReadFeed during an Update that appended sees none of it, without waiting |
+| FeedSurvivesReopen | a persistent store keeps meta, nonce and entries |
+
 TypeScript cases: `loadsWhatWasWritten`, `writeIsAllOrNothing`,
 `purgeRemoves`, `discardRemovesAll`, `stampsKeptExactly`, `loadRefusesPastLimits`,
 `survivesReopen`.
@@ -2167,6 +2423,8 @@ message Envelope {
     OpenChannel open_channel = 10;
     SyncSummary sync_open = 11;   // shared anti-entropy
     ReadOutcome read_outcome = 12;
+    SubscribeFeed subscribe_feed = 13;
+    ReadFeed read_feed = 14;
     // answers and later messages
     Info info_result = 20;
     RowBatch rows = 21;
@@ -2185,6 +2443,7 @@ message Envelope {
     BlobHead blob_head = 34;
     BlobHashes blob_hashes = 35;  // both ways
     TraceContext trace = 36;      // opener only, before its request
+    FeedBatch feed = 37;
   }
 }
 
@@ -2219,6 +2478,15 @@ message SubscribeLog { string log = 1; bytes epoch = 2; uint64 offset = 3; uint6
 message ReadLog { string log = 1; bytes epoch = 2; uint64 before = 3; uint64 limit = 4; }   // limit 1..PageEntries
 // entries: at most PageEntries, each at most MaxValue
 message LogBatch { bool reset = 1; bytes epoch = 2; uint64 offset = 3; repeated bytes entries = 4; bool synced = 5; }
+
+// epoch empty (then after 0) or 16; after: the cursor's seq
+message SubscribeFeed { string feed = 1; bytes epoch = 2; uint64 after = 3; }
+message ReadFeed { string feed = 1; bytes epoch = 2; uint64 after = 3; uint64 limit = 4; } // limit 1..PageEntries
+// seq 1..2^63-1; time_ms 1..2^53-1; data <= MaxValue
+message FeedEntry { uint64 seq = 1; uint64 time_ms = 2; bytes data = 3; }
+// epoch 16; entries at most PageEntries, ascending, each within
+// (cursor's seq + missed, next], or (0, next] with reset
+message FeedBatch { bool reset = 1; bytes epoch = 2; repeated FeedEntry entries = 3; uint64 next = 4; uint64 missed = 5; bool synced = 6; }
 
 message Command { bytes id = 1; string name = 2; bytes payload = 3; } // payload <= MaxPayload or the route's cap
 message CommandResult { oneof outcome { Accepted accepted = 1; Rejected rejected = 2; } }
@@ -2282,6 +2550,8 @@ responder never sends `trace`; neither side sends it later in an exchange.
 | `info` | `info_result`, close |
 | `subscribe` | `rows`, repeatedly, until the opener ends the stream |
 | `subscribe_log` | `log`, repeatedly; the first, sent even when empty, is a reset when the epoch is empty; `synced` on each that reaches the head |
+| `subscribe_feed` | `feed`, repeatedly (2.10): the first, sent even when empty, a reset when the epoch is empty, not the feed's, or the cursor past the head; then each with entries or news; the Node resets the stream with code 3 when a batch stays untaken for FeedStall |
+| `read_feed` | one `feed` batch, close |
 | `read_log` | `log` batches, the latest first, the first ending at `before` and each next where the last starts, close; or `stale` |
 | `command` | `command_result`; or a `Failure`, among them `timeout` once the route's deadline passed with nothing under the key able to commit (5.1) |
 | `read_outcome` | `outcome_result`, close |
@@ -2413,12 +2683,14 @@ name    = f(MaxName)
 ro      = 2u + 3 * (2 + v(MaxName + MaxValue + 64))        per-row overhead
 rows    = env(4u + f(f(16) + u) + PageEntries * ro + max(PageBytes, MaxName + MaxValue))
 logs    = env(2u + f(16) + PageEntries * (2 + v(MaxValue)) + max(PageBytes, MaxValue))
+fe      = 2u + 2 * (2 + v(MaxValue + 2u + 12))                    per feed entry
+feeds   = env(4u + f(16) + PageEntries * fe + max(PageBytes, MaxValue))
 request = env(64 + name + f(max(MaxPayload, MaxQueryArgs)) + MaxTrailer)
 answer  = env(u + f(max(MaxQueryResult, MaxChannelMessage, PageBytes)))
 entry_c = f(MaxID_c) + f(MaxValue_c) + 3u + f(32)           per shared collection c
 sync    = max over shared c of env(max(65536, name + f(entry_c)))
 summary = env(MaxCollections * f(name + 16 * f(32)))
-bound   = max(65536, rows, logs, request, answer, sync, summary)
+bound   = max(65536, rows, logs, feeds, request, answer, sync, summary)
 ```
 
 `request` covers every request (a command, query or channel open with
@@ -2428,6 +2700,8 @@ messages. Info, Failure, ReadOutcome, OutcomeResult, `blob_head`,
 `blob_ready`, `blob_hashes` (at most 1024 × 32 = 32768 bytes of hashes)
 and the other fixed-size messages are under 65536 by their fixed bounds.
 A chunk never travels in one frame, so ChunkSize does not enter the frame
+bound. `feeds` never exceeds `rows` (per entry, `fe < ro` as MaxName is at
+least 1; its head and data are within a row batch's), so feeds change no
 bound. Under the defaults `rows`
 dominates: 564579 bytes; within the bounds of section 7 the bound stays
 under 2^31-1 (at every limit's most, 67691538), and the check stays as a
@@ -2509,7 +2783,6 @@ cursor or a log offset is read, anything a blob's integrity or resume
 relies on), comes with a new version, which a peer that does not speak it refuses with
 `Failure{version}` (5.1). So does:
 
-- a new body, a new request or answer, since the Envelope is closed;
 - a new member of a oneof the receiver needs (`CommandResult.outcome`,
   `OutcomeResult.outcome`), since a receiver that knows none of a
   message's members finds the oneof absent and refuses the message;
@@ -2524,6 +2797,16 @@ A sender writes only the fields its version declares, and the fields it
 adds within the version, in ascending order like every field. It never
 relies on a receiver acting on an added field: an older receiver does
 not.
+
+**New bodies within version 1.** A new request or answer body may be
+added to version 1 when it starts an exchange of its own and changes no
+existing one, as the feed bodies (`subscribe_feed`, `read_feed`, `feed`,
+2.10) were. The Envelope stays closed: a peer that predates a body finds
+it undeclared and resets that stream as malformed (code 0), and only
+that stream; its other exchanges go on. A client asking such a peer for
+it gets the reset as an error, and nothing tells it apart from any other
+malformed exchange: there is no capability flag, as every device of a
+Network is expected to run a release that knows the bodies it uses.
 
 These rules cover the State service only. Roster records stay closed
 and in one encoding (roster.md), since every device derives the same
@@ -2696,7 +2979,7 @@ read or write is a request of its own, checked afresh (2.9).
 
 Owned hooks:
 
-- `Access` on each command, query, channel, collection and log/blob
+- `Access` on each command, query, channel, collection, feed and log/blob
   prefix, checked on every request; then `Authorize`.
 - `CommandHandler`, `QuerySource`, `ChannelHandler`: see the peer and
   reject with a `*Rejection` by the application's rules. A replayed
@@ -2777,6 +3060,11 @@ pages 1024 hashes, a request's trailer MaxTrailer (1024) bytes (5.1).
 | MemStore Rows / Bytes / Collections | 1000000 / 1 GiB / 65536 | at least 1 each |
 | SQLite store Rows / Bytes / Collections | 10000000 / 16 GiB / 65536 | 1 to 2^40 / 1 KiB to 2^46 / 1 to 2^32-1 |
 | MemLogs Logs / Entries / Bytes | caller's | at least 1 each |
+| Feed MaxEntries (per feed) | 10000 | 1 to 2^31-1 |
+| Feed MaxAge (per feed) | none | 0, or at least 1 s |
+| FeedSweep (age retention's period) | 1 min | 1 s to 1 h |
+| FeedStall (a feed subscriber's untaken batch) | 30 s | 1 s to 10 min |
+| Feed tails (fixed) | 64 feeds × 256 entries and 256 KiB | fixed |
 | Shared MaxID | 128 bytes | 1 to MaxName |
 | Shared MaxValue | 16 KiB | 1 to MaxValue |
 | Shared MaxEntries (tombstones included) | 1024 | 1 to 2^20 |
@@ -2791,6 +3079,7 @@ pages 1024 hashes, a request's trailer MaxTrailer (1024) bytes (5.1).
 | maxRemotes (TS, per State) | 64 | 1 to 1024 |
 | maxMirrors, mirrorRows, mirrorBytes (TS) | 64, 65536, 64 MiB | 1 to 1024, 1 to 2^24, 1 KiB to 1 GiB |
 | maxLogs (TS, per Remote) | 64 | 1 to 1024 |
+| maxFeeds (TS, per Remote) | 64 | 1 to 1024 |
 | maxQuerying / maxWaitingQueries (TS) | 4 / 256 | 1 to 1024 / 0 to 65536 |
 | maxReading / maxWaitingReads (TS, per Remote) | 2 / 256 | 1 to 1024 / 0 to 65536 |
 | maxWriting / maxWaitingWrites (TS, per Remote) | 2 / 256 | 1 to 1024 / 0 to 65536 |
@@ -3040,6 +3329,45 @@ Further cases:
 - subscriptions: `ResetRestartsOnEpochChange`, `ResumeResetsWhenFloorPasses`,
   `ResetRestartsWhenFloorPassesItsCursor` (row sent, deleted, tombstone
   compacted mid-reset: the client drops it), `CompactionCommitsWithWrite`.
+- feeds (`feeds_test.go`, `sqlitestore/feeds_test.go`, conformance
+  `RunFeeds`): `FeedAppendCommitsWithItsTransaction` (a rolled back
+  Update and a rejected command keep neither entry nor row and take no
+  number; an accepted command keeps both), `FeedSubscriptionIsPushed`
+  (entries before and after subscribing, pushed, with times; a read from
+  a cursor), `FeedResumesAcrossReconnect` (a
+  new connection resumes from the cursor with no reset; a dropped feed
+  resets under a new epoch), `FeedReaderBelowTheStartIsTold` (by count
+  and by age, the sweep included: `missed` and entries from the start),
+  `FeedFilterWithholdsEntries` (two readers each see only their entries,
+  following and reading, and are not told of the others'; refused whole
+  by Authorize, by Access, and not declared), `FeedSlowSubscriberIsCutOff`
+  (appends go on beside a stalled subscriber; it is cut off with
+  `ErrFeedStalled` and resumes missing nothing), `FeedThroughAForwardingNode`
+  (a member connected only to Node A follows Node B's feed over a
+  connection A forwards; B's filter decides for the member; A serves no
+  such feed), `FeedOfANodeWithoutFeeds` (a reset as malformed is an
+  error, not a stall), `FeedDeclarations` (a store without feeds and
+  malformed declarations fail Open),
+  `FeedTailMatchesTheStore` (every page a tail serves equals the store's,
+  through appends past its bounds, trims, a drop and appends again),
+  SQLite `FeedsCountTowardLimits`; TS `remote.test.ts` "feeds" (following
+  and resuming on a new link; missed, withheld, news-only and reset
+  batches; `FeedBatchChecked`, every refusal and a batch at every limit;
+  `FeedStallResumes`; a refusal or a Node without feeds final, asked
+  once; `readFeed`; `FeedsPerRemoteBounded`), `wire.test.ts`, and interop
+  "feeds of a Go Node" (pushed with seq and time, resumed after a dropped
+  link with no reset; below the floor, `missed` and entries from the
+  start; `hidden:` entries never delivered, by subscription or read, the
+  cursor passing them; `readFeed` page by page and another epoch;
+  `feed-drop` resets; a real stall cut off with code 3 and resumed with
+  nothing lost); envelope vectors of every feed message
+  and a batch past PageEntries refused. Benchmarks: SQLite
+  `BenchmarkUpdatePut`, `BenchmarkUpdatePutAndAppend`,
+  `BenchmarkAppend100InOneUpdate` (an append inside a durable
+  transaction), `BenchmarkFeedFanOut` (one append reaching n subscribers
+  over connections, SQLite and MemStore, filtered or not) and
+  `BenchmarkFeedReadFanOut` (n readers each reading the store, as with no
+  tail).
 - logs: `LogSyncedOnlyAtTheHead` (a catch-up of several batches synced
   only at its last; an empty log and a resumption at the head told so),
   `LogTailResumedFarBehindStartsOver`, `ReadLogAnswersInPagesLatestFirst`,
@@ -3440,8 +3768,8 @@ starts no goroutine and allocates nothing of the package at init.
     for bytes already verified, and calls `Commit` only once every chunk
     is verified.
 15. A State speaks one version on the whole service, with no
-    negotiation. A peer of another version is told apart by
-    `Failure{version}`, both ways. A TypeScript Remote reports it, keeps
+    negotiation. A peer of another version is told apart by `Failure{version}`, both
+    ways. A TypeScript Remote reports it, keeps
     retrying and never closes on it; only "share-ended" closes a Remote.
 16. Blob timeouts are two: BlobIdle (30 s) between chunks, so a stalled
     peer frees its slot promptly; and BlobTimeout (1 h) over the whole
@@ -3453,9 +3781,24 @@ starts no goroutine and allocates nothing of the package at init.
     within a body skips the fields it does not declare, and a field
     number keeps its meaning for good (5.6). A release adds an advisory
     field without every device upgrading at once; a field a receiver must
-    understand comes with a new version. The Envelope stays closed, so a
-    new request or answer is a new version too, and a peer that does not
-    speak it says so with `Failure{version}`. Skipping costs a walk over
+    understand comes with a new version. The Envelope stays closed; a new
+    request or answer that starts an exchange of its own may still join
+    version 1 (5.6), and a peer that predates it resets that stream as
+    malformed. Skipping costs a walk over
     bytes the frame bound already admits, and a request's trailer is
     bounded before its payload is allocated, so admission still decides
     every allocation.
+19. Feeds (2.10) are kept in the Node's own store and appended in its
+    transactions, not in a source of their own like logs, so an entry
+    commits with the change it records and in its order. Each Node keeps
+    only its own; a client reaches another Node's through any
+    connection, forwarded ones included, and that Node alone authorizes
+    and filters. A subscription keeps no queue: it reads from the store,
+    or from the feed's tail in memory at the head, so a slow reader never
+    holds the writer, and one that takes nothing for FeedStall is cut off
+    to resume from its cursor. A reader below the start is told how many
+    entries it missed. The filter decides entries one by one on the
+    Node; a reader learns how many numbers it passed, never what they
+    held. Feeds came as new bodies of version 1, with no new version:
+    every device is expected to run a release that knows them, and one
+    that does not resets a feed request's stream as malformed (5.6).

@@ -28,10 +28,15 @@ type stateTx struct {
 	// added to each owned one.
 	touched map[string]*collDecl
 	tombs   map[string]int
-	writes  int
-	bytes   int
-	now     time.Time
-	done    bool
+	// feeds are the feeds appended to, trimmed or dropped; appended
+	// their entries appended, and after their metas once retention ran.
+	feeds    map[string]*feedDecl
+	appended map[string][]FeedEntry
+	after    map[string]feedAfter
+	writes   int
+	bytes    int
+	now      time.Time
+	done     bool
 }
 
 // Update changes state in one transaction: its writes commit together or
@@ -115,6 +120,15 @@ func (s *State) publish(t *stateTx) {
 		}
 		s.mu.Unlock()
 	}
+	if len(t.feeds) > 0 {
+		keys := make([]string, 0, len(t.feeds))
+		for name := range t.feeds {
+			a := t.after[name]
+			s.tails.committed(name, a.meta, a.held, t.appended[name])
+			keys = append(keys, feedKey(name))
+		}
+		s.notify(keys...)
+	}
 	if len(t.touched) == 0 {
 		return
 	}
@@ -160,7 +174,7 @@ func (t *stateTx) finish() error {
 			return err
 		}
 	}
-	return nil
+	return t.trimFeeds()
 }
 
 // Native is the store's own transaction handle, if it has one.

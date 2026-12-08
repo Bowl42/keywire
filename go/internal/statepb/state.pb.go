@@ -38,6 +38,8 @@ type Envelope struct {
 	//	*Envelope_OpenChannel
 	//	*Envelope_SyncOpen
 	//	*Envelope_ReadOutcome
+	//	*Envelope_SubscribeFeed
+	//	*Envelope_ReadFeed
 	//	*Envelope_InfoResult
 	//	*Envelope_Rows
 	//	*Envelope_Log
@@ -55,6 +57,7 @@ type Envelope struct {
 	//	*Envelope_BlobHead
 	//	*Envelope_BlobHashes
 	//	*Envelope_Trace
+	//	*Envelope_Feed
 	Body          isEnvelope_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -198,6 +201,24 @@ func (x *Envelope) GetReadOutcome() *ReadOutcome {
 	if x != nil {
 		if x, ok := x.Body.(*Envelope_ReadOutcome); ok {
 			return x.ReadOutcome
+		}
+	}
+	return nil
+}
+
+func (x *Envelope) GetSubscribeFeed() *SubscribeFeed {
+	if x != nil {
+		if x, ok := x.Body.(*Envelope_SubscribeFeed); ok {
+			return x.SubscribeFeed
+		}
+	}
+	return nil
+}
+
+func (x *Envelope) GetReadFeed() *ReadFeed {
+	if x != nil {
+		if x, ok := x.Body.(*Envelope_ReadFeed); ok {
+			return x.ReadFeed
 		}
 	}
 	return nil
@@ -356,6 +377,15 @@ func (x *Envelope) GetTrace() *TraceContext {
 	return nil
 }
 
+func (x *Envelope) GetFeed() *FeedBatch {
+	if x != nil {
+		if x, ok := x.Body.(*Envelope_Feed); ok {
+			return x.Feed
+		}
+	}
+	return nil
+}
+
 type isEnvelope_Body interface {
 	isEnvelope_Body()
 }
@@ -404,6 +434,15 @@ type Envelope_SyncOpen struct {
 
 type Envelope_ReadOutcome struct {
 	ReadOutcome *ReadOutcome `protobuf:"bytes,12,opt,name=read_outcome,json=readOutcome,proto3,oneof"`
+}
+
+type Envelope_SubscribeFeed struct {
+	// Feeds.
+	SubscribeFeed *SubscribeFeed `protobuf:"bytes,13,opt,name=subscribe_feed,json=subscribeFeed,proto3,oneof"`
+}
+
+type Envelope_ReadFeed struct {
+	ReadFeed *ReadFeed `protobuf:"bytes,14,opt,name=read_feed,json=readFeed,proto3,oneof"`
 }
 
 type Envelope_InfoResult struct {
@@ -481,6 +520,11 @@ type Envelope_Trace struct {
 	Trace *TraceContext `protobuf:"bytes,36,opt,name=trace,proto3,oneof"`
 }
 
+type Envelope_Feed struct {
+	// A feed's entries.
+	Feed *FeedBatch `protobuf:"bytes,37,opt,name=feed,proto3,oneof"`
+}
+
 func (*Envelope_Info) isEnvelope_Body() {}
 
 func (*Envelope_Subscribe) isEnvelope_Body() {}
@@ -502,6 +546,10 @@ func (*Envelope_OpenChannel) isEnvelope_Body() {}
 func (*Envelope_SyncOpen) isEnvelope_Body() {}
 
 func (*Envelope_ReadOutcome) isEnvelope_Body() {}
+
+func (*Envelope_SubscribeFeed) isEnvelope_Body() {}
+
+func (*Envelope_ReadFeed) isEnvelope_Body() {}
 
 func (*Envelope_InfoResult) isEnvelope_Body() {}
 
@@ -536,6 +584,8 @@ func (*Envelope_BlobHead) isEnvelope_Body() {}
 func (*Envelope_BlobHashes) isEnvelope_Body() {}
 
 func (*Envelope_Trace) isEnvelope_Body() {}
+
+func (*Envelope_Feed) isEnvelope_Body() {}
 
 type TraceContext struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1315,6 +1365,289 @@ func (x *LogBatch) GetSynced() bool {
 	return false
 }
 
+// epoch: empty or 16 bytes; after: the last sequence number
+// the reader has passed, 0 for none.
+type SubscribeFeed struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Feed          string                 `protobuf:"bytes,1,opt,name=feed,proto3" json:"feed,omitempty"`
+	Epoch         []byte                 `protobuf:"bytes,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	After         uint64                 `protobuf:"varint,3,opt,name=after,proto3" json:"after,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubscribeFeed) Reset() {
+	*x = SubscribeFeed{}
+	mi := &file_keywire_state_v1_state_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubscribeFeed) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubscribeFeed) ProtoMessage() {}
+
+func (x *SubscribeFeed) ProtoReflect() protoreflect.Message {
+	mi := &file_keywire_state_v1_state_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubscribeFeed.ProtoReflect.Descriptor instead.
+func (*SubscribeFeed) Descriptor() ([]byte, []int) {
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *SubscribeFeed) GetFeed() string {
+	if x != nil {
+		return x.Feed
+	}
+	return ""
+}
+
+func (x *SubscribeFeed) GetEpoch() []byte {
+	if x != nil {
+		return x.Epoch
+	}
+	return nil
+}
+
+func (x *SubscribeFeed) GetAfter() uint64 {
+	if x != nil {
+		return x.After
+	}
+	return 0
+}
+
+// epoch: empty or 16 bytes; limit: 1 to PageEntries.
+type ReadFeed struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Feed          string                 `protobuf:"bytes,1,opt,name=feed,proto3" json:"feed,omitempty"`
+	Epoch         []byte                 `protobuf:"bytes,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	After         uint64                 `protobuf:"varint,3,opt,name=after,proto3" json:"after,omitempty"`
+	Limit         uint64                 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadFeed) Reset() {
+	*x = ReadFeed{}
+	mi := &file_keywire_state_v1_state_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadFeed) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadFeed) ProtoMessage() {}
+
+func (x *ReadFeed) ProtoReflect() protoreflect.Message {
+	mi := &file_keywire_state_v1_state_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadFeed.ProtoReflect.Descriptor instead.
+func (*ReadFeed) Descriptor() ([]byte, []int) {
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *ReadFeed) GetFeed() string {
+	if x != nil {
+		return x.Feed
+	}
+	return ""
+}
+
+func (x *ReadFeed) GetEpoch() []byte {
+	if x != nil {
+		return x.Epoch
+	}
+	return nil
+}
+
+func (x *ReadFeed) GetAfter() uint64 {
+	if x != nil {
+		return x.After
+	}
+	return 0
+}
+
+func (x *ReadFeed) GetLimit() uint64 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+// seq: 1 to 2^63-1; time_ms: Unix milliseconds, 1 to 2^53-1; data: at
+// most MaxValue.
+type FeedEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
+	TimeMs        uint64                 `protobuf:"varint,2,opt,name=time_ms,json=timeMs,proto3" json:"time_ms,omitempty"`
+	Data          []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FeedEntry) Reset() {
+	*x = FeedEntry{}
+	mi := &file_keywire_state_v1_state_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FeedEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FeedEntry) ProtoMessage() {}
+
+func (x *FeedEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_keywire_state_v1_state_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FeedEntry.ProtoReflect.Descriptor instead.
+func (*FeedEntry) Descriptor() ([]byte, []int) {
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *FeedEntry) GetSeq() uint64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *FeedEntry) GetTimeMs() uint64 {
+	if x != nil {
+		return x.TimeMs
+	}
+	return 0
+}
+
+func (x *FeedEntry) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+// epoch: 16 bytes; entries: at most PageEntries, ascending,
+// each seq within (from, next], from the reader's position plus missed
+// (after a reset, the feed's start less one). next: the position after
+// the batch, every seq up to it sent or withheld. missed: entries the
+// feed dropped past the reader's position before it read them. synced:
+// next reaches the feed's head as the Node read it.
+type FeedBatch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Reset_        bool                   `protobuf:"varint,1,opt,name=reset,proto3" json:"reset,omitempty"`
+	Epoch         []byte                 `protobuf:"bytes,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	Entries       []*FeedEntry           `protobuf:"bytes,3,rep,name=entries,proto3" json:"entries,omitempty"`
+	Next          uint64                 `protobuf:"varint,4,opt,name=next,proto3" json:"next,omitempty"`
+	Missed        uint64                 `protobuf:"varint,5,opt,name=missed,proto3" json:"missed,omitempty"`
+	Synced        bool                   `protobuf:"varint,6,opt,name=synced,proto3" json:"synced,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FeedBatch) Reset() {
+	*x = FeedBatch{}
+	mi := &file_keywire_state_v1_state_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FeedBatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FeedBatch) ProtoMessage() {}
+
+func (x *FeedBatch) ProtoReflect() protoreflect.Message {
+	mi := &file_keywire_state_v1_state_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FeedBatch.ProtoReflect.Descriptor instead.
+func (*FeedBatch) Descriptor() ([]byte, []int) {
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *FeedBatch) GetReset_() bool {
+	if x != nil {
+		return x.Reset_
+	}
+	return false
+}
+
+func (x *FeedBatch) GetEpoch() []byte {
+	if x != nil {
+		return x.Epoch
+	}
+	return nil
+}
+
+func (x *FeedBatch) GetEntries() []*FeedEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *FeedBatch) GetNext() uint64 {
+	if x != nil {
+		return x.Next
+	}
+	return 0
+}
+
+func (x *FeedBatch) GetMissed() uint64 {
+	if x != nil {
+		return x.Missed
+	}
+	return 0
+}
+
+func (x *FeedBatch) GetSynced() bool {
+	if x != nil {
+		return x.Synced
+	}
+	return false
+}
+
 // id: 16 bytes; payload: at most MaxPayload.
 type Command struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1327,7 +1660,7 @@ type Command struct {
 
 func (x *Command) Reset() {
 	*x = Command{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[12]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1339,7 +1672,7 @@ func (x *Command) String() string {
 func (*Command) ProtoMessage() {}
 
 func (x *Command) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[12]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1352,7 +1685,7 @@ func (x *Command) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Command.ProtoReflect.Descriptor instead.
 func (*Command) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{12}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *Command) GetId() []byte {
@@ -1389,7 +1722,7 @@ type CommandResult struct {
 
 func (x *CommandResult) Reset() {
 	*x = CommandResult{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[13]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1401,7 +1734,7 @@ func (x *CommandResult) String() string {
 func (*CommandResult) ProtoMessage() {}
 
 func (x *CommandResult) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[13]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1414,7 +1747,7 @@ func (x *CommandResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommandResult.ProtoReflect.Descriptor instead.
 func (*CommandResult) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{13}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *CommandResult) GetOutcome() isCommandResult_Outcome {
@@ -1466,7 +1799,7 @@ type Accepted struct {
 
 func (x *Accepted) Reset() {
 	*x = Accepted{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[14]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1478,7 +1811,7 @@ func (x *Accepted) String() string {
 func (*Accepted) ProtoMessage() {}
 
 func (x *Accepted) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[14]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1491,7 +1824,7 @@ func (x *Accepted) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Accepted.ProtoReflect.Descriptor instead.
 func (*Accepted) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{14}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{18}
 }
 
 // As Failure's code and message.
@@ -1505,7 +1838,7 @@ type Rejected struct {
 
 func (x *Rejected) Reset() {
 	*x = Rejected{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[15]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1517,7 +1850,7 @@ func (x *Rejected) String() string {
 func (*Rejected) ProtoMessage() {}
 
 func (x *Rejected) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[15]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1530,7 +1863,7 @@ func (x *Rejected) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Rejected.ProtoReflect.Descriptor instead.
 func (*Rejected) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{15}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *Rejected) GetCode() string {
@@ -1557,7 +1890,7 @@ type ReadOutcome struct {
 
 func (x *ReadOutcome) Reset() {
 	*x = ReadOutcome{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[16]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1569,7 +1902,7 @@ func (x *ReadOutcome) String() string {
 func (*ReadOutcome) ProtoMessage() {}
 
 func (x *ReadOutcome) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[16]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1582,7 +1915,7 @@ func (x *ReadOutcome) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadOutcome.ProtoReflect.Descriptor instead.
 func (*ReadOutcome) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{16}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ReadOutcome) GetId() []byte {
@@ -1600,7 +1933,7 @@ type OutcomePending struct {
 
 func (x *OutcomePending) Reset() {
 	*x = OutcomePending{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[17]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1612,7 +1945,7 @@ func (x *OutcomePending) String() string {
 func (*OutcomePending) ProtoMessage() {}
 
 func (x *OutcomePending) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[17]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1625,7 +1958,7 @@ func (x *OutcomePending) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OutcomePending.ProtoReflect.Descriptor instead.
 func (*OutcomePending) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{17}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{21}
 }
 
 type OutcomeUnknown struct {
@@ -1636,7 +1969,7 @@ type OutcomeUnknown struct {
 
 func (x *OutcomeUnknown) Reset() {
 	*x = OutcomeUnknown{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[18]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1648,7 +1981,7 @@ func (x *OutcomeUnknown) String() string {
 func (*OutcomeUnknown) ProtoMessage() {}
 
 func (x *OutcomeUnknown) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[18]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1661,7 +1994,7 @@ func (x *OutcomeUnknown) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OutcomeUnknown.ProtoReflect.Descriptor instead.
 func (*OutcomeUnknown) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{18}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{22}
 }
 
 // outcome_epoch: 16 bytes; digest: 32 bytes with accepted or rejected,
@@ -1683,7 +2016,7 @@ type OutcomeResult struct {
 
 func (x *OutcomeResult) Reset() {
 	*x = OutcomeResult{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[19]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1695,7 +2028,7 @@ func (x *OutcomeResult) String() string {
 func (*OutcomeResult) ProtoMessage() {}
 
 func (x *OutcomeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[19]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1708,7 +2041,7 @@ func (x *OutcomeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OutcomeResult.ProtoReflect.Descriptor instead.
 func (*OutcomeResult) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{19}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *OutcomeResult) GetOutcomeEpoch() []byte {
@@ -1807,7 +2140,7 @@ type Query struct {
 
 func (x *Query) Reset() {
 	*x = Query{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[20]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1819,7 +2152,7 @@ func (x *Query) String() string {
 func (*Query) ProtoMessage() {}
 
 func (x *Query) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[20]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1832,7 +2165,7 @@ func (x *Query) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Query.ProtoReflect.Descriptor instead.
 func (*Query) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{20}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *Query) GetName() string {
@@ -1858,7 +2191,7 @@ type QueryResult struct {
 
 func (x *QueryResult) Reset() {
 	*x = QueryResult{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[21]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1870,7 +2203,7 @@ func (x *QueryResult) String() string {
 func (*QueryResult) ProtoMessage() {}
 
 func (x *QueryResult) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[21]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1883,7 +2216,7 @@ func (x *QueryResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryResult.ProtoReflect.Descriptor instead.
 func (*QueryResult) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{21}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *QueryResult) GetData() []byte {
@@ -1910,7 +2243,7 @@ type ReadBlob struct {
 
 func (x *ReadBlob) Reset() {
 	*x = ReadBlob{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[22]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1922,7 +2255,7 @@ func (x *ReadBlob) String() string {
 func (*ReadBlob) ProtoMessage() {}
 
 func (x *ReadBlob) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[22]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1935,7 +2268,7 @@ func (x *ReadBlob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadBlob.ProtoReflect.Descriptor instead.
 func (*ReadBlob) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{22}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ReadBlob) GetName() string {
@@ -1984,7 +2317,7 @@ type BlobHead struct {
 
 func (x *BlobHead) Reset() {
 	*x = BlobHead{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[23]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1996,7 +2329,7 @@ func (x *BlobHead) String() string {
 func (*BlobHead) ProtoMessage() {}
 
 func (x *BlobHead) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[23]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2009,7 +2342,7 @@ func (x *BlobHead) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlobHead.ProtoReflect.Descriptor instead.
 func (*BlobHead) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{23}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *BlobHead) GetSize() uint64 {
@@ -2040,7 +2373,7 @@ type WriteBlob struct {
 
 func (x *WriteBlob) Reset() {
 	*x = WriteBlob{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[24]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2052,7 +2385,7 @@ func (x *WriteBlob) String() string {
 func (*WriteBlob) ProtoMessage() {}
 
 func (x *WriteBlob) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[24]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2065,7 +2398,7 @@ func (x *WriteBlob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteBlob.ProtoReflect.Descriptor instead.
 func (*WriteBlob) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{24}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *WriteBlob) GetPrefix() string {
@@ -2106,7 +2439,7 @@ type BlobReady struct {
 
 func (x *BlobReady) Reset() {
 	*x = BlobReady{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[25]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2118,7 +2451,7 @@ func (x *BlobReady) String() string {
 func (*BlobReady) ProtoMessage() {}
 
 func (x *BlobReady) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[25]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2131,7 +2464,7 @@ func (x *BlobReady) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlobReady.ProtoReflect.Descriptor instead.
 func (*BlobReady) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{25}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *BlobReady) GetHeld() uint64 {
@@ -2151,7 +2484,7 @@ type BlobHashes struct {
 
 func (x *BlobHashes) Reset() {
 	*x = BlobHashes{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[26]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2163,7 +2496,7 @@ func (x *BlobHashes) String() string {
 func (*BlobHashes) ProtoMessage() {}
 
 func (x *BlobHashes) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[26]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2176,7 +2509,7 @@ func (x *BlobHashes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlobHashes.ProtoReflect.Descriptor instead.
 func (*BlobHashes) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{26}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *BlobHashes) GetHashes() []byte {
@@ -2196,7 +2529,7 @@ type Blob struct {
 
 func (x *Blob) Reset() {
 	*x = Blob{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[27]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2208,7 +2541,7 @@ func (x *Blob) String() string {
 func (*Blob) ProtoMessage() {}
 
 func (x *Blob) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[27]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2221,7 +2554,7 @@ func (x *Blob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Blob.ProtoReflect.Descriptor instead.
 func (*Blob) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{27}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *Blob) GetData() []byte {
@@ -2240,7 +2573,7 @@ type BlobWritten struct {
 
 func (x *BlobWritten) Reset() {
 	*x = BlobWritten{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[28]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2252,7 +2585,7 @@ func (x *BlobWritten) String() string {
 func (*BlobWritten) ProtoMessage() {}
 
 func (x *BlobWritten) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[28]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2265,7 +2598,7 @@ func (x *BlobWritten) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BlobWritten.ProtoReflect.Descriptor instead.
 func (*BlobWritten) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{28}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *BlobWritten) GetName() string {
@@ -2286,7 +2619,7 @@ type OpenChannel struct {
 
 func (x *OpenChannel) Reset() {
 	*x = OpenChannel{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[29]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2298,7 +2631,7 @@ func (x *OpenChannel) String() string {
 func (*OpenChannel) ProtoMessage() {}
 
 func (x *OpenChannel) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[29]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2311,7 +2644,7 @@ func (x *OpenChannel) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenChannel.ProtoReflect.Descriptor instead.
 func (*OpenChannel) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{29}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *OpenChannel) GetName() string {
@@ -2336,7 +2669,7 @@ type ChannelOpened struct {
 
 func (x *ChannelOpened) Reset() {
 	*x = ChannelOpened{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[30]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2348,7 +2681,7 @@ func (x *ChannelOpened) String() string {
 func (*ChannelOpened) ProtoMessage() {}
 
 func (x *ChannelOpened) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[30]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2361,7 +2694,7 @@ func (x *ChannelOpened) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChannelOpened.ProtoReflect.Descriptor instead.
 func (*ChannelOpened) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{30}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{34}
 }
 
 // data: at most MaxChannelMessage.
@@ -2374,7 +2707,7 @@ type ChannelMessage struct {
 
 func (x *ChannelMessage) Reset() {
 	*x = ChannelMessage{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[31]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2386,7 +2719,7 @@ func (x *ChannelMessage) String() string {
 func (*ChannelMessage) ProtoMessage() {}
 
 func (x *ChannelMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[31]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2399,7 +2732,7 @@ func (x *ChannelMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChannelMessage.ProtoReflect.Descriptor instead.
 func (*ChannelMessage) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{31}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ChannelMessage) GetData() []byte {
@@ -2424,7 +2757,7 @@ type SharedEntry struct {
 
 func (x *SharedEntry) Reset() {
 	*x = SharedEntry{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[32]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2436,7 +2769,7 @@ func (x *SharedEntry) String() string {
 func (*SharedEntry) ProtoMessage() {}
 
 func (x *SharedEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[32]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2449,7 +2782,7 @@ func (x *SharedEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SharedEntry.ProtoReflect.Descriptor instead.
 func (*SharedEntry) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{32}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *SharedEntry) GetId() string {
@@ -2505,7 +2838,7 @@ type CollectionDigests struct {
 
 func (x *CollectionDigests) Reset() {
 	*x = CollectionDigests{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[33]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2517,7 +2850,7 @@ func (x *CollectionDigests) String() string {
 func (*CollectionDigests) ProtoMessage() {}
 
 func (x *CollectionDigests) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[33]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2530,7 +2863,7 @@ func (x *CollectionDigests) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CollectionDigests.ProtoReflect.Descriptor instead.
 func (*CollectionDigests) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{33}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *CollectionDigests) GetCollection() string {
@@ -2557,7 +2890,7 @@ type SyncSummary struct {
 
 func (x *SyncSummary) Reset() {
 	*x = SyncSummary{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[34]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2569,7 +2902,7 @@ func (x *SyncSummary) String() string {
 func (*SyncSummary) ProtoMessage() {}
 
 func (x *SyncSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[34]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2582,7 +2915,7 @@ func (x *SyncSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncSummary.ProtoReflect.Descriptor instead.
 func (*SyncSummary) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{34}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *SyncSummary) GetCollections() []*CollectionDigests {
@@ -2603,7 +2936,7 @@ type SyncBatch struct {
 
 func (x *SyncBatch) Reset() {
 	*x = SyncBatch{}
-	mi := &file_keywire_state_v1_state_proto_msgTypes[35]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2615,7 +2948,7 @@ func (x *SyncBatch) String() string {
 func (*SyncBatch) ProtoMessage() {}
 
 func (x *SyncBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_keywire_state_v1_state_proto_msgTypes[35]
+	mi := &file_keywire_state_v1_state_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2628,7 +2961,7 @@ func (x *SyncBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncBatch.ProtoReflect.Descriptor instead.
 func (*SyncBatch) Descriptor() ([]byte, []int) {
-	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{35}
+	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *SyncBatch) GetCollection() string {
@@ -2649,7 +2982,7 @@ var File_keywire_state_v1_state_proto protoreflect.FileDescriptor
 
 const file_keywire_state_v1_state_proto_rawDesc = "" +
 	"\n" +
-	"\x1ckeywire/state/v1/state.proto\x12\x10keywire.state.v1\"\xed\r\n" +
+	"\x1ckeywire/state/v1/state.proto\x12\x10keywire.state.v1\"\xa5\x0f\n" +
 	"\bEnvelope\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\rR\aversion\x123\n" +
 	"\x04info\x18\x02 \x01(\v2\x1d.keywire.state.v1.InfoRequestH\x00R\x04info\x12;\n" +
@@ -2664,7 +2997,9 @@ const file_keywire_state_v1_state_proto_rawDesc = "" +
 	"\fopen_channel\x18\n" +
 	" \x01(\v2\x1d.keywire.state.v1.OpenChannelH\x00R\vopenChannel\x12<\n" +
 	"\tsync_open\x18\v \x01(\v2\x1d.keywire.state.v1.SyncSummaryH\x00R\bsyncOpen\x12B\n" +
-	"\fread_outcome\x18\f \x01(\v2\x1d.keywire.state.v1.ReadOutcomeH\x00R\vreadOutcome\x129\n" +
+	"\fread_outcome\x18\f \x01(\v2\x1d.keywire.state.v1.ReadOutcomeH\x00R\vreadOutcome\x12H\n" +
+	"\x0esubscribe_feed\x18\r \x01(\v2\x1f.keywire.state.v1.SubscribeFeedH\x00R\rsubscribeFeed\x129\n" +
+	"\tread_feed\x18\x0e \x01(\v2\x1a.keywire.state.v1.ReadFeedH\x00R\breadFeed\x129\n" +
 	"\vinfo_result\x18\x14 \x01(\v2\x16.keywire.state.v1.InfoH\x00R\n" +
 	"infoResult\x120\n" +
 	"\x04rows\x18\x15 \x01(\v2\x1a.keywire.state.v1.RowBatchH\x00R\x04rows\x12.\n" +
@@ -2685,7 +3020,8 @@ const file_keywire_state_v1_state_proto_rawDesc = "" +
 	"\tblob_head\x18\" \x01(\v2\x1a.keywire.state.v1.BlobHeadH\x00R\bblobHead\x12?\n" +
 	"\vblob_hashes\x18# \x01(\v2\x1c.keywire.state.v1.BlobHashesH\x00R\n" +
 	"blobHashes\x126\n" +
-	"\x05trace\x18$ \x01(\v2\x1e.keywire.state.v1.TraceContextH\x00R\x05traceB\x06\n" +
+	"\x05trace\x18$ \x01(\v2\x1e.keywire.state.v1.TraceContextH\x00R\x05trace\x121\n" +
+	"\x04feed\x18% \x01(\v2\x1b.keywire.state.v1.FeedBatchH\x00R\x04feedB\x06\n" +
 	"\x04body\"<\n" +
 	"\fTraceContext\x12\x16\n" +
 	"\x06parent\x18\x01 \x01(\tR\x06parent\x12\x14\n" +
@@ -2750,7 +3086,27 @@ const file_keywire_state_v1_state_proto_rawDesc = "" +
 	"\x05epoch\x18\x02 \x01(\fR\x05epoch\x12\x16\n" +
 	"\x06offset\x18\x03 \x01(\x04R\x06offset\x12\x18\n" +
 	"\aentries\x18\x04 \x03(\fR\aentries\x12\x16\n" +
-	"\x06synced\x18\x05 \x01(\bR\x06synced\"G\n" +
+	"\x06synced\x18\x05 \x01(\bR\x06synced\"O\n" +
+	"\rSubscribeFeed\x12\x12\n" +
+	"\x04feed\x18\x01 \x01(\tR\x04feed\x12\x14\n" +
+	"\x05epoch\x18\x02 \x01(\fR\x05epoch\x12\x14\n" +
+	"\x05after\x18\x03 \x01(\x04R\x05after\"`\n" +
+	"\bReadFeed\x12\x12\n" +
+	"\x04feed\x18\x01 \x01(\tR\x04feed\x12\x14\n" +
+	"\x05epoch\x18\x02 \x01(\fR\x05epoch\x12\x14\n" +
+	"\x05after\x18\x03 \x01(\x04R\x05after\x12\x14\n" +
+	"\x05limit\x18\x04 \x01(\x04R\x05limit\"J\n" +
+	"\tFeedEntry\x12\x10\n" +
+	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x17\n" +
+	"\atime_ms\x18\x02 \x01(\x04R\x06timeMs\x12\x12\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"\xb2\x01\n" +
+	"\tFeedBatch\x12\x14\n" +
+	"\x05reset\x18\x01 \x01(\bR\x05reset\x12\x14\n" +
+	"\x05epoch\x18\x02 \x01(\fR\x05epoch\x125\n" +
+	"\aentries\x18\x03 \x03(\v2\x1b.keywire.state.v1.FeedEntryR\aentries\x12\x12\n" +
+	"\x04next\x18\x04 \x01(\x04R\x04next\x12\x16\n" +
+	"\x06missed\x18\x05 \x01(\x04R\x06missed\x12\x16\n" +
+	"\x06synced\x18\x06 \x01(\bR\x06synced\"G\n" +
 	"\aCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\fR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x18\n" +
@@ -2844,7 +3200,7 @@ func file_keywire_state_v1_state_proto_rawDescGZIP() []byte {
 	return file_keywire_state_v1_state_proto_rawDescData
 }
 
-var file_keywire_state_v1_state_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_keywire_state_v1_state_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_keywire_state_v1_state_proto_goTypes = []any{
 	(*Envelope)(nil),          // 0: keywire.state.v1.Envelope
 	(*TraceContext)(nil),      // 1: keywire.state.v1.TraceContext
@@ -2858,76 +3214,84 @@ var file_keywire_state_v1_state_proto_goTypes = []any{
 	(*SubscribeLog)(nil),      // 9: keywire.state.v1.SubscribeLog
 	(*ReadLog)(nil),           // 10: keywire.state.v1.ReadLog
 	(*LogBatch)(nil),          // 11: keywire.state.v1.LogBatch
-	(*Command)(nil),           // 12: keywire.state.v1.Command
-	(*CommandResult)(nil),     // 13: keywire.state.v1.CommandResult
-	(*Accepted)(nil),          // 14: keywire.state.v1.Accepted
-	(*Rejected)(nil),          // 15: keywire.state.v1.Rejected
-	(*ReadOutcome)(nil),       // 16: keywire.state.v1.ReadOutcome
-	(*OutcomePending)(nil),    // 17: keywire.state.v1.OutcomePending
-	(*OutcomeUnknown)(nil),    // 18: keywire.state.v1.OutcomeUnknown
-	(*OutcomeResult)(nil),     // 19: keywire.state.v1.OutcomeResult
-	(*Query)(nil),             // 20: keywire.state.v1.Query
-	(*QueryResult)(nil),       // 21: keywire.state.v1.QueryResult
-	(*ReadBlob)(nil),          // 22: keywire.state.v1.ReadBlob
-	(*BlobHead)(nil),          // 23: keywire.state.v1.BlobHead
-	(*WriteBlob)(nil),         // 24: keywire.state.v1.WriteBlob
-	(*BlobReady)(nil),         // 25: keywire.state.v1.BlobReady
-	(*BlobHashes)(nil),        // 26: keywire.state.v1.BlobHashes
-	(*Blob)(nil),              // 27: keywire.state.v1.Blob
-	(*BlobWritten)(nil),       // 28: keywire.state.v1.BlobWritten
-	(*OpenChannel)(nil),       // 29: keywire.state.v1.OpenChannel
-	(*ChannelOpened)(nil),     // 30: keywire.state.v1.ChannelOpened
-	(*ChannelMessage)(nil),    // 31: keywire.state.v1.ChannelMessage
-	(*SharedEntry)(nil),       // 32: keywire.state.v1.SharedEntry
-	(*CollectionDigests)(nil), // 33: keywire.state.v1.CollectionDigests
-	(*SyncSummary)(nil),       // 34: keywire.state.v1.SyncSummary
-	(*SyncBatch)(nil),         // 35: keywire.state.v1.SyncBatch
+	(*SubscribeFeed)(nil),     // 12: keywire.state.v1.SubscribeFeed
+	(*ReadFeed)(nil),          // 13: keywire.state.v1.ReadFeed
+	(*FeedEntry)(nil),         // 14: keywire.state.v1.FeedEntry
+	(*FeedBatch)(nil),         // 15: keywire.state.v1.FeedBatch
+	(*Command)(nil),           // 16: keywire.state.v1.Command
+	(*CommandResult)(nil),     // 17: keywire.state.v1.CommandResult
+	(*Accepted)(nil),          // 18: keywire.state.v1.Accepted
+	(*Rejected)(nil),          // 19: keywire.state.v1.Rejected
+	(*ReadOutcome)(nil),       // 20: keywire.state.v1.ReadOutcome
+	(*OutcomePending)(nil),    // 21: keywire.state.v1.OutcomePending
+	(*OutcomeUnknown)(nil),    // 22: keywire.state.v1.OutcomeUnknown
+	(*OutcomeResult)(nil),     // 23: keywire.state.v1.OutcomeResult
+	(*Query)(nil),             // 24: keywire.state.v1.Query
+	(*QueryResult)(nil),       // 25: keywire.state.v1.QueryResult
+	(*ReadBlob)(nil),          // 26: keywire.state.v1.ReadBlob
+	(*BlobHead)(nil),          // 27: keywire.state.v1.BlobHead
+	(*WriteBlob)(nil),         // 28: keywire.state.v1.WriteBlob
+	(*BlobReady)(nil),         // 29: keywire.state.v1.BlobReady
+	(*BlobHashes)(nil),        // 30: keywire.state.v1.BlobHashes
+	(*Blob)(nil),              // 31: keywire.state.v1.Blob
+	(*BlobWritten)(nil),       // 32: keywire.state.v1.BlobWritten
+	(*OpenChannel)(nil),       // 33: keywire.state.v1.OpenChannel
+	(*ChannelOpened)(nil),     // 34: keywire.state.v1.ChannelOpened
+	(*ChannelMessage)(nil),    // 35: keywire.state.v1.ChannelMessage
+	(*SharedEntry)(nil),       // 36: keywire.state.v1.SharedEntry
+	(*CollectionDigests)(nil), // 37: keywire.state.v1.CollectionDigests
+	(*SyncSummary)(nil),       // 38: keywire.state.v1.SyncSummary
+	(*SyncBatch)(nil),         // 39: keywire.state.v1.SyncBatch
 }
 var file_keywire_state_v1_state_proto_depIdxs = []int32{
 	2,  // 0: keywire.state.v1.Envelope.info:type_name -> keywire.state.v1.InfoRequest
 	6,  // 1: keywire.state.v1.Envelope.subscribe:type_name -> keywire.state.v1.Subscribe
 	9,  // 2: keywire.state.v1.Envelope.subscribe_log:type_name -> keywire.state.v1.SubscribeLog
 	10, // 3: keywire.state.v1.Envelope.read_log:type_name -> keywire.state.v1.ReadLog
-	12, // 4: keywire.state.v1.Envelope.command:type_name -> keywire.state.v1.Command
-	20, // 5: keywire.state.v1.Envelope.query:type_name -> keywire.state.v1.Query
-	22, // 6: keywire.state.v1.Envelope.read_blob:type_name -> keywire.state.v1.ReadBlob
-	24, // 7: keywire.state.v1.Envelope.write_blob:type_name -> keywire.state.v1.WriteBlob
-	29, // 8: keywire.state.v1.Envelope.open_channel:type_name -> keywire.state.v1.OpenChannel
-	34, // 9: keywire.state.v1.Envelope.sync_open:type_name -> keywire.state.v1.SyncSummary
-	16, // 10: keywire.state.v1.Envelope.read_outcome:type_name -> keywire.state.v1.ReadOutcome
-	3,  // 11: keywire.state.v1.Envelope.info_result:type_name -> keywire.state.v1.Info
-	8,  // 12: keywire.state.v1.Envelope.rows:type_name -> keywire.state.v1.RowBatch
-	11, // 13: keywire.state.v1.Envelope.log:type_name -> keywire.state.v1.LogBatch
-	13, // 14: keywire.state.v1.Envelope.command_result:type_name -> keywire.state.v1.CommandResult
-	21, // 15: keywire.state.v1.Envelope.query_result:type_name -> keywire.state.v1.QueryResult
-	27, // 16: keywire.state.v1.Envelope.blob:type_name -> keywire.state.v1.Blob
-	25, // 17: keywire.state.v1.Envelope.blob_ready:type_name -> keywire.state.v1.BlobReady
-	28, // 18: keywire.state.v1.Envelope.blob_written:type_name -> keywire.state.v1.BlobWritten
-	30, // 19: keywire.state.v1.Envelope.channel_opened:type_name -> keywire.state.v1.ChannelOpened
-	31, // 20: keywire.state.v1.Envelope.channel_message:type_name -> keywire.state.v1.ChannelMessage
-	35, // 21: keywire.state.v1.Envelope.sync_batch:type_name -> keywire.state.v1.SyncBatch
-	34, // 22: keywire.state.v1.Envelope.sync_summary:type_name -> keywire.state.v1.SyncSummary
-	4,  // 23: keywire.state.v1.Envelope.failure:type_name -> keywire.state.v1.Failure
-	19, // 24: keywire.state.v1.Envelope.outcome_result:type_name -> keywire.state.v1.OutcomeResult
-	23, // 25: keywire.state.v1.Envelope.blob_head:type_name -> keywire.state.v1.BlobHead
-	26, // 26: keywire.state.v1.Envelope.blob_hashes:type_name -> keywire.state.v1.BlobHashes
-	1,  // 27: keywire.state.v1.Envelope.trace:type_name -> keywire.state.v1.TraceContext
-	5,  // 28: keywire.state.v1.Subscribe.cursor:type_name -> keywire.state.v1.Cursor
-	7,  // 29: keywire.state.v1.RowBatch.rows:type_name -> keywire.state.v1.Row
-	5,  // 30: keywire.state.v1.RowBatch.cursor:type_name -> keywire.state.v1.Cursor
-	14, // 31: keywire.state.v1.CommandResult.accepted:type_name -> keywire.state.v1.Accepted
-	15, // 32: keywire.state.v1.CommandResult.rejected:type_name -> keywire.state.v1.Rejected
-	14, // 33: keywire.state.v1.OutcomeResult.accepted:type_name -> keywire.state.v1.Accepted
-	15, // 34: keywire.state.v1.OutcomeResult.rejected:type_name -> keywire.state.v1.Rejected
-	17, // 35: keywire.state.v1.OutcomeResult.pending:type_name -> keywire.state.v1.OutcomePending
-	18, // 36: keywire.state.v1.OutcomeResult.unknown:type_name -> keywire.state.v1.OutcomeUnknown
-	33, // 37: keywire.state.v1.SyncSummary.collections:type_name -> keywire.state.v1.CollectionDigests
-	32, // 38: keywire.state.v1.SyncBatch.entries:type_name -> keywire.state.v1.SharedEntry
-	39, // [39:39] is the sub-list for method output_type
-	39, // [39:39] is the sub-list for method input_type
-	39, // [39:39] is the sub-list for extension type_name
-	39, // [39:39] is the sub-list for extension extendee
-	0,  // [0:39] is the sub-list for field type_name
+	16, // 4: keywire.state.v1.Envelope.command:type_name -> keywire.state.v1.Command
+	24, // 5: keywire.state.v1.Envelope.query:type_name -> keywire.state.v1.Query
+	26, // 6: keywire.state.v1.Envelope.read_blob:type_name -> keywire.state.v1.ReadBlob
+	28, // 7: keywire.state.v1.Envelope.write_blob:type_name -> keywire.state.v1.WriteBlob
+	33, // 8: keywire.state.v1.Envelope.open_channel:type_name -> keywire.state.v1.OpenChannel
+	38, // 9: keywire.state.v1.Envelope.sync_open:type_name -> keywire.state.v1.SyncSummary
+	20, // 10: keywire.state.v1.Envelope.read_outcome:type_name -> keywire.state.v1.ReadOutcome
+	12, // 11: keywire.state.v1.Envelope.subscribe_feed:type_name -> keywire.state.v1.SubscribeFeed
+	13, // 12: keywire.state.v1.Envelope.read_feed:type_name -> keywire.state.v1.ReadFeed
+	3,  // 13: keywire.state.v1.Envelope.info_result:type_name -> keywire.state.v1.Info
+	8,  // 14: keywire.state.v1.Envelope.rows:type_name -> keywire.state.v1.RowBatch
+	11, // 15: keywire.state.v1.Envelope.log:type_name -> keywire.state.v1.LogBatch
+	17, // 16: keywire.state.v1.Envelope.command_result:type_name -> keywire.state.v1.CommandResult
+	25, // 17: keywire.state.v1.Envelope.query_result:type_name -> keywire.state.v1.QueryResult
+	31, // 18: keywire.state.v1.Envelope.blob:type_name -> keywire.state.v1.Blob
+	29, // 19: keywire.state.v1.Envelope.blob_ready:type_name -> keywire.state.v1.BlobReady
+	32, // 20: keywire.state.v1.Envelope.blob_written:type_name -> keywire.state.v1.BlobWritten
+	34, // 21: keywire.state.v1.Envelope.channel_opened:type_name -> keywire.state.v1.ChannelOpened
+	35, // 22: keywire.state.v1.Envelope.channel_message:type_name -> keywire.state.v1.ChannelMessage
+	39, // 23: keywire.state.v1.Envelope.sync_batch:type_name -> keywire.state.v1.SyncBatch
+	38, // 24: keywire.state.v1.Envelope.sync_summary:type_name -> keywire.state.v1.SyncSummary
+	4,  // 25: keywire.state.v1.Envelope.failure:type_name -> keywire.state.v1.Failure
+	23, // 26: keywire.state.v1.Envelope.outcome_result:type_name -> keywire.state.v1.OutcomeResult
+	27, // 27: keywire.state.v1.Envelope.blob_head:type_name -> keywire.state.v1.BlobHead
+	30, // 28: keywire.state.v1.Envelope.blob_hashes:type_name -> keywire.state.v1.BlobHashes
+	1,  // 29: keywire.state.v1.Envelope.trace:type_name -> keywire.state.v1.TraceContext
+	15, // 30: keywire.state.v1.Envelope.feed:type_name -> keywire.state.v1.FeedBatch
+	5,  // 31: keywire.state.v1.Subscribe.cursor:type_name -> keywire.state.v1.Cursor
+	7,  // 32: keywire.state.v1.RowBatch.rows:type_name -> keywire.state.v1.Row
+	5,  // 33: keywire.state.v1.RowBatch.cursor:type_name -> keywire.state.v1.Cursor
+	14, // 34: keywire.state.v1.FeedBatch.entries:type_name -> keywire.state.v1.FeedEntry
+	18, // 35: keywire.state.v1.CommandResult.accepted:type_name -> keywire.state.v1.Accepted
+	19, // 36: keywire.state.v1.CommandResult.rejected:type_name -> keywire.state.v1.Rejected
+	18, // 37: keywire.state.v1.OutcomeResult.accepted:type_name -> keywire.state.v1.Accepted
+	19, // 38: keywire.state.v1.OutcomeResult.rejected:type_name -> keywire.state.v1.Rejected
+	21, // 39: keywire.state.v1.OutcomeResult.pending:type_name -> keywire.state.v1.OutcomePending
+	22, // 40: keywire.state.v1.OutcomeResult.unknown:type_name -> keywire.state.v1.OutcomeUnknown
+	37, // 41: keywire.state.v1.SyncSummary.collections:type_name -> keywire.state.v1.CollectionDigests
+	36, // 42: keywire.state.v1.SyncBatch.entries:type_name -> keywire.state.v1.SharedEntry
+	43, // [43:43] is the sub-list for method output_type
+	43, // [43:43] is the sub-list for method input_type
+	43, // [43:43] is the sub-list for extension type_name
+	43, // [43:43] is the sub-list for extension extendee
+	0,  // [0:43] is the sub-list for field type_name
 }
 
 func init() { file_keywire_state_v1_state_proto_init() }
@@ -2947,6 +3311,8 @@ func file_keywire_state_v1_state_proto_init() {
 		(*Envelope_OpenChannel)(nil),
 		(*Envelope_SyncOpen)(nil),
 		(*Envelope_ReadOutcome)(nil),
+		(*Envelope_SubscribeFeed)(nil),
+		(*Envelope_ReadFeed)(nil),
 		(*Envelope_InfoResult)(nil),
 		(*Envelope_Rows)(nil),
 		(*Envelope_Log)(nil),
@@ -2964,12 +3330,13 @@ func file_keywire_state_v1_state_proto_init() {
 		(*Envelope_BlobHead)(nil),
 		(*Envelope_BlobHashes)(nil),
 		(*Envelope_Trace)(nil),
+		(*Envelope_Feed)(nil),
 	}
-	file_keywire_state_v1_state_proto_msgTypes[13].OneofWrappers = []any{
+	file_keywire_state_v1_state_proto_msgTypes[17].OneofWrappers = []any{
 		(*CommandResult_Accepted)(nil),
 		(*CommandResult_Rejected)(nil),
 	}
-	file_keywire_state_v1_state_proto_msgTypes[19].OneofWrappers = []any{
+	file_keywire_state_v1_state_proto_msgTypes[23].OneofWrappers = []any{
 		(*OutcomeResult_Accepted)(nil),
 		(*OutcomeResult_Rejected)(nil),
 		(*OutcomeResult_Pending)(nil),
@@ -2981,7 +3348,7 @@ func file_keywire_state_v1_state_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_keywire_state_v1_state_proto_rawDesc), len(file_keywire_state_v1_state_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   36,
+			NumMessages:   40,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

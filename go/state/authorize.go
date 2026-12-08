@@ -23,9 +23,11 @@ const (
 	KindReadBlob
 	KindWriteBlob
 	KindOpenChannel
+	KindSubscribeFeed
+	KindReadFeed
 )
 
-var kindNames = [...]string{"", "subscribe", "subscribe_log", "read_log", "command", "read_outcome", "query", "read_blob", "write_blob", "open_channel"}
+var kindNames = [...]string{"", "subscribe", "subscribe_log", "read_log", "command", "read_outcome", "query", "read_blob", "write_blob", "open_channel", "subscribe_feed", "read_feed"}
 
 func (k Kind) String() string {
 	if int(k) < len(kindNames) {

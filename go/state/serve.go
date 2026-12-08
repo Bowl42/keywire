@@ -17,6 +17,7 @@ const (
 	codeInvalid  = 0 // a message breaking the protocol
 	codeRefused  = 1 // too many exchanges, or a State that cannot serve
 	codeNotReady = 2 // a shared stream before the State is ready
+	codeSlow     = 3 // a feed subscriber that took no batch for FeedStall
 )
 
 // failure is a refusal the client is told of with a Failure; reason, if
@@ -288,7 +289,7 @@ func (s *State) serveObserved(c *keywire.Conn, st *keywire.Stream, report *serve
 		}
 		if readErr == nil {
 			h, readErr = x.r.ReadHead(s.limits.MaxName, statewire.VersionForbidden)
-			if readErr == nil && (h.Body < 2 || h.Body > 12) {
+			if readErr == nil && !statewire.Request(h.Body) {
 				readErr = errInvalid
 			}
 		}
@@ -511,6 +512,10 @@ func (s *State) serveOwned(ctx context.Context, c *keywire.Conn, x *conv, peer k
 		return b.ReadLog.GetLog(), s.serveReadLog(ctx, c, x, peer, role, b.ReadLog)
 	case *statepb.Envelope_ReadOutcome:
 		return "", s.serveReadOutcome(ctx, c, x, peer, role, b.ReadOutcome)
+	case *statepb.Envelope_SubscribeFeed:
+		return b.SubscribeFeed.GetFeed(), s.serveFeed(ctx, c, x, peer, role, b.SubscribeFeed)
+	case *statepb.Envelope_ReadFeed:
+		return b.ReadFeed.GetFeed(), s.serveReadFeed(ctx, c, x, peer, role, b.ReadFeed)
 	case *statepb.Envelope_ReadBlob:
 		return b.ReadBlob.GetName(), s.serveReadBlob(ctx, c, x, peer, role, b.ReadBlob)
 	case *statepb.Envelope_WriteBlob:

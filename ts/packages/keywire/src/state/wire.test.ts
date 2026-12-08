@@ -20,6 +20,7 @@ import {
   Conv,
   closedForm,
   encodeEnvelope,
+  VERSION,
 } from "./wire.ts";
 
 const BUCKETS = Array.from({ length: 16 }, () => new Uint8Array(32));
@@ -564,4 +565,27 @@ describe("trace requests", () => {
       }
     },
   );
+});
+
+describe("feeds on the wire", () => {
+  test("a feed request and its batches go in version 1, as every other exchange", async () => {
+    const written: Uint8Array[] = [];
+    const batch = encodeEnvelope(
+      create(EnvelopeSchema, {
+        version: VERSION,
+        body: { case: "feed", value: { reset: true, epoch: new Uint8Array(16), synced: true } },
+      }),
+    );
+    const st = {
+      read: async () => (written.length > 0 ? batch.slice() : null),
+      write: async (b: Uint8Array) => {
+        written.push(b);
+      },
+    } as unknown as Stream;
+    const c = new Conv(st, 1 << 16, closed);
+    await c.send({ case: "subscribeFeed", value: { feed: "f" } });
+    const sent = await new Conv(chunkStream([written[0]!]), 1 << 16, closed).recvRequest();
+    expect(sent).toMatchObject({ version: VERSION, body: { case: "subscribeFeed" } });
+    expect((await c.recv())?.body.case).toBe("feed");
+  });
 });
