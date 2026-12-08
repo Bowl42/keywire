@@ -29,6 +29,9 @@ type tx struct {
 	colls     int64
 	// meta is the outcome metadata written, if any.
 	meta *state.OutcomeMeta
+	// feeds are the metas of the feeds the Update read or changed, the
+	// changed ones written by save.
+	feeds map[string]*txFeed
 	// stmts are the store's own statements prepared on c, by query, so
 	// that one run many times in an Update is parsed once. Every query is
 	// a constant of this package, so there are as many at most as there
@@ -96,6 +99,9 @@ func (t *tx) load() error {
 
 func (t *tx) save() error {
 	if _, err := t.exec("UPDATE keywire_state_info SET head = ?, drop_floor = ?, rows = ?, bytes = ?, colls = ? WHERE one = 1", t.head, t.dropFloor, t.rows, t.bytes, t.colls); err != nil {
+		return err
+	}
+	if err := t.saveFeeds(); err != nil {
 		return err
 	}
 	if m := t.meta; m != nil {

@@ -111,6 +111,8 @@ type memState struct {
 	byAge []ageKey
 	front int
 	meta  *OutcomeMeta
+	// feeds are the feeds held, each counted as a collection.
+	feeds map[string]*memFeed
 }
 
 type ageKey struct {
@@ -134,7 +136,7 @@ type memVersion struct {
 }
 
 func newMemState(l MemLimits, epoch [16]byte) *memState {
-	return &memState{limits: l, epoch: epoch, colls: map[string]*memColl{}, outcomes: map[CommandKey]Outcome{}}
+	return &memState{limits: l, epoch: epoch, colls: map[string]*memColl{}, outcomes: map[CommandKey]Outcome{}, feeds: map[string]*memFeed{}}
 }
 
 func rowSize(id string, data []byte) int { return len(id) + len(data) }
@@ -213,6 +215,10 @@ type memTx struct {
 	dropAll  bool
 	nOut     int
 	meta     *OutcomeMeta
+	// feeds are the feeds the transaction touched; nFeeds counts those
+	// held as of it.
+	feeds  map[string]*txFeed
+	nFeeds int
 }
 
 type txColl struct {
@@ -228,7 +234,7 @@ type txColl struct {
 }
 
 func (s *memState) begin(mu *sync.RWMutex) *memTx {
-	return &memTx{s: s, mu: mu, head: s.head, dropFloor: s.dropFloor, rows: s.rows, size: s.bytes, colls: map[string]*txColl{}, nOut: len(s.outcomes)}
+	return &memTx{s: s, mu: mu, head: s.head, dropFloor: s.dropFloor, rows: s.rows, size: s.bytes, colls: map[string]*txColl{}, nOut: len(s.outcomes), nFeeds: len(s.feeds)}
 }
 
 func (t *memTx) rlock() func() {
@@ -274,7 +280,7 @@ func (t *memTx) coll(collection string) (*txColl, error) {
 
 // collCount is how many collections are held as of the transaction.
 func (t *memTx) collCount() int {
-	n := len(t.s.colls)
+	n := len(t.s.colls) + t.nFeeds
 	for name, tc := range t.colls {
 		switch held := t.s.colls[name] != nil; {
 		case !held && !tc.removed:
@@ -583,6 +589,7 @@ func (s *memState) apply(t *memTx) {
 		}
 	}
 	s.head, s.rows, s.bytes = t.head, t.rows, t.size
+	s.applyFeeds(t)
 	if t.dropAll {
 		s.outcomes, s.byAge, s.front = map[CommandKey]Outcome{}, nil, 0
 	}
