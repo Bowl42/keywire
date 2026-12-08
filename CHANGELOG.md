@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- Choose the path to a peer by measured round trip, not only by class, in
+  Go and TypeScript (spec/paths.md, Measured paths). While a peer is in
+  use, a device measures each connection to it (median of the last five
+  PINGs), brings up forwarded paths through other Nodes reached fast enough
+  to possibly win, and moves new streams to one clearly faster — by 20 ms
+  and by 30% — through a 10 s window, so that a slow direct path loses to
+  a fast forwarded one and jitter moves nothing. Each end chooses alone;
+  open streams and subscriptions stay where they are. TypeScript's switch
+  between indirect paths now takes the same window instead of moving at
+  once. Tuned or turned off by Go `Config.PathRTT` and TypeScript
+  `ClientOptions.pathRtt`.
+- Forwarded connections a device made are kept beside the one in use (at
+  most 2 per peer) while it uses the peer, and let go 30 s after they
+  carry nothing. Between owner Nodes this needs the new handshake feature
+  bit 1, measured paths, stated by both: a peer without it, such as 0.7.1
+  or older, is ranked and retired exactly as before and gets no forwarded
+  path brought up.
+- State sync runs once per peer, on its primary connection (new Go
+  `Conn.Primary`, TypeScript `ExtensionLink.primary`), not on extra paths.
+- Go `Config.DisableCompression` now leaves out only the stream encodings
+  feature; with `PathRTT.Disabled` too a device states no features.
+
 ## 0.7.1
 
 - Rebind TypeScript mirrors and log subscriptions as soon as a replacement
