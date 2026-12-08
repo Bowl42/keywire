@@ -162,3 +162,31 @@ func TestProbeSurvivesHeartbeatReplacement(t *testing.T) {
 		}
 	})
 }
+
+func TestMeasureSamplesWithoutFailing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, raw := newPipe()
+		s := New(local, testConfig)
+		defer s.Close()
+		first := nextPing(t, raw)
+		// An outstanding ping younger than stale is left to answer.
+		s.Measure(time.Second)
+		time.Sleep(30 * time.Millisecond)
+		pong(t, raw, first.data)
+		if sample, n := s.RTTSample(); sample != 30*time.Millisecond || n != 1 {
+			t.Fatalf("sample %v, count %d", sample, n)
+		}
+		s.Measure(time.Second)
+		second := nextPing(t, raw)
+		// One unanswered past stale is replaced, and the session lives on.
+		time.Sleep(2 * time.Second)
+		s.Measure(time.Second)
+		third := nextPing(t, raw)
+		pong(t, raw, second.data)
+		time.Sleep(50 * time.Millisecond)
+		pong(t, raw, third.data)
+		if sample, n := s.RTTSample(); sample != 50*time.Millisecond || n != 2 || s.Err() != nil {
+			t.Fatalf("sample %v, count %d, err %v", sample, n, s.Err())
+		}
+	})
+}

@@ -100,6 +100,9 @@ type Session struct {
 	err        error
 	ping       *ping
 	rtt        time.Duration
+	// sample is the last round trip measured, and samples how many were.
+	sample  time.Duration
+	samples uint64
 
 	// Send side: credit for reservations, and streams with output to frame.
 	connSend uint64
