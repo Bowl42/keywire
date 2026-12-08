@@ -30,7 +30,7 @@ func TestStateTraceEndToEnd(t *testing.T) {
 			name = "guest"
 		}
 		t.Run(name, func(t *testing.T) {
-			f := setup(t)
+			f := setup(t, WithPropagation(true))
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			signer := keywire.NewSigner([32]byte{42})

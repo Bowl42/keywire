@@ -156,7 +156,7 @@ func TestRootsLinksAndContext(t *testing.T) {
 func TestPropagation(t *testing.T) {
 	for _, role := range []string{"owner", "member", "guest", ""} {
 		t.Run("role="+role, func(t *testing.T) {
-			f := setup(t)
+			f := setup(t, WithPropagation(true))
 			parent, pe := f.o.Start(context.Background(), observe.Op{Name: "state.request"})
 			tc := f.o.Inject(parent)
 			if err := observe.CheckTrace(tc); err != nil {
@@ -183,6 +183,14 @@ func TestPropagation(t *testing.T) {
 			}
 		})
 	}
+	{
+		f := setup(t)
+		ctx, end := f.o.Start(context.Background(), observe.Op{Name: "state.request"})
+		if f.o.Inject(ctx) != (observe.TraceContext{}) {
+			t.Fatal("propagation on by default")
+		}
+		end(observe.End{Class: observe.ClassOK})
+	}
 	f := setup(t, WithPropagation(false), WithRemoteParent(func(observe.Peer) bool { return true }))
 	ctx, end := f.o.Start(context.Background(), observe.Op{Name: "state.request"})
 	defer end(observe.End{Class: observe.ClassOK})
@@ -202,7 +210,7 @@ func TestPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enabled := New(WithTracerProvider(f.tp), WithMeterProvider(f.mp))
+	enabled := New(WithTracerProvider(f.tp), WithMeterProvider(f.mp), WithPropagation(true))
 	sc := trace.SpanContextFromContext(ctx).WithTraceState(state)
 	if enabled.Inject(trace.ContextWithSpanContext(ctx, sc)) != (observe.TraceContext{}) {
 		t.Fatal("oversized tracestate injected")
