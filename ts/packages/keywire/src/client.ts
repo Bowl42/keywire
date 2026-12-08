@@ -684,7 +684,13 @@ export class Client {
     this.#relayHints.attach(conn, this.#opts.keypair.publicKey, peer.key);
     const links: [Extension, ExtensionLink][] = this.#extensions.map((e) => [
       e,
-      extensionLink(conn, e, dialer, () => this.#roles(peer.key)),
+      extensionLink(
+        conn,
+        e,
+        dialer,
+        () => this.#roles(peer.key),
+        () => peer.current?.conn === conn,
+      ),
     ]);
     // The extensions are told of the connection once both devices are
     // admitted, as it starts or at its first stream, and of its end if

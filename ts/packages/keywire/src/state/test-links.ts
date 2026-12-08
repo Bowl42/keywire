@@ -68,6 +68,9 @@ export interface ConnectOptions {
   // whose devices both state the feature: streams then carry a service
   // and an encoding byte (service 0, which a State does not look at).
   compression?: Compression;
+  // extra makes the connection an extra path for a, as an alternate being
+  // measured: new streams from a to b take another (ExtensionLink.primary).
+  extra?: boolean;
 }
 
 // connect connects a, the dialer, to b, telling both extensions.
@@ -90,6 +93,7 @@ export function connect(a: Device, b: Device, o: ConnectOptions = {}): Connectio
     peer: b.key.slice(),
     dialer: true,
     roles: roles(a, b),
+    ...(o.extra && { primary: () => false }),
     openStream: (opts?: StreamOptions) => {
       if (!ab.roles()) throw new Error("not admitted");
       opened.a++;

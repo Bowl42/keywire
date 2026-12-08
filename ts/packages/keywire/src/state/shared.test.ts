@@ -387,6 +387,28 @@ test("syncs every intervalMs between two owners only, and a debounce after each 
   expect(ab.opened.a).toBe(ended);
 }, 15_000);
 
+test("syncs once per device: not on an extra path to it", async () => {
+  const opts: StateOptions = {
+    debounceMs: 5,
+    collections: [{ name: "n", participants: "admitted" }],
+  };
+  const a = await device(opts, "member");
+  const b = await device(opts, "owner");
+  await Promise.all([a.state.ready(), b.state.ready()]);
+  const primary = connect(a, b);
+  const extra = connect(a, b, { extra: true });
+  try {
+    await expect.poll(() => primary.opened.a).toBe(1);
+    await put(a, "n", "k", "v");
+    await expect.poll(() => primary.opened.a).toBe(2);
+    await expect.poll(() => value(b, "n", "k")).toBe("v");
+    expect(extra.opened.a).toBe(0);
+  } finally {
+    primary.end();
+    extra.end();
+  }
+});
+
 describe("roles and readiness", () => {
   test("SharedClosedUntilAttach, SecondAttachFails", async () => {
     const d = await device(owners(), "owner", false);

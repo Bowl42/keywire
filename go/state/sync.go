@@ -105,8 +105,13 @@ func (s *State) pushAll() {
 	}
 }
 
-// initiate opens one exchange on c, unless as many as it takes run.
+// initiate opens one exchange on c, unless as many as it takes run, or c
+// is an extra path to its peer: sync runs once per peer, on the
+// connection new streams to it take.
 func (s *State) initiate(c *keywire.Conn, cs *connSync) {
+	if !c.Primary() {
+		return
+	}
 	select {
 	case cs.slots <- struct{}{}:
 		defer func() { <-cs.slots }()

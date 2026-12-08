@@ -162,6 +162,18 @@ func (c *Conn) Peer() Peer {
 	return p
 }
 
+// Primary reports whether new streams to the peer take this connection
+// now, of those the Network keeps to it; others are extra paths, such as
+// alternates being measured (Config.PathRTT). A connection no Network
+// keeps is its peer's only one.
+func (c *Conn) Primary() bool {
+	n := c.net
+	if n == nil {
+		return true
+	}
+	return n.primary(c.peer.Key) == c
+}
+
 // RTT returns this connection's smoothed round-trip time, or zero until measured.
 func (c *Conn) RTT() time.Duration { return c.sess.RTT() }
 

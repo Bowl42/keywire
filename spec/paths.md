@@ -284,6 +284,11 @@ connections close stays decided by the rules above, both ends alike.
   no owner Node, where only it retires the connections it makes, may keep
   relayed ones too (TypeScript keeps those it finds while looking for a
   better path for one in use).
+- **Primary:** the connection new streams to a peer take is its
+  **primary** connection (Go `Conn.Primary`, TypeScript
+  `ExtensionLink.primary`); the others are extra paths, of which
+  extensions are told as of any connection, and on which they may hold
+  back work that is per peer (state.md, 5.3: sync).
 - *Informative:* the thresholds are an application's (Go
   `Config.PathRTT`, TypeScript `ClientOptions.pathRtt`): how many
   alternates (at most 4), the gain in ms and in percent (at most 90), and

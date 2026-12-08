@@ -2666,7 +2666,11 @@ two owners every Interval. At most SyncsPerConn exchanges at once per
 connection; another is reset with code 1. A State not yet ready resets
 every shared stream with code 2 and, once ready, opens an exchange on
 every connection still current, whichever end dialed (2.6). An exchange
-lasts at most SyncTimeout.
+lasts at most SyncTimeout. A side opens exchanges only on its primary
+connection to a peer, the one its new streams to the peer take (paths.md,
+Measured paths), so that sync runs once per peer: none on an extra path,
+such as an alternate being measured. It answers those the peer opens on
+any.
 
 ### 5.4 Frame bound
 
