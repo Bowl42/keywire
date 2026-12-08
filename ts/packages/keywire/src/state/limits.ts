@@ -9,6 +9,9 @@ const DAY = 24 * 60 * 60 * 1000;
 // MAX_BLOB_CHUNKS bounds the chunks of one blob, so a hash list is at most
 // 2 MiB; MIN_CHUNK_SIZE and MAX_CHUNK_SIZE bound limits.chunkSize.
 export const MAX_BLOB_CHUNKS = 65536;
+// MAX_TRAILER bounds a request's trailer: the fields of its body past its
+// payload (spec/state.md, 5.1).
+export const MAX_TRAILER = 1024;
 export const MIN_CHUNK_SIZE = 64 * KIB;
 export const MAX_CHUNK_SIZE = 16 * MIB;
 
@@ -170,7 +173,7 @@ export function frameBoundOf(l: StateLimits, shared: readonly SharedLimits[]): n
   const logs = env(
     2 * u + f(16) + l.pageEntries * (2 + varintLen(l.maxValue)) + Math.max(l.pageBytes, l.maxValue),
   );
-  const request = env(64 + name + f(Math.max(l.maxPayload, l.maxQueryArgs)));
+  const request = env(64 + name + f(Math.max(l.maxPayload, l.maxQueryArgs)) + MAX_TRAILER);
   const answer = env(u + f(Math.max(l.maxQueryResult, l.maxChannelMessage, l.pageBytes)));
   let sync = 0;
   for (const s of shared) {

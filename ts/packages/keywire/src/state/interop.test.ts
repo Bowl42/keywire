@@ -9,10 +9,10 @@ import { dialVia, dialViaRelay } from "../forward.ts";
 import { generateKeypair, type Keypair, pair, Roster } from "../index.ts";
 import { fromHex } from "../noise/testutil.ts";
 import { Stopped } from "./errors.ts";
-import { stateLimits } from "./limits.ts";
+import { MAX_TRAILER, stateLimits } from "./limits.ts";
 import { type BlobRead, type LogSubscription, newCommandId, type Remote } from "./remote.ts";
 import { type CollectionSpec, DEFAULT_SERVICE, State, type StateOptions } from "./state.ts";
-import { Conv, closedForm } from "./wire.ts";
+import { Conv, closedForm, VERSION } from "./wire.ts";
 
 const echo = inject("echo");
 const network = fromHex(echo.network);
@@ -706,6 +706,60 @@ describe("a shared collection through a Go Node", () => {
     expect(st.extension().service).toBe(200);
     await st.close();
   });
+});
+
+describe("compatibility with the Go Node (spec/state.md, 5.6)", () => {
+  // A length-delimited field; lengths here stay under 2^14.
+  const field = (num: number, b: Uint8Array): Uint8Array => {
+    const len = b.length < 128 ? [b.length] : [(b.length & 127) | 128, b.length >> 7];
+    return new Uint8Array([num * 8 + 2, ...len, ...b]);
+  };
+  // A trailer of exactly n bytes: one undeclared field 9.
+  const trailer = (n: number): Uint8Array => {
+    for (let l = n - 2; l >= 0; l--) {
+      const f = field(9, new Uint8Array(l));
+      if (f.length === n) return f;
+    }
+    throw new Error(String(n));
+  };
+  const framed = (body: number, ...fields: Uint8Array[]): Uint8Array<ArrayBuffer> => {
+    const inner = new Uint8Array(fields.flatMap((f) => [...f]));
+    const m = new Uint8Array([0x08, VERSION, ...field(body, inner)]);
+    const out = new Uint8Array(4 + m.length);
+    new DataView(out.buffer).setUint32(0, m.length);
+    out.set(m, 4);
+    return out;
+  };
+  const ask = async (d: Awaited<ReturnType<typeof device>>, frame: Uint8Array<ArrayBuffer>) => {
+    const st = await d.client.openExtensionStream(nodeKey, DEFAULT_SERVICE);
+    const conv = new Conv(st, 1 << 20, closedForm(stateLimits()));
+    await st.write(frame);
+    try {
+      return await conv.recv();
+    } finally {
+      st.reset(0);
+    }
+  };
+  test("the Node skips undeclared fields and takes a trailer of MAX_TRAILER bytes", async () => {
+    const d = await device();
+    await connected(d.node);
+    const text = new TextEncoder();
+    // An undeclared field in an info request.
+    const info = await ask(d, framed(2, new Uint8Array([0x08, 0x01])));
+    expect(info?.body.case).toBe("infoResult");
+    // A query's trailer, at its bound, after its args and after none.
+    const args = text.encode("ab");
+    const name = field(1, text.encode("admitted"));
+    const answer = await ask(d, framed(7, name, field(2, args), trailer(MAX_TRAILER)));
+    expect(answer?.body.case).toBe("queryResult");
+    expect(answer?.body.value).toMatchObject({ data: args });
+    const empty = await ask(d, framed(7, name, trailer(40)));
+    expect(empty?.body.case).toBe("queryResult");
+    // One byte past the bound is refused.
+    await expect(
+      ask(d, framed(7, name, field(2, args), trailer(MAX_TRAILER + 1))),
+    ).rejects.toThrow();
+  }, 30_000);
 });
 
 describe("Client.openExtensionStream to the Go Node", () => {

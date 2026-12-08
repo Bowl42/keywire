@@ -28,6 +28,10 @@ const headRoom = 96
 // MaxTraceEnvelope bounds a trace Envelope before its body is read.
 const MaxTraceEnvelope = 578
 
+// MaxTrailer bounds a request's trailer: the fields of its body it does
+// not declare, after its payload (spec/state.md, 5.1).
+const MaxTrailer = 1024
+
 // VersionMode states whether the request head must carry a version.
 type VersionMode uint8
 
@@ -55,6 +59,9 @@ type Head struct {
 	// Payload is the declared length of a command's or channel open's
 	// payload or a query's args: 0 if absent.
 	Payload int
+	// Trailer is the length of what follows the payload, or the fields
+	// before it when it is absent: fields the body does not declare.
+	Trailer int
 	// env is the whole message, read already, of a request with no payload
 	// left to read.
 	env  *statepb.Envelope
@@ -200,6 +207,31 @@ func (p *headParser) length() (int, error) {
 	return int(l), nil
 }
 
+// skip reads the value of a field the message does not declare, of wire
+// type wire, checking it is well formed.
+func (p *headParser) skip(wire int) error {
+	var err error
+	switch wire {
+	case 0:
+		_, err = p.varint()
+	case 1:
+		_, err = p.take(8)
+	case 5:
+		_, err = p.take(4)
+	case 2:
+		var l uint64
+		if l, err = p.varint(); err == nil {
+			if l > uint64(p.left()) {
+				return ErrMalformed
+			}
+			_, err = p.take(int(l))
+		}
+	default:
+		return ErrMalformed
+	}
+	return err
+}
+
 func (p *headParser) parse(maxName int, mode VersionMode) (*Head, error) {
 	h := &Head{r: p.r, n: p.n}
 	if p.n == 0 {
@@ -279,11 +311,17 @@ func (p *headParser) parse(maxName int, mode VersionMode) (*Head, error) {
 	payload, nameField := fields[len(fields)-1], fields[len(fields)-2]
 	previous := 0
 	for p.left() > 0 {
+		at := p.left()
 		num, wire, err := p.tag()
 		if err != nil {
 			return nil, err
 		}
-		if wire != 2 || num <= previous || num > payload {
+		if num > payload {
+			// The payload is absent, and the trailer starts here.
+			h.Trailer = at
+			break
+		}
+		if wire != 2 || num <= previous {
 			return nil, ErrMalformed
 		}
 		previous = num
@@ -292,10 +330,7 @@ func (p *headParser) parse(maxName int, mode VersionMode) (*Head, error) {
 			return nil, err
 		}
 		if num == payload {
-			if l != p.left() {
-				return nil, ErrMalformed
-			}
-			h.Payload = l
+			h.Payload, h.Trailer = l, p.left()-l
 			break
 		}
 		switch {
@@ -321,7 +356,7 @@ func (p *headParser) parse(maxName int, mode VersionMode) (*Head, error) {
 			return nil, ErrMalformed
 		}
 	}
-	if len(p.b) > p.most {
+	if len(p.b) > p.most || h.Trailer > MaxTrailer {
 		return nil, ErrMalformed
 	}
 	return h, nil
@@ -343,10 +378,20 @@ func (p *headParser) trace() error {
 		if err != nil {
 			return err
 		}
-		if wire != 2 || num <= previous || num > 2 {
+		if num < previous || num == previous && num <= 2 {
 			return ErrMalformed
 		}
 		previous = num
+		if num > 2 {
+			// A field TraceContext does not declare, within the bound.
+			if err := p.skip(wire); err != nil {
+				return err
+			}
+			continue
+		}
+		if wire != 2 {
+			return ErrMalformed
+		}
 		n, err := p.length()
 		if err != nil {
 			return err

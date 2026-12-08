@@ -235,7 +235,7 @@ func frameBound(l Limits, shared []SharedLimits) (int, error) {
 	ro := c.add(2*u, c.mul(3, c.add(2, v(c.add(maxName, maxValue, 64)))))
 	rows := env(c.add(4*u, f(c.add(f(16), u)), c.mul(pageEntries, ro), max(pageBytes, c.add(maxName, maxValue))))
 	logs := env(c.add(2*u, f(16), c.mul(pageEntries, c.add(2, v(maxValue))), max(pageBytes, maxValue)))
-	request := env(c.add(64, name, f(max(uint64(l.MaxPayload), uint64(l.MaxQueryArgs)))))
+	request := env(c.add(64, name, f(max(uint64(l.MaxPayload), uint64(l.MaxQueryArgs))), statewire.MaxTrailer))
 	answer := env(c.add(u, f(max(uint64(l.MaxQueryResult), uint64(l.MaxChannelMessage), pageBytes))))
 	var sync uint64
 	for _, s := range shared {

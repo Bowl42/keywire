@@ -38,9 +38,12 @@ export function decode<Desc extends DescMessage>(schema: Desc, b: Uint8Array): M
 // version (Go: strictpb.Closed): a field the message does not declare is
 // refused, at most one field of a oneof appears, and each repeated field
 // holds at most most(field) elements in each message holding it, counted
-// before anything is allocated.
+// before anything is allocated. open, if set, names the messages that are
+// open nonetheless: a field such a message does not declare is checked for
+// being well formed and skipped, and never kept.
 export interface Closed {
   most(field: DescField): number;
+  open?(schema: DescMessage): boolean;
 }
 
 // decodeClosed checks b against schema in the closed form and decodes it.
@@ -50,7 +53,7 @@ export function decodeClosed<Desc extends DescMessage>(
   closed: Closed,
 ): MessageShape<Desc> {
   check(b, schema, 0, closed);
-  return fromBinary(schema, b);
+  return fromBinary(schema, b, { readUnknownFields: false });
 }
 
 // check throws MalformedMessage unless b is schema in the one form decode
@@ -61,6 +64,7 @@ export function check(b: Uint8Array, schema: DescMessage, depth = 0, closed?: Cl
   let previous = 0;
   let run = 0;
   const oneofs: unknown[] = [];
+  const open = !closed || (closed.open?.(schema) ?? false);
   while (off < b.length) {
     let tag: bigint;
     [tag, off] = varint(b, off);
@@ -70,8 +74,8 @@ export function check(b: Uint8Array, schema: DescMessage, depth = 0, closed?: Cl
       throw new MalformedMessage();
     const field = schema.fields.find((f) => f.number === number);
     if (field && number === previous && field.fieldKind !== "list") throw new MalformedMessage();
-    if (closed) {
-      if (!field) throw new MalformedMessage();
+    if (!field && !open) throw new MalformedMessage();
+    if (closed && field) {
       if (number !== previous) run = 0;
       // Fields come in ascending order, so a repeated field's elements are
       // one run.

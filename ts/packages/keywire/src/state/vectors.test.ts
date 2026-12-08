@@ -124,7 +124,8 @@ describe("state frames", () => {
     };
     for (const v of envelopes.valid) {
       const env = read(v.hex);
-      expect(hex(encodeEnvelope(env)), v.why).toBe(v.hex);
+      // A message carrying fields it does not declare decodes as v.as.
+      expect(hex(encodeEnvelope(env)), v.why).toBe("as" in v ? v.as : v.hex);
     }
     for (const v of envelopes.refused) expect(() => read(v.hex), v.why).toThrow();
   });
@@ -182,7 +183,7 @@ describe("trace vectors", () => {
         case: "trace",
         value: { parent: v.parent, state: v.state },
       });
-      expect(v.hex.startsWith(hex(encodeEnvelope(trace!)))).toBe(true);
+      expect(("as" in v ? v.as! : v.hex).startsWith(hex(encodeEnvelope(trace!)))).toBe(true);
       const expectedRequest = await conv.recv();
       expect(expectedRequest?.body.case).toBe(v.request === "sync_open" ? "syncOpen" : "info");
       expect(await conv.recv()).toBeNull();

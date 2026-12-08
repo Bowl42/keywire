@@ -387,7 +387,7 @@ func New(opts ...Option) observe.Observer
 
 func WithTracerProvider(trace.TracerProvider) Option // default otel.GetTracerProvider(), read at New
 func WithMeterProvider(metric.MeterProvider) Option  // default otel.GetMeterProvider(), read at New
-func WithPropagation(bool) Option                    // send trace context on State requests; default true
+func WithPropagation(bool) Option                    // send trace context on State requests; default false
 func WithRemoteParent(func(observe.Peer) bool) Option // which peers' trace context becomes the parent; others' becomes a link on a new root; default: members and owners
 func WithErrorText(bool) Option                      // record End.Err's text on spans; default false
 func WithBatchEvents(bool) Option                    // want state.batch events; default false (the adapter is an EventFilter)
@@ -458,8 +458,8 @@ func WithBatchEvents(bool) Option                    // want state.batch events;
   `pool_wait`.
 - Trace context: the vectors in Go, TypeScript and Rust; a declared
   oversize `trace` refused before allocation; a trickled `trace` hitting
-  the one deadline; a second head parsed without version; unknown fields
-  and default encodings refused; a command's payload never allocated
+  the one deadline; a second head parsed without version; an undeclared
+  field of `TraceContext` skipped and default encodings refused; a command's payload never allocated
   before admission; Go to Go a handler's span a child of the client's;
   an untrusted guest's context a link, not a parent; the interop suites
   send a traced request from Go to the TypeScript and Rust responders.
@@ -488,10 +488,13 @@ func WithBatchEvents(bool) Option                    // want state.batch events;
   ascending order and a request body ends its Envelope (state.md 5.1); no
   field number before the request bodies is free. A message of its own
   keeps every existing body and number.
-- **Version 1.** Before 1.0 a Network's devices are updated together,
-  as for blob trees; an older responder refuses a `trace` as malformed
-  (reset, code 0), so an application turns propagation on once every
-  device it calls runs this version.
+- **Version 1, propagation off by default.** `trace` is a body, and the
+  Envelope is closed (state.md 5.6): a responder of a release before it
+  refuses a `trace` as malformed (reset, code 0). Before 1.0 a Network's
+  devices are updated together, as for blob trees, and the release that
+  brings `trace` also opens the State wire below the Envelope; so the
+  adapter sends no trace context unless the application turns
+  propagation on, once every device it calls runs that release.
 - **Strict trace context.** A malformed one refuses the request, as any
   malformed field does, and an opener checks its own before sending.
 - **No trace context on mux streams.** An extension's protocol is the

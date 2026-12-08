@@ -200,11 +200,9 @@ func TestHeadRefusesWhatDecodeRefuses(t *testing.T) {
 		"a command id of 15 bytes":     msg(BodyCommand, lenField(1, id[:15]), lenField(2, []byte("c"))),
 		"fields out of order":          msg(BodyCommand, lenField(2, []byte("c")), lenField(1, id)),
 		"a field twice":                msg(BodyQuery, lenField(1, []byte("q")), lenField(1, []byte("q"))),
-		"a field past the payload":     msg(BodyQuery, lenField(1, []byte("q")), lenField(3, []byte{1})),
 		"a name as a varint":           msg(BodyQuery, protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 1)),
 		"a field after the body":       append(msg(BodyQuery, lenField(1, []byte("q"))), lenField(40, []byte{1})...),
 		"a second body":                append(msg(BodyQuery, lenField(1, []byte("q"))), lenField(BodyOpenChannel, lenField(1, []byte("c")))...),
-		"a field after the payload":    msg(BodyQuery, lenField(1, []byte("q")), lenField(2, []byte{1}), lenField(3, []byte{1})),
 		"a second body as a payload":   append(msg(BodyQuery, lenField(1, []byte("q"))), lenField(2, []byte{1})...),
 		"a version twice":              append([]byte{0x08, Version}, msg(BodyQuery, lenField(1, []byte("q")))...),
 		"a version not shortest":       append([]byte{0x08, 0x81, 0x00}, msg(BodyQuery, lenField(1, []byte("q")))[2:]...),
@@ -299,4 +297,81 @@ func FuzzReadHead(f *testing.F) {
 			t.Fatalf("Decode took %x, the head: %v", b, err)
 		}
 	})
+}
+
+// A request's trailer, the fields of its body it does not declare after
+// its payload, is bounded by its length before any of the payload is read,
+// and skipped with it.
+func TestHeadBoundsTheTrailer(t *testing.T) {
+	id := bytes.Repeat([]byte{7}, 16)
+	lenField := func(num protowire.Number, b []byte) []byte {
+		return protowire.AppendBytes(protowire.AppendTag(nil, num, protowire.BytesType), b)
+	}
+	frame := func(body protowire.Number, fields ...[]byte) []byte {
+		m := append([]byte{0x08, Version}, lenField(body, bytes.Join(fields, nil))...)
+		return append(binary.BigEndian.AppendUint32(nil, uint32(len(m))), m...)
+	}
+	payload := bytes.Repeat([]byte{2}, 512)
+	// What a trailer of n bytes is: one undeclared field of that length.
+	trailer := func(n int) []byte {
+		for l := n - 2; l >= 0; l-- {
+			if f := lenField(4, make([]byte, l)); len(f) == n {
+				return f
+			}
+		}
+		panic(n)
+	}
+	for _, c := range []struct {
+		why     string
+		b       []byte
+		payload int
+		trailer int
+	}{
+		{"a trailer after the payload", frame(BodyCommand, lenField(1, id), lenField(2, []byte("c")), lenField(3, payload), trailer(MaxTrailer)), 512, MaxTrailer},
+		{"a trailer after an absent payload", frame(BodyQuery, lenField(1, []byte("q")), trailer(10)), 0, 10},
+		{"a trailer of a channel open", frame(BodyOpenChannel, lenField(1, []byte("c")), lenField(2, payload), protowire.AppendVarint(protowire.AppendTag(nil, 9, protowire.VarintType), 1)), 512, 2},
+	} {
+		cr := &counting{r: bytes.NewReader(c.b)}
+		r := NewReader(cr, testBound, NewDecoder(testCounts))
+		h, err := r.ReadHead(testMaxName, VersionRequired)
+		if err != nil {
+			t.Fatalf("%s: %v", c.why, err)
+		}
+		// Without a payload, the trailer's first tag shows where it starts.
+		read := len(c.b) - c.payload - c.trailer
+		if c.payload == 0 {
+			read++
+		}
+		if h.Payload != c.payload || h.Trailer != c.trailer || cr.n != read {
+			t.Fatalf("%s: payload %d, trailer %d, read %d", c.why, h.Payload, h.Trailer, cr.n)
+		}
+		if _, err := h.Rest(); err != nil {
+			t.Fatalf("%s: %v", c.why, err)
+		}
+	}
+	// One byte more is refused before any of the payload is read.
+	b := frame(BodyCommand, lenField(1, id), lenField(2, []byte("c")), lenField(3, payload), trailer(MaxTrailer+1))
+	cr := &counting{r: bytes.NewReader(b)}
+	r := NewReader(cr, testBound, NewDecoder(testCounts))
+	if _, err := r.ReadHead(testMaxName, VersionRequired); !errors.Is(err, ErrMalformed) || cr.n != len(b)-len(payload)-MaxTrailer-1 || cap(r.buf) != 0 {
+		t.Fatalf("an oversize trailer: %v, read %d", err, cr.n)
+	}
+	// A malformed trailer is refused once read.
+	for why, tr := range map[string][]byte{
+		"a group":           protowire.AppendTag(nil, 4, protowire.StartGroupType),
+		"a declared field":  lenField(1, []byte("q")),
+		"a length past it":  {0x22, 5, 1},
+		"a long varint":     {0x20, 0x81, 0x00},
+		"an Envelope field": nil,
+	} {
+		b := frame(BodyQuery, lenField(1, []byte("q")), lenField(2, []byte{1}), tr)
+		if why == "an Envelope field" {
+			b = frame(BodyQuery, lenField(1, []byte("q")), lenField(2, []byte{1}))
+			b = append(b, lenField(40, []byte{1})...)
+			binary.BigEndian.PutUint32(b, uint32(len(b)-4))
+		}
+		if _, _, err := headOf(b, testBound); err == nil {
+			t.Errorf("%s: taken", why)
+		}
+	}
 }

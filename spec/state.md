@@ -887,7 +887,9 @@ func Compressed() HandleOption // the registration's answers go compressed (5.5)
 func WithMaxPayload(n int) HandleOption
 // Admit is asked once a request passed Access, Authorize and the cap,
 // with the payload's declared length, before any of the payload is read
-// or allocated (5.1). An error refuses the request: a *Rejection with its
+// or allocated (5.1). What is then allocated is the whole message: the
+// head (at most 96 + MaxName bytes), the payload and a trailer of at most
+// MaxTrailer bytes. An error refuses the request: a *Rejection with its
 // code and message, any other error internal. release, if not nil, is
 // called exactly once: after the handler returns, a panic unwinding it
 // included (a channel's once its handler returned), or once the request
@@ -899,7 +901,8 @@ type Admit func(ctx context.Context, peer keywire.Peer, route string, declaredLe
 func WithAdmit(f Admit) HandleOption
 // WithReadTimeout bounds the read of the registration's request payload
 // at d, from the admission (once the checks and the cap passed, without
-// WithAdmit) to the payload's last byte: 1 s to the State's
+// WithAdmit) to the message's last byte, the payload's and any
+// trailer's (5.1): 1 s to the State's
 // RequestTimeout, inclusive, the default; any other d fails the
 // registration. A payload not read in time ends the request as one cut
 // short (5.1).
@@ -1890,8 +1893,22 @@ Decoding is strict; any deviation resets the stream with code 0:
 - Before allocating, the decoder walks the message's fields once and
   counts every repeated field at every depth against its bound (5.2).
 - A field number appears at most once unless repeated; an Envelope holds
-  exactly one body; an unknown field number is refused (new fields come
-  with a new version).
+  `version` and exactly one body it knows.
+- The Envelope is closed: a field number it does not declare is refused.
+  Every message within a body, at every depth, is open, as spec/README.md
+  states for protobuf messages: a field it does not declare is checked for
+  being well formed (wire type 0, 1, 2 or 5, a shortest varint, a length
+  within its message, in ascending order with the others) and skipped,
+  without being decoded, kept or allocated for. Its bytes count against
+  the frame bound like any other. The rules of a single occurrence and of
+  no default value apply to declared fields only: an undeclared number may
+  repeat, its occurrences one after another, and carry a zero or empty
+  value; an undeclared length-delimited value is opaque, never parsed.
+  Declared fields keep every rule, nested ones included: a oneof's
+  members still exclude each other and repeated fields are still counted
+  against their bounds. A oneof none of whose members the receiver knows
+  is absent, which the exchange then refuses wherever it requires one
+  (5.6).
 - Strings are valid UTF-8 and pass the name rules where they are names;
   fixed-size bytes have their exact size (epoch 16, command id 16, writer
   32, bucket digest 32, blob digest 32; a hash page 1 to 1024 hashes of
@@ -1938,7 +1955,9 @@ without reading the rest. Then, if the next tag is field 36:
   allocating or reading the rest;
 - nested lengths are checked before any copy, and decoding is as strict as
   for every Envelope (one occurrence of each field, ascending order,
-  shortest varints, no default value written, no unknown field);
+  shortest varints, no default value written); a field of `TraceContext`
+  it does not declare is skipped as in any open message, within the same
+  578 bytes;
 - then the request is read as a first message is (5.1), its head read in
   the same way but with `version` forbidden instead of required (a head
   reader with an explicit mode for each, decoding as strictly).
@@ -1976,19 +1995,33 @@ changes nothing else a guest may do (a guest still may not `sync_open`).
 
 **Requests read up to their payload.** Every field of every message
 comes in ascending order of its number, in the one form above, and an
-Envelope ends with its body; so does a `command`, `query` or
-`open_channel` with its payload (`payload`, `args`), the last field of
-each (`Command`: id 1, name 2, payload 3; `Query`: name 1, args 2;
-`OpenChannel`: name 1, payload 2). A Node reads such a first message in
+Envelope ends with its body. In a `command`, `query` or `open_channel`
+the payload (`payload`, `args`) is the last field this version defines
+before the trailer (`Command`: id 1, name 2, payload 3; `Query`: name 1,
+args 2; `OpenChannel`: name 1, payload 2), and every number up to it is
+taken. A Node reads such a first message in
 order: the length, `version` (required without a trace, forbidden after
 one), the body's tag and length, which must end
 where the message does, the fields before the payload (a command's id, of
 exactly 16 bytes, and the name, valid UTF-8 of at most MaxName bytes),
-and the payload's tag and length, which must end where the message does
-too: its **declared length**, 0 when the payload is absent (an empty
-payload is never written). That head is at most 96 + MaxName bytes,
-and anything out of order, out of form or past those bounds resets with
-code 0 before any byte more is read. Every other request is read whole.
+and the payload's tag and length: its **declared length**, 0 when the
+payload is absent (an empty payload is never written). Every field of
+the body numbered past the payload's is the request's **trailer**,
+whether a release declares it or not (5.6): a field added to these
+requests takes a number past the payload's and counts against the
+trailer in every release of this version. The trailer runs from the end
+of the payload, or, the payload absent, from the first tag numbered past
+the payload's, to the end of the message, every tag, length and value
+included. A tag whose number exceeds the payload's shows the payload
+absent; the Node may have read that tag, and keeps it to check with the
+rest. The trailer is at most **MaxTrailer** (1024) bytes, known from the
+lengths before any of its values is read or the message allocated; it
+is read with the payload, within the same timeout, and checked as the
+rest of the message is: a field this release does not declare is
+skipped.
+That head is at most 96 + MaxName bytes, and anything out of order, out of
+form or past those bounds resets with code 0 before any byte more is read.
+Every other request is read whole.
 Then, in order:
 
 1. the checks of the request's kind: the Node an owner, Access, then
@@ -2003,8 +2036,8 @@ Then, in order:
    refused (section 6) since its check: a refused peer is told only the
    State's `forbidden`, whatever Admit returned, a channel open's
    included;
-4. only then is the payload allocated, at exactly the message's length,
-   and read, within the route's **read timeout** of the admission
+4. only then is the payload allocated, at exactly the message's length
+   (the head, the declared length and the trailer), and read, within the route's **read timeout** of the admission
    (`WithReadTimeout`, by default RequestTimeout; of the cap's check
    without `Admit`); a payload cut short, not read in time or failing to
    decode resets with code 0, and releases the admission; no handler
@@ -2380,7 +2413,7 @@ name    = f(MaxName)
 ro      = 2u + 3 * (2 + v(MaxName + MaxValue + 64))        per-row overhead
 rows    = env(4u + f(f(16) + u) + PageEntries * ro + max(PageBytes, MaxName + MaxValue))
 logs    = env(2u + f(16) + PageEntries * (2 + v(MaxValue)) + max(PageBytes, MaxValue))
-request = env(64 + name + f(max(MaxPayload, MaxQueryArgs)))
+request = env(64 + name + f(max(MaxPayload, MaxQueryArgs)) + MaxTrailer)
 answer  = env(u + f(max(MaxQueryResult, MaxChannelMessage, PageBytes)))
 entry_c = f(MaxID_c) + f(MaxValue_c) + 3u + f(32)           per shared collection c
 sync    = max over shared c of env(max(65536, name + f(entry_c)))
@@ -2389,7 +2422,7 @@ bound   = max(65536, rows, logs, request, answer, sync, summary)
 ```
 
 `request` covers every request (a command, query or channel open with
-its payload or args, and the smaller rest, a blob request's digest, offset
+its payload or args and a trailer (5.1), and the smaller rest, a blob request's digest, offset
 and chunk size included); `answer` covers results, blob pages and channel
 messages. Info, Failure, ReadOutcome, OutcomeResult, `blob_head`,
 `blob_ready`, `blob_hashes` (at most 1024 × 32 = 32768 bytes of hashes)
@@ -2454,6 +2487,47 @@ with a client following 20 collections declared `Compress`, each changing
 in turn (the worst case, as each write needs an encoder another stream
 had): 47 bytes on the wire per 109-byte row at 1 MiB and more, against
 178 uncompressed; at 4 MiB (the default) no encoder changes hands.
+
+### 5.6 Compatibility
+
+<!-- Source: go/internal/statewire/statewire.go (NewDecoder), go/internal/strictpb/strictpb.go (Closed.Open), ts/packages/keywire/src/state/wire.ts, ts/packages/keywire/src/strict-proto.ts -->
+
+The wire changes as protobuf messages do: a field number, once used,
+keeps its type and meaning for good and is never used again for anything
+else, even after the field is retired; new fields take new numbers.
+Within a version, two devices of different releases interoperate as long
+as each ignores what it does not know (5.1).
+
+A field may be added to a message within a body, without a new version,
+only if a receiver that skips it still behaves correctly: what it carries
+is advisory (a trace context, a hint, a statistic, an `Info` limit a
+client may use). A field that changes what a message means, so that a
+receiver skipping it would do the wrong thing (a deadline, an
+authorization, a different reading of a field already there, a
+`Failure` code's meaning, an `Info` limit a client must keep, how a
+cursor or a log offset is read, anything a blob's integrity or resume
+relies on), comes with a new version, which a peer that does not speak it refuses with
+`Failure{version}` (5.1). So does:
+
+- a new body, a new request or answer, since the Envelope is closed;
+- a new member of a oneof the receiver needs (`CommandResult.outcome`,
+  `OutcomeResult.outcome`), since a receiver that knows none of a
+  message's members finds the oneof absent and refuses the message;
+- a field added to a body's data whose loss on the way would change the
+  result: a `SharedEntry`, whose hash and merge (5.3) cover only the
+  fields this version declares, and a `Row`;
+- any change to a frame bound (5.4), MaxTrailer, the trace bound or a
+  count; an undeclared field never raises a bound, and its sender keeps
+  within the receiver's bounds.
+
+A sender writes only the fields its version declares, and the fields it
+adds within the version, in ascending order like every field. It never
+relies on a receiver acting on an added field: an older receiver does
+not.
+
+These rules cover the State service only. Roster records stay closed
+and in one encoding (roster.md), since every device derives the same
+membership from the same signed bytes.
 
 ## 6. Authorization
 
@@ -2663,7 +2737,7 @@ Open (Go) or throw `RangeError` (TypeScript). Fixed protocol bounds (not
 settings): failure and rejection codes 64 bytes, messages 256 bytes,
 version lists 16, sync batches 60 entries and 65536 bytes, 16 buckets,
 blob variants 64 bytes, blob chunks MaxBlobChunks (65536) per blob, hash
-pages 1024 hashes.
+pages 1024 hashes, a request's trailer MaxTrailer (1024) bytes (5.1).
 
 | Limit | Default | Bound |
 |---|---|---|
@@ -2772,9 +2846,13 @@ What memory holds, and what bounds it:
 Vectors, read by Go and TypeScript alike: `testdata/vectors/state/shared.json`
 (hashes, order, clock, merge, limits, batches, Unicode ids ordered by
 bytes), `state/frames.json` (5.4), `state/envelope.json` (encoded
-envelopes per message, and those the decoder refuses: oversize lengths,
-nested counts past bounds, duplicate fields, two bodies, unknown fields,
-bad UTF-8, out-of-range integers, defaults written, fields out of order;
+envelopes per message, envelopes whose bodies carry undeclared fields at
+every depth, a request's trailer among them, decoded as without them, and
+those the decoder refuses: oversize lengths,
+nested counts past bounds, duplicate fields, two bodies, an Envelope
+field it does not declare, a malformed undeclared field (wire types 3, 4,
+6 and 7, a long varint, a length past its message, out of order), bad
+UTF-8, out-of-range integers, defaults written, fields out of order;
 refusals that need an exchange's state, such as wrong-size bytes, bad
 versions and messages out of state, are checked against a running State
 in each runtime's tests), `state/command.json` (digests) and
@@ -2793,6 +2871,19 @@ query, a channel and a command named `admitted`, capped at 16 bytes and
 admitted by an Admit that refuses a declared length of 13, whose counts
 the query `admissions` tells, which a TypeScript client's requests go
 through (at, past and refused, empty payloads included).
+
+Compatibility (5.6), in Go, TypeScript and Rust alike, on the streaming
+head reader and against a running State, beyond the envelope vectors: a
+trailer of 1024 bytes taken and of 1025 refused before any of the payload
+is read or allocated, its tags and lengths counted; a trailer after an
+absent payload; a request refused by the cap or Admit without its trailer
+read; a malformed, cut or trickled trailer refused within the read
+timeout, its admission released once; a field a release declares past
+the payload still counted against MaxTrailer; undeclared fields repeated
+and at their defaults taken; declared fields' rules, oneofs and counts
+kept at every depth; the command digest, replay, and a shared entry's
+hash and merge unchanged by undeclared fields, which are never kept,
+written again or relayed.
 
 Go (`go/state`, `go/internal/stateshared`, `go/internal/statewire`):
 
@@ -3358,3 +3449,13 @@ starts no goroutine and allocates nothing of the package at init.
     while still being bounded.
 17. Chunk hashes and digests are plain SHA-256, with no domain prefix, so
     standard tools can compute them.
+18. The State wire is open below the Envelope, as protobuf is: a message
+    within a body skips the fields it does not declare, and a field
+    number keeps its meaning for good (5.6). A release adds an advisory
+    field without every device upgrading at once; a field a receiver must
+    understand comes with a new version. The Envelope stays closed, so a
+    new request or answer is a new version too, and a peer that does not
+    speak it says so with `Failure{version}`. Skipping costs a walk over
+    bytes the frame bound already admits, and a request's trailer is
+    bounded before its payload is allocated, so admission still decides
+    every allocation.
