@@ -634,3 +634,75 @@ test("with pathRtt disabled, brings up no other path", async () => {
   expect(pathOf(c, keyA)).toBe("direct");
   c.close();
 });
+
+test("keeps at most pathRtt.alternates of its own, the one in use among them", async () => {
+  vi.useFakeTimers();
+  // Three Nodes besides the target to go through.
+  const keys = [keyA, keyB, new Uint8Array(32).fill(4), new Uint8Array(32).fill(5)];
+  const four = {
+    ...roster,
+    owners: () =>
+      keys.map((noiseKey, i) => ({
+        noiseKey,
+        nodeId: new Uint8Array(16).fill(i + 1),
+        endpoints: [`ws://node${i}.test`],
+        relays: [],
+        conflict: false,
+      })),
+    admitted: () => ({ role: "owner", name: "Node" }),
+  } as unknown as Roster;
+  const forwarded: FakeConn[] = [];
+  const c = client(
+    async (url) => {
+      const i = Number(url.match(/node(\d)/)![1]);
+      return fakeConn(keys[i]!, () => (i === 0 ? 150 : 5));
+    },
+    1000,
+    // Each forwarded path is clearly faster than the direct one, but none
+    // than another: more are looked for after each idle one is let go.
+    async () => {
+      const conn = fakeConn(keyA, () => 60);
+      forwarded.push(conn);
+      return conn;
+    },
+    true,
+    undefined,
+    { roster: four },
+  );
+  for (const key of keys.slice(1)) await c.ready(key);
+  let most = 0;
+  for (let i = 0; i < 60; i++) {
+    await c.openStream(keyA);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const alive = forwarded.filter(
+      (f) =>
+        !(f.goAway as ReturnType<typeof vi.fn>).mock.calls.length &&
+        !(f.close as ReturnType<typeof vi.fn>).mock.calls.length,
+    ).length;
+    most = Math.max(most, alive);
+  }
+  expect(pathOf(c, keyA)).toBe("forwarded");
+  expect(forwarded.length).toBeGreaterThan(2);
+  expect(most).toBe(2);
+  c.close();
+});
+
+test("measures no longer once the device is not in use", async () => {
+  vi.useFakeTimers();
+  const { c, conns } = measuredClient(
+    () => 150,
+    () => 20,
+  );
+  await c.ready(keyB);
+  await c.openStream(keyA);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(pathOf(c, keyA)).toBe("forwarded");
+  // A stream holds the alternate; nothing is opened from here on.
+  (conns.forwarded[0] as { streams: () => number }).streams = () => 1;
+  await vi.advanceTimersByTimeAsync(6 * 60_000);
+  const direct = conns.direct[0]!.measure as ReturnType<typeof vi.fn>;
+  direct.mockClear();
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(direct).not.toHaveBeenCalled();
+  c.close();
+});

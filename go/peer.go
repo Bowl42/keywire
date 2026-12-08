@@ -531,8 +531,23 @@ func (n *Network) retire(c *Conn) {
 				retiring = append(retiring, other)
 			}
 		}
-		// The newest alternates are kept, as many as allowed.
-		slices.SortFunc(kept, func(a, b *Conn) int { return cmp.Compare(b.order, a.order) })
+		// The one new streams take is kept, whatever else comes; then the
+		// newest, as many as allowed.
+		n.mu.Lock()
+		var chosen *Conn
+		if p := n.paths[key]; p != nil {
+			chosen = p.chosen
+		}
+		n.mu.Unlock()
+		slices.SortFunc(kept, func(a, b *Conn) int {
+			if (a == chosen) != (b == chosen) {
+				if a == chosen {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(b.order, a.order)
+		})
 		if len(kept) > n.cfg.PathRTT.Alternates {
 			retiring = append(retiring, kept[n.cfg.PathRTT.Alternates:]...)
 			kept = kept[:n.cfg.PathRTT.Alternates]
@@ -571,30 +586,48 @@ func (n *Network) retire(c *Conn) {
 	}
 }
 
-// capPeer closes, oldest first, the connections to key past PeerConns:
-// before a new one is probed or ranked, so that neither grows with them.
+// capPeer closes the connections to key past PeerConns, before a new one
+// is probed or ranked, so that neither grows with them: first those that
+// carry no stream, oldest first, then those that do, and the one new
+// streams take and the best of all last.
 func (n *Network) capPeer(key Key) {
 	n.mu.Lock()
-	var all []*Conn
+	var all, usable []*Conn
 	for c := range n.conns {
 		if c.peer.Key == key && n.peerConnLocked(c) {
 			all = append(all, c)
-		}
-	}
-	n.mu.Unlock()
-	for len(all) > n.cfg.Limits.PeerConns {
-		oldest := 0
-		for i, c := range all {
-			if c.order < all[oldest].order {
-				oldest = i
+			if !c.sess.GoingAway() && !silent(c) {
+				usable = append(usable, c)
 			}
 		}
+	}
+	primary, best := n.primaryLocked(key), anchorOf(usable)
+	n.mu.Unlock()
+	if len(all) <= n.cfg.Limits.PeerConns {
+		return
+	}
+	rank := func(c *Conn) int {
+		switch {
+		case c == primary || c == best:
+			return 2
+		case c.sess.StreamCount() > 0:
+			return 1
+		}
+		return 0
+	}
+	ranks := make(map[*Conn]int, len(all))
+	for _, c := range all {
+		ranks[c] = rank(c)
+	}
+	slices.SortFunc(all, func(a, b *Conn) int {
+		return cmp.Or(cmp.Compare(ranks[a], ranks[b]), cmp.Compare(a.order, b.order))
+	})
+	for _, c := range all[:len(all)-n.cfg.Limits.PeerConns] {
 		if n.cfg.Observer != nil {
 			n.limitObserved("PeerConns", key)
-			all[oldest].terminalObserved("replaced")
+			c.terminalObserved("replaced")
 		}
-		_ = all[oldest].Close()
-		all = append(all[:oldest], all[oldest+1:]...)
+		_ = c.Close()
 	}
 }
 
