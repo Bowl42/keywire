@@ -2,8 +2,10 @@ package keywire
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -357,6 +359,7 @@ func (n *Network) openTo(ctx context.Context, key Key, open func(*Conn) (*Stream
 		if testOpenChosen != nil {
 			testOpenChosen(c)
 		}
+		n.pathUsed(key)
 		st, err := open(c)
 		if err == nil {
 			return st, nil
@@ -420,8 +423,9 @@ func (n *Network) peerConnLocked(c *Conn) bool {
 }
 
 // primary is the connection new streams to key open on: of those neither
-// going away nor silent, the best path, and of equal paths the newest. It
-// is this end's choice alone; going away is what both ends agree on. A key
+// going away nor silent, the one measured clearly faster (PathRTT) if one
+// was, and otherwise the best path, and of equal paths the newest. It is
+// this end's choice alone; going away is what both ends agree on. A key
 // several processes share, such as browser tabs, is reached at the one
 // that connected last.
 func (n *Network) primary(key Key) *Conn {
@@ -431,10 +435,17 @@ func (n *Network) primary(key Key) *Conn {
 }
 
 func (n *Network) primaryLocked(key Key) *Conn {
+	var chosen *Conn
+	if p := n.paths[key]; p != nil {
+		chosen = p.chosen
+	}
 	var best *Conn
 	for c := range n.conns {
-		if c.peer.Key != key || !n.peerConnLocked(c) || c.sess.GoingAway() || silent(c) {
+		if c.peer.Key != key || !n.usableLocked(c) {
 			continue
+		}
+		if c == chosen {
+			return c
 		}
 		if best == nil || pathClass(c) > pathClass(best) || pathClass(c) == pathClass(best) && c.order > best.order {
 			best = c
@@ -453,7 +464,9 @@ const maxDraining = 2
 // connections alike and so keep the same one. Other devices may run as
 // several processes sharing a key, such as browser tabs, each with its own
 // connection: there only the side that dialed retires, and only the
-// connections it made itself, below the best of all.
+// connections it made itself, below the best of all. Alternates aside: a
+// Node-forwarded connection is its dialer's alone to retire, which keeps
+// it, while it uses the peer, for its paths to be measured (PathRTT).
 func (n *Network) retire(c *Conn) {
 	key := c.peer.Key
 	shared := c.peer.Role == RoleOwner && n.isOwner()
@@ -497,14 +510,43 @@ func (n *Network) retire(c *Conn) {
 		best = quiet
 	}
 	if best != nil {
-		var retiring []*Conn
+		var retiring, kept []*Conn
+		inUse := n.pathInUse(key)
 		for _, other := range mine {
-			if other != best {
-				retiring = append(retiring, other)
-				if other.sess.StreamCount() > 0 {
-					busy++
+			switch {
+			case other == best:
+			case n.alternate(other, shared):
+				// Measured paths: a Node-forwarded connection is the
+				// dialer's to keep, as an alternate while this device
+				// uses the peer, or to retire.
+				if !other.dialer {
+					break
 				}
+				if inUse {
+					kept = append(kept, other)
+				} else {
+					retiring = append(retiring, other)
+				}
+			default:
+				retiring = append(retiring, other)
 			}
+		}
+		// The newest alternates are kept, as many as allowed.
+		slices.SortFunc(kept, func(a, b *Conn) int { return cmp.Compare(b.order, a.order) })
+		if len(kept) > n.cfg.PathRTT.Alternates {
+			retiring = append(retiring, kept[n.cfg.PathRTT.Alternates:]...)
+			kept = kept[:n.cfg.PathRTT.Alternates]
+		}
+		for _, other := range retiring {
+			if other.sess.StreamCount() > 0 {
+				busy++
+			}
+		}
+		if len(kept) > 0 {
+			// Their idle ones are released as the paths are measured.
+			n.mu.Lock()
+			n.pathPeerLocked(key)
+			n.mu.Unlock()
 		}
 		if best == c && busy > maxDraining {
 			// Better, but taking it would leave too much going away. One

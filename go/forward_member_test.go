@@ -282,7 +282,13 @@ func TestMemberForwardedLimit(t *testing.T) {
 // waitLong polls condition for up to 30 s.
 func waitLong(t *testing.T, what string, condition func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	waitUntil(t, what, 30*time.Second, condition)
+}
+
+// waitUntil polls condition for up to d.
+func waitUntil(t *testing.T, what string, d time.Duration, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
 	for !condition() {
 		if time.Now().After(deadline) {
 			t.Fatal(what)
@@ -293,7 +299,8 @@ func waitLong(t *testing.T, what string, condition func() bool) {
 
 // Two members connected through a Node move to a peer-to-peer path, which
 // the one with the lower key offers, and the forwarded connection goes
-// away on both ends.
+// away on both ends: kept as an alternate while measured, it is let go
+// once found no faster (PathRTT).
 func TestMembersUpgradeToPeerToPeer(t *testing.T) {
 	m := newMemberMesh(t, true)
 	connectForwardTest(t, m.a, m.x)
@@ -304,7 +311,7 @@ func TestMembersUpgradeToPeerToPeer(t *testing.T) {
 	for _, side := range []struct{ from, to *device }{{m.a, m.b}, {m.b, m.a}} {
 		waitLong(t, "no peer-to-peer path", func() bool { return side.from.net.Path(side.to.kp.Public).Kind == "direct" })
 	}
-	waitLong(t, "the forwarded connection stayed", func() bool {
+	waitUntil(t, "the forwarded connection stayed", DefaultPathRTT().Window+alternateIdle+30*time.Second, func() bool {
 		select {
 		case <-forwarded.Done():
 			return true

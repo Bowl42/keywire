@@ -99,6 +99,11 @@ type Conn struct {
 	// established the connection as end-to-end loopback.
 	mode     CompressionMode
 	loopback bool
+	// rtts are the round trips the Network measured, and pathUsed when
+	// this side last sent new streams on it, or it was made; both under
+	// the Network's mu.
+	rtts     rttWindow
+	pathUsed time.Time
 }
 
 func newConn(path msgPath, hs *noise.Handshake, peer Peer, dialer bool, l Limits, roster *Roster, setup ...func(*Conn, *mux.Config)) *Conn {
