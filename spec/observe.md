@@ -298,7 +298,7 @@ through it:
 
 | Name | Spans | Classes |
 |---|---|---|
-| `state.authorize` | one authorization check as the request waits for it: `queued` (time waiting for an Authorizing slot, as an end attribute), then the callback; the request's wait ends at AuthorizeTimeout even if the callback runs on | `ok`, `refused`, `busy` (AuthorizeQueue), `timeout` |
+| `state.authorize` | one authorization check as the request waits for it: `queued` (time waiting for an Authorizing slot, as an end attribute), then the callback; the request's wait ends at AuthorizeTimeout even if the callback runs on. It runs under the State's own context, as authorization always has, so it is not a child of `state.serve` (nor of the opener's trace) but has it in `Links` | `ok`, `refused`, `busy` (AuthorizeQueue), `timeout` |
 | `state.authorize.callback` | the application's `Authorize` callback, to its return, even past the request's timeout; a `Root` with its `state.authorize` in `Links` | `ok`, `refused`, `error` (panic included) |
 | `state.admit` | the registration's `Admit` | `ok`, `rejected`, `error` |
 | `state.payload` | reading the payload after admission | `ok`, `timeout`, `transport`, `protocol`, `refused` |
