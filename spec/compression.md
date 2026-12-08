@@ -19,7 +19,8 @@ section.
 | Bit | Value | Feature |
 |---|---|---|
 | 0 | 1 | stream encodings, with encoding 1 (deflate), this document |
-| 1-63 | | reserved; a side ignores bits it does not know |
+| 1 | 2 | measured paths: between two owner Nodes, a Node-forwarded connection below the best is retired only by its dialer (paths.md, Measured paths) |
+| 2-63 | | reserved; a side ignores bits it does not know |
 
 Where the features travel, by handshake (handshake.md, guest.md):
 
@@ -43,7 +44,8 @@ Where the features travel, by handshake (handshake.md, guest.md):
   force a connection without compression.
 - Relay sessions (pattern `0x04`) and a relay's links carry no application
   streams and state no features.
-- *Informative:* in Go, `Config.DisableCompression` has a device state no
+- *Informative:* in Go, `Config.DisableCompression` has a device leave
+  out bit 0, and `Config.PathRTT.Disabled` bit 1; with both it states no
   features, as an implementation without this section. In TypeScript a
   device states the feature only when the application registers the codec
   from the separate entry point `@bowl42/keywire/compress` (the `compression`

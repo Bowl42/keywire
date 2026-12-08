@@ -191,12 +191,15 @@ rules decide which connections carry them.
   *relayed* when a relay does, as both ends see it. Direct ranks above
   forwarded, forwarded above relayed.
 - **New streams:** a side opens them on a connection on which no GOAWAY
-  has been sent or received and that is not silent: of those, the best
-  class, and of equal classes the newest.
+  has been sent or received and that is not silent: of those, the one it
+  chose by measured round trip (Measured paths, below) while it stays
+  usable, and otherwise the best class, and of equal classes the newest
+  (the **class rule**).
 - **Between two owner Nodes**, each one process with its key, a side
   ranks its connections to the other by class, then by handshake hash
   (handshake.md) compared as unsigned bytes, the greater first, and sends
-  GOAWAY (mux.md) on every one but the highest. Before ranking after a new
+  GOAWAY (mux.md) on every one but the highest, alternates aside (Measured
+  paths). Before ranking after a new
   connection, it checks with a PING that the older ones still answer, so
   that a dead one is closed rather than kept. Both sides rank alike and so
   keep the same connection.
@@ -204,7 +207,7 @@ rules decide which connections carry them.
   key, such as browser tabs, only the side that dialed retires, and only
   connections it made: those below the best of all its connections to the
   peer, whichever side made that one (such as a peer-to-peer path the peer
-  offered over this side's forwarded connection).
+  offered over this side's forwarded connection), alternates aside.
 - A connection made while a better one is being chosen, such as a later
   winner of a race, is ranked like any other rather than closed: closing
   it could leave the peer, which ranked it first, with neither.
@@ -217,6 +220,69 @@ rules decide which connections carry them.
   open for its last roster sync: no new stream or forward takes it, it is
   not ranked, and the Go API counts it as gone (`Connected`, `Peers`,
   `Path`, `Watch`).
+
+### Measured paths
+
+<!-- Source: go/path_rtt.go, go/peer.go (retire, primaryLocked), go/features.go -->
+
+A direct path is not always the fastest: a slow direct path may lose to
+one forwarded through a Node both ends reach quickly. So a side measures
+the connections it holds to a peer it uses, brings up forwarded ones
+beside the one in use, and moves new streams to one measured clearly
+faster. Each side measures and chooses alone: the two may send on
+different connections, and neither needs the other's choice. Which
+connections close stays decided by the rules above, both ends alike.
+
+- **Round trip:** a connection's round trip is the median of its last
+  **5** PING round trips (mux.md), once it has **3**. A sample far off
+  either way, as behind a burst of data, moves it little.
+- **Clearly faster:** a round trip at least **20 ms** and at least **30%**
+  below that of the connection new streams take.
+- **Moving:** a side compares its usable connections to a peer every
+  **2 s**. New streams move to the fastest once it has been clearly faster
+  at every comparison for **10 s**, and then stay on it until another is
+  clearly faster than it for 10 s, or until it goes away or goes silent,
+  when the class rule chooses again. Streams already open stay on their
+  connection whatever new streams take, and a connection that carries any
+  is not let go (below): moving loses nothing.
+- **In use:** a peer to which the side opened a stream in the last
+  **5 min**. A choice lapses, back to the class rule, once its peer is not
+  in use.
+- **Alternates:** a Node-forwarded connection (Forwarding through a Node)
+  a side dialed itself, below the best, is an **alternate** while its peer
+  is in use: the side keeps at most **2** to a peer, the newest, rather
+  than retire them, and retires the others as above. It has an alternate
+  go away once that carries no stream and has been neither chosen nor the
+  connection new streams take for **30 s** (the window and 20 s more).
+- **Between two owner Nodes**, alternates are kept only on connections
+  with feature bit 1, measured paths (compression.md), which both sides
+  state: on such a connection, a Node-forwarded connection below the best
+  is retired only by the side that dialed it, and the other leaves it be.
+  A connection without the bit, as with an implementation older than this
+  section, is ranked and retired as above by both sides, and a side brings
+  up no forwarded path to a peer whose best connection lacks it. Between
+  other devices, where only the dialer retires, no feature is needed.
+- **Bringing up forwarded paths:** while a peer is in use and the
+  connection new streams take has a round trip, a side with room for
+  alternates dials the peer through the Nodes it holds connections to
+  (Forwarding through a Node), other than those its connections to the
+  peer already go through, and only those it reaches in less than a round
+  trip that would be clearly faster: a path through a Node takes at least
+  the round trip to it. It tries those it reaches fastest, as many as it
+  has room for, at most **4** dials at once in all; and looks again
+  after **5 min**, then after a wait doubling to **1 h** while nothing
+  faster is found, jittered by ±20%. A peer in use again after its choice
+  lapsed is looked at at once.
+- **Measuring:** while a side holds several usable connections to a peer
+  it uses, it PINGs each every **2 s** (mux.md), as it does an owner Node
+  anyway, sending none while one sent in the last 4 s is unanswered. On
+  each connection that is a PING and a PONG of 10 bytes each way every
+  2 s, 26 with the Noise tag.
+- *Informative:* the thresholds are an application's (Go
+  `Config.PathRTT`, TypeScript `ClientOptions.pathRtt`): how many
+  alternates (at most 4), the gain in ms and in percent (at most 90), and
+  the window (at least 2 s); or none of this at all, as before it.
+  TypeScript runs no owner Node and states no bit 1.
 
 *Informative (Go).* Dialing a device by key:
 

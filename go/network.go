@@ -279,10 +279,15 @@ type Config struct {
 	RelayPairing RelayPairing
 	// Limits bound the Network's work; a zero field takes its default.
 	Limits Limits
-	// DisableCompression has this device state no features in its
-	// handshakes: no stream of its connections is compressed, and on the
-	// wire it is as a device without compression (spec/compression.md).
+	// DisableCompression has this device leave stream encodings out of
+	// the features it states in its handshakes: no stream of its
+	// connections is compressed, and on the wire it is as a device without
+	// compression (spec/compression.md). With PathRTT.Disabled too, it
+	// states no features at all.
 	DisableCompression bool
+	// PathRTT tunes how new streams to a peer move between its paths by
+	// measured round-trip time.
+	PathRTT PathRTT
 	// Compression chooses what this device compresses of what it sends on
 	// streams that ask for compression: CompressAuto (the zero value) all
 	// of it except on a connection established as end-to-end loopback,
@@ -371,17 +376,22 @@ type Network struct {
 	feeds   []*RoleFeed
 	// admitted is the digest of the roster's admissions the feeds last
 	// took (admissions), under feedsMu.
-	admitted     [32]byte
-	guestEpoch   uint64
-	unwatch      func()
-	forward      forwarding
-	rtcSetups    atomic.Int32
-	rtcOffers    atomic.Int32
-	portmap      *portMapper
-	inviteBusy   map[[16]byte]bool
-	peers        *peerDialer
-	relays       *relayClient
-	nextConn     uint64
+	admitted   [32]byte
+	guestEpoch uint64
+	unwatch    func()
+	forward    forwarding
+	rtcSetups  atomic.Int32
+	rtcOffers  atomic.Int32
+	portmap    *portMapper
+	inviteBusy map[[16]byte]bool
+	peers      *peerDialer
+	relays     *relayClient
+	nextConn   uint64
+	// paths are the peers whose paths are measured, under mu.
+	paths map[Key]*pathPeer
+	// pathDials counts the dials bringing up alternates, at most
+	// maxPathDials.
+	pathDials    atomic.Int32
 	syncChanged  chan struct{}
 	syncDebounce time.Duration
 	syncInterval time.Duration
@@ -412,6 +422,9 @@ func New(cfg Config) (*Network, error) {
 		return nil, errors.New("keywire: Config.Approve is required with Invites")
 	}
 	if err := cfg.Limits.normalize(); err != nil {
+		return nil, err
+	}
+	if err := cfg.PathRTT.normalize(cfg.Limits.PeerConns); err != nil {
 		return nil, err
 	}
 	if cfg.Compression > CompressForce {
@@ -452,6 +465,7 @@ func New(cfg Config) (*Network, error) {
 		inviteBusy:   map[[16]byte]bool{},
 		dialing:      map[Key]*dialing{},
 		watchers:     map[chan struct{}]struct{}{},
+		paths:        map[Key]*pathPeer{},
 		syncChanged:  make(chan struct{}, 1),
 		syncDebounce: rosterSyncDebounce,
 		syncInterval: rosterSyncInterval,
@@ -476,6 +490,9 @@ func New(cfg Config) (*Network, error) {
 	if n.peers != nil {
 		go n.dialPeers()
 		go n.watchPaths()
+	}
+	if !cfg.PathRTT.Disabled {
+		go n.measurePaths()
 	}
 	go n.syncChanges()
 	go n.checkAdmission()
@@ -613,6 +630,7 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 	c.order = n.nextConn
 	c.net = n
 	c.since = time.Now()
+	c.pathUsed = c.since
 	n.conns[c] = accepted || c.Peer().Role != 0
 	if c.observer != nil {
 		c.upObserved()

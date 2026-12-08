@@ -240,7 +240,8 @@ keywire defines, on service 16 by default.
 ## Keepalive and timeouts
 
 - Each side sends a PING with 8 random bytes when the session starts and
-  every **15 s**, or every **2 s** when the peer is an owner Node. The
+  every **15 s**, or every **2 s** when the peer is an owner Node or the
+  side measures the connection (paths.md, Measured paths). The
   receiver answers with PONG echoing the most recent PING's bytes; a PONG
   that matches no outstanding PING is ignored. A side need not ping at all
   (a hibernating relay does not, relay.md) but MUST answer.

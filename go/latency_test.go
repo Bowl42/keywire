@@ -23,7 +23,9 @@ type latencyRecords struct {
 	closed  chan struct{}
 	once    *sync.Once
 	delay   time.Duration
-	drop    atomic.Bool
+	// delays, if set, gives each record's delay instead.
+	delays func() time.Duration
+	drop   atomic.Bool
 }
 
 func (r *latencyRecords) ReadRecord(ctx context.Context) ([]byte, error) {
@@ -50,9 +52,12 @@ func (r *latencyRecords) WriteRecord(ctx context.Context, b []byte) error {
 	if r.drop.Load() {
 		return nil
 	}
-
+	delay := r.delay
+	if r.delays != nil {
+		delay = r.delays()
+	}
 	select {
-	case r.out <- latencyRecord{data: append([]byte(nil), b...), arrives: time.Now().Add(r.delay)}:
+	case r.out <- latencyRecord{data: append([]byte(nil), b...), arrives: time.Now().Add(delay)}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -68,10 +73,17 @@ func (r *latencyRecords) Close() error {
 
 func latencyConn(t *testing.T, n *Network, peer Peer, delay time.Duration, via string) (*Conn, *latencyRecords) {
 	t.Helper()
+	return latencyConnWith(t, n, peer, func() time.Duration { return delay }, via)
+}
+
+// latencyConnWith is latencyConn with each record from the peer delayed
+// by delays, called by one writer at a time.
+func latencyConnWith(t *testing.T, n *Network, peer Peer, delays func() time.Duration, via string) (*Conn, *latencyRecords) {
+	t.Helper()
 	a, b := make(chan latencyRecord, 16), make(chan latencyRecord, 16)
 	closed, once := make(chan struct{}), &sync.Once{}
 	local := &latencyRecords{in: a, out: b, closed: closed, once: once}
-	remote := &latencyRecords{in: b, out: a, closed: closed, once: once, delay: delay}
+	remote := &latencyRecords{in: b, out: a, closed: closed, once: once, delays: delays}
 	cfg := mux.Config{MaxStreams: 256, AcceptBacklog: 32, KeepAlive: keepAliveFor(peer, 15*time.Second), Timeout: 45 * time.Second, StallTimeout: 30 * time.Second, ServiceTimeout: serviceTimeout}
 	c := &Conn{tracked: make(chan struct{}), peer: peer, via: via, sync: newRosterSync(n.cfg.Roster), dialer: true}
 	cfg.Services[1] = c.sync.serve

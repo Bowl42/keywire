@@ -18,14 +18,22 @@ import (
 const (
 	// featureEncodings is stream encodings, with deflate.
 	featureEncodings uint64 = 1 << 0
+	// featureAlternates is measured paths: between two owner Nodes, a
+	// Node-forwarded connection below the best is retired only by the
+	// side that dialed it (spec/paths.md, Measured paths).
+	featureAlternates uint64 = 1 << 1
 )
 
 // features are those this device states.
 func (c *Config) features() uint64 {
-	if c.DisableCompression {
-		return 0
+	var f uint64
+	if !c.DisableCompression {
+		f |= featureEncodings
 	}
-	return featureEncodings
+	if !c.PathRTT.Disabled {
+		f |= featureAlternates
+	}
+	return f
 }
 
 // replyFeatures are those a responder states: its own, to a dialer that
