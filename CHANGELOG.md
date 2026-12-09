@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.5
 
 - Keep live streams across a path that is slow for a moment, in Go and
   TypeScript. A liveness probe (after a network change, or before ranking
