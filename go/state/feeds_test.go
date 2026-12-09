@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -608,4 +609,134 @@ func TestFeedTailMatchesTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("written again")
+}
+
+// A Node follows its own feed as a peer does: pushed in order as updates
+// commit, nothing of an update rolled back, from a head read beside its
+// rows exactly what followed them, and told what retention dropped past
+// its cursor.
+func TestFeedLocalSubscription(t *testing.T) {
+	s := feedState(t, Options{}, Feed{Name: "events", Access: NoPeers, MaxEntries: 3})
+	appendTo(t, s, "events", "a")
+	fs, err := s.SubscribeFeed(t.Context(), "events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fs.Close() }()
+	if b := nextFeed(t, fs); !b.Reset || !b.Synced || entriesOf(b) != "1=a" {
+		t.Fatalf("first batch %+v", b)
+	}
+	if err := s.Update(t.Context(), func(tx Tx) error {
+		if _, err := tx.Append("events", []byte("lost")); err != nil {
+			return err
+		}
+		return errors.New("roll back")
+	}); err == nil {
+		t.Fatal("rolled back update committed")
+	}
+	appendTo(t, s, "events", "b", "c")
+	if b := nextFeed(t, fs); b.Reset || b.Missed != 0 || !b.Synced || entriesOf(b) != "2=b 3=c" {
+		t.Fatalf("pushed %+v", b)
+	}
+
+	// State and head read at one point; appends come before the reader
+	// subscribes and after.
+	var at FeedCursor
+	var row []byte
+	if err := s.Update(t.Context(), func(tx Tx) error {
+		if err := tx.Put("tasks", "x", []byte("1")); err != nil {
+			return err
+		}
+		var err error
+		if row, _, err = tx.Get("tasks", "x"); err != nil {
+			return err
+		}
+		at, err = tx.FeedHead("events")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	appendTo(t, s, "events", "d")
+	from, err := s.SubscribeFeed(t.Context(), "events", &at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = from.Close() }()
+	appendTo(t, s, "events", "e")
+	var got []string
+	for len(got) < 2 {
+		b := nextFeed(t, from)
+		if b.Reset || b.Missed != 0 {
+			t.Fatalf("from the head %+v", b)
+		}
+		got = append(got, strings.Fields(entriesOf(b))...)
+	}
+	if string(row) != "1" || strings.Join(got, " ") != "4=d 5=e" {
+		t.Fatalf("from the head %q", got)
+	}
+
+	// A cursor retention passed is told how far, then goes on from the
+	// start.
+	old, err := s.SubscribeFeed(t.Context(), "events", &FeedCursor{Epoch: at.Epoch, Seq: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := nextFeed(t, old); b.Reset || b.Missed != 1 || entriesOf(b) != "3=c 4=d 5=e" || !b.Synced {
+		t.Fatalf("below the start %+v", b)
+	}
+	if c, ok := old.Cursor(); !ok || c.Seq != 5 {
+		t.Fatalf("cursor %+v", c)
+	}
+	_ = old.Close()
+	if _, err := old.Next(t.Context()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Next after Close: %v", err)
+	}
+
+	if _, err := s.SubscribeFeed(t.Context(), "nope", nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("undeclared feed: %v", err)
+	}
+}
+
+// A local feed subscription ends with its context, a Next waiting
+// included, and leaves no goroutine, wake channel or tail behind.
+func TestFeedLocalSubscriptionEndsWithItsContext(t *testing.T) {
+	s := feedState(t, Options{}, events)
+	appendTo(t, s, "events", "a")
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithCancel(t.Context())
+	fs, err := s.SubscribeFeed(ctx, "events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextFeed(t, fs)
+	done := make(chan error, 1)
+	go func() {
+		_, err := fs.Next(context.Background())
+		done <- err
+	}()
+	waitFor(t, func() bool { return wakers(s) == 1 })
+	cancel()
+	if err := wait(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Next after cancel: %v", err)
+	}
+	if _, err := fs.Next(t.Context()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Next after its end: %v", err)
+	}
+	waitFor(t, func() bool { return runtime.NumGoroutine() <= before })
+	s.tails.mu.RLock()
+	tails := len(s.tails.m)
+	s.tails.mu.RUnlock()
+	if n := wakers(s); n != 0 || tails != 0 {
+		t.Fatalf("%d wake channels and %d tails left", n, tails)
+	}
+	// A context ended before Next is called ends it too.
+	ctx, cancel = context.WithCancel(t.Context())
+	fs, err = s.SubscribeFeed(ctx, "events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := fs.Next(t.Context()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Next after cancel: %v", err)
+	}
 }

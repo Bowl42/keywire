@@ -17,11 +17,13 @@ var ErrFeedStalled = errors.New("keywire: the Node cut off a feed subscription t
 // maxFeedTime bounds a feed entry's TimeMs on the wire: 2^53-1.
 const maxFeedTime = 1<<53 - 1
 
-// FeedSubscription follows one feed on a Node. It is used from one
-// goroutine.
+// FeedSubscription follows one feed: on another Node (Client.SubscribeFeed)
+// or in this Node's own store (State.SubscribeFeed), with the same
+// batches. It is used from one goroutine.
 type FeedSubscription struct {
 	x      *conv
 	cl     *Client
+	local  *localFeed
 	first  bool
 	cursor FeedCursor
 	have   bool
@@ -67,6 +69,14 @@ func (fs *FeedSubscription) Cursor() (FeedCursor, bool) { return fs.cursor, fs.h
 // Next returns the next batch. An error ends the subscription; the
 // reader subscribes again from Cursor.
 func (fs *FeedSubscription) Next(ctx context.Context) (result FeedBatch, resultErr error) {
+	if fs.local != nil {
+		b, err := fs.local.next(ctx, fs.first, fs.cursor, fs.have)
+		if err != nil {
+			return FeedBatch{}, err
+		}
+		fs.first, fs.cursor, fs.have = false, b.Cursor, true
+		return b, nil
+	}
 	if fs.x.observation != nil {
 		defer func() {
 			var bytes int64
@@ -106,8 +116,12 @@ func (fs *FeedSubscription) Next(ctx context.Context) (result FeedBatch, resultE
 	return b, nil
 }
 
-// Close ends the subscription.
+// Close ends the subscription; a local one's Next returns ErrClosed.
 func (fs *FeedSubscription) Close() error {
+	if fs.local != nil {
+		fs.local.end(ErrClosed)
+		return nil
+	}
 	err := fs.x.st.Close()
 	if fs.x.observation != nil {
 		fs.x.observation.finish(err)

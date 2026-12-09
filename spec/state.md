@@ -866,6 +866,15 @@ more, and an append never waits for any reader. A subscriber that leaves
 a batch untaken for FeedStall (30 s) is cut off: the Node resets the
 stream with code 3, and the reader subscribes again from its cursor.
 
+**Following locally.** The Node follows a feed of its own store as a
+peer subscribes to it (`State.SubscribeFeed`): the same batches, from the
+same cursors, unfiltered, with no connection and no Access or
+`Authorize` check. Each batch is read when the reader asks for the next,
+on its own goroutine, so nothing is queued for it and nothing cuts it
+off for lagging; it ends when its context ends, when it is closed, or on
+the first error. With a cursor from `Tx.FeedHead`, a Node reads its state
+and follows what is appended after it, missing and repeating nothing.
+
 **Tails.** The State keeps, for each feed some subscription follows, the
 feed's meta and last entries as its last committed update left them, set
 after the commit and before the feed's subscribers are woken: at most 64
@@ -1144,6 +1153,11 @@ type FeedBatch struct {
 // ReadFeed reads a feed on this Node, unfiltered: from nil starts at its
 // start; limit 1 to PageEntries.
 func (s *State) ReadFeed(ctx context.Context, feed string, from *FeedCursor, limit int) (FeedBatch, error)
+// SubscribeFeed follows a feed on this Node, unfiltered, as a peer's
+// subscription does: nil starts at its start, with a reset. Read by
+// Next on the caller's goroutine; ends with ctx, Close (Next then returns
+// ErrClosed) or the first error.
+func (s *State) SubscribeFeed(ctx context.Context, feed string, from *FeedCursor) (*FeedSubscription, error)
 
 // A client of another device's State: it opens one stream per request
 // through its Opener and has no outbox; a request whose stream fails is
@@ -3359,6 +3373,11 @@ Further cases:
   resets under a new epoch), `FeedHeadInTheTransaction` (a feed not held
   is at 0 under the epoch a read names; own appends seen; a reader from a
   head read beside a row write is sent exactly what followed),
+  `FeedLocalSubscription` (the Node's own: pushed in order, a rolled
+  back append never sent, from a head read beside a row exactly what
+  followed, `missed` below the start, `ErrClosed` after Close),
+  `FeedLocalSubscriptionEndsWithItsContext` (a waiting Next ends; no
+  goroutine, wake channel or tail left),
   `FeedReaderBelowTheStartIsTold` (by count
   and by age, the sweep included: `missed` and entries from the start),
   `FeedFilterWithholdsEntries` (two readers each see only their entries,
