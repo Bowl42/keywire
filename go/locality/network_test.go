@@ -37,6 +37,17 @@ func TestNativeDiscoveryAndPacketDestination(t *testing.T) {
 	if !local.IsValid() {
 		t.Skip("no usable LAN address")
 	}
+	// The group's port is shared with any application on this machine that
+	// serves discovery, and the kernel hands a shared port's unicast to one
+	// socket only: use a port of the test's own.
+	free, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := free.LocalAddr().(*net.UDPAddr).Port
+	_ = free.Close()
+	defer func(p int) { group.Port = p }(group.Port)
+	group.Port = port
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	node, err := nodekit.Open(nodekit.MemoryIdentity(), keywire.MemoryRosterStore(), nodekit.Self{Name: "Synthetic"}, time.Now)
@@ -46,7 +57,7 @@ func TestNativeDiscoveryAndPacketDestination(t *testing.T) {
 	opts := Options{Network: node.Identity.Network, HostKey: node.Identity.Keypair.Public, Signer: node.Identity.Signer(), Roster: node.Roster, TCPPort: 18479}
 	closeServer, err := Serve(ctx, opts)
 	if err != nil {
-		t.Skipf("native discovery socket unavailable (multicast or port 4261): %v", err)
+		t.Skipf("native discovery socket unavailable (multicast or port %d): %v", group.Port, err)
 	}
 	defer closeServer()
 	proof, err := Find(ctx, keywire.Domain{}, opts.Network, opts.HostKey)
