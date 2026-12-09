@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Let a Node follow its own feeds as peers do, in Go (spec/state.md, 2.10
+  Head and Following locally): `State.SubscribeFeed` returns the same
+  `FeedSubscription` as `Client.SubscribeFeed`, with the same batches
+  (resets, `Missed`, `Synced`), unfiltered and without a connection; and
+  `Tx.FeedHead` reads a feed's head cursor in a transaction, so an update
+  can read state and the feed's position at one point and a reader follow
+  the feed from there, missing and repeating nothing. No wire change.
+
 ## 0.7.2
 
 - Choose the path to a peer by measured round trip, not only by class, in
