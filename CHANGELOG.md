@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.4
+
+- Fix a data race in Go `State.SubscribeFeed`: a context ending while the
+  subscription was set up could end it before it was complete.
+
 ## 0.7.3
 
 - Let a Node follow its own feeds as peers do, in Go (spec/state.md, 2.10
