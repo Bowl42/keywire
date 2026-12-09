@@ -120,8 +120,10 @@ type Session struct {
 	connLimit  uint64
 
 	pendingServices int
-	rosterOnly      bool
-	dispatch        []serviceDispatch
+	// kept counts the open streams marked with Keep.
+	kept       int
+	rosterOnly bool
+	dispatch   []serviceDispatch
 
 	accept chan *Stream
 	done   chan struct{}

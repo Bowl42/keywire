@@ -755,12 +755,15 @@ export class Conn {
   openStream(options?: StreamOptions): Stream {
     const st = this.#session.openServiceStream(0, options?.compress === true);
     st.peer = this.peer;
+    // The application's streams outlive a missed liveness probe.
+    st.keep();
     return st;
   }
 
   async acceptStream(): Promise<Stream> {
     const st = await this.#session.acceptStream();
     st.peer = this.peer;
+    st.keep();
     return st;
   }
 
@@ -971,7 +974,10 @@ export function serveExtension(
   if (claimed.has(service))
     throw new Error(`keywire: extension service ${service} is claimed twice`);
   claimed.add(service);
-  sessions.get(conn)!.registerService(service, handler);
+  sessions.get(conn)!.registerService(service, (stream) => {
+    stream.keep();
+    handler(stream);
+  });
 }
 
 // openExtensionStream opens a stream of an extension service conn serves.
@@ -979,7 +985,9 @@ export function openExtensionStream(conn: Conn, service: number, options?: Strea
   checkExtensionService(service);
   if (!extensions.get(conn)?.has(service))
     throw new KeywireError("not-extension", `service ${service}`);
-  return sessions.get(conn)!.openServiceStream(service, options?.compress === true);
+  const st = sessions.get(conn)!.openServiceStream(service, options?.compress === true);
+  st.keep();
+  return st;
 }
 
 // serveGuestExtensions has conn, a guest's connection to a Node made with
@@ -992,7 +1000,10 @@ export function serveGuestExtensions(
   if (!guests.has(conn)) throw new Error("keywire: not a guest connection");
   const session = sessions.get(conn)!;
   for (let s = FIRST_EXTENSION_SERVICE; s <= LAST_EXTENSION_SERVICE; s++)
-    session.registerService(s, (stream) => handler(s, stream));
+    session.registerService(s, (stream) => {
+      stream.keep();
+      handler(s, stream);
+    });
 }
 
 // openGuestExtensionStream opens a stream of an extension service on
@@ -1004,7 +1015,9 @@ export function openGuestExtensionStream(
 ): Stream {
   checkExtensionService(service);
   if (!guests.has(conn)) throw new Error("keywire: not a guest connection");
-  return sessions.get(conn)!.openServiceStream(service, options?.compress === true);
+  const st = sessions.get(conn)!.openServiceStream(service, options?.compress === true);
+  st.keep();
+  return st;
 }
 
 // checkPairCredentials refuses credentials from a pairing unless every

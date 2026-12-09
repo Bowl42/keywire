@@ -201,7 +201,9 @@ rules decide which connections carry them.
   GOAWAY (mux.md) on every one but the highest, alternates aside (Measured
   paths). Before ranking after a new
   connection, it checks with a PING that the older ones still answer, so
-  that a dead one is closed rather than kept. Both sides rank alike and so
+  that a dead one is closed rather than kept; one that carries streams is
+  not closed for a missed answer (mux.md, Keepalive and timeouts), and,
+  silent, takes no new stream. Both sides rank alike and so
   keep the same connection.
 - **With any other device**, which may run as several processes sharing a
   key, such as browser tabs, only the side that dialed retires, and only

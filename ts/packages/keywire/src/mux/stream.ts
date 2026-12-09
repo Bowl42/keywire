@@ -76,6 +76,8 @@ export class Stream {
   peer: Bytes | undefined;
   queued = false;
   removed = false;
+  // kept marks a stream a liveness probe must not cut (keep).
+  kept = false;
   readonly #s: Session;
   readonly #signal = new Signal();
   #needOpen: boolean;
@@ -515,6 +517,13 @@ export class Stream {
       this.#signal.notify();
     }
     return this.closeWrite();
+  }
+
+  // keep marks the stream as one whose loss matters: it carries what the
+  // application wrote, or a whole connection. A session with such a stream
+  // open outlives a missed probe; only its idle timeout ends it.
+  keep(): void {
+    this.kept = true;
   }
 
   // reset aborts both directions; code is an integer from 0 to MAX_VARINT.

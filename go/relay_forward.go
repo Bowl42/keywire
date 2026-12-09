@@ -91,5 +91,9 @@ func (r *Relay) forward(s *relaySession, st *mux.Stream) {
 		st.Reset(CodeCancel)
 		return
 	}
-	pipeForward(s.conn, target.conn, st, path, r.done, r.observe)
+	// Why a forward ended explains a connection through the relay cut at
+	// both ends: "carrier" is the target's session ending, "requester"
+	// the requester's, "leg" either end resetting its leg.
+	ended := pipeForward(s.conn, target.conn, st, path, r.done, r.observe)
+	r.log("forward ended: "+ended, s.network)
 }

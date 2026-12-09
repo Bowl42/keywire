@@ -112,6 +112,8 @@ func dialGuestRelayPath(ctx context.Context, path msgPath, cfg Config, s Network
 	if t.Kind == TokenShare {
 		share = wire
 	}
+	// It carries a whole connection.
+	st.Keep()
 	c, err := dialGuestPath(ctx, newFramedStream(st), cfg, s, node, share, true)
 	if err != nil {
 		return nil, err

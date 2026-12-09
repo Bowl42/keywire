@@ -23,6 +23,18 @@ type ResetError = mux.ResetError
 // CodeCancel is the reset code for a stream abandoned without error.
 const CodeCancel = mux.CodeCancel
 
+// pathResetError ends a connection whose path, a stream of another
+// connection through a relay or a Node, was reset: by the relay or Node
+// as either leg ended, or by the far end as it closed. Its streams fail
+// with it, which names the connection rather than the stream; it still
+// unwraps to the *ResetError of the path.
+type pathResetError struct{ err error }
+
+func (e *pathResetError) Error() string {
+	return "keywire: connection lost, its relayed or forwarded path was reset: " + e.err.Error()
+}
+func (e *pathResetError) Unwrap() error { return e.err }
+
 // Conn is an authenticated, encrypted connection to one Peer.
 type Conn struct {
 	id        uint64
@@ -262,9 +274,16 @@ func (r *records) ReadRecord(ctx context.Context) ([]byte, error) {
 		b, err = r.path.ReadInto(ctx, r.borrow())
 	}
 	if err != nil {
+		var reset *mux.ResetError
+		pathReset := errors.As(err, &reset) && reset.Remote
+		if pathReset {
+			err = &pathResetError{err}
+		}
 		if r.terminal != nil {
 			reason := "transport"
 			switch {
+			case pathReset:
+				reason = "path_reset"
 			case errors.Is(err, wspath.ErrReplaced):
 				reason = "replaced"
 			case errors.Is(err, wspath.ErrIncompatibleVersion):

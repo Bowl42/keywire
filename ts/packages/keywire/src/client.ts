@@ -896,6 +896,8 @@ export class Client {
       }
       active++;
       this.#pending.active++;
+      // It carries a whole connection.
+      stream.keep();
       acceptPath(new FramedStream(stream), this.#acceptOptions()).then(
         (conn) => {
           this.#pending.active--;

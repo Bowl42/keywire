@@ -70,6 +70,8 @@ export async function forwardPath(
     if (reply[0] !== ForwardStatus.OK) throw forwardError(reply[0]!, target);
     clearTimeout(timer);
     opts.signal?.throwIfAborted();
+    // It carries a whole connection.
+    stream.keep();
     return new FramedStream(stream);
   } catch (e) {
     stream.reset(CODE_CANCEL);

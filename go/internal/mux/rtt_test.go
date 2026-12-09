@@ -114,6 +114,36 @@ func TestProbeTimeoutFailsSession(t *testing.T) {
 	})
 }
 
+// A missed probe must not cut the streams marked with Keep: it reports the
+// timeout and leaves the session to its idle Timeout.
+func TestProbeTimeoutKeepsSessionWithStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, _ := newPipe()
+		s := New(local, testConfig)
+		defer s.Close()
+		// An unmarked stream, such as a short exchange of the transport's
+		// own, keeps nothing.
+		if _, err := s.OpenStream(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		st, err := s.OpenStream(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Keep()
+		if err := s.Probe(context.Background(), 3*time.Second); !errors.Is(err, ErrTimeout) {
+			t.Fatal(err)
+		}
+		if s.Err() != nil || st.Failed() {
+			t.Fatalf("probe cut a session carrying a stream: %v", s.Err())
+		}
+		st.Reset(CodeCancel)
+		if err := s.Probe(context.Background(), 3*time.Second); !errors.Is(err, ErrTimeout) || !errors.Is(s.Err(), ErrTimeout) {
+			t.Fatalf("idle session survived a missed probe: %v, %v", err, s.Err())
+		}
+	})
+}
+
 func TestCancelledProbeLeavesSessionAlive(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		local, raw := newPipe()
