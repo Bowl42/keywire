@@ -808,7 +808,8 @@ export class Client {
     }
     const old = peer.current;
     const busy = [...peer.conns.keys()].filter(
-      (c) => c.goingAway && c.streams() > 0 && c !== old?.conn,
+      // One silent, kept only for what it carries, holds nothing back.
+      (c) => c.goingAway && c.streams() > 0 && !c.overdue && c !== old?.conn,
     ).length;
     if (this.#closed || !old || busy + (old.conn.streams() > 0 ? 1 : 0) > MAX_DRAINING) {
       result.conn.close();
@@ -862,6 +863,14 @@ export class Client {
     }
     void conn.wentAway.then(() => {
       if (peer.current?.conn === conn) this.#lost(peer, conn);
+    });
+    // Silent past idleTimeoutMs, kept only for the streams it carries
+    // (keptIdleTimeoutMs), it takes no new stream: those go another path
+    // while it waits for its own to come back. This device's goes away,
+    // to end once what it carries does.
+    conn.onOverdue(() => {
+      this.#lost(peer, conn);
+      if (this.#dialed.has(conn)) conn.goAway();
     });
     void conn.closed.then(() => {
       peer.conns.delete(conn);
@@ -1158,7 +1167,7 @@ export class Client {
     // Those this device made and has not retired, as alternates, serve
     // too.
     for (const [other, result] of peer.conns) {
-      if (other === conn || other.goingAway) continue;
+      if (other === conn || other.goingAway || other.overdue) continue;
       if (!next || improvesPath(next, result)) next = result;
     }
     if (next) this.#adopt(peer, next, true);

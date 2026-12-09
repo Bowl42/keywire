@@ -71,6 +71,10 @@ async function forward(relay: RelayCore, s: SessionState, st: Stream): Promise<v
       st.reset(CODE_CANCEL);
       return;
     }
+    // Both legs carry a whole connection between two devices: neither
+    // session ends for silence before keptIdleTimeoutMs while they do.
+    st.keep();
+    path.keep();
     await pipe(st, path, rest);
   } finally {
     target.incoming--;

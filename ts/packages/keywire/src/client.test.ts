@@ -27,6 +27,9 @@ const self = new Uint8Array(32).fill(9);
 interface FakeConn extends Conn {
   push(stream: Stream): void;
   peerGoesAway(): void;
+  // goesSilent has the fake's peer fall silent past idleTimeoutMs while it
+  // carries a kept stream.
+  goesSilent(): void;
 }
 
 // rtt gives each round-trip sample the fake's session takes, one each time
@@ -37,12 +40,22 @@ function fakeConn(peer: Uint8Array, rtt: () => number = () => 10): FakeConn {
   const away = Promise.withResolvers<void>();
   const takers: ((st: Stream) => void)[] = [];
   let going = false;
+  let silent = false;
+  const overdue: (() => void)[] = [];
   const conn = {
     peer,
     closed: closed.promise,
     wentAway: away.promise,
     get goingAway() {
       return going;
+    },
+    get overdue() {
+      return silent;
+    },
+    onOverdue: (f: () => void) => overdue.push(f),
+    goesSilent: () => {
+      silent = true;
+      for (const f of overdue) f();
     },
     goAway: vi.fn(() => {
       going = true;
@@ -226,6 +239,24 @@ test("a connection the Node went away on takes no new streams", async () => {
   await c.openStream(keyA);
   expect(conns).toHaveLength(2);
   expect(conns[1]!.openStream).toHaveBeenCalledOnce();
+  c.close();
+});
+
+test("a connection silent but kept for its streams takes no new stream, and is not closed", async () => {
+  const conns: FakeConn[] = [];
+  const c = client(async () => {
+    const conn = fakeConn(keyA);
+    conns.push(conn);
+    return conn;
+  });
+  await c.openStream(keyA);
+  conns[0]!.goesSilent();
+  await c.openStream(keyA);
+  expect(conns).toHaveLength(2);
+  expect(conns[1]!.openStream).toHaveBeenCalledOnce();
+  // This device made it: it goes away, to end once its streams do.
+  expect(conns[0]!.goAway).toHaveBeenCalledOnce();
+  expect(conns[0]!.close).not.toHaveBeenCalled();
   c.close();
 });
 

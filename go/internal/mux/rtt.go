@@ -53,8 +53,8 @@ func (s *Session) Silence() time.Duration {
 // not answer it: they show one direction alive, not the other. A timeout
 // fails the session, unless it carries a stream marked with Keep: a path
 // that is slow for a moment must not cut it, so Probe returns ErrTimeout
-// and leaves the session to its idle Timeout, which ends it only once it
-// has truly gone quiet.
+// and leaves the session to its KeptTimeout, which ends it only once it
+// has been quiet for long.
 func (s *Session) Probe(ctx context.Context, timeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err

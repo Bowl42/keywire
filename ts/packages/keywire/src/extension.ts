@@ -52,6 +52,10 @@ export interface ExtensionLink {
   // Go's Conn.Primary; others are extra paths, such as alternates being
   // measured. A link that does not say is its device's only one.
   primary?(): boolean;
+  // overdue says the connection has been silent past its idle timeout and
+  // is kept only for the streams it carries (Limits.keptIdleTimeoutMs):
+  // new work should take another. A link that does not say never is.
+  overdue?(): boolean;
   // openStream opens a stream of the extension's service; it throws
   // "not-extension" unless both devices are admitted, as Go's
   // OpenExtensionStream. options.compress asks for compression.
@@ -268,6 +272,7 @@ export function extensionLink(
     dialer,
     roles,
     ...(primary && { primary }),
+    overdue: () => conn.overdue,
     openStream: (options?: StreamOptions) => {
       if (!roles()) throw new KeywireError("not-extension", "the peer is not admitted");
       const st = openExtensionStream(conn, e.service, options);

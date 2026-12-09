@@ -83,6 +83,10 @@ func (r *Relay) forward(s *relaySession, st *mux.Stream) {
 		return
 	}
 	defer path.Reset(CodeCancel)
+	// Both legs carry a whole connection between two devices: neither
+	// session ends for silence before KeptIdleTimeout while they do.
+	st.Keep()
+	path.Keep()
 	if _, err := st.Write([]byte{byte(status)}); err != nil {
 		st.Reset(CodeCancel)
 		return

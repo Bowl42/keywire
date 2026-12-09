@@ -975,6 +975,23 @@ describe("a Remote's state", () => {
 });
 
 describe("a guest Remote", () => {
+  test("dials again once its connection is overdue, leaving that one to its streams", async () => {
+    const node = new TestNode();
+    const d = await client();
+    const conns: ReturnType<TestNode["guestConn"]>[] = [];
+    const r = d.state.guest(async () => {
+      const c = node.guestConn();
+      conns.push(c);
+      return c;
+    });
+    await expect.poll(() => r.state).toBe("connected");
+    conns[0]!.goesOverdue();
+    await expect.poll(() => conns.length).toBe(2);
+    await expect.poll(() => r.state).toBe("connected");
+    expect(conns[1]!.overdue).toBe(false);
+    r.close();
+  });
+
   test("tells each failed attempt, and wake tries again at once", async () => {
     const node = new TestNode();
     const d = await client();

@@ -17,13 +17,16 @@ func keepAliveFor(peer Peer, keepAlive time.Duration) time.Duration {
 }
 
 // silent reports a path to another Node that has heard nothing for
-// suspectAfter. It is not used while silent; once a new path is made, the
-// probe of older ones closes it if it is really gone.
+// suspectAfter, and a path to any device silent past its IdleTimeout and
+// kept open only by the streams it carries (KeptIdleTimeout). It is not
+// used while silent; once a new path is made, the probe of older ones
+// closes it if it is really gone and carries nothing that matters.
 func silent(c *Conn) bool {
-	return c.Peer().Role == RoleOwner && c.sess.Silence() > suspectAfter
+	return c.Peer().Role == RoleOwner && c.sess.Silence() > suspectAfter || c.sess.Overdue()
 }
 
-// watchPaths has the peer loop dial again as soon as a path goes silent.
+// watchPaths has the peer loop dial again as soon as a path goes silent,
+// and new streams take another path.
 func (n *Network) watchPaths() {
 	tick := time.NewTicker(nodeKeepAlive)
 	defer tick.Stop()

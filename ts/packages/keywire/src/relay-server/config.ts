@@ -53,6 +53,12 @@ export interface RelayConfig {
   // maxLifetimeMs ends every session this long after it began. Default
   // 24 h.
   maxLifetimeMs?: number;
+  // keptIdleTimeoutMs ends a session that is forwarding a connection only
+  // once its device has sent nothing for this long; one forwarding none
+  // ends after 45 s. A forward's two legs end together, when either
+  // device's session ends or either end resets its leg. Default 60 min,
+  // at least 45 s, as Go's RelayConfig.KeptIdleTimeout.
+  keptIdleTimeoutMs?: number;
   // services serve the services a Node opens to a relay (today
   // DISCOVERY_SERVICE alone) on the sessions of owners registering their
   // Node, keyed by service; keywire/relay-server/discovery implements
@@ -81,6 +87,10 @@ export type Limits = Required<
   >
 >;
 
+// RELAY_IDLE_TIMEOUT_MS ends a relay session that sent nothing for this
+// long, unless it forwards a connection (keptIdleTimeoutMs).
+export const RELAY_IDLE_TIMEOUT_MS = 45_000;
+
 const defaults: Limits = {
   pendingHandshakes: 64,
   sessions: 1024,
@@ -96,6 +106,7 @@ const defaults: Limits = {
   forwardsPerNode: 64,
   handshakeTimeoutMs: 10_000,
   maxLifetimeMs: 24 * 60 * 60_000,
+  keptIdleTimeoutMs: 60 * 60_000,
 };
 
 export function relayLimits(cfg: RelayConfig): Limits {
@@ -126,5 +137,7 @@ export function relayLimits(cfg: RelayConfig): Limits {
       throw new Error("keywire: relay limits must be integers of 0 or more");
     limits[key] = value === 0 ? defaults[key] : value;
   }
+  if (limits.keptIdleTimeoutMs < RELAY_IDLE_TIMEOUT_MS)
+    throw new Error("keywire: relay keptIdleTimeoutMs must be at least 45 s");
   return limits;
 }

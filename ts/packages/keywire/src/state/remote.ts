@@ -312,6 +312,10 @@ export interface Channel {
 interface Link {
   peer: Uint8Array;
   open(options?: StreamOptions): Stream;
+  // usable says new work may take the link: false while its connection is
+  // silent past its idle timeout and kept only for the streams it carries.
+  // Absent, it always may.
+  usable?(): boolean;
 }
 
 // COMPRESSIBLE are the requests whose answers the Node may compress, as
@@ -491,7 +495,7 @@ export class Remote {
 
   get state(): RemoteState {
     if (this.#closed) return "closed";
-    return this.#link ? "connected" : "waiting";
+    return this.#current() ? "connected" : "waiting";
   }
 
   // error is why the Remote closed itself, as the end of a guest's share;
@@ -564,13 +568,20 @@ export class Remote {
   }
 
   #current(): { link: Link; info: NodeInfo } | undefined {
-    return this.#link && this.#info ? { link: this.#link, info: this.#info } : undefined;
+    // An overdue link takes no new work; the Client's next one is adopted
+    // as it is made, and what the old one carries goes on meanwhile.
+    if (!this.#link || !this.#info || this.#link.usable?.() === false) return undefined;
+    return { link: this.#link, info: this.#info };
   }
 
   // linked is told of a link the State's extension runs on to this Node.
   linked(ext: ExtensionLink): void {
     if (this.#closed) return;
-    const link: Link = { peer: ext.peer, open: (o) => ext.openStream(o) };
+    const link: Link = {
+      peer: ext.peer,
+      open: (o) => ext.openStream(o),
+      usable: () => ext.overdue?.() !== true,
+    };
     this.#ext.set(ext, link);
     this.#adopt(link);
   }
@@ -679,11 +690,21 @@ export class Remote {
       }
       this.#guest = conn;
       const service = this.#s.service;
-      const link: Link = { peer: conn.peer, open: (o) => conn.openExtensionStream(service, o) };
+      const link: Link = {
+        peer: conn.peer,
+        open: (o) => conn.openExtensionStream(service, o),
+        usable: () => !conn.overdue,
+      };
+      // Silent past its idle timeout and kept only for the streams it
+      // carries, the connection takes no new work: the Remote dials again,
+      // and it goes away, to end once what it carries does.
+      const overdue = Promise.withResolvers<void>();
+      conn.onOverdue(() => overdue.resolve());
       this.#adopt(link);
-      await conn.closed;
+      await Promise.race([conn.closed, overdue.promise]);
       this.#drop(link);
       this.#guest = undefined;
+      if (conn.overdue) conn.goAway();
       if (this.#closed) return;
       if (this.versionFailure()) {
         // The Node answered in another version: back off, as from a

@@ -74,6 +74,14 @@ type Limits struct {
 	// IdleTimeout closes a connection whose peer has sent nothing for this
 	// long. Default 45 s.
 	IdleTimeout time.Duration
+	// KeptIdleTimeout takes IdleTimeout's place for a connection carrying
+	// a stream whose loss matters: an application or extension stream, or
+	// one carrying a whole connection. Silent past IdleTimeout, such a
+	// connection takes no new stream, which go another path, and is kept
+	// for those it carries until this long has passed without a record
+	// from the peer; only the transport failing ends it sooner. Default
+	// 60 min; it must not be shorter than IdleTimeout.
+	KeptIdleTimeout time.Duration
 	// StallTimeout closes a connection whose peer stops consuming while we
 	// have data for it, bounding how long its buffers stay full. Default
 	// 30 s.
@@ -119,7 +127,8 @@ const maxSTUN = 8
 
 // normalize gives each zero field its default and refuses negative ones,
 // and timings that cannot work: keepalives no more often than the idle
-// timeout, or a pairing idle no shorter than its whole wait.
+// timeout, a kept idle timeout shorter than it, or a pairing idle no
+// shorter than its whole wait.
 func (l *Limits) normalize() error {
 	d := DefaultLimits()
 	ints := []struct{ v, d *int }{
@@ -140,7 +149,7 @@ func (l *Limits) normalize() error {
 	}
 	durations := []struct{ v, d *time.Duration }{
 		{&l.HandshakeTimeout, &d.HandshakeTimeout}, {&l.PairTimeout, &d.PairTimeout}, {&l.PairIdle, &d.PairIdle},
-		{&l.KeepAlive, &d.KeepAlive}, {&l.IdleTimeout, &d.IdleTimeout}, {&l.StallTimeout, &d.StallTimeout},
+		{&l.KeepAlive, &d.KeepAlive}, {&l.IdleTimeout, &d.IdleTimeout}, {&l.KeptIdleTimeout, &d.KeptIdleTimeout}, {&l.StallTimeout, &d.StallTimeout},
 		{&l.CompressionIdle, &d.CompressionIdle},
 	}
 	for _, f := range durations {
@@ -160,6 +169,9 @@ func (l *Limits) normalize() error {
 	}
 	if l.KeepAlive >= l.IdleTimeout || l.PairIdle >= l.PairTimeout {
 		return errors.New("keywire: KeepAlive must be shorter than IdleTimeout, and PairIdle than PairTimeout")
+	}
+	if l.KeptIdleTimeout < l.IdleTimeout {
+		return errors.New("keywire: KeptIdleTimeout must not be shorter than IdleTimeout")
 	}
 	return nil
 }
@@ -181,6 +193,7 @@ func DefaultLimits() Limits {
 		PeerConns:            8,
 		KeepAlive:            15 * time.Second,
 		IdleTimeout:          45 * time.Second,
+		KeptIdleTimeout:      time.Hour,
 		RelayPairings:        4,
 		StreamWindow:         mux.StreamWindow,
 		ConnWindow:           mux.ConnWindow,

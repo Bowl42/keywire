@@ -521,7 +521,8 @@ export class Stream {
 
   // keep marks the stream as one whose loss matters: it carries what the
   // application wrote, or a whole connection. A session with such a stream
-  // open outlives a missed probe; only its idle timeout ends it.
+  // open outlives a missed probe, and a stall while the peer is silent; it
+  // ends for silence only after keptTimeoutMs.
   keep(): void {
     this.kept = true;
   }
