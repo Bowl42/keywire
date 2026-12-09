@@ -3,7 +3,7 @@ module github.com/Bowl42/keywire/go/otel
 go 1.27
 
 require (
-	github.com/Bowl42/keywire/go v0.7.2
+	github.com/Bowl42/keywire/go v0.7.3
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
