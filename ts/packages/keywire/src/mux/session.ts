@@ -37,10 +37,16 @@ export interface SessionConfig {
   // acceptBacklog bounds peer-opened streams not yet accepted.
   acceptBacklog: number;
   // keepAliveMs is the ping interval; the session closes after timeoutMs
-  // without any record from the peer. 0 sends no pings and sets no timer:
-  // the peer pings, and the owner checks silence().
+  // without any record from the peer, or, while it carries a stream marked
+  // with keep, after keptTimeoutMs (timeoutMs if shorter or absent). 0
+  // sends no pings and sets no timer: the peer pings, and the owner checks
+  // silence() against idleBound().
   keepAliveMs: number;
   timeoutMs: number;
+  keptTimeoutMs?: number;
+  // onOverdue, if set, is called each time the session becomes overdue
+  // (see overdue()), as a keepalive finds it so.
+  onOverdue?: () => void;
   // stallTimeoutMs closes the session when a writer waits this long for
   // connection credit: the peer is alive but not reading.
   stallTimeoutMs: number;
@@ -129,6 +135,7 @@ export class Session {
   #err: Error | undefined;
   #lastRecv = Date.now();
   #timer: ReturnType<typeof setInterval> | undefined;
+  #wasOverdue = false;
   #rtt: number | undefined;
   // #sample is the last round trip measured, and #samples how many were.
   #sample = 0;
@@ -237,6 +244,29 @@ export class Session {
     return Date.now() - this.#lastRecv;
   }
 
+  // kept counts the open streams marked with keep.
+  get kept(): number {
+    let n = 0;
+    for (const st of this.#streams.values()) if (st.kept) n++;
+    return n;
+  }
+
+  // idleBound is how long the peer may stay silent before the session
+  // ends: timeoutMs, or keptTimeoutMs while it carries a kept stream.
+  idleBound(): number {
+    return this.kept > 0
+      ? Math.max(this.#cfg.timeoutMs, this.#cfg.keptTimeoutMs ?? 0)
+      : this.#cfg.timeoutMs;
+  }
+
+  // overdue reports a session the peer has been silent on for longer than
+  // timeoutMs, kept open only by its streams marked with keep: it should
+  // take no new stream, while those it carries wait for the path to come
+  // back.
+  overdue(): boolean {
+    return !this.#err && this.silence() > this.#cfg.timeoutMs && this.kept > 0;
+  }
+
   // closed resolves with the reason once the session ends.
   get closed(): Promise<Error> {
     return this.#closed;
@@ -274,14 +304,14 @@ export class Session {
   // records from the peer do not answer it: they show one direction alive,
   // not the other. A timeout fails the session, unless it carries a stream
   // marked with keep: a path slow for a moment must not cut it, so the
-  // probe rejects and leaves the session to its idle timeout, which ends
-  // it once it has truly gone quiet.
+  // probe rejects and leaves the session to keptTimeoutMs, which ends it
+  // only once it has been quiet for long.
   probe(timeoutMs: number): Promise<void> {
     if (this.#err) return Promise.reject(this.#err);
     const deadline = performance.now() + timeoutMs;
     const timeout = () => {
       const probe = this.#probe;
-      if (probe && [...this.#streams.values()].some((st) => st.kept)) {
+      if (probe && this.kept > 0) {
         this.#probe = undefined;
         probe.reject(new SessionClosed("peer timed out"));
         return;
@@ -465,10 +495,17 @@ export class Session {
   }
 
   armStall(): void {
-    this.#stall ??= setTimeout(
-      () => this.fail(new SessionClosed("peer stopped reading")),
-      this.#cfg.stallTimeoutMs,
-    );
+    this.#stall ??= setTimeout(() => {
+      // A peer that sent nothing all along has not stopped reading: its
+      // path is silent. Carrying a kept stream, the session is the idle
+      // rule's to end; the stall is judged again once the peer is heard.
+      if (this.kept > 0 && this.silence() >= this.#cfg.stallTimeoutMs) {
+        this.#stall = undefined;
+        this.armStall();
+        return;
+      }
+      this.fail(new SessionClosed("peer stopped reading"));
+    }, this.#cfg.stallTimeoutMs);
   }
 
   // #wakeAll lets writers waiting for connection credit retry.
@@ -569,10 +606,13 @@ export class Session {
   }
 
   #keepAlive(): void {
-    if (Date.now() - this.#lastRecv > this.#cfg.timeoutMs) {
+    if (this.silence() > this.idleBound()) {
       this.fail(new SessionClosed("peer timed out"));
       return;
     }
+    const overdue = this.overdue();
+    if (overdue && !this.#wasOverdue) this.#cfg.onOverdue?.();
+    this.#wasOverdue = overdue;
     this.#sendPing();
   }
 

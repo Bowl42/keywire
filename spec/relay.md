@@ -255,7 +255,10 @@ all.
 <!-- Source: go/conn.go, go/network_watch.go, go/relay_server.go (wait), ts/packages/keywire/src/relay-server/relay.ts (connLimits, sweep), ts/packages/keywire/src/relay-server/config.ts -->
 
 A relay session follows mux.md: either side closes it after **45 s**
-without a record. A relay that runs continuously pings owner sessions every
+without a record, or, while it carries a forward (whose legs are kept
+streams at the relay), after **60 min** (`KeptIdleTimeout`,
+`keptIdleTimeoutMs`). A forward's legs end together, when either device's
+session ends or either end resets its leg; never for silence alone. A relay that runs continuously pings owner sessions every
 **2 s** and others every **15 s**. A relay host may instead **hibernate**:
 drop the relay from memory while its sessions are idle and restore them
 later, keys and stream state included, behind the same sockets. Such a
@@ -263,7 +266,8 @@ relay:
 
 - sends no PING, at the start of a session or after; devices MUST keep
   their own keepalive (they ping a relay every 15 s) and answer PINGs;
-- ends sessions silent for more than 45 s or past their lifetime at its
+- ends sessions silent for more than 45 s (60 min while forwarding) or
+  past their lifetime at its
   periodic sweep (about every minute), so a silent session may last up to
   about a minute longer;
 - keeps, for a relay with services, each registration's `id`, client

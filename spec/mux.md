@@ -245,14 +245,30 @@ keywire defines, on service 16 by default.
   receiver answers with PONG echoing the most recent PING's bytes; a PONG
   that matches no outstanding PING is ignored. A side need not ping at all
   (a hibernating relay does not, relay.md) but MUST answer.
-- A side closes the connection after **45 s** with no record from the peer.
+- A side closes the connection after **45 s** with no record from the peer
+  (the **idle timeout**), unless it carries a **kept** stream, one whose
+  loss matters: an application or extension stream, or one carrying a
+  whole connection (a forwarded or relayed path, at either end and at the
+  relay or Node joining its legs). A connection carrying one is closed
+  only after **60 min** with no record from the peer (the **kept idle
+  timeout**), the transport failing aside (the socket closing, a reset
+  from the peer, the relay ending the leg), which ends it at once. Both
+  are settings of each side (Go `Limits.IdleTimeout` and
+  `Limits.KeptIdleTimeout`, TypeScript `idleTimeoutMs` and
+  `keptIdleTimeoutMs`, a relay's `KeptIdleTimeout`); the kept one is never
+  the shorter. A side keeps pinging all along.
+- A connection silent past its idle timeout and kept only for its kept
+  streams is **overdue**: new streams take another path (paths.md), and
+  those it carries resume as the path comes back.
 - *Informative:* a side also closes it if it has had data waiting for
-  connection credit for **30 s** (the peer stopped reading), and fails it
-  when an explicit liveness probe gets no PONG within 3 s, unless it
-  carries a stream whose loss matters (an application or extension
-  stream, or one carrying a connection): that one is left to the 45 s
-  rule, so that a path slow for a moment cuts nothing. Other records from
-  the peer do not answer a probe.
+  connection credit for **30 s** (the peer stopped reading), though not
+  while the peer has been silent that long and the connection carries a
+  kept stream: a silent path is no peer that stopped reading, and that
+  one is left to the kept idle timeout. A side fails the connection when
+  an explicit liveness probe gets no PONG within 3 s, unless it carries a
+  kept stream: that one too is left to the kept idle timeout, so that a
+  path slow for a moment cuts nothing. Other records from the peer do not
+  answer a probe.
 
 ## Limits
 
@@ -265,6 +281,7 @@ keywire defines, on service 16 by default.
 | Service byte wait | 5 s | reset with code 1 |
 | Keepalive | 15 s (2 s to an owner) | |
 | Idle timeout | 45 s | |
+| Kept idle timeout | 60 min | while a kept stream is open |
 
 *Informative:* senders interleave streams in turns of at most 16 KiB, and
 place pending PING, PONG, RESET and WINDOW frames ahead of DATA in a record.

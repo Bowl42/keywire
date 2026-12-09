@@ -51,13 +51,29 @@ func (g *gatedConn) Read(p []byte) (int, error) {
 	return g.Conn.Read(p)
 }
 
-// relayTestConnectGated is relayTestConnect with the device's end of its
-// relay session behind a gate.
-func relayTestConnectGated(t *testing.T, r *Relay, n *Network) (*Conn, *gatedConn) {
+// pathGate holds both ends of a path: neither hears the other.
+type pathGate []*gatedConn
+
+func (g pathGate) hold() {
+	for _, c := range g {
+		c.hold()
+	}
+}
+
+func (g pathGate) release() {
+	for _, c := range g {
+		c.release()
+	}
+}
+
+// relayTestConnectGated is relayTestConnect with the device's relay
+// session behind a gate at both ends.
+func relayTestConnectGated(t *testing.T, r *Relay, n *Network) (*Conn, pathGate) {
 	t.Helper()
 	a, b := net.Pipe()
-	gate := newGatedConn(a)
-	local, remote := newFramedStream(gate), newFramedStream(b)
+	ga, gb := newGatedConn(a), newGatedConn(b)
+	gate := pathGate{ga, gb}
+	local, remote := newFramedStream(ga), newFramedStream(gb)
 	t.Cleanup(func() { _ = local.Close(); _ = remote.Close() })
 	result := make(chan *relaySession, 1)
 	go func() {

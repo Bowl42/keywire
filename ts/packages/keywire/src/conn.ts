@@ -139,6 +139,15 @@ export interface Limits {
   // idleTimeoutMs closes a connection whose peer has sent nothing for this
   // long, so that the device moves to another path soon. Default 10 s.
   idleTimeoutMs: number;
+  // keptIdleTimeoutMs takes idleTimeoutMs's place for a connection
+  // carrying a stream whose loss matters: an application or extension
+  // stream, or one carrying a whole connection. Silent past idleTimeoutMs,
+  // such a connection takes no new stream, which go another path, and is
+  // kept for those it carries until this long has passed without a record
+  // from the peer; only the transport failing ends it sooner. Default
+  // 60 min, as Go's Limits.KeptIdleTimeout; it must not be shorter than
+  // idleTimeoutMs.
+  keptIdleTimeoutMs: number;
   // stallTimeoutMs closes a connection whose peer stops consuming while we
   // have data for it. Default 30 s.
   stallTimeoutMs: number;
@@ -181,7 +190,8 @@ export interface Limits {
 
 // limitsOf is opts's limits, else the defaults. A zero field takes its
 // default; one that is negative or not an integer is refused, as are
-// keepalives no more often than the idle timeout, a pairing keepalive no
+// keepalives no more often than the idle timeout, a kept idle timeout
+// shorter than it, a pairing keepalive no
 // more often than its whole wait, or windows out of their range.
 export function limitsOf(opts: {
   limits?: Limits | undefined;
@@ -200,6 +210,8 @@ export function limitsOf(opts: {
     throw new RangeError(
       "keywire: keepAliveMs must be shorter than idleTimeoutMs, and pairKeepAliveMs than pairTimeoutMs",
     );
+  if (l.keptIdleTimeoutMs < l.idleTimeoutMs)
+    throw new RangeError("keywire: keptIdleTimeoutMs must not be shorter than idleTimeoutMs");
   if (
     l.streamWindow < STREAM_WINDOW ||
     l.streamWindow > MAX_STREAM_WINDOW ||
@@ -223,6 +235,8 @@ export const defaultLimits: Limits = {
   // reconnects over another before the person notices.
   keepAliveMs: 3_000,
   idleTimeoutMs: 10_000,
+  // A live stream, though, is kept through a long silence.
+  keptIdleTimeoutMs: 3_600_000,
   stallTimeoutMs: 30_000,
   streamWindow: STREAM_WINDOW,
   connWindow: CONN_WINDOW,
@@ -649,6 +663,9 @@ export class Conn {
   readonly #ciphers: { send: CipherState; recv: CipherState };
   readonly #receiving = { busy: true };
   readonly #away = Promise.withResolvers<void>();
+  // #overdue are onOverdue's listeners: the client's one for each
+  // connection it tracks.
+  readonly #overdue = new Set<() => void>();
   #onSettle: (() => void) | undefined;
   #settling = false;
 
@@ -679,6 +696,10 @@ export class Conn {
         acceptBacklog: limits.acceptBacklog,
         keepAliveMs: limits.keepAliveMs,
         timeoutMs: limits.idleTimeoutMs,
+        keptTimeoutMs: limits.keptIdleTimeoutMs,
+        onOverdue: () => {
+          for (const f of this.#overdue) f();
+        },
         stallTimeoutMs: limits.stallTimeoutMs,
         serviceTimeoutMs: SERVICE_TIMEOUT_MS,
         refuseApplication,
@@ -748,6 +769,25 @@ export class Conn {
   // silence is how long the peer has sent nothing, in ms.
   silence(): number {
     return this.#session.silence();
+  }
+
+  // idleBound is how long the peer may stay silent before the connection
+  // ends: idleTimeoutMs, or keptIdleTimeoutMs while it carries a stream
+  // whose loss matters.
+  idleBound(): number {
+    return this.#session.idleBound();
+  }
+
+  // overdue reports a connection silent past idleTimeoutMs that is kept
+  // only for the streams it carries: new streams should take another path.
+  get overdue(): boolean {
+    return this.#session.overdue();
+  }
+
+  // onOverdue has f called each time the connection becomes overdue, as a
+  // keepalive finds it so.
+  onOverdue(f: () => void): void {
+    this.#overdue.add(f);
   }
 
   // openStream opens an application stream; options.compress asks for it

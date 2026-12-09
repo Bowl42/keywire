@@ -234,7 +234,9 @@ export class TestNode {
 
   // guestConn is a guest's connection to the Node, as State.guest's
   // connect gives it, served as link serves a member's.
-  guestConn(): GuestConn {
+  // Its goesOverdue has it fall silent past its idle timeout while it
+  // carries a kept stream.
+  guestConn(): GuestConn & { goesOverdue(): void } {
     const [sa, sb] = testPair({ maxStreams: 64, acceptBacklog: 32 });
     this.#sessions.push(sb);
     const ended = Promise.withResolvers<Error | undefined>();
@@ -255,12 +257,21 @@ export class TestNode {
       ended.resolve(undefined);
     };
     this.#links.push({ link: { peer: this.key } as ExtensionLink, end });
-    return {
+    const conn = {
       peer: this.key,
       openExtensionStream: () => sa.openStream(),
       closed: ended.promise,
       close: end,
-    } as unknown as GuestConn;
+      overdue: false,
+      told: [] as (() => void)[],
+      onOverdue: (f: () => void) => conn.told.push(f),
+      goesOverdue: () => {
+        conn.overdue = true;
+        for (const f of conn.told) f();
+      },
+      goAway: () => {},
+    };
+    return conn as unknown as GuestConn & { goesOverdue(): void };
   }
 
   // streams counts the open streams of each link's session.

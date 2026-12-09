@@ -59,6 +59,12 @@ type RelayConfig struct {
 	ForwardsPerNode int
 	// HandshakeTimeout bounds each handshake. Default 10 s.
 	HandshakeTimeout time.Duration
+	// KeptIdleTimeout ends a session that is forwarding a connection only
+	// once its device has sent nothing for this long; one forwarding none
+	// ends after 45 s. A forward's two legs end together, when either
+	// device's session ends or either end resets its leg. Default 60 min,
+	// at least 45 s.
+	KeptIdleTimeout time.Duration
 	// MaxLifetime ends every session this long after it began; the device
 	// connects again. Default 24 h.
 	MaxLifetime time.Duration
@@ -133,6 +139,9 @@ func (c *RelayConfig) defaults() error {
 	if c.MaxLifetime == 0 {
 		c.MaxLifetime = 24 * time.Hour
 	}
+	if c.KeptIdleTimeout == 0 {
+		c.KeptIdleTimeout = DefaultLimits().KeptIdleTimeout
+	}
 	for service, svc := range c.Services {
 		if !slices.Contains(relayServices, service) {
 			return fmt.Errorf("keywire: service %d is not one a Node opens to a relay", service)
@@ -143,6 +152,9 @@ func (c *RelayConfig) defaults() error {
 	}
 	if c.GuestSessions < 1 || c.PairSessions < 1 || c.PairSessionsPerNode < 1 || c.PairsPerNodeMinute < 1 || c.PairLifetime < 0 || c.GuestSessionsPerNetwork < 1 || c.GuestSessionsPerGrantee < 1 || c.PendingHandshakes < 1 || c.Sessions < 1 || c.SessionsPerNetwork < 1 || c.ForwardsPerSession < 1 || c.ForwardsPerNode < 1 || c.HandshakeTimeout < 0 || c.MaxLifetime < 0 {
 		return errors.New("keywire: relay limits must be positive")
+	}
+	if c.KeptIdleTimeout < DefaultLimits().IdleTimeout {
+		return errors.New("keywire: relay KeptIdleTimeout must be at least 45 s")
 	}
 	return nil
 }

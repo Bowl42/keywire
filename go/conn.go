@@ -140,6 +140,7 @@ func newConn(path msgPath, hs *noise.Handshake, peer Peer, dialer bool, l Limits
 		AcceptBacklog:  l.AcceptBacklog,
 		KeepAlive:      keepAliveFor(peer, l.KeepAlive),
 		Timeout:        l.IdleTimeout,
+		KeptTimeout:    l.KeptIdleTimeout,
 		StallTimeout:   l.StallTimeout,
 		ServiceTimeout: serviceTimeout,
 		StreamWindow:   uint64(l.StreamWindow),

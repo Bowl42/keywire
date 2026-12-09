@@ -456,7 +456,9 @@ func (n *Network) primaryLocked(key Key) *Conn {
 
 // maxDraining bounds the connections to one peer going away while they
 // still carry streams: past it a better connection waits, closed, rather
-// than cut what they carry. Idle ones end at once.
+// than cut what they carry. Idle ones end at once, and overdue ones,
+// silent and kept only for what they carry (KeptIdleTimeout), do not
+// count.
 const maxDraining = 2
 
 // retire has the connections to c's peer below the best go away. Between
@@ -483,7 +485,10 @@ func (n *Network) retire(c *Conn) {
 		own := shared || c.dialer
 		switch {
 		case c.sess.GoingAway():
-			if own && c.sess.StreamCount() > 0 {
+			// One overdue, kept only for its streams, holds them
+			// until its path comes back or KeptIdleTimeout: it must not
+			// keep a working path from being taken meanwhile.
+			if own && c.sess.StreamCount() > 0 && !c.sess.Overdue() {
 				busy++
 			}
 		case silent(c):
@@ -553,7 +558,7 @@ func (n *Network) retire(c *Conn) {
 			kept = kept[:n.cfg.PathRTT.Alternates]
 		}
 		for _, other := range retiring {
-			if other.sess.StreamCount() > 0 {
+			if other.sess.StreamCount() > 0 && !other.sess.Overdue() {
 				busy++
 			}
 		}
@@ -588,8 +593,9 @@ func (n *Network) retire(c *Conn) {
 
 // capPeer closes the connections to key past PeerConns, before a new one
 // is probed or ranked, so that neither grows with them: first those that
-// carry no stream, oldest first, then those that do, and the one new
-// streams take and the best of all last.
+// carry no stream, oldest first, then those that carry only streams whose
+// loss does not matter, then those carrying one marked with Keep, silent
+// or not, and the one new streams take and the best of all last.
 func (n *Network) capPeer(key Key) {
 	n.mu.Lock()
 	var all, usable []*Conn
@@ -609,6 +615,8 @@ func (n *Network) capPeer(key Key) {
 	rank := func(c *Conn) int {
 		switch {
 		case c == primary || c == best:
+			return 3
+		case c.sess.KeptCount() > 0:
 			return 2
 		case c.sess.StreamCount() > 0:
 			return 1

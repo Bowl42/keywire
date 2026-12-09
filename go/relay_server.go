@@ -201,7 +201,9 @@ func (r *Relay) attachFrom(path msgPath, hs *noise.Handshake, network NetworkID,
 	if registers && len(r.cfg.Services) != 0 && peer.claim != nil {
 		session.registered = &RelaySession{Network: network, Node: peer.Node, Key: peer.Key, Name: peer.Name, From: from, Since: time.Now(), credentials: peer.claim.records}
 	}
-	c := newConn(path, hs, peer, false, DefaultLimits(), nil, func(c *Conn, cfg *mux.Config) {
+	limits := DefaultLimits()
+	limits.KeptIdleTimeout = r.cfg.KeptIdleTimeout
+	c := newConn(path, hs, peer, false, limits, nil, func(c *Conn, cfg *mux.Config) {
 		session.conn = c
 		// A relay is no application peer: what devices say to each other
 		// goes inside the connections it forwards.

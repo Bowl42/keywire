@@ -4,7 +4,7 @@ import { resolveDomain } from "../domain.ts";
 import { CODE_CANCEL } from "../mux/frame.ts";
 import type { Handshake } from "../noise/handshake.ts";
 import { admit, displaces, type RelayGuest, type RelayPeer } from "./admission.ts";
-import { type Limits, type RelayConfig, relayLimits } from "./config.ts";
+import { type Limits, RELAY_IDLE_TIMEOUT_MS, type RelayConfig, relayLimits } from "./config.ts";
 import { forwardService } from "./forward.ts";
 import { relayHandshake } from "./handshake.ts";
 import type { RelayRequest, RelayService } from "./service.ts";
@@ -207,7 +207,7 @@ export class Relay implements RelayCore {
       path,
       hs,
       peer.key,
-      connLimits(peer, passive),
+      connLimits(peer, passive, this.limits.keptIdleTimeoutMs),
       false,
       // A relay is no application peer: what devices say to each other goes
       // inside the connections it forwards.
@@ -272,7 +272,7 @@ export class Relay implements RelayCore {
         path,
         s.conn,
         s.peer.key,
-        connLimits(s.peer, true),
+        connLimits(s.peer, true, this.limits.keptIdleTimeoutMs),
         false,
         true,
       ).catch(() => undefined);
@@ -317,10 +317,11 @@ export class Relay implements RelayCore {
   }
 
   // sweep, under hibernation, ends the sessions silent past their timeout
-  // or past their lifetime.
+  // (the longer one while they forward a connection) or past their
+  // lifetime.
   sweep(now = Date.now()): void {
     for (const s of this.#sessions)
-      if (s.conn.silence() > IDLE_TIMEOUT_MS || now >= this.#deadline(s)) {
+      if (s.conn.silence() > s.conn.idleBound() || now >= this.#deadline(s)) {
         this.#remove(s);
       }
   }
@@ -402,19 +403,17 @@ function replace(s: SessionState): void {
   s.conn.close();
 }
 
-// IDLE_TIMEOUT_MS ends a relay session that sent nothing for this long.
-const IDLE_TIMEOUT_MS = 45_000;
-
 // connLimits are a relay session's, as Go's defaults; a Node is pinged more
 // often, as a Node pings Nodes. A passive session pings no one: its peer
 // pings, and sweep() watches its silence.
-function connLimits(peer: RelayPeer, passive: boolean): ConnLimits {
+function connLimits(peer: RelayPeer, passive: boolean, keptIdleTimeoutMs: number): ConnLimits {
   return {
     ...defaultLimits,
     maxStreams: 256,
     acceptBacklog: 32,
     keepAliveMs: passive ? 0 : peer.role === "owner" ? 2_000 : 15_000,
-    idleTimeoutMs: IDLE_TIMEOUT_MS,
+    idleTimeoutMs: RELAY_IDLE_TIMEOUT_MS,
+    keptIdleTimeoutMs,
     stallTimeoutMs: 30_000,
   };
 }

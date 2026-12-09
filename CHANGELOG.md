@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+- Keep a connection carrying live streams through a long silence, in Go
+  and TypeScript. 0.7.5 kept such a connection (one carrying an
+  application or extension stream, or a forwarded or relayed connection)
+  past a missed liveness probe, but its idle timeout still ended it after
+  45 s without a record from the peer. It now ends for silence only after
+  a separate kept idle timeout, 60 min by default: Go
+  `Limits.KeptIdleTimeout` and `RelayConfig.KeptIdleTimeout`, TypeScript
+  `Limits.keptIdleTimeoutMs` and `RelayConfig.keptIdleTimeoutMs`, zero
+  taking the default, never shorter than the idle timeout. A connection
+  carrying nothing kept still ends at its idle timeout (45 s; 10 s for the
+  TypeScript client), and the transport failing (the socket closing, a
+  reset from the peer, the relay ending the leg) still ends any at once.
+  Pings go on all along, and the stall timeout no longer ends a kept
+  connection whose peer has been silent all the while. No wire change.
+- A connection silent past its idle timeout and kept only for its streams
+  is overdue: new streams take another path, which is dialed if none is
+  up; a probe does not close it, it does not hold a better connection
+  back from taking over, and past `PeerConns` it closes only after those
+  carrying nothing kept. When the path comes back its streams carry on
+  where they stopped. TypeScript `Conn.overdue`, `Conn.onOverdue` and
+  `Conn.idleBound`, and `ExtensionLink.overdue`, tell of it. A State
+  `Remote` leaves an overdue link for new work: it shows `waiting` until
+  the next one, and a guest's dials again.
+- A relay marks both legs of each forward kept, so neither device's
+  session ends for silence while it forwards, up to the kept idle timeout;
+  the TypeScript relay's sweep, under hibernation, honours it too.
+- What a silent kept connection holds is bounded as before: its receive
+  windows (`StreamWindow` per stream, `ConnWindow` per connection), its
+  streams (`MaxStreams`), its compression memory (`CompressionMemory`),
+  data written ahead (Go: a write waits for credit, at most the stream
+  window outstanding; TypeScript: `writeQueue` per stream), one read
+  goroutine, at most one write goroutine blocked on the socket while
+  records wait, and timers but no goroutine for keepalive and stall; at a
+  relay, per forward, two copy goroutines with 32 KiB each, within
+  `ForwardsPerSession` and `ForwardsPerNode`; to one peer, at most
+  `PeerConns` connections. Only how long it may be held changes.
+
 ## 0.7.5
 
 - Keep live streams across a path that is slow for a moment, in Go and

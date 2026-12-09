@@ -205,6 +205,16 @@ rules decide which connections carry them.
   not closed for a missed answer (mux.md, Keepalive and timeouts), and,
   silent, takes no new stream. Both sides rank alike and so
   keep the same connection.
+- An **overdue** connection (mux.md, Keepalive and timeouts), silent past
+  its idle timeout and kept only for its kept streams, is no path for new
+  streams, with any device: the side dials again or takes another
+  connection to the peer, and the overdue one stays, for what it carries,
+  until the path comes back, its streams end or the kept idle timeout
+  ends it. A probe after the new connection does not close it, it does
+  not count toward the connections going away below, and past
+  `PeerConns` it closes only after those carrying no kept stream. The side
+  that made it has it go away once another is up, so it ends once its
+  streams do.
 - **With any other device**, which may run as several processes sharing a
   key, such as browser tabs, only the side that dialed retires, and only
   connections it made: those below the best of all its connections to the
@@ -214,7 +224,7 @@ rules decide which connections carry them.
   winner of a race, is ranked like any other rather than closed: closing
   it could leave the peer, which ranked it first, with neither.
 - A side keeps at most **2** connections to one peer going away while they
-  still carry streams. A better connection that would take that past 2 is
+  still carry streams, overdue ones not counted. A better connection that would take that past 2 is
   closed instead, and the upgrade waits; idle connections going away end
   at once.
 - A connection being revoked (roster.md, Revocation on a live connection)
@@ -262,8 +272,9 @@ connections close stays decided by the rules above, both ends alike.
   going away, a side may hold 1 + 2×2 + 2 = 7 connections to a peer;
   `Config.PathRTT` is refused unless that fits `Limits.PeerConns`
   (default 8). Past `PeerConns`, the connections carrying no stream close
-  first, oldest first, then those carrying streams, and the best and the
-  one new streams take last.
+  first, oldest first, then those carrying only streams whose loss does
+  not matter, then those carrying a kept stream, overdue or not, and the
+  best and the one new streams take last.
 - **Between two owner Nodes**, alternates are kept only on connections
   with feature bit 1, measured paths (compression.md), which both sides
   state: on such a connection, a Node-forwarded connection below the best

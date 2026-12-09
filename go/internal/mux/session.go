@@ -51,9 +51,11 @@ type Config struct {
 	// AcceptBacklog bounds peer-opened streams not yet accepted.
 	AcceptBacklog int
 	// KeepAlive is the ping interval; the session closes after Timeout
-	// without any record from the peer.
-	KeepAlive time.Duration
-	Timeout   time.Duration
+	// without any record from the peer, or, while it carries a stream
+	// marked with Keep, after KeptTimeout (Timeout if shorter or zero).
+	KeepAlive   time.Duration
+	Timeout     time.Duration
+	KeptTimeout time.Duration
 	// StallTimeout closes the session when a writer waits this long for
 	// connection credit: the peer is alive but not reading.
 	StallTimeout time.Duration
@@ -202,6 +204,27 @@ func (s *Session) Start() { go s.readLoop() }
 
 // StreamCount returns the number of streams still held by this session.
 func (s *Session) StreamCount() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.streams) }
+
+// KeptCount is the number of open streams marked with Keep.
+func (s *Session) KeptCount() int { s.mu.Lock(); defer s.mu.Unlock(); return s.kept }
+
+// Overdue reports a session the peer has been silent on for longer than
+// Timeout, kept open only by its streams marked with Keep: it should take
+// no new stream, while those it carries wait for the path to come back.
+func (s *Session) Overdue() bool {
+	if s.Silence() <= s.cfg.Timeout {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err == nil && s.kept > 0
+}
+
+// keptTimeout is how long a session carrying a stream marked with Keep
+// may hear nothing from the peer.
+func (s *Session) keptTimeout() time.Duration {
+	return max(s.cfg.Timeout, s.cfg.KeptTimeout)
+}
 
 func (s *Session) Done() <-chan struct{} { return s.done }
 
@@ -431,6 +454,16 @@ func (s *Session) armStallLocked() {
 	s.stall = time.AfterFunc(s.cfg.StallTimeout, func() {
 		s.mu.Lock()
 		stalled := s.stallGen == gen && s.stall != nil
+		// A peer that sent nothing all along has not stopped reading: its
+		// path is silent. Carrying a stream marked with Keep, the session
+		// is the idle rule's to end, at KeptTimeout; the stall is judged
+		// again once the peer is heard.
+		if stalled && s.kept > 0 && s.err == nil && s.Silence() >= s.cfg.StallTimeout {
+			s.stall = nil
+			s.stallGen++
+			s.armStallLocked()
+			stalled = false
+		}
 		s.mu.Unlock()
 		if stalled {
 			s.fail(ErrStalled)
@@ -482,14 +515,21 @@ func (s *Session) writeLoop() {
 	}
 }
 
-// keepAliveTick fails a session silent for longer than the timeout, and
+// keepAliveTick fails a session silent for longer than the timeout, the
+// longer KeptTimeout while it carries a stream marked with Keep, and
 // otherwise pings the peer.
 func (s *Session) keepAliveTick() {
-	if time.Since(time.Unix(0, s.lastRecv.Load())) > s.cfg.Timeout {
+	silence := s.Silence()
+	s.mu.Lock()
+	timeout := s.cfg.Timeout
+	if s.kept > 0 {
+		timeout = s.keptTimeout()
+	}
+	if silence > timeout {
+		s.mu.Unlock()
 		s.fail(ErrTimeout)
 		return
 	}
-	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return
