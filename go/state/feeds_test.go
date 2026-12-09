@@ -739,4 +739,13 @@ func TestFeedLocalSubscriptionEndsWithItsContext(t *testing.T) {
 	if _, err := fs.Next(t.Context()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Next after cancel: %v", err)
 	}
+	// A context ending while SubscribeFeed sets it up ends it cleanly.
+	for range 200 {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Microsecond)
+		if fs, err := s.SubscribeFeed(ctx, "events", nil); err == nil {
+			_, _ = fs.Next(ctx)
+			_ = fs.Close()
+		}
+		cancel()
+	}
 }

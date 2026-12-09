@@ -11,14 +11,18 @@ import (
 // is served (spec/state.md, 2.10), so it holds nothing but the batch in
 // hand.
 type localFeed struct {
-	s                 *State
-	name              string
-	ctx               context.Context // the subscription's: its end ends it
-	synced            bool            // the last batch returned was synced
-	err               error           // what ended it, returned by every Next after
-	once              sync.Once
-	closed            chan struct{}
-	unfollow, unwatch func()
+	s        *State
+	name     string
+	ctx      context.Context // the subscription's: its end ends it
+	synced   bool            // the last batch returned was synced
+	err      error           // what ended it, returned by every Next after
+	once     sync.Once
+	closed   chan struct{}
+	unfollow func()
+	// mu guards unwatch: ctx may end, and end run, before SubscribeFeed
+	// has set it.
+	mu      sync.Mutex
+	unwatch func() bool
 }
 
 // SubscribeFeed follows feed in this Node's own store from from, as a
@@ -42,8 +46,9 @@ func (s *State) SubscribeFeed(ctx context.Context, feed string, from *FeedCursor
 	}
 	l := &localFeed{s: s, name: feed, ctx: ctx, closed: make(chan struct{})}
 	l.unfollow = s.tails.follow(feed)
-	stop := context.AfterFunc(ctx, func() { l.end(nil) })
-	l.unwatch = func() { stop() }
+	l.mu.Lock()
+	l.unwatch = context.AfterFunc(ctx, func() { l.end(nil) })
+	l.mu.Unlock()
 	fs := &FeedSubscription{local: l, first: true}
 	if from != nil {
 		fs.cursor, fs.have = *from, true
@@ -60,7 +65,9 @@ func (l *localFeed) end(err error) {
 		}
 		l.err = err
 		close(l.closed)
+		l.mu.Lock()
 		l.unwatch()
+		l.mu.Unlock()
 		l.unfollow()
 	})
 }
