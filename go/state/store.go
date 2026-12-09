@@ -169,6 +169,12 @@ type Tx interface {
 	// written again it starts over under a new epoch. Nothing on a feed
 	// the store does not hold.
 	DropFeed(feed string) error
+	// FeedHead is a declared feed's cursor at its head as of the
+	// transaction's own writes: its epoch, and the last number appended
+	// (0 for a feed the store does not hold). Read beside the rows it
+	// reads, it is where a subscription resumes to be sent exactly what
+	// commits after them. It holds only if the update commits.
+	FeedHead(feed string) (FeedCursor, error)
 	// Native returns the store's own transaction handle, or nil if the
 	// store has none. It is valid only until the function given the Tx
 	// returns; then every call on it fails ErrTxDone.
