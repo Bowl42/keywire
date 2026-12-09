@@ -23,6 +23,14 @@
   `Conn.Primary`, TypeScript `ExtensionLink.primary`), not on extra paths.
 - Go `Config.DisableCompression` now leaves out only the stream encodings
   feature; with `PathRTT.Disabled` too a device states no features.
+- Add feeds to the state layer in Go and TypeScript (spec/state.md, 2.10
+  Feeds): append-only logs a Node keeps in its own store and appends to in
+  its own transactions (`Tx.Append`), so an entry commits with its change
+  or not at all. Each reader is served through the feed's filter, pushed
+  from a cursor (Go `Client.SubscribeFeed`, TypeScript Remote) or read in
+  pages (`ReadFeed`); entries are bounded by count and optionally by age.
+  Feeds are new message bodies in wire version 1; a peer that predates
+  them is never sent one.
 
 ## 0.7.1
 
