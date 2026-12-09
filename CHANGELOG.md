@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.7.1
+
+- Rebind TypeScript mirrors and log subscriptions as soon as a replacement
+  link is ready. Reset obsolete streams and prevent their late batches,
+  failures, cleanup and retries from interfering with the current link.
+- Reset obsolete command attempts during replay and ignore their late results,
+  including when a failed replacement returns to an earlier link. Commands
+  held for persistence continue on the current link.
+
+## 0.7.0
+
+- Add optional Go Observers for transport, paths, streams, state requests,
+  transactions, synchronization and SQLite operations. Connection and stream
+  identifiers support correlation without adding telemetry dependencies to
+  the core. The separate `go/otel` module adapts observations to OpenTelemetry
+  spans and metrics without registering a global SDK.
+- Accept bounded W3C trace context before state requests in Go and TypeScript.
+  Go clients can propagate it through an Observer; the OpenTelemetry adapter
+  leaves propagation off by default for peers that predate trace contexts.
+- Skip well-formed unknown fields within state message bodies while keeping
+  the Envelope closed. Bound request trailers before reading them, and check
+  request names and admission from the head before reading payloads. Reject
+  malformed UTF-8 names and oversized trailers consistently in both languages.
+- Give indeterminate transaction failures precedence over replayed outcomes
+  and capacity errors, so an unknown commit is never reported as definitive.
+
 ## 0.6.4
 
 - LAN discovery by datagram, for networks where multicast DNS does not get
