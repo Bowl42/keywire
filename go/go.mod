@@ -5,13 +5,13 @@ go 1.27
 tool google.golang.org/protobuf/cmd/protoc-gen-go
 
 require (
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	github.com/flynn/noise v1.1.0
 	github.com/hashicorp/mdns v1.0.7
 	github.com/pion/datachannel v1.6.4
 	github.com/pion/stun/v4 v4.0.1
 	github.com/pion/webrtc/v4 v4.2.29
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 	google.golang.org/protobuf v1.36.12
