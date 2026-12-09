@@ -1042,6 +1042,7 @@ export abstract class Subscription {
   readonly #remote: Remote;
   protected readonly s: Settings;
   #stream: Stream | undefined;
+  #link: Link | undefined;
   #closed = false;
   #error: Error | undefined;
   #retry: ReturnType<typeof setTimeout> | undefined;
@@ -1062,7 +1063,13 @@ export abstract class Subscription {
   protected linkedTo(_link: Link): void {}
 
   start(link: Link): void {
-    if (this.#closed || this.#error || this.#stream) return;
+    if (this.#closed || this.#error || !this.#remote.linkIs(link)) return;
+    if (this.#link === link && this.#stream) return;
+    clearTimeout(this.#retry);
+    this.#link = link;
+    // A replacement can arrive before the old stream drains.
+    this.#stream?.reset(CODE_CANCEL);
+    this.#stream = undefined;
     this.linkedTo(link);
     let st: Stream;
     try {
@@ -1093,6 +1100,7 @@ export abstract class Subscription {
     try {
       await conv.send(this.request());
       for (let env = await conv.recv(); env; env = await conv.recv()) {
+        if (this.#closed || this.#stream !== st) return;
         const f = failureOf(env);
         if (f) {
           this.#error = f;
@@ -1106,16 +1114,18 @@ export abstract class Subscription {
       // stream ended otherwise. Either way it resumes later.
       if (e instanceof InvalidExchange) st.reset(CODE_INVALID);
     } finally {
-      if (this.#stream === st) this.#stream = undefined;
       st.reset(CODE_CANCEL);
+      if (this.#stream === st) {
+        this.#stream = undefined;
+        this.#again(link);
+      }
     }
-    this.#again(link);
   }
 
   // #again starts again on link if it is still current; a new link starts
   // every subscription anyway.
   #again(link: Link): void {
-    if (this.#closed || this.#error) return;
+    if (this.#closed || this.#error || this.#link !== link) return;
     clearTimeout(this.#retry);
     this.#retry = setTimeout(() => {
       if (this.#remote.linkIs(link) && !this.#stream) this.start(link);
@@ -2340,6 +2350,11 @@ export class Outbox {
   }
 
   async #send(link: Link, p: Pending): Promise<void> {
+    p.stream?.reset(CODE_CANCEL);
+    p.stream = undefined;
+    clearTimeout(p.retry);
+    // A link can be adopted again; its stream distinguishes each attempt.
+    let stream: Stream | undefined;
     p.link = link;
     p.sent = true;
     try {
@@ -2348,9 +2363,10 @@ export class Outbox {
         this.s,
         { case: "command", value: { id: p.id, name: p.name, payload: p.payload } },
         (st) => {
-          p.stream = st;
+          p.stream = stream = st;
         },
       );
+      if (p.stream !== stream || p.link !== link || !this.#pending.includes(p)) return;
       if (env.body.case !== "commandResult") throw new InvalidExchange("not a command result");
       const o = env.body.value.outcome;
       if (o.case === "accepted") this.#settle(p, () => p.resolve({ accepted: true }));
@@ -2360,6 +2376,7 @@ export class Outbox {
       } else throw new InvalidExchange("a command result with no outcome");
       return;
     } catch (e) {
+      if (p.stream !== stream || p.link !== link || !this.#pending.includes(p)) return;
       // An answer that breaks the protocol may follow a run: the outcome
       // is unknown, and sending again would meet the same answer.
       if (e instanceof InvalidExchange) {
