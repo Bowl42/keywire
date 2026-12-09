@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.3
 
 - Let a Node follow its own feeds as peers do, in Go (spec/state.md, 2.10
   Head and Following locally): `State.SubscribeFeed` returns the same
