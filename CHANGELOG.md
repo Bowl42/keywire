@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.2
 
 - Choose the path to a peer by measured round trip, not only by class, in
   Go and TypeScript (spec/paths.md, Measured paths). While a peer is in
