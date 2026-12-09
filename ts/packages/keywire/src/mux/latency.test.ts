@@ -87,6 +87,23 @@ it("keeps the earliest probe deadline and fails the session despite other peer t
   await expect(session.probe(3000)).rejects.toThrow("peer timed out");
 });
 
+it("leaves a session carrying a kept stream to its idle timeout when a probe times out", async () => {
+  // A stream of the transport's own keeps nothing; a kept one does.
+  session.openServiceStream(1);
+  const kept = session.openServiceStream(0);
+  kept.keep();
+  const missed = expect(session.probe(3000)).rejects.toThrow("peer timed out");
+  await vi.advanceTimersByTimeAsync(3000);
+  await missed;
+  expect(session.err).toBeUndefined();
+  expect(close).not.toHaveBeenCalled();
+  kept.reset(0);
+  const failed = expect(session.probe(3000)).rejects.toThrow("peer timed out");
+  await vi.advanceTimersByTimeAsync(3000);
+  await failed;
+  expect(close).toHaveBeenCalledOnce();
+});
+
 it("rejects pending probes and clears their timer on local close", async () => {
   const result = session.probe(3000);
   const failed = expect(result).rejects.toThrow("closed locally");

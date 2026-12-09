@@ -48,6 +48,8 @@ func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release fu
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.Limits.HandshakeTimeout)
 	defer cancel()
 	path := newFramedStream(st)
+	// It carries a whole connection.
+	st.Keep()
 	first, err := path.ReadInto(ctx, nil)
 	// A relay brings devices and guests; a Node, which forwards no guest,
 	// devices alone.

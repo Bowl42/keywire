@@ -113,6 +113,9 @@ func (n *Network) serveForwardSlot(requester *Conn, st *mux.Stream, slot <-chan 
 		return
 	}
 	defer path.Reset(CodeCancel)
+	// Both legs carry a whole connection between two other devices.
+	st.Keep()
+	path.Keep()
 	if n.forward.opened != nil {
 		n.forward.opened(st, path)
 	}
@@ -242,7 +245,12 @@ func pipeForwardObserved(requester, carrier *Conn, a, b *mux.Stream, done <-chan
 	return
 }
 
-func pipeForward(requester, carrier *Conn, a, b *mux.Stream, done <-chan struct{}, observe func([]byte)) {
+// pipeForward copies between a, a stream of requester, and b, one of
+// carrier, until either leg ends or either connection does, then resets
+// both. It reports which ended it, content-free: "leg" (a leg was reset,
+// closed or failed), "requester" or "carrier" (that connection ended), or
+// "closing".
+func pipeForward(requester, carrier *Conn, a, b *mux.Stream, done <-chan struct{}, observe func([]byte)) (ended string) {
 	finished := make(chan struct{}, 2)
 	copyStream := func(dst, src *mux.Stream) {
 		defer func() { finished <- struct{}{} }()
@@ -268,13 +276,18 @@ func pipeForward(requester, carrier *Conn, a, b *mux.Stream, done <-chan struct{
 	select {
 	case <-finished:
 		remaining--
+		ended = "leg"
 	case <-requester.Done():
+		ended = "requester"
 	case <-carrier.Done():
+		ended = "carrier"
 	case <-done:
+		ended = "closing"
 	}
 	a.Reset(CodeCancel)
 	b.Reset(CodeCancel)
 	for range remaining {
 		<-finished
 	}
+	return ended
 }

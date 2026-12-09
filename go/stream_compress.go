@@ -84,6 +84,8 @@ func (c *Conn) openStreamWith(ctx context.Context, service byte, opts []StreamOp
 
 // stream wraps st, of this connection.
 func (c *Conn) stream(st *mux.Stream) *Stream {
+	// The application's streams outlive a missed liveness probe.
+	st.Keep()
 	s := &Stream{st: st, peer: c.Peer(), conn: c}
 	if st.Encoding() == mux.EncodingDeflate {
 		s.rd = compress.NewBoundedReader(st, c.compression)

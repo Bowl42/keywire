@@ -101,6 +101,8 @@ func (n *Network) dialForwarded(ctx context.Context, via *Conn, st *mux.Stream, 
 		}
 	}()
 	path := newFramedStream(st)
+	// It carries a whole connection.
+	st.Keep()
 	hs, err := dialHandshake(ctx, path, n.cfg.App, n.cfg.Network, n.cfg.Keypair, target, n.cfg.Roster.Credentials(n.cfg.Keypair.Public), n.cfg.features())
 	if err != nil {
 		return nil, err

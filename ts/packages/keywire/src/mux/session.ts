@@ -270,10 +270,24 @@ export class Session {
     this.#sendPing();
   }
 
+  // probe checks liveness now; concurrent callers share one PING. Other
+  // records from the peer do not answer it: they show one direction alive,
+  // not the other. A timeout fails the session, unless it carries a stream
+  // marked with keep: a path slow for a moment must not cut it, so the
+  // probe rejects and leaves the session to its idle timeout, which ends
+  // it once it has truly gone quiet.
   probe(timeoutMs: number): Promise<void> {
     if (this.#err) return Promise.reject(this.#err);
     const deadline = performance.now() + timeoutMs;
-    const timeout = () => this.fail(new SessionClosed("peer timed out"));
+    const timeout = () => {
+      const probe = this.#probe;
+      if (probe && [...this.#streams.values()].some((st) => st.kept)) {
+        this.#probe = undefined;
+        probe.reject(new SessionClosed("peer timed out"));
+        return;
+      }
+      this.fail(new SessionClosed("peer timed out"));
+    };
     if (this.#probe) {
       if (deadline < this.#probe.deadline) {
         clearTimeout(this.#probe.timer);

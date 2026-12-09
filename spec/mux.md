@@ -248,7 +248,11 @@ keywire defines, on service 16 by default.
 - A side closes the connection after **45 s** with no record from the peer.
 - *Informative:* a side also closes it if it has had data waiting for
   connection credit for **30 s** (the peer stopped reading), and fails it
-  when an explicit liveness probe gets no PONG within 3 s.
+  when an explicit liveness probe gets no PONG within 3 s, unless it
+  carries a stream whose loss matters (an application or extension
+  stream, or one carrying a connection): that one is left to the 45 s
+  rule, so that a path slow for a moment cuts nothing. Other records from
+  the peer do not answer a probe.
 
 ## Limits
 

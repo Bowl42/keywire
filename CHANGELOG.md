@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Keep live streams across a path that is slow for a moment, in Go and
+  TypeScript. A liveness probe (after a network change, or before ranking
+  a new connection to a peer) that got no PONG within 3 s failed the
+  connection whatever it carried; on a relayed or forwarded connection the
+  relay then reset the other leg, and the far end's streams ended with
+  `mux: stream reset by remote side (code 0)`, mid-transfer, while another
+  path to the peer worked. A missed probe now fails only a connection
+  carrying no application stream, extension stream or forwarded
+  connection; one that does stays, for new streams to avoid while it is
+  silent, until its 45 s idle timeout ends it. A relay registration
+  carrying forwards is kept the same way. No wire change.
+- Name why a connection through a relay or a Node ended, in Go: its
+  streams fail with an error saying its path was reset (still a
+  `*ResetError` to `errors.As`), and `keywire.conn.down` gives the reason
+  `path_reset`. A relay logs why each forward ended (`forward ended:
+  carrier`, `requester`, `leg` or `closing`).
+- Add Go `observe.Log`, an Observer that writes to a `slog.Logger`, with
+  no application content, each connection's end and its reason, each
+  stream that did not close gracefully and how it ended, and each limit
+  reached, for an application that traces nothing else.
+
 ## 0.7.4
 
 - Fix a data race in Go `State.SubscribeFeed`: a context ending while the

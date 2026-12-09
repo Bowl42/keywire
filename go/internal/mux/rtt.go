@@ -49,7 +49,12 @@ func (s *Session) Silence() time.Duration {
 }
 
 // Probe checks liveness now. Concurrent callers share one outstanding ping;
-// cancellation ends only the caller's wait, while a timeout fails the session.
+// cancellation ends only the caller's wait. Other records from the peer do
+// not answer it: they show one direction alive, not the other. A timeout
+// fails the session, unless it carries a stream marked with Keep: a path
+// that is slow for a moment must not cut it, so Probe returns ErrTimeout
+// and leaves the session to its idle Timeout, which ends it only once it
+// has truly gone quiet.
 func (s *Session) Probe(ctx context.Context, timeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -85,6 +90,12 @@ func (s *Session) Probe(ctx context.Context, timeout time.Duration) error {
 		case <-p.done:
 			return nil
 		default:
+		}
+		s.mu.Lock()
+		busy := s.kept > 0 && s.err == nil
+		s.mu.Unlock()
+		if busy {
+			return ErrTimeout
 		}
 		if s.cfg.OnTerminal != nil {
 			s.cfg.OnTerminal("ping_timeout")

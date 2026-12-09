@@ -74,8 +74,24 @@ type Stream struct {
 	// onEnd runs once the stream has ended, in a goroutine of its own.
 	onEnd func()
 
+	// kept marks a stream a liveness probe must not cut (Keep).
+	kept bool
+
 	removed bool
 	err     error
+}
+
+// Keep marks the stream as one whose loss matters: it carries what the
+// application wrote, or a whole connection. A session with such a stream
+// open outlives a missed Probe; only its idle Timeout ends it.
+func (st *Stream) Keep() {
+	s := st.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !st.kept && !st.removed && s.err == nil {
+		st.kept = true
+		s.kept++
+	}
 }
 
 func newStream(s *Session, id uint64) *Stream {
@@ -459,6 +475,9 @@ func (st *Stream) removeLocked() {
 		st.endObserved("")
 	}
 	st.removed = true
+	if st.kept {
+		st.s.kept--
+	}
 	if f := st.onEnd; f != nil {
 		st.onEnd = nil
 		go f()

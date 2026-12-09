@@ -205,7 +205,7 @@ with reason `explicit`, with no `connect.wait`.
 | Event | When | Attributes |
 |---|---|---|
 | `keywire.conn.up` | a connection is established and kept | `conn`, `peer`, `route`, `transport`, `role`, `dialer`, `via` |
-| `keywire.conn.down` | a kept connection ends | `conn` and the same `route`, `transport`, `role` as its `up` (so counts balance), `reason` (metric: `closed` (closed by this side), `remote_closed`, `replaced`, `revoked`, `network_closed`, `idle`, `ping_timeout`, `stalled`, `drained`, `transport`, `protocol`, `error`), `lifetime` |
+| `keywire.conn.down` | a kept connection ends | `conn` and the same `route`, `transport`, `role` as its `up` (so counts balance), `reason` (metric: `closed` (closed by this side), `remote_closed`, `replaced`, `revoked`, `network_closed`, `idle`, `ping_timeout`, `stalled`, `drained`, `path_reset` (the relay or Node stream it ran on was reset), `transport`, `protocol`, `error`), `lifetime` |
 | `keywire.path.change` | the primary connection to a peer changes | `peer`, `from_conn`, `to_conn` (absent for none), `from` and `to` (metric: route, or `none` when there was or is no connection), `from_transport` and `to_transport` (metric, `none` likewise) |
 | `keywire.forward.status` | a Node answers a forward request | `peer` (requester), `target` (absent when refused before the target was read), `status` (metric: `ok`, `not_admitted`, `unreachable`, `busy`, `refused`, the `ForwardStatus` names) |
 
@@ -375,6 +375,16 @@ Go sends it through `Inject` and receives it through `Extract`; without
 an Observer it sends none and validates then drops received context.
 Applications carry trace context in their own extension protocols
 themselves; keywire adds nothing to mux streams.
+
+### 6.1 Log observer (Go)
+
+`observe.Log(*slog.Logger) Observer` writes, at Info, each
+`keywire.conn.down`, each `keywire.stream.end` whose `how` is not
+`closed`, and each `keywire.limit`, with the event name as the message and
+its attributes as they are; it traces no operation and carries no trace
+context. A stream's `stream` attribute begins with its connection's
+`conn`, so a stream cut with its connection (`conn_ended`) is explained by
+that connection's line.
 
 ## 7. OpenTelemetry adapter (`go/otel`)
 

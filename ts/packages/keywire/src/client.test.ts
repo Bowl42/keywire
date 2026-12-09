@@ -355,6 +355,7 @@ const stalled = () =>
   ({
     read: () => new Promise(() => {}),
     write: async () => {},
+    keep: () => {},
     reset: vi.fn(),
   }) as unknown as Stream & { reset: ReturnType<typeof vi.fn> };
 
