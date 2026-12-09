@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.6
 
 - Keep a connection carrying live streams through a long silence, in Go
   and TypeScript. 0.7.5 kept such a connection (one carrying an
