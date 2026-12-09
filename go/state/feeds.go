@@ -246,6 +246,30 @@ func (t *stateTx) DropFeed(feed string) error {
 	return nil
 }
 
+// FeedHead is feed's cursor at its head as of the transaction's own
+// writes. It reads, so it counts toward neither TxRows nor TxBytes.
+func (t *stateTx) FeedHead(feed string) (FeedCursor, error) {
+	if t.done {
+		return FeedCursor{}, errTxEnded
+	}
+	if _, err := t.s.feedDecl(feed); err != nil {
+		return FeedCursor{}, err
+	}
+	ft, err := t.feedTx()
+	if err != nil {
+		return FeedCursor{}, err
+	}
+	m, held, err := ft.FeedMeta(feed)
+	if err != nil {
+		return FeedCursor{}, err
+	}
+	if !held {
+		// As a read names a feed the store does not hold (2.10).
+		m = FeedMeta{}
+	}
+	return FeedCursor{Epoch: feedEpoch(t.s.epoch, m.Nonce), Seq: m.Head}, nil
+}
+
 func (t *stateTx) touchFeed(feed string, d *feedDecl) {
 	if t.feeds == nil {
 		t.feeds = map[string]*feedDecl{}

@@ -219,6 +219,66 @@ func TestFeedResumesAcrossReconnect(t *testing.T) {
 	}
 }
 
+// The head an update reads beside its rows is where a reader resumes to
+// be sent exactly what commits after them: a feed not held is at 0 under
+// the epoch a read names it by, and an update sees its own appends.
+func TestFeedHeadInTheTransaction(t *testing.T) {
+	s := feedState(t, Options{}, events)
+	head := func(tx Tx) FeedCursor {
+		t.Helper()
+		c, err := tx.FeedHead("events")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	var empty FeedCursor
+	if err := s.Update(t.Context(), func(tx Tx) error { empty = head(tx); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.ReadFeed(t.Context(), "events", nil, 10)
+	if err != nil || empty.Seq != 0 || empty.Epoch != b.Cursor.Epoch {
+		t.Fatalf("head of a feed not held %+v, read %+v %v", empty, b, err)
+	}
+	appendTo(t, s, "events", "a", "b")
+	var at FeedCursor
+	if err := s.Update(t.Context(), func(tx Tx) error {
+		if err := tx.Put("tasks", "x", []byte("1")); err != nil {
+			return err
+		}
+		at = head(tx)
+		e, err := tx.Append("events", []byte("c"))
+		if err != nil {
+			return err
+		}
+		if own := head(tx); own.Seq != e.Seq || own.Epoch != at.Epoch {
+			return fmt.Errorf("own append unseen: %+v after %+v", own, e)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if at.Seq != 2 || at.Epoch == empty.Epoch {
+		t.Fatalf("head %+v", at)
+	}
+	appendTo(t, s, "events", "d")
+	p := newPair(t, s)
+	fs, err := p.cl.SubscribeFeed(t.Context(), "events", &at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fs.Close() }()
+	if b := nextFeed(t, fs); b.Reset || b.Missed != 0 || entriesOf(b) != "3=c 4=d" || !b.Synced {
+		t.Fatalf("from the head %+v", b)
+	}
+	if err := s.Update(t.Context(), func(tx Tx) error {
+		_, err := tx.FeedHead("nope")
+		return err
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("undeclared feed: %v", err)
+	}
+}
+
 // A reader whose cursor fell below the feed's start, by count or by age,
 // is told how many entries it missed and goes on from the start, never
 // silently.

@@ -812,6 +812,15 @@ State's own, at most 64 feeds each, so a quiet feed ages out as well: an
 entry may be served up to FeedSweep after passing MaxAge. `DropFeed`
 removes a feed whole; written again, it starts at 1 under a new epoch.
 
+**Head.** An update reads a feed's **head cursor**, `(epoch, head)` as
+its own writes leave them (`Tx.FeedHead`; for a feed the store does not
+hold, `head` 0 under that feed's epoch), in the same transaction as the
+rows it reads. Updates are serialized, so a reader that follows the feed
+from that cursor once the update committed is sent every entry appended
+after those rows were read, and none before: state and feed are taken
+at one point. The cursor is the update's: if the update does not commit,
+it names nothing.
+
 **Reading.** A reader asks for the entries after its cursor; with none,
 from the feed's start. Each answer is a **batch**: `reset`, `epoch`,
 `entries`, `next` (the cursor's new `seq`), `missed` and `synced`. The
@@ -1130,7 +1139,8 @@ type FeedBatch struct {
 	Entries []FeedEntry
 	Cursor  FeedCursor // to resume from
 }
-// Tx (4.1) appends and drops: Append(feed, data) (FeedEntry, error), DropFeed(feed) error.
+// Tx (4.1) appends, drops and reads the head: Append(feed, data) (FeedEntry, error),
+// DropFeed(feed) error, FeedHead(feed) (FeedCursor, error).
 // ReadFeed reads a feed on this Node, unfiltered: from nil starts at its
 // start; limit 1 to PageEntries.
 func (s *State) ReadFeed(ctx context.Context, feed string, from *FeedCursor, limit int) (FeedBatch, error)
@@ -1757,6 +1767,10 @@ type Tx interface {
 	// removes a declared feed whole (a row and its name's bytes).
 	Append(feed string, data []byte) (FeedEntry, error)
 	DropFeed(feed string) error
+	// FeedHead is a declared feed's cursor at its head, own writes seen:
+	// its epoch and last number appended (0 if not held). A read, not
+	// bound by TxRows or TxBytes; it holds only if the update commits.
+	FeedHead(feed string) (FeedCursor, error)
 	// Native returns the store's own transaction handle (below), or nil
 	// if the store has none. Valid only until the function given the Tx
 	// returns.
@@ -3342,7 +3356,10 @@ Further cases:
   (entries before and after subscribing, pushed, with times; a read from
   a cursor), `FeedResumesAcrossReconnect` (a
   new connection resumes from the cursor with no reset; a dropped feed
-  resets under a new epoch), `FeedReaderBelowTheStartIsTold` (by count
+  resets under a new epoch), `FeedHeadInTheTransaction` (a feed not held
+  is at 0 under the epoch a read names; own appends seen; a reader from a
+  head read beside a row write is sent exactly what followed),
+  `FeedReaderBelowTheStartIsTold` (by count
   and by age, the sweep included: `missed` and entries from the start),
   `FeedFilterWithholdsEntries` (two readers each see only their entries,
   following and reading, and are not told of the others'; refused whole
