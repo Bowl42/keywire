@@ -171,3 +171,21 @@ func benchFanOut(b *testing.B, n int, filtered bool) {
 		b.ReportMetric(float64(asked.Load())/float64(b.N), "filter-calls/op")
 	}
 }
+
+// BenchmarkCommand sends one small command per iteration, each under a new
+// id, from one client: a round trip, a handler's write and its outcome.
+func BenchmarkCommand(b *testing.B) {
+	node := nodeWith(b, Options{Collections: []Collection{{Name: "counter", Mode: Owned, Access: Members}}}, func(s *State) {
+		must(s.Handle("put", func(ctx context.Context, c Call) error {
+			return c.Tx.Put("counter", "n", c.Payload)
+		}, Members))
+	})
+	p := newPair(b, node)
+	payload := make([]byte, 32)
+	b.ResetTimer()
+	for range b.N {
+		if err := p.cl.Command(testCtx(b), newID(), "put", payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
