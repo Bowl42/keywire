@@ -8,10 +8,10 @@
   it commits with the outcome, in the handler's transaction, so a resend
   under the same id within OutcomeAge, a duplicate waiting on the command
   in flight and a read-back all get the same bytes, the handler not run
-  again. A rejection carries none. Go `Client.CommandResult` returns it
-  (`Command` is unchanged and drops it), and `OutcomeStatus.Result`;
-  TypeScript `CommandOutcome` and an accepted `OutcomeStatus` carry
-  `result`, empty if the handler set none.
+  again. A rejection carries none. Go `Client.CommandResult` and
+  `Client.OutcomeResult` return it (`Command` and `Outcome` are unchanged
+  and drop it); TypeScript `CommandOutcome` and an accepted
+  `OutcomeStatus` carry `result`, empty if the handler set none.
 - Bound results with two limits. `Limits.MaxCommandResult` (TypeScript
   `limits.maxCommandResult`) bounds one: 512 KiB by default, at most
   16 MiB and the frame bound of the other limits less 128, so the frame
@@ -23,12 +23,16 @@
   writes discarded, until outcomes expire.
 - Wire: `Accepted` gains `bytes result = 1`, within version 1. An older
   peer skips it; a newer client of an older Node reads an empty result.
-- Store implementations: `Outcome.Result` must be kept with the outcome,
-  and `StoreTx.Outcomes` and `StoreTx.DropOutcomes` now also return the
-  bytes of the results held or dropped; the conformance suite checks
-  both. The SQLite store adds a `result` column to its outcomes table at
-  Open, within schema 1, so a release before this one still opens the
-  same database.
+- Stores: keeping results is optional. `Store`, `StoreTx` and `Outcome`
+  are unchanged, so a store written outside keywire keeps compiling and
+  working. A store keeps results by also implementing the new
+  `ResultStore` and `ResultStoreTx`, found by type assertion; `MemStore`
+  and the SQLite store do, and the conformance suite checks them
+  (`OutcomeResultsKept`). With a store that does not, a handler setting
+  a non-empty result fails `internal`, nothing recorded, and commands
+  setting none work as before. The SQLite store adds a `result` column
+  to its outcomes table at Open, within schema 1, so a release before
+  this one still opens the same database.
 
 ## 0.7.6
 

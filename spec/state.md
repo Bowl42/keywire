@@ -204,17 +204,21 @@ Execution on the Node, in order:
 4. Transaction A runs the handler. On success it records `accepted`, with
    the result the handler set (`Call.SetResult`), in the same transaction
    and commits: the handler's store writes, the outcome and its result
-   commit together or not at all. A result past MaxCommandResult, set at
+   commit together or not at all. A result past MaxCommandResult, or any
+   non-empty result with a Store that cannot keep results (4.1), set at
    any time during the handler, fails the command as any other error
-   (step 5, `internal`), whatever the handler returned. A result's bytes
-   are reserved once the handler returned, as the count was in step 3,
-   against MaxOutcomeBytes, which bounds the bytes of the results held
+   (step 5, `internal`), whatever the handler returned: nothing is
+   recorded, so no resend can replay the outcome without its result. A
+   command that sets no result runs on such a store as before. With a
+   store that keeps results, a result's bytes are reserved once the
+   handler returned, as the count was in step 3, against
+   MaxOutcomeBytes, which bounds the bytes of the results held
    (`storedBytes`, read at Open, plus `reservedBytes`; an empty result
    needs no room): past it, A is discarded, the State drops at most 64
    expired outcomes in a transaction of its own and runs the handler
-   again in a new A; if still past it, `busy`. So a handler may run more than once for one
-   outcome, as after a failed commit, and only its `Tx` writes of the
-   run that commits are kept.
+   again in a new A; if still past it, `busy`. So a handler may run more
+   than once for one outcome, as after a failed commit, and only its
+   `Tx` writes of the run that commits are kept.
 5. On a `*Rejection`, transaction A is discarded and transaction B
    records `rejected`, within the reservation. Any other error, or a
    commit of A or B that failed and kept nothing, records nothing and
@@ -356,7 +360,8 @@ Only `accepted` and `rejected` are definitive. `unknown` is not proof the
 command never runs: a request still buffered on an ended connection may
 yet start. Within the window, a resend under the same id remains the way
 to settle; the read-back saves sending the payload again when the outcome
-exists. The Go `Client.Outcome` and TypeScript `Remote.outcome` send it;
+exists. The Go `Client.Outcome` (`Client.OutcomeResult` with the result)
+and TypeScript `Remote.outcome` send it;
 the outbox does not use it.
 
 The lookup never takes the update lock and never waits for a handler.
@@ -1026,9 +1031,10 @@ type Call struct {
 	Tx      Tx
 }
 // SetResult sets the result an accepted command answers with, copying b;
-// a later call replaces it. Past MaxCommandResult it returns an error and
-// the command fails (internal) whatever the handler returns; after the
-// handler returned it returns an error and does nothing (2.4).
+// a later call replaces it. Past MaxCommandResult, or with a Store that
+// keeps no results (not a ResultStore, 4.1), a non-empty b returns an
+// error and the command fails (internal) whatever the handler returns;
+// after the handler returned it returns an error and does nothing (2.4).
 func (c Call) SetResult(b []byte) error
 type Rejection struct{ Code, Message string }
 func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error // WithMaxPayload, WithAdmit, WithReadTimeout, WithDeadline
@@ -1201,6 +1207,7 @@ func (cl *Client) Info(ctx context.Context) (Info, error)
 func (cl *Client) Command(ctx context.Context, id [16]byte, name string, payload []byte) error // nil, *Rejection, *Failure, ErrOutcomeUnknown
 func (cl *Client) CommandResult(ctx context.Context, id [16]byte, name string, payload []byte) ([]byte, error) // Command, with the accepted command's result
 func (cl *Client) Outcome(ctx context.Context, id [16]byte) (OutcomeStatus, error)             // 2.4, reading an outcome back
+func (cl *Client) OutcomeResult(ctx context.Context, id [16]byte) (OutcomeStatus, []byte, error) // Outcome, with an accepted command's result
 func (cl *Client) Query(ctx context.Context, name string, args []byte) ([]byte, error)
 func (cl *Client) Subscribe(ctx context.Context, collection string, from *Cursor) (*Subscription, error)
 func (cl *Client) SubscribeLog(ctx context.Context, log string, from LogFrom) (*LogSubscription, error)
@@ -1258,7 +1265,6 @@ type OutcomeStatus struct {
 	Digest   [32]byte // Accepted and Rejected
 	Code     string   // Rejected
 	Message  string
-	Result   []byte   // Accepted
 }
 
 type Info struct {
@@ -1744,8 +1750,8 @@ type StoreTx interface {
 	OldestTombstone(collection string) (string, bool, error) // lowest version
 	Outcome(key CommandKey) (Outcome, bool, error)
 	PutOutcome(key CommandKey, o Outcome) error
-	Outcomes() (count, resultBytes int, err error)   // outcomes held, and their results' bytes
-	DropOutcomes(before uint64, max int) (count, resultBytes int, err error) // at most max with At < before, oldest first
+	Outcomes() (int, error)                          // outcomes held
+	DropOutcomes(before uint64, max int) (int, error) // at most max with At < before, oldest first
 	DropAllOutcomes() error
 	OutcomeMeta() (OutcomeMeta, bool, error)
 	SetOutcomeMeta(m OutcomeMeta) error
@@ -1873,16 +1879,38 @@ at commit; a trim deletes by key range and sums the sizes it removes in
 SQL, and `ReadFeed`, like `ReadRows`, reads the sizes of at most limit
 entries before the page's entries, in one read transaction.
 
-**Command results.** A store keeps an outcome's `Result` with it, byte
-for byte, and counts the results' bytes: `Outcomes` returns them beside
-the count, read at Open for `storedBytes` (2.4), and `DropOutcomes` the
-bytes of the results it dropped; a result replaced by `PutOutcome` no
-longer counts. The SQLite store keeps a result in a `result` column of
-its outcomes table, NULL for none, which Open adds to tables made before
-it, within schema 1: a release before results opens the same tables and
-writes NULL, no result, as it names its columns. `Outcomes` sums the
-column in SQL, and `DropOutcomes` sums what it deletes in the same
-transaction, by the same oldest rows.
+**Command results.** Keeping command results (2.4) is optional, so a
+store written before them keeps compiling and working unchanged:
+
+```go
+type ResultStore interface {
+	Store
+	OutcomeResult(ctx context.Context, key CommandKey) (Outcome, []byte, bool, error) // Outcome with its result; nil for none
+}
+type ResultStoreTx interface {
+	StoreTx
+	OutcomeResult(key CommandKey) (Outcome, []byte, bool, error)
+	PutOutcomeResult(key CommandKey, o Outcome, result []byte) error // PutOutcome recording result with o
+	OutcomeResultBytes() (int, error)                                // the bytes of the results held
+	DropOutcomeResults(before uint64, max int) (count, resultBytes int, err error) // DropOutcomes, with the bytes of the results dropped
+}
+```
+
+The State finds them by type assertion, at Open, and keeps results only
+if the Store is a `ResultStore` and its `StoreTx` a `ResultStoreTx`; a
+store wrapping another must implement both to pass results through.
+Otherwise a non-empty `SetResult` fails its command (2.4) and nothing
+counts result bytes. A `ResultStoreTx` keeps a result with its outcome
+byte for byte, in the same transaction, and counts the results' bytes:
+read at Open for `storedBytes` (2.4); `PutOutcome` records an outcome
+with no result, replacing any, and a replaced result no longer counts.
+`MemStore` and the SQLite store keep results. The SQLite store keeps a
+result in a `result` column of its outcomes table, NULL for none, which
+Open adds to tables made before it, within schema 1: a release before
+results opens the same tables and writes NULL, no result, as it names
+its columns. `OutcomeResultBytes` sums the column in SQL, and
+`DropOutcomeResults` sums what it deletes in the same transaction, by
+the same oldest rows.
 
 **Native transactions.** A store's `StoreTx` may also implement
 
@@ -2160,7 +2188,8 @@ Go cases:
 | TombstoneOfAbsentRowIsKept | kept, spending a version |
 | PurgeRaisesFloor | Purge drops a tombstone and raises the floor; Tombstones and OldestTombstone follow |
 | StampsKeptExactly | stamp and data read back byte for byte |
-| OutcomesKeptAndDropped | PutOutcome in the Tx, its Result kept, a replaced one's bytes uncounted; DropOutcomes by At, oldest first, at most max, with the bytes of the Results dropped; DropAllOutcomes; Outcomes counts outcomes and Result bytes; OutcomeMeta kept |
+| OutcomesKeptAndDropped | PutOutcome in the Tx; DropOutcomes by At, oldest first, at most max; DropAllOutcomes; Outcomes counts; OutcomeMeta kept |
+| OutcomeResultsKept | a ResultStore only, else skipped: results kept byte for byte, read in the Tx and from the committed snapshot; OutcomeResultBytes counts them, a replaced result and one replaced by PutOutcome uncounted; DropOutcomeResults returns the bytes it dropped; DropAllOutcomes counts none |
 | DiscardIsLocal | Discard drops every row and tombstone of one collection, writes none, raises the floor to the head; others untouched |
 | DropRemovesCollection | Drop removes every row and tombstone of one collection, writes none, consumes one version; the dropped, a never-written and a re-created collection read with floor at the drop's version; others untouched; Drop of a collection not held changes nothing and consumes no version; a failed Update keeps the collection |
 | DropFloorSurvivesReopen | a persistent store keeps the drop floor: an absent collection reads with it after reopening |
@@ -3804,6 +3833,10 @@ Further cases:
   MaxCommandResult: `internal` though the handler returned nil, its
   writes discarded, nothing recorded), `CommandResultsWithinOutcomeBytes`
   (past MaxOutcomeBytes: `busy`, its writes discarded),
+  `CommandResultNeedsResultStore` (a store seen as Store and StoreTx
+  only: a result set fails `internal`, its writes discarded, nothing
+  recorded; a command setting none or an empty one is accepted and read
+  back),
   `CommandResultCompatible` (an `Accepted` without a result reads empty;
   an undeclared field beside it is skipped), SQLite `AddsResultColumn`
   (tables made before results keep their outcomes), TS `CommandResult`
