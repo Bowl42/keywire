@@ -99,7 +99,13 @@ func (s *Store) ReadRows(ctx context.Context, collection string, after uint64, l
 }
 
 // Outcome reads a committed outcome.
-func (s *Store) Outcome(ctx context.Context, key state.CommandKey) (out state.Outcome, found bool, err error) {
+func (s *Store) Outcome(ctx context.Context, key state.CommandKey) (state.Outcome, bool, error) {
+	o, _, found, err := s.OutcomeResult(ctx, key)
+	return o, found, err
+}
+
+// OutcomeResult reads a committed outcome and its result.
+func (s *Store) OutcomeResult(ctx context.Context, key state.CommandKey) (out state.Outcome, result []byte, found bool, err error) {
 	if s.observer != nil {
 		var end observe.EndFunc
 		ctx, end = s.observer.Start(ctx, observe.Op{Name: "store.read", Attrs: []observe.Attr{observe.MS("op", "outcome")}})

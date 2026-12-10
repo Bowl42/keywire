@@ -35,6 +35,7 @@ func Run(t *testing.T, open func(t *testing.T, reopen bool) state.Store) {
 		{"StampsKeptExactly", stampsKeptExactly},
 		{"OutcomesKeptAndDropped", outcomesKeptAndDropped},
 		{"OutcomeReadIsSnapshot", outcomeReadIsSnapshot},
+		{"OutcomeResultsKept", outcomeResultsKept},
 		{"DiscardIsLocal", discardIsLocal},
 		{"DropRemovesCollection", dropRemovesCollection},
 		{"DropFloorSurvivesReopen", dropFloorSurvivesReopen},
@@ -299,36 +300,24 @@ func outcomesKeptAndDropped(t *testing.T, open func(*testing.T, bool) state.Stor
 	key := func(i byte) state.CommandKey { return state.CommandKey{Peer: keywire.Key{i}, ID: [16]byte{i}} }
 	update(t, s, func(tx state.StoreTx) error {
 		for i := byte(1); i <= 5; i++ {
-			o := state.Outcome{Name: "cmd", Digest: [32]byte{i}, Rejected: i%2 == 0, Code: "no", Message: "m", At: uint64(i) * 10}
-			if !o.Rejected {
-				// Accepted with a result of 10 × i bytes, replaced once.
-				o.Result = bytes.Repeat([]byte{i}, 99)
-				if err := tx.PutOutcome(key(i), o); err != nil {
-					return err
-				}
-				o.Result = bytes.Repeat([]byte{i}, 10*int(i))
-			}
-			if err := tx.PutOutcome(key(i), o); err != nil {
+			if err := tx.PutOutcome(key(i), state.Outcome{Name: "cmd", Digest: [32]byte{i}, Rejected: i%2 == 0, Code: "no", Message: "m", At: uint64(i) * 10}); err != nil {
 				return err
 			}
 		}
-		if n, size, _ := tx.Outcomes(); n != 5 || size != 90 {
-			t.Errorf("outcomes %d of %d result bytes", n, size)
+		if n, _ := tx.Outcomes(); n != 5 {
+			t.Errorf("outcomes %d", n)
 		}
 		return tx.SetOutcomeMeta(state.OutcomeMeta{Epoch: [16]byte{1}, StoreEpoch: [16]byte{2}, Clock: 7, AgeMs: 8})
 	})
 	update(t, s, func(tx state.StoreTx) error {
 		o, ok, _ := tx.Outcome(key(2))
-		if !ok || o.Name != "cmd" || o.Digest != ([32]byte{2}) || !o.Rejected || o.Code != "no" || o.Message != "m" || o.At != 20 || len(o.Result) != 0 {
-			t.Errorf("outcome %+v", o)
-		}
-		if o, ok, _ := tx.Outcome(key(3)); !ok || o.Rejected || !bytes.Equal(o.Result, bytes.Repeat([]byte{3}, 30)) {
+		if !ok || o.Name != "cmd" || o.Digest != ([32]byte{2}) || !o.Rejected || o.Code != "no" || o.Message != "m" || o.At != 20 {
 			t.Errorf("outcome %+v", o)
 		}
 		// Older than 35: 10, 20, 30; at most 2 of them, oldest first.
-		n, size, err := tx.DropOutcomes(35, 2)
-		if err != nil || n != 2 || size != 10 {
-			t.Errorf("dropped %d of %d result bytes: %v", n, size, err)
+		n, err := tx.DropOutcomes(35, 2)
+		if err != nil || n != 2 {
+			t.Errorf("dropped %d %v", n, err)
 		}
 		return nil
 	})
@@ -338,8 +327,8 @@ func outcomesKeptAndDropped(t *testing.T, open func(*testing.T, bool) state.Stor
 				t.Errorf("outcome %d kept %v", i+1, ok)
 			}
 		}
-		if n, size, _ := tx.Outcomes(); n != 3 || size != 80 {
-			t.Errorf("outcomes %d of %d result bytes", n, size)
+		if n, _ := tx.Outcomes(); n != 3 {
+			t.Errorf("outcomes %d", n)
 		}
 		m, ok, _ := tx.OutcomeMeta()
 		if !ok || m != (state.OutcomeMeta{Epoch: [16]byte{1}, StoreEpoch: [16]byte{2}, Clock: 7, AgeMs: 8}) {
@@ -348,8 +337,8 @@ func outcomesKeptAndDropped(t *testing.T, open func(*testing.T, bool) state.Stor
 		return tx.DropAllOutcomes()
 	})
 	update(t, s, func(tx state.StoreTx) error {
-		if n, size, _ := tx.Outcomes(); n != 0 || size != 0 {
-			t.Errorf("outcomes %d of %d result bytes", n, size)
+		if n, _ := tx.Outcomes(); n != 0 {
+			t.Errorf("outcomes %d", n)
 		}
 		return nil
 	})
@@ -618,7 +607,7 @@ func readersConverge(t *testing.T, open func(*testing.T, bool) state.Store) {
 func outcomeReadIsSnapshot(t *testing.T, open func(*testing.T, bool) state.Store) {
 	s := mustOpen(t, open)
 	key := state.CommandKey{Peer: keywire.Key{9}, ID: [16]byte{9}}
-	want := state.Outcome{Name: "cmd", Digest: [32]byte{9}, Result: []byte("made"), At: 5}
+	want := state.Outcome{Name: "cmd", Digest: [32]byte{9}, At: 5}
 	update(t, s, func(tx state.StoreTx) error {
 		if err := tx.PutOutcome(key, want); err != nil {
 			return err
@@ -642,10 +631,92 @@ func outcomeReadIsSnapshot(t *testing.T, open func(*testing.T, bool) state.Store
 		return nil
 	})
 	o, ok, err := s.Outcome(ctx(t), key)
-	if err != nil || !ok || o.Name != want.Name || o.Digest != want.Digest || o.At != want.At || !bytes.Equal(o.Result, want.Result) {
+	if err != nil || !ok || o != want {
 		t.Fatalf("after the commit: %+v %v %v", o, ok, err)
 	}
 	if _, ok, _ := s.Outcome(ctx(t), state.CommandKey{ID: [16]byte{1}}); ok {
 		t.Fatal("an outcome never put was read")
 	}
+}
+
+// outcomeResultsKept: a ResultStore keeps each outcome's result byte for
+// byte and counts the results' bytes, kept, replaced and dropped; an
+// outcome put without one has none. A store that is no ResultStore, or
+// whose StoreTx is no ResultStoreTx, keeps no results and is skipped.
+func outcomeResultsKept(t *testing.T, open func(*testing.T, bool) state.Store) {
+	s := mustOpen(t, open)
+	rs, ok := s.(state.ResultStore)
+	update(t, s, func(tx state.StoreTx) error {
+		_, txOK := tx.(state.ResultStoreTx)
+		ok = ok && txOK
+		return nil
+	})
+	if !ok {
+		t.Skip("the store keeps no command results (state.ResultStore and state.ResultStoreTx)")
+	}
+	key := func(i byte) state.CommandKey { return state.CommandKey{Peer: keywire.Key{i}, ID: [16]byte{i}} }
+	result := func(i byte) []byte { return bytes.Repeat([]byte{i}, 10*int(i)) }
+	results := func(tx state.StoreTx) state.ResultStoreTx { return tx.(state.ResultStoreTx) }
+	update(t, s, func(tx state.StoreTx) error {
+		rtx := results(tx)
+		for i := byte(1); i <= 4; i++ {
+			o := state.Outcome{Name: "cmd", Digest: [32]byte{i}, At: uint64(i) * 10}
+			// Replaced once: only the last result counts.
+			if err := rtx.PutOutcomeResult(key(i), o, make([]byte, 99)); err != nil {
+				return err
+			}
+			if err := rtx.PutOutcomeResult(key(i), o, result(i)); err != nil {
+				return err
+			}
+		}
+		// Put without a result: none, its earlier one no longer counted.
+		if err := rtx.PutOutcomeResult(key(5), state.Outcome{Name: "cmd", Digest: [32]byte{5}, At: 50}, []byte("x")); err != nil {
+			return err
+		}
+		if err := tx.PutOutcome(key(5), state.Outcome{Name: "cmd", Digest: [32]byte{5}, Rejected: true, Code: "no", At: 50}); err != nil {
+			return err
+		}
+		if n, err := rtx.OutcomeResultBytes(); err != nil || n != 100 {
+			t.Errorf("result bytes %d %v", n, err)
+		}
+		return nil
+	})
+	o, r, ok, err := rs.OutcomeResult(ctx(t), key(3))
+	if err != nil || !ok || o.Digest != ([32]byte{3}) || !bytes.Equal(r, result(3)) {
+		t.Fatalf("committed: %+v %x %v %v", o, r, ok, err)
+	}
+	if o, r, ok, _ := rs.OutcomeResult(ctx(t), key(5)); !ok || !o.Rejected || r != nil {
+		t.Fatalf("put without a result: %+v %x %v", o, r, ok)
+	}
+	if _, r, ok, _ := rs.OutcomeResult(ctx(t), key(9)); ok || r != nil {
+		t.Fatal("an outcome never put was read")
+	}
+	update(t, s, func(tx state.StoreTx) error {
+		rtx := results(tx)
+		if _, r, ok, _ := rtx.OutcomeResult(key(2)); !ok || !bytes.Equal(r, result(2)) {
+			t.Errorf("in the Tx: %x %v", r, ok)
+		}
+		// Older than 35: 10, 20, 30; at most 2 of them, oldest first.
+		n, size, err := rtx.DropOutcomeResults(35, 2)
+		if err != nil || n != 2 || size != 30 {
+			t.Errorf("dropped %d of %d result bytes: %v", n, size, err)
+		}
+		if n, _ := rtx.OutcomeResultBytes(); n != 70 {
+			t.Errorf("result bytes %d", n)
+		}
+		return nil
+	})
+	update(t, s, func(tx state.StoreTx) error {
+		rtx := results(tx)
+		if n, _ := rtx.OutcomeResultBytes(); n != 70 {
+			t.Errorf("result bytes %d after the commit", n)
+		}
+		if err := tx.DropAllOutcomes(); err != nil {
+			return err
+		}
+		if n, _ := rtx.OutcomeResultBytes(); n != 0 {
+			t.Errorf("result bytes %d after DropAllOutcomes", n)
+		}
+		return nil
+	})
 }

@@ -36,23 +36,29 @@ type Call struct {
 type callResult struct {
 	mu   sync.Mutex
 	most int
+	// kept: the store keeps results.
+	kept bool
 	data []byte
-	// over: a result past most was set; sealed: the handler returned.
-	over, sealed bool
+	// err fails the command: a result past most, or one the store cannot
+	// keep, was set. sealed: the handler returned.
+	err    error
+	sealed bool
 }
 
 var (
 	errResultTooLarge = errors.New("keywire: a command result past MaxCommandResult")
 	errResultSealed   = errors.New("keywire: a command result set after its handler returned")
+	errResultNotKept  = errors.New("keywire: a command result set, but the State's Store cannot keep results (ResultStore)")
 )
 
 // SetResult sets what the command answers its sender with, if it is
 // accepted, copying b; a later call replaces it. The result commits with
 // the outcome, so a resend of the command gets it again, as does its
-// read-back; a rejection carries none. Past MaxCommandResult it returns an
-// error and the command fails (internal), whatever the handler returns or
-// sets afterwards, its writes discarded. Once the handler returned it does
-// nothing and returns an error.
+// read-back; a rejection carries none. Past MaxCommandResult, or with a
+// Store that cannot keep results (ResultStore), it returns an error and the
+// command fails (internal), whatever the handler returns or sets
+// afterwards, its writes discarded; setting an empty result does neither.
+// Once the handler returned it does nothing and returns an error.
 func (c Call) SetResult(b []byte) error {
 	r := c.result
 	if r == nil {
@@ -63,23 +69,27 @@ func (c Call) SetResult(b []byte) error {
 	switch {
 	case r.sealed:
 		return errResultSealed
+	case r.err != nil:
+		return r.err
 	case len(b) > r.most:
-		r.over, r.data = true, nil
-		return errResultTooLarge
-	case r.over:
-		return errResultTooLarge
+		r.err, r.data = errResultTooLarge, nil
+		return r.err
+	case len(b) > 0 && !r.kept:
+		r.err = errResultNotKept
+		return r.err
 	}
 	r.data = append([]byte(nil), b...)
 	return nil
 }
 
-// seal ends SetResult and returns the result set, or errResultTooLarge.
+// seal ends SetResult and returns the result set, or the error that
+// fails the command.
 func (r *callResult) seal() ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sealed = true
-	if r.over {
-		return nil, errResultTooLarge
+	if r.err != nil {
+		return nil, r.err
 	}
 	return r.data, nil
 }
@@ -91,9 +101,11 @@ type commands struct {
 	// stored are the outcomes committed; reserved those of commands
 	// between their reservation and their end. storedBytes and
 	// reservedBytes are the bytes of their results, reserved once a
-	// handler returned one.
+	// handler returned one; counted only if the store keeps results
+	// (results).
 	stored, reserved           int
 	storedBytes, reservedBytes int
+	results                    bool
 	epoch                      [16]byte
 	// The outcome clock: base at Open, advancing by the monotonic clock.
 	base    uint64
@@ -107,8 +119,15 @@ type flight struct {
 	name   string
 	digest [32]byte
 	done   chan struct{}
-	out    Outcome
+	out    commandAnswer
 	err    error
+}
+
+// commandAnswer is a command's outcome as the State answers it: the outcome and
+// the result recorded with it, if any.
+type commandAnswer struct {
+	Outcome
+	result []byte
 }
 
 // commandDigest identifies a command's name and payload.
@@ -147,8 +166,16 @@ func (c *commands) open(ctx context.Context, s *State) error {
 			}
 			c.epoch = randomEpoch()
 		}
-		if c.stored, c.storedBytes, err = tx.Outcomes(); err != nil {
+		if c.stored, err = tx.Outcomes(); err != nil {
 			return err
+		}
+		// Results are kept by a store whose Store and StoreTx both can.
+		rtx, ok := tx.(ResultStoreTx)
+		if _, store := s.store.(ResultStore); ok && store {
+			c.results = true
+			if c.storedBytes, err = rtx.OutcomeResultBytes(); err != nil {
+				return err
+			}
 		}
 		return tx.SetOutcomeMeta(OutcomeMeta{Epoch: c.epoch, StoreEpoch: s.epoch, Clock: c.base, AgeMs: c.ageMs})
 	})
@@ -168,7 +195,7 @@ var (
 
 // command runs one command once per key and returns its outcome, or the
 // failure to tell the client.
-func (s *State) command(ctx context.Context, peer keywire.Peer, role Access, id [16]byte, name string, payload []byte) (Outcome, error) {
+func (s *State) command(ctx context.Context, peer keywire.Peer, role Access, id [16]byte, name string, payload []byte) (commandAnswer, error) {
 	return s.runCommand(ctx, peer, role, id, name, payload, func(Access) error {
 		if err := s.auth.ask(ctx, AuthRequest{Peer: peer, Kind: KindCommand, Name: name}); err != nil {
 			return forbidden(err)
@@ -179,7 +206,7 @@ func (s *State) command(ctx context.Context, peer keywire.Peer, role Access, id 
 
 // runCommand is command, authorize its check, asked with the command's
 // Access: a served command's is its request's first (guardRequest).
-func (s *State) runCommand(ctx context.Context, peer keywire.Peer, role Access, id [16]byte, name string, payload []byte, authorize func(Access) error) (Outcome, error) {
+func (s *State) runCommand(ctx context.Context, peer keywire.Peer, role Access, id [16]byte, name string, payload []byte, authorize func(Access) error) (commandAnswer, error) {
 	reg, out, err := s.commandFor(role, name, authorize)
 	if reg == nil || err != nil {
 		return out, err
@@ -190,23 +217,23 @@ func (s *State) runCommand(ctx context.Context, peer keywire.Peer, role Access, 
 // commandFor is the registration of command name, once a peer of role
 // may make it: Access, then authorize, asked with the command's Access.
 // An unknown name is answered with its rejection, and no registration.
-func (s *State) commandFor(role Access, name string, authorize func(Access) error) (*commandReg, Outcome, error) {
+func (s *State) commandFor(role Access, name string, authorize func(Access) error) (*commandReg, commandAnswer, error) {
 	reg := s.reg.commands[name]
 	if reg == nil {
 		if role == Guests {
-			return nil, Outcome{}, errForbidden
+			return nil, commandAnswer{}, errForbidden
 		}
-		return nil, Outcome{Rejected: true, Code: "unknown_command", Message: "no command named " + name}, nil
+		return nil, commandAnswer{Outcome: Outcome{Rejected: true, Code: "unknown_command", Message: "no command named " + name}}, nil
 	}
 	if reg.access&role == 0 {
-		return nil, Outcome{}, errForbidden
+		return nil, commandAnswer{}, errForbidden
 	}
 	// A replay is asked again: its recorded answer is the peer's only if
 	// it may make the command now.
 	if err := authorize(reg.access); err != nil {
-		return nil, Outcome{}, err
+		return nil, commandAnswer{}, err
 	}
-	return reg, Outcome{}, nil
+	return reg, commandAnswer{}, nil
 }
 
 // runRegistered runs command name of reg, which its peer may make, once
@@ -218,7 +245,7 @@ func (s *State) commandFor(role Access, name string, authorize func(Access) erro
 // ends waiting for another under the key, which may still commit, fails
 // errTimedOutSent, its outcome unknown. The commit of a handler that
 // returned nil goes on under ctx.
-func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *commandReg, id [16]byte, name string, payload []byte, due time.Time) (Outcome, error) {
+func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *commandReg, id [16]byte, name string, payload []byte, due time.Time) (commandAnswer, error) {
 	key := CommandKey{Peer: peer.Key, ID: id}
 	digest := commandDigest(name, payload)
 	hctx, cancel := withDue(ctx, due)
@@ -228,7 +255,7 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 	for f := c.inflight[key]; f != nil; f = c.inflight[key] {
 		c.mu.Unlock()
 		if f.digest != digest {
-			return Outcome{}, errConflict
+			return commandAnswer{}, errConflict
 		}
 		var keyEnd observe.EndFunc
 		if s.opts.Observer != nil {
@@ -247,9 +274,9 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 			// is unknown, never timeout, which tells the client nothing
 			// committed.
 			if pastDue(hctx) {
-				return Outcome{}, errTimedOutSent
+				return commandAnswer{}, errTimedOutSent
 			}
-			return Outcome{}, ctx.Err()
+			return commandAnswer{}, ctx.Err()
 		}
 		// An outcome is this command's too. A flight that ended without
 		// one (its requester gone, a failed commit) recorded nothing: this
@@ -264,7 +291,7 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 		if s.opts.Observer != nil {
 			s.busy(ctx, "commanding", "command")
 		}
-		return Outcome{}, errBusy
+		return commandAnswer{}, errBusy
 	}
 	f := &flight{name: name, digest: digest, done: make(chan struct{})}
 	c.inflight[key] = f
@@ -282,7 +309,7 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 // under ctx, the handler under hctx, which a deadline may end sooner: a
 // handler past it never starts, and one returning an error other than a
 // *Rejection once it passed fails errTimedOut.
-func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHandler, digest [32]byte, call Call) (Outcome, error) {
+func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHandler, digest [32]byte, call Call) (commandAnswer, error) {
 	c := &s.cmd
 	reserved := false
 	// size is the bytes of the result reserved, within reserved.
@@ -299,20 +326,25 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 		}
 		c.mu.Unlock()
 	}
-	var out Outcome
+	var out commandAnswer
 	var err error
 	// failed: the handler returned an error, under the key this command
 	// holds, so nothing of it committed.
 	failed := false
 	for expired := false; ; expired = true {
-		var recorded Outcome
+		var recorded commandAnswer
 		err = s.updatePurpose(ctx, "command", func(t *stateTx) error {
-			o, ok, err := t.st.Outcome(key)
+			var ok bool
+			var err error
+			if c.results {
+				recorded.Outcome, recorded.result, ok, err = t.st.(ResultStoreTx).OutcomeResult(key)
+			} else {
+				recorded.Outcome, ok, err = t.st.Outcome(key)
+			}
 			if err != nil {
 				return err
 			}
 			if ok {
-				recorded = o
 				return errRecorded
 			}
 			if pastDue(hctx) {
@@ -329,7 +361,7 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 				c.mu.Unlock()
 			}
 			call.Tx = t
-			call.result = &callResult{most: s.limits.MaxCommandResult}
+			call.result = &callResult{most: s.limits.MaxCommandResult, kept: c.results}
 			herr := s.commandHandler(t.ctx, hctx, h, call)
 			// Nothing the handler kept may write once it returned.
 			t.sealNative()
@@ -358,8 +390,14 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 			c.reservedBytes += len(result)
 			size = len(result)
 			c.mu.Unlock()
-			out = Outcome{Name: call.Name, Digest: digest, Result: result, At: c.clock()}
-			if err := t.st.PutOutcome(key, out); err != nil {
+			out = commandAnswer{Outcome{Name: call.Name, Digest: digest, At: c.clock()}, result}
+			// A result set needs a store that keeps it (SetResult).
+			if c.results {
+				err = t.st.(ResultStoreTx).PutOutcomeResult(key, out.Outcome, result)
+			} else {
+				err = t.st.PutOutcome(key, out.Outcome)
+			}
+			if err != nil {
 				return err
 			}
 			return t.st.SetOutcomeMeta(c.meta(s))
@@ -367,22 +405,22 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 		switch {
 		case errors.Is(err, ErrIndeterminate):
 			release(false)
-			return Outcome{}, errIndeterminate
+			return commandAnswer{}, errIndeterminate
 		case errors.Is(err, errRecorded):
 			if recorded.Digest != digest {
-				return Outcome{}, errConflict
+				return commandAnswer{}, errConflict
 			}
 			return recorded, nil
 		case errors.Is(err, errNoRoom) && !expired:
 			if err := s.expire(ctx); err != nil {
-				return Outcome{}, failInternal(err)
+				return commandAnswer{}, failInternal(err)
 			}
 			continue
 		case errors.Is(err, errNoRoom):
 			if s.opts.Observer != nil {
 				s.busy(ctx, "outcomes", "command")
 			}
-			return Outcome{}, errBusy
+			return commandAnswer{}, errBusy
 		case err == nil:
 			release(true)
 			return out, nil
@@ -392,10 +430,10 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 	var rej *Rejection
 	if errors.As(err, &rej) && validCode(rej.Code) && validMessage(rej.Message) {
 		failed = false
-		out = Outcome{Name: call.Name, Digest: digest, Rejected: true, Code: rej.Code, Message: rej.Message}
+		out = commandAnswer{Outcome: Outcome{Name: call.Name, Digest: digest, Rejected: true, Code: rej.Code, Message: rej.Message}}
 		err = s.updatePurpose(ctx, "rejection", func(t *stateTx) error {
 			out.At = c.clock()
-			if err := t.st.PutOutcome(key, out); err != nil {
+			if err := t.st.PutOutcome(key, out.Outcome); err != nil {
 				return err
 			}
 			return t.st.SetOutcomeMeta(c.meta(s))
@@ -407,13 +445,13 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 	}
 	release(false)
 	if errors.Is(err, ErrIndeterminate) {
-		return Outcome{}, errIndeterminate
+		return commandAnswer{}, errIndeterminate
 	}
 	f := failInternal(err).(*failure)
 	if failed {
 		f = &failure{code: f.code, msg: f.msg, reason: f.reason, uncommitted: true}
 	}
-	return Outcome{}, f
+	return commandAnswer{}, f
 }
 
 // OutcomeState is what a read-back finds of a command (spec/state.md, 2.4).
@@ -448,9 +486,6 @@ type OutcomeStatus struct {
 	// Code and Message are the rejection's, with Rejected.
 	Code    string
 	Message string
-	// Result is what the command's handler set, with Accepted; empty if
-	// it set none, or the Node predates results.
-	Result []byte
 }
 
 // readOutcome looks up the outcome of key for a peer of role: a
@@ -459,7 +494,7 @@ type OutcomeStatus struct {
 // it found, with the command's name and Access (or none and every
 // command's, when it found nothing), and tells a refused peer nothing of
 // it (spec/state.md, 2.4).
-func (s *State) readOutcome(ctx context.Context, role Access, key CommandKey, authorize func(name string, access Access) error) (OutcomeStatus, error) {
+func (s *State) readOutcome(ctx context.Context, role Access, key CommandKey, authorize func(name string, access Access) error) (OutcomeStatus, []byte, error) {
 	c := &s.cmd
 	st := OutcomeStatus{Epoch: c.epoch}
 	var name string
@@ -470,40 +505,48 @@ func (s *State) readOutcome(ctx context.Context, role Access, key CommandKey, au
 		st.State = OutcomePending
 	}
 	c.mu.Unlock()
+	var result []byte
 	if !found {
-		o, ok, err := s.store.Outcome(ctx, key)
+		var o Outcome
+		var ok bool
+		var err error
+		if rs, kept := s.store.(ResultStore); kept && c.results {
+			o, result, ok, err = rs.OutcomeResult(ctx, key)
+		} else {
+			o, ok, err = s.store.Outcome(ctx, key)
+		}
 		if err != nil {
-			return OutcomeStatus{}, failInternal(err)
+			return OutcomeStatus{}, nil, failInternal(err)
 		}
 		if ok {
 			name, found = o.Name, true
-			st.State, st.Digest, st.Result = OutcomeAccepted, o.Digest, o.Result
+			st.State, st.Digest = OutcomeAccepted, o.Digest
 			if o.Rejected {
-				st.State, st.Code, st.Message = OutcomeRejected, o.Code, o.Message
+				st.State, st.Code, st.Message, result = OutcomeRejected, o.Code, o.Message, nil
 			}
 		}
 	}
 	if found {
 		reg := s.reg.commands[name]
 		if reg == nil || reg.access&role == 0 {
-			return OutcomeStatus{}, forbidden(errors.New("no command " + name + " admits the peer"))
+			return OutcomeStatus{}, nil, forbidden(errors.New("no command " + name + " admits the peer"))
 		}
 		if err := authorize(name, reg.access); err != nil {
-			return OutcomeStatus{}, err
+			return OutcomeStatus{}, nil, err
 		}
-		return st, nil
+		return st, result, nil
 	}
 	var any Access
 	for _, reg := range s.reg.commands {
 		any |= reg.access
 	}
 	if any&role == 0 {
-		return OutcomeStatus{}, forbidden(errors.New("no command admits the peer"))
+		return OutcomeStatus{}, nil, forbidden(errors.New("no command admits the peer"))
 	}
 	if err := authorize("", any); err != nil {
-		return OutcomeStatus{}, err
+		return OutcomeStatus{}, nil, err
 	}
-	return st, nil
+	return st, nil, nil
 }
 
 // expire drops at most 64 expired outcomes, in a transaction of its own.
@@ -524,11 +567,15 @@ func (s *State) expire(ctx context.Context) (result error) {
 		if now := c.clock(); now > c.ageMs {
 			before = now - c.ageMs
 		}
-		n, b, err := t.st.DropOutcomes(before, 64)
+		var err error
+		if c.results {
+			dropped, size, err = t.st.(ResultStoreTx).DropOutcomeResults(before, 64)
+		} else {
+			dropped, err = t.st.DropOutcomes(before, 64)
+		}
 		if err != nil {
 			return err
 		}
-		dropped, size = n, b
 		return t.st.SetOutcomeMeta(c.meta(s))
 	})
 	if err == nil {

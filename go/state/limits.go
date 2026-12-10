@@ -36,7 +36,8 @@ type Limits struct {
 	// if less (spec/state.md, section 7).
 	MaxCommandResult int
 	// MaxOutcomeBytes bounds the bytes of the results the recorded
-	// outcomes hold together: at least MaxCommandResult.
+	// outcomes hold together, with a store that keeps results
+	// (ResultStore): at least MaxCommandResult.
 	MaxOutcomeBytes int
 	// Authorizing bounds Authorize calls running at once, AuthorizeQueue
 	// the checks waiting for one (spec/state.md, section 6).

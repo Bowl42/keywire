@@ -62,8 +62,16 @@ func (cl *Client) CommandResult(ctx context.Context, id [16]byte, name string, p
 // Outcome reads back the outcome of this device's command id without
 // sending its payload. Only OutcomeAccepted and OutcomeRejected are
 // definitive; within the outcome window a resend under the same id
-// remains the way to settle a command (spec/state.md, 2.4).
-func (cl *Client) Outcome(ctx context.Context, id [16]byte) (result OutcomeStatus, err error) {
+// remains the way to settle a command (spec/state.md, 2.4). It drops an
+// accepted command's result; OutcomeResult returns it.
+func (cl *Client) Outcome(ctx context.Context, id [16]byte) (OutcomeStatus, error) {
+	st, _, err := cl.OutcomeResult(ctx, id)
+	return st, err
+}
+
+// OutcomeResult is Outcome, returning also the result of an accepted
+// command: empty if its handler set none or the Node predates results.
+func (cl *Client) OutcomeResult(ctx context.Context, id [16]byte) (status OutcomeStatus, result []byte, err error) {
 	completed := false
 	if cl.observer != nil {
 		var report *requestObservation
@@ -76,7 +84,7 @@ func (cl *Client) Outcome(ctx context.Context, id [16]byte) (result OutcomeStatu
 			}
 		}()
 	}
-	result, err = cl.observedOutcome(ctx, id)
+	status, result, err = cl.observedOutcome(ctx, id)
 	completed = true
 	return
 }

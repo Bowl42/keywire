@@ -852,18 +852,22 @@ func TestSQLiteAddsResultColumn(t *testing.T) {
 		make([]byte, 32), bytes.Repeat([]byte{2}, 16), make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
-	if err := again.Update(t.Context(), func(tx state.StoreTx) error {
+	if err := again.Update(t.Context(), func(st state.StoreTx) error {
+		tx := st.(state.ResultStoreTx)
 		for _, id := range [][16]byte{{1}, [16]byte(bytes.Repeat([]byte{2}, 16))} {
-			if o, ok, err := tx.Outcome(state.CommandKey{ID: id}); err != nil || !ok || o.Result != nil {
-				t.Fatalf("outcome %x: %+v %v %v", id, o, ok, err)
+			if o, r, ok, err := tx.OutcomeResult(state.CommandKey{ID: id}); err != nil || !ok || r != nil {
+				t.Fatalf("outcome %x: %+v %x %v %v", id, o, r, ok, err)
 			}
 		}
-		if err := tx.PutOutcome(state.CommandKey{ID: [16]byte{3}}, state.Outcome{Name: "cmd", Digest: [32]byte{3}, Result: []byte("r"), At: 3}); err != nil {
+		if err := tx.PutOutcomeResult(state.CommandKey{ID: [16]byte{3}}, state.Outcome{Name: "cmd", Digest: [32]byte{3}, At: 3}, []byte("r")); err != nil {
 			return err
 		}
-		n, size, err := tx.Outcomes()
-		if err != nil || n != 3 || size != 1 {
-			t.Fatalf("outcomes %d of %d result bytes: %v", n, size, err)
+		n, err := tx.Outcomes()
+		if err != nil || n != 3 {
+			t.Fatalf("outcomes %d: %v", n, err)
+		}
+		if size, err := tx.OutcomeResultBytes(); err != nil || size != 1 {
+			t.Fatalf("result bytes %d: %v", size, err)
 		}
 		return nil
 	}); err != nil {

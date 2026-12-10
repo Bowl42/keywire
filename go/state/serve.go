@@ -645,7 +645,7 @@ func (s *State) serveReadOutcome(ctx context.Context, c *keywire.Conn, x *conv, 
 	if len(req.GetId()) != 16 {
 		return errInvalid
 	}
-	st, err := s.readOutcome(ctx, role, CommandKey{Peer: peer.Key, ID: [16]byte(req.GetId())}, func(name string, access Access) error {
+	st, result, err := s.readOutcome(ctx, role, CommandKey{Peer: peer.Key, ID: [16]byte(req.GetId())}, func(name string, access Access) error {
 		_, err := s.guardRequest(ctx, c, x, peer, KindReadOutcome, name, access)
 		return err
 	})
@@ -658,7 +658,7 @@ func (s *State) serveReadOutcome(ctx context.Context, c *keywire.Conn, x *conv, 
 		res.Outcome = &statepb.OutcomeResult_Pending{Pending: &statepb.OutcomePending{}}
 	case OutcomeAccepted:
 		res.Digest = st.Digest[:]
-		res.Outcome = &statepb.OutcomeResult_Accepted{Accepted: &statepb.Accepted{Result: st.Result}}
+		res.Outcome = &statepb.OutcomeResult_Accepted{Accepted: &statepb.Accepted{Result: result}}
 	case OutcomeRejected:
 		res.Digest = st.Digest[:]
 		res.Outcome = &statepb.OutcomeResult_Rejected{Rejected: &statepb.Rejected{Code: st.Code, Message: st.Message}}
@@ -710,7 +710,7 @@ func (s *State) serveCommand(ctx context.Context, c *keywire.Conn, x *conv, peer
 			x.server.err = &Rejection{Code: out.Code, Message: out.Message}
 		}
 	}
-	res := &statepb.CommandResult{Outcome: &statepb.CommandResult_Accepted{Accepted: &statepb.Accepted{Result: out.Result}}}
+	res := &statepb.CommandResult{Outcome: &statepb.CommandResult_Accepted{Accepted: &statepb.Accepted{Result: out.result}}}
 	if out.Rejected {
 		res.Outcome = &statepb.CommandResult_Rejected{Rejected: &statepb.Rejected{Code: out.Code, Message: out.Message}}
 	}

@@ -282,30 +282,50 @@ func (t *tx) OldestTombstone(collection string) (string, bool, error) {
 }
 
 func (t *tx) Outcome(key state.CommandKey) (state.Outcome, bool, error) {
+	o, _, ok, err := readOutcome(t.row(outcomeQuery, key.Peer[:], key.ID[:]))
+	return o, ok, err
+}
+
+func (t *tx) OutcomeResult(key state.CommandKey) (state.Outcome, []byte, bool, error) {
 	return readOutcome(t.row(outcomeQuery, key.Peer[:], key.ID[:]))
 }
 
 func (t *tx) PutOutcome(key state.CommandKey, o state.Outcome) error {
+	return t.PutOutcomeResult(key, o, nil)
+}
+
+func (t *tx) PutOutcomeResult(key state.CommandKey, o state.Outcome, result []byte) error {
 	if o.At > math.MaxInt64 {
 		return errors.New("keywire: sqlitestore outcome time out of range")
 	}
 	// No result is NULL, as a release before results wrote.
-	var result any
-	if len(o.Result) > 0 {
-		result = o.Result
+	var r any
+	if len(result) > 0 {
+		r = result
 	}
 	_, err := t.exec("INSERT OR REPLACE INTO keywire_state_outcomes (peer, id, name, digest, rejected, code, message, at, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		key.Peer[:], key.ID[:], o.Name, o.Digest[:], o.Rejected, o.Code, o.Message, int64(o.At), result)
+		key.Peer[:], key.ID[:], o.Name, o.Digest[:], o.Rejected, o.Code, o.Message, int64(o.At), r)
 	return err
 }
 
-func (t *tx) Outcomes() (int, int, error) {
-	var n, size int
-	err := t.row("SELECT count(*), ifnull(sum(length(result)), 0) FROM keywire_state_outcomes").Scan(&n, &size)
-	return n, size, err
+func (t *tx) Outcomes() (int, error) {
+	var n int
+	err := t.row("SELECT count(*) FROM keywire_state_outcomes").Scan(&n)
+	return n, err
 }
 
-func (t *tx) DropOutcomes(before uint64, most int) (int, int, error) {
+func (t *tx) OutcomeResultBytes() (int, error) {
+	var size int
+	err := t.row("SELECT ifnull(sum(length(result)), 0) FROM keywire_state_outcomes").Scan(&size)
+	return size, err
+}
+
+func (t *tx) DropOutcomes(before uint64, most int) (int, error) {
+	n, _, err := t.DropOutcomeResults(before, most)
+	return n, err
+}
+
+func (t *tx) DropOutcomeResults(before uint64, most int) (int, int, error) {
 	if most <= 0 {
 		return 0, 0, nil
 	}
