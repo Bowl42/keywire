@@ -268,16 +268,17 @@ func (cl *Client) observedCommand(ctx context.Context, id [16]byte, name string,
 	return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, errUnexpected)
 }
 
-func (cl *Client) observedOutcome(ctx context.Context, id [16]byte) (OutcomeStatus, error) {
+func (cl *Client) observedOutcome(ctx context.Context, id [16]byte) (OutcomeStatus, []byte, error) {
 	env, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_ReadOutcome{ReadOutcome: &statepb.ReadOutcome{Id: id[:]}}})
 	if err != nil {
-		return OutcomeStatus{}, err
+		return OutcomeStatus{}, nil, err
 	}
 	m := env.GetOutcomeResult()
 	if m == nil || len(m.GetOutcomeEpoch()) != 16 {
-		return OutcomeStatus{}, errUnexpected
+		return OutcomeStatus{}, nil, errUnexpected
 	}
 	st := OutcomeStatus{Epoch: [16]byte(m.GetOutcomeEpoch())}
+	var result []byte
 	digest := func() error {
 		if len(m.GetDigest()) != 32 {
 			return errUnexpected
@@ -287,31 +288,31 @@ func (cl *Client) observedOutcome(ctx context.Context, id [16]byte) (OutcomeStat
 	}
 	switch o := m.GetOutcome().(type) {
 	case *statepb.OutcomeResult_Accepted:
-		st.State, st.Result = OutcomeAccepted, o.Accepted.GetResult()
-		if len(st.Result) > cl.limits.MaxCommandResult {
-			return OutcomeStatus{}, errUnexpected
+		st.State, result = OutcomeAccepted, o.Accepted.GetResult()
+		if len(result) > cl.limits.MaxCommandResult {
+			return OutcomeStatus{}, nil, errUnexpected
 		}
 		err = digest()
 	case *statepb.OutcomeResult_Rejected:
 		st.State, st.Code, st.Message = OutcomeRejected, o.Rejected.GetCode(), o.Rejected.GetMessage()
 		if err := checkAnswer(st.Code, st.Message); err != nil {
-			return OutcomeStatus{}, err
+			return OutcomeStatus{}, nil, err
 		}
 		err = digest()
 	case *statepb.OutcomeResult_Pending, *statepb.OutcomeResult_Unknown:
 		if len(m.GetDigest()) != 0 {
-			return OutcomeStatus{}, errUnexpected
+			return OutcomeStatus{}, nil, errUnexpected
 		}
 		if _, ok := o.(*statepb.OutcomeResult_Pending); ok {
 			st.State = OutcomePending
 		}
 	default:
-		return OutcomeStatus{}, errUnexpected
+		return OutcomeStatus{}, nil, errUnexpected
 	}
 	if err != nil {
-		return OutcomeStatus{}, err
+		return OutcomeStatus{}, nil, err
 	}
-	return st, nil
+	return st, result, nil
 }
 
 func (cl *Client) observedQuery(ctx context.Context, name string, args []byte) ([]byte, error) {

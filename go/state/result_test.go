@@ -60,8 +60,8 @@ func TestCommandResultReturnedAndReplayed(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("executed %d times", calls.Load())
 	}
-	if st := readBack(t, p.cl, id); st.State != OutcomeAccepted || string(st.Result) != "made a, run 1" {
-		t.Fatalf("read back: %+v", st)
+	if st, r, err := p.cl.OutcomeResult(testCtx(t), id); err != nil || st.State != OutcomeAccepted || string(r) != "made a, run 1" {
+		t.Fatalf("read back: %+v %q %v", st, r, err)
 	}
 	// A command setting none answers an empty result.
 	if r, err := p.cl.CommandResult(testCtx(t), newID(), "big", nil); err != nil || len(r) != 0 {
@@ -118,8 +118,8 @@ func TestCommandResultNotOnRejection(t *testing.T) {
 	if !errors.As(err, &rej) || rej.Code != "no" || r != nil {
 		t.Fatalf("%q %v", r, err)
 	}
-	if st := readBack(t, p.cl, id); st.State != OutcomeRejected || len(st.Result) != 0 {
-		t.Fatalf("read back: %+v", st)
+	if st, r, err := p.cl.OutcomeResult(testCtx(t), id); err != nil || st.State != OutcomeRejected || r != nil {
+		t.Fatalf("read back: %+v %q %v", st, r, err)
 	}
 }
 
@@ -192,6 +192,49 @@ func TestCommandResultCompatible(t *testing.T) {
 		env, err := dec.Decode(accepted(c.fields...))
 		if err != nil || env.GetCommandResult().GetAccepted() == nil || string(env.GetCommandResult().GetAccepted().GetResult()) != c.want {
 			t.Fatalf("%v: %v %v", c.fields, env, err)
+		}
+	}
+}
+
+// plainStore is a MemStore seen through Store and StoreTx alone, as a
+// store written before results: it keeps none.
+type plainStore struct{ Store }
+
+type plainTx struct{ StoreTx }
+
+func (p plainStore) Update(ctx context.Context, fn func(StoreTx) error) error {
+	return p.Store.Update(ctx, func(tx StoreTx) error { return fn(plainTx{tx}) })
+}
+
+// With a store that cannot keep results, a command setting one fails
+// internal, nothing of it recorded, so no resend can replay it without its
+// result; one setting none, or an empty one, works as before.
+func TestCommandResultNeedsResultStore(t *testing.T) {
+	m, err := NewMemStore(MemLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	node := resultNode(t, &calls, Options{Store: plainStore{m}})
+	p := newPair(t, node)
+	id := newID()
+	if _, err := p.cl.CommandResult(testCtx(t), id, "make", []byte("a")); failureCode(err) != "internal" {
+		t.Fatalf("a result the store cannot keep: %v", err)
+	}
+	if _, ok, _ := node.Get(testCtx(t), "tasks", "a"); ok {
+		t.Fatal("a write committed with a result the store cannot keep")
+	}
+	if st := readBack(t, p.cl, id); st.State != OutcomeUnknown {
+		t.Fatalf("read back: %+v", st)
+	}
+	for _, payload := range [][]byte{nil, make([]byte, 0, 1)} {
+		// big sets a result of the payload's length: none here.
+		id := newID()
+		if r, err := p.cl.CommandResult(testCtx(t), id, "big", payload); err != nil || len(r) != 0 {
+			t.Fatalf("no result: %q %v", r, err)
+		}
+		if st, r, err := p.cl.OutcomeResult(testCtx(t), id); err != nil || st.State != OutcomeAccepted || len(r) != 0 {
+			t.Fatalf("read back: %+v %q %v", st, r, err)
 		}
 	}
 }

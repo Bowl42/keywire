@@ -275,7 +275,7 @@ func TestDuplicateRunsWhenFlightRecordsNothing(t *testing.T) {
 	second := make(chan result, 1)
 	go func() {
 		out, err := node.command(testCtx(t), peer, Members, id, "slow", []byte("a"))
-		second <- result{out, err}
+		second <- result{out.Outcome, err}
 	}()
 	time.Sleep(50 * time.Millisecond)
 	cancel()

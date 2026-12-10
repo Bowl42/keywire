@@ -74,21 +74,45 @@ type StoreTx interface {
 	Tombstones(collection string) (int, error)
 	// OldestTombstone is the id of the tombstone of the lowest version.
 	OldestTombstone(collection string) (string, bool, error)
-	// Outcome reads key's outcome, Result included; the caller must not
-	// modify it.
 	Outcome(key CommandKey) (Outcome, bool, error)
-	// PutOutcome records o, Result included, which it may keep: the
-	// caller does not modify it afterwards.
 	PutOutcome(key CommandKey, o Outcome) error
-	// Outcomes counts the outcomes held and the bytes of their Results.
-	Outcomes() (count, resultBytes int, err error)
+	// Outcomes counts the outcomes held.
+	Outcomes() (int, error)
 	// DropOutcomes drops at most max outcomes with At < before, oldest
-	// first, and returns how many it dropped and the bytes of their
-	// Results.
-	DropOutcomes(before uint64, max int) (count, resultBytes int, err error)
+	// first, and returns how many it dropped.
+	DropOutcomes(before uint64, max int) (int, error)
 	DropAllOutcomes() error
 	OutcomeMeta() (OutcomeMeta, bool, error)
 	SetOutcomeMeta(m OutcomeMeta) error
+}
+
+// ResultStore is a Store that keeps command results (Call.SetResult)
+// with their outcomes. A State takes results only from a store whose
+// Store and StoreTx both implement it (ResultStoreTx); with any other, a
+// handler setting a result fails (spec/state.md, 4.1).
+type ResultStore interface {
+	Store
+	// OutcomeResult is Outcome with the outcome's result: nil if it has
+	// none. The caller must not modify it.
+	OutcomeResult(ctx context.Context, key CommandKey) (Outcome, []byte, bool, error)
+}
+
+// ResultStoreTx is the StoreTx of a ResultStore. PutOutcome records no
+// result, replacing any; the counts of StoreTx are unchanged, and the
+// bytes of the results held are counted beside them.
+type ResultStoreTx interface {
+	StoreTx
+	// OutcomeResult is Outcome with the outcome's result: nil if it has
+	// none. The caller must not modify it.
+	OutcomeResult(key CommandKey) (Outcome, []byte, bool, error)
+	// PutOutcomeResult is PutOutcome recording result with o; it may keep
+	// result, which the caller does not modify afterwards.
+	PutOutcomeResult(key CommandKey, o Outcome, result []byte) error
+	// OutcomeResultBytes are the bytes of the results held.
+	OutcomeResultBytes() (int, error)
+	// DropOutcomeResults is DropOutcomes, returning also the bytes of the
+	// results of the outcomes it dropped.
+	DropOutcomeResults(before uint64, max int) (count, resultBytes int, err error)
 }
 
 // OutcomeMeta is what a State keeps of its outcomes beside them.
@@ -143,9 +167,6 @@ type Outcome struct {
 	Rejected bool
 	Code     string
 	Message  string
-	// Result is what an accepted command's handler set (Call.SetResult):
-	// at most MaxCommandResult bytes, empty if none. A rejection has none.
-	Result []byte
 	// At is the outcome clock, in ms, at the commit that recorded it.
 	At uint64
 }

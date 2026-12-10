@@ -158,7 +158,10 @@ type Store struct {
 	hooks hooks
 }
 
-var _ state.Store = (*Store)(nil)
+var (
+	_ state.ResultStore   = (*Store)(nil)
+	_ state.ResultStoreTx = (*tx)(nil)
+)
 
 const schema = `
 CREATE TABLE IF NOT EXISTS keywire_state_info (
@@ -608,7 +611,7 @@ func scanRow(sc scanner) (state.Row, error) {
 
 // Outcome reads key's committed outcome, in one statement: a snapshot that
 // never waits for an Update in progress.
-func (s *Store) outcome(ctx context.Context, key state.CommandKey) (state.Outcome, bool, error) {
+func (s *Store) outcome(ctx context.Context, key state.CommandKey) (state.Outcome, []byte, bool, error) {
 	return readOutcome(s.db.QueryRowContext(ctx, s.q(outcomeQuery), key.Peer[:], key.ID[:]))
 }
 
@@ -627,19 +630,19 @@ func (s *Store) q(query string) string {
 
 const outcomeQuery = "SELECT name, digest, rejected, code, message, at, result FROM keywire_state_outcomes WHERE peer = ? AND id = ?"
 
-func readOutcome(sc scanner) (state.Outcome, bool, error) {
+func readOutcome(sc scanner) (state.Outcome, []byte, bool, error) {
 	var o state.Outcome
-	var digest []byte
+	var digest, result []byte
 	var at int64
-	switch err := sc.Scan(&o.Name, &digest, &o.Rejected, &o.Code, &o.Message, &at, &o.Result); {
+	switch err := sc.Scan(&o.Name, &digest, &o.Rejected, &o.Code, &o.Message, &at, &result); {
 	case errors.Is(err, sql.ErrNoRows):
-		return state.Outcome{}, false, nil
+		return state.Outcome{}, nil, false, nil
 	case err != nil:
-		return state.Outcome{}, false, err
+		return state.Outcome{}, nil, false, err
 	}
-	if len(digest) != 32 || o.Rejected && len(o.Result) != 0 {
-		return state.Outcome{}, false, errors.New("keywire: sqlitestore found a bad outcome")
+	if len(digest) != 32 || o.Rejected && len(result) != 0 {
+		return state.Outcome{}, nil, false, errors.New("keywire: sqlitestore found a bad outcome")
 	}
 	o.Digest, o.At = [32]byte(digest), uint64(at)
-	return o, true, nil
+	return o, result, true, nil
 }

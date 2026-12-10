@@ -25,6 +25,12 @@ func (s *liveAsStore) Update(ctx context.Context, fn func(StoreTx) error) error 
 func (s *liveAsStore) ReadRows(_ context.Context, c string, after uint64, limit, maxBytes int) (Page, error) {
 	return s.l.read(c, after, limit, maxBytes), nil
 }
+func (s *liveAsStore) OutcomeResult(_ context.Context, key CommandKey) (Outcome, []byte, bool, error) {
+	s.l.mu.RLock()
+	defer s.l.mu.RUnlock()
+	o, ok := s.l.s.outcomes[key]
+	return o, s.l.s.results[key], ok, nil
+}
 func (s *liveAsStore) Outcome(_ context.Context, key CommandKey) (Outcome, bool, error) {
 	s.l.mu.RLock()
 	defer s.l.mu.RUnlock()
