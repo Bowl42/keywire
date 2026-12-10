@@ -79,7 +79,7 @@ describe("mirrors", () => {
     expect(r.state).toBe("waiting");
     const offline = r.command("put", payload(coll, "b", "1"));
     node.link(d.ext);
-    expect(await offline).toEqual({ accepted: true });
+    expect(await offline).toEqual({ accepted: true, result: new Uint8Array() });
     await expect.poll(() => m.get("b") !== undefined).toBe(true);
   });
 
@@ -655,7 +655,7 @@ describe("commands", () => {
     node.answer = true;
     node.drop();
     node.link(d.ext);
-    expect(await done).toEqual({ accepted: true });
+    expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
     expect(node.ran).toBe(1);
     expect(await r.command("refuse")).toEqual({
       accepted: false,
@@ -669,7 +669,10 @@ describe("commands", () => {
     const { node, r } = await setup();
     node.resetCommands = 1;
     const coll = unique("c");
-    expect(await r.command("put", payload(coll, "a", "1"))).toEqual({ accepted: true });
+    expect(await r.command("put", payload(coll, "a", "1"))).toEqual({
+      accepted: true,
+      result: new Uint8Array(),
+    });
     expect(node.resetCommands).toBe(0);
     expect(node.ran).toBe(1);
     expect(r.pendingCommands()).toEqual([]);
@@ -680,7 +683,7 @@ describe("commands", () => {
     let busy = 2;
     node.commands.set("busy-twice", () => (busy-- > 0 ? { failure: "busy" } : { accepted: true }));
     node.commands.set("fail", () => ({ failure: "internal" }));
-    expect(await r.command("busy-twice")).toEqual({ accepted: true });
+    expect(await r.command("busy-twice")).toEqual({ accepted: true, result: new Uint8Array() });
     expect(busy).toBe(-1);
     const ran = node.ran;
     await expect(r.command("fail")).rejects.toMatchObject({ code: "internal" });
@@ -704,6 +707,28 @@ describe("commands", () => {
     await expect(r.outcome(new Uint8Array(3))).rejects.toBeInstanceOf(RangeError);
     void done.catch(() => {});
     r.close();
+  });
+
+  test("CommandResult: an accepted command's result, read back too; none from an older Node; past maxCommandResult it breaks the protocol", async () => {
+    const { node, r } = await setup({ limits: { maxCommandResult: 4 } });
+    node.commands.set("mint", () => ({ accepted: true, result: text.encode("link") }));
+    const id = newCommandId();
+    const minted = { accepted: true, result: text.encode("link") };
+    expect(
+      await r.resume({ id, name: "mint", payload: new Uint8Array(0), sinceMs: Date.now() }),
+    ).toEqual(minted);
+    const got = await r.outcome(id);
+    expect(got.state === "accepted" && got.result).toEqual(text.encode("link"));
+    // The test Node's put sets none, as a Node before results.
+    expect(await r.command("put", payload("c", "a", "1"))).toEqual({
+      accepted: true,
+      result: new Uint8Array(),
+    });
+    node.commands.set("big", () => ({ accepted: true, result: text.encode("links") }));
+    const e = await r.command("big").catch((x) => x);
+    expect(e).toBeInstanceOf(Uncertain);
+    await expect(r.outcome((e as Uncertain).id)).rejects.toBeInstanceOf(InvalidExchange);
+    expect(r.pendingCommands()).toEqual([]);
   });
 
   test("RejectionBounds: a code or message out of bounds breaks the protocol", async () => {
@@ -801,14 +826,14 @@ describe("commands", () => {
       payload: payload(unique("c"), "a", "1"),
       sinceMs: Date.now() - 600_000,
     };
-    expect(await r.resume(old)).toEqual({ accepted: true });
+    expect(await r.resume(old)).toEqual({ accepted: true, result: new Uint8Array() });
     expect(node.ran).toBe(1);
     // Queued while unlinked past the window, then sent: answered too.
     node.drop();
     const q = r.command("put", payload(unique("c"), "b", "1"));
     expect(r.pendingCommands()[0]!.epoch).toBeUndefined();
     node.link(d.ext);
-    expect(await q).toEqual({ accepted: true });
+    expect(await q).toEqual({ accepted: true, result: new Uint8Array() });
     expect(node.ran).toBe(2);
   });
 
@@ -855,7 +880,7 @@ describe("commands", () => {
     node.answer = true;
     const again = d.state.node(node.key);
     await expect.poll(() => again.state).toBe("connected");
-    expect(await again.resume(kept)).toEqual({ accepted: true });
+    expect(await again.resume(kept)).toEqual({ accepted: true, result: new Uint8Array() });
     expect(node.ran).toBe(1);
     await expect(again.resume({ ...kept, id: new Uint8Array(3) })).rejects.toThrow(RangeError);
     // Kept past the window, a resumed command is uncertain at once.
@@ -1073,7 +1098,7 @@ describe("watching the outbox", () => {
     await expect.poll(() => seen.length).toBe(2);
     expect(seen[1]).toEqual({ n: 1, epoch: false });
     node.link(d.ext);
-    expect(await done).toEqual({ accepted: true });
+    expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
     expect(seen.slice(2)).toEqual([
       { n: 1, epoch: true },
       { n: 0, epoch: false },
@@ -1094,7 +1119,7 @@ describe("watching the outbox", () => {
     await new Promise((res) => setTimeout(res, 50));
     expect(node.ran).toBe(0);
     saved.resolve();
-    expect(await done).toEqual({ accepted: true });
+    expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
     expect(node.ran).toBe(1);
     expect(kept[0]?.epoch).toEqual(node.outcomeEpoch);
   });
@@ -1105,7 +1130,10 @@ describe("watching the outbox", () => {
       throw new Error("a watcher failed");
     });
     r.watchPending(async () => Promise.reject(new Error("a save failed")));
-    expect(await r.command("put", payload(unique("c"), "a", "1"))).toEqual({ accepted: true });
+    expect(await r.command("put", payload(unique("c"), "a", "1"))).toEqual({
+      accepted: true,
+      result: new Uint8Array(),
+    });
     expect(node.ran).toBe(1);
   });
 
@@ -1163,7 +1191,7 @@ describe("watching the outbox, under change", () => {
     await new Promise((res) => setTimeout(res, 50));
     expect(node.ran).toBe(0);
     saved.resolve();
-    expect(await done).toEqual({ accepted: true });
+    expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
     expect(node.ran).toBe(1);
   });
 
@@ -1241,7 +1269,7 @@ test("a watcher launching again from within its call finds the command held", as
   await new Promise((res) => setTimeout(res, 50));
   expect(node.ran).toBe(0);
   saved.resolve();
-  expect(await done).toEqual({ accepted: true });
+  expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
 });
 
 test("a watcher unwatched while its call runs still counts against the bound", async () => {

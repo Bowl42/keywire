@@ -83,7 +83,7 @@ test.skipIf(typeof window !== "undefined")(
         .poll(() => client.reaching().some((p) => p.failures > 0), { timeout: 3000 })
         .toBe(true);
       dropping = false;
-      expect(await command).toEqual({ accepted: true });
+      expect(await command).toEqual({ accepted: true, result: new Uint8Array() });
       await expect.poll(() => new TextDecoder().decode(mirror.get("a")?.data)).toBe("after");
       expect(remote.state).toBe("connected");
       expect(attempts).toBeGreaterThan(2);

@@ -27,6 +27,11 @@ export interface StateLimits {
   maxQueryArgs: number;
   maxQueryResult: number;
   maxChannelMessage: number;
+  // maxCommandResult bounds a command's result this device takes: at most
+  // 16 MiB and the frame bound the other limits derive with no shared
+  // collection less 128, so a result and its read-back fit a frame.
+  // Absent, it is 512 KiB, or that bound if less (spec/state.md, 7).
+  maxCommandResult: number;
   // chunkSize cuts blobs into chunks, each hashed and verified on its own:
   // a power of two from 64 KiB to 16 MiB, alike on every device
   // (spec/state.md, 2.9). maxBlob bounds one blob, at most
@@ -58,6 +63,7 @@ export const defaultStateLimits: Readonly<StateLimits> = Object.freeze({
   maxQueryArgs: 64 * KIB,
   maxQueryResult: 512 * KIB,
   maxChannelMessage: 512 * KIB,
+  maxCommandResult: 512 * KIB,
   chunkSize: MIB,
   maxBlob: 4 * GIB,
   maxCollections: 64,
@@ -66,7 +72,12 @@ export const defaultStateLimits: Readonly<StateLimits> = Object.freeze({
   txBytes: 64 * MIB,
 });
 
-const stateBounds: Record<keyof StateLimits, [number, number]> = {
+// COMMAND_RESULT_ROOM is what a frame holds beside a command's result: an
+// OutcomeResult's epoch, digest and framing take under 100 bytes.
+const COMMAND_RESULT_ROOM = 128;
+
+// maxCommandResult is derived from the other limits (stateLimits).
+const stateBounds: Record<Exclude<keyof StateLimits, "maxCommandResult">, [number, number]> = {
   maxName: [1, 0xffff],
   maxValue: [1, 16 * MIB],
   maxPayload: [1, 16 * MIB],
@@ -102,7 +113,7 @@ export function bounded(
 // RangeError if a field is outside its bound.
 export function stateLimits(given: Partial<StateLimits> = {}): StateLimits {
   const l = { ...defaultStateLimits };
-  for (const key of Object.keys(stateBounds) as (keyof StateLimits)[]) {
+  for (const key of Object.keys(stateBounds) as (keyof typeof stateBounds)[]) {
     const [lo, hi] = stateBounds[key];
     l[key] = bounded(given[key], defaultStateLimits[key], lo, hi, `limits.${key}`);
   }
@@ -113,6 +124,14 @@ export function stateLimits(given: Partial<StateLimits> = {}): StateLimits {
     throw new RangeError(
       `keywire: state limits.maxBlob must be 1 to ${MAX_BLOB_CHUNKS * l.chunkSize} (MAX_BLOB_CHUNKS × chunkSize)`,
     );
+  const most = frameBoundOf(l, []) - COMMAND_RESULT_ROOM;
+  l.maxCommandResult = bounded(
+    given.maxCommandResult,
+    Math.min(defaultStateLimits.maxCommandResult, most),
+    1,
+    Math.min(most, 16 * MIB),
+    "limits.maxCommandResult",
+  );
   return l;
 }
 

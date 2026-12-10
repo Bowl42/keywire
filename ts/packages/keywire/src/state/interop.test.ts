@@ -158,7 +158,10 @@ describe("a TypeScript State with a Go Node", () => {
   test("mirrors a collection: snapshot, then changes", async () => {
     const { node } = await device();
     const coll = unique("coll");
-    expect(await node.command("put", payload(coll, "a", "1"))).toEqual({ accepted: true });
+    expect(await node.command("put", payload(coll, "a", "1"))).toEqual({
+      accepted: true,
+      result: new Uint8Array(),
+    });
     await node.command("put", payload(coll, "b", "1"));
     const m = node.mirror(coll);
     await until(() => m.synced && m.size === 2, "snapshot");
@@ -183,7 +186,7 @@ describe("a TypeScript State with a Go Node", () => {
     d.drop();
     const offline = d.node.command("put", payload(coll, "b", "1"));
     await d.node.command("delete", payload(coll, "a"));
-    expect(await offline).toEqual({ accepted: true });
+    expect(await offline).toEqual({ accepted: true, result: new Uint8Array() });
     await until(() => m.size === 1 && m.get("b") !== undefined, "changes after reconnect");
   });
 
@@ -250,16 +253,19 @@ describe("a TypeScript State with a Go Node", () => {
       sinceMs: Date.now(),
     };
     const before = await device();
-    expect(await before.node.resume(p)).toEqual({ accepted: true });
+    expect(await before.node.resume(p)).toEqual({ accepted: true, result: new Uint8Array() });
     before.client.close();
     await before.state.close();
     const after = await device();
-    expect(await after.node.resume(p)).toEqual({ accepted: true });
+    expect(await after.node.resume(p)).toEqual({ accepted: true, result: new Uint8Array() });
     const got: string[] = [];
     after.node.log(log, { entries: (_, e) => got.push(...e.map((x) => fromText.decode(x))) });
     await until(() => got.length > 0, "the log");
     // Another device's command under the same id is its own.
-    expect(await (await device(1)).node.resume(p)).toEqual({ accepted: true });
+    expect(await (await device(1)).node.resume(p)).toEqual({
+      accepted: true,
+      result: new Uint8Array(),
+    });
     await until(() => got.length === 2, "the other device's entry");
     expect(got).toEqual(["a", "a"]);
   });
@@ -490,7 +496,7 @@ describe("a TypeScript State with a Go Node", () => {
     const done = d.node.command("slow-incr", text.encode(id));
     await new Promise((r) => setTimeout(r, 50));
     d.drop();
-    expect(await done).toEqual({ accepted: true });
+    expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
     await until(() => m.get(id) !== undefined, "counter");
     await new Promise((r) => setTimeout(r, 400));
     expect(decode(m.get(id)?.data)).toBe("1");
@@ -513,6 +519,7 @@ describe("a TypeScript State with a Go Node", () => {
     const id = newCommandId();
     expect(await node.resume({ id, name: "put", payload: p, sinceMs: Date.now() })).toEqual({
       accepted: true,
+      result: new Uint8Array(),
     });
     const got = await node.outcome(id);
     expect(got).toMatchObject({ state: "accepted", epoch: node.info()?.outcomeEpoch });
@@ -530,6 +537,26 @@ describe("a TypeScript State with a Go Node", () => {
       message: "always",
     });
     expect((await node.outcome(newCommandId())).state).toBe("unknown");
+  });
+
+  test("takes a command's result, again on a resend and read back", async () => {
+    const { node } = await device();
+    const counter = unique("mint");
+    const p = {
+      id: newCommandId(),
+      name: "mint",
+      payload: text.encode(counter),
+      sinceMs: Date.now(),
+    };
+    const want = text.encode(`minted ${counter} 1`);
+    expect(await node.resume(p)).toEqual({ accepted: true, result: want });
+    // The same id again: the recorded result, the handler not run again.
+    expect(await node.resume({ ...p, sinceMs: Date.now() })).toEqual({
+      accepted: true,
+      result: want,
+    });
+    const got = await node.outcome(p.id);
+    expect(got.state === "accepted" && got.result).toEqual(want);
   });
 
   test("reports rejections and failures", async () => {
@@ -596,8 +623,11 @@ describe("a TypeScript State with a Go Node", () => {
     await empty.close();
     await expect(node.openChannel("admitted", past)).rejects.toMatchObject({ code: "too_large" });
     await expect(node.openChannel("admitted", new Uint8Array(13))).rejects.toMatchObject(refused);
-    expect(await node.command("admitted", at)).toEqual({ accepted: true });
-    expect(await node.command("admitted")).toEqual({ accepted: true });
+    expect(await node.command("admitted", at)).toEqual({
+      accepted: true,
+      result: new Uint8Array(),
+    });
+    expect(await node.command("admitted")).toEqual({ accepted: true, result: new Uint8Array() });
     await expect(node.command("admitted", past)).rejects.toMatchObject({ code: "too_large" });
     await expect(node.command("admitted", new Uint8Array(13))).rejects.toMatchObject(refused);
     // Every admission is released once its handler returned.
@@ -816,6 +846,7 @@ describe("a shared collection through a Go Node", () => {
     const id = unique("traced-sync");
     expect(await d.node.command("put", payload("shared", id, "from-go"))).toEqual({
       accepted: true,
+      result: new Uint8Array(),
     });
     await until(() => decode(d.state.get("shared", id)?.data) === "from-go", "the Go row");
     // Convergence alone could come from a TypeScript-opened exchange.
