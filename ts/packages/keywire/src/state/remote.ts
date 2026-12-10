@@ -138,9 +138,11 @@ export interface NodeInfo {
 
 // A command's result is what its handler set (Go Call.SetResult): empty
 // if it set none or the Node predates results. A resend under the same id
-// within the outcome window gets the same result.
+// within the outcome window gets the same result. The Remote always sets
+// it on an outcome it read from a Node; a value built by hand may omit it,
+// which reads as no result.
 export type CommandOutcome =
-  | { accepted: true; result: Uint8Array }
+  | { accepted: true; result?: Uint8Array }
   | { accepted: false; code: string; message: string };
 
 // OutcomeStatus is what reading a command's outcome back finds
@@ -148,7 +150,8 @@ export type CommandOutcome =
 // "unknown" is not proof the command never runs.
 export type OutcomeStatus =
   | { state: "unknown" | "pending"; epoch: Uint8Array }
-  | { state: "accepted"; epoch: Uint8Array; digest: Uint8Array; result: Uint8Array }
+  // result: as CommandOutcome's; always set on one read from a Node.
+  | { state: "accepted"; epoch: Uint8Array; digest: Uint8Array; result?: Uint8Array }
   | { state: "rejected"; epoch: Uint8Array; digest: Uint8Array; code: string; message: string };
 
 // PendingCommand is a command not yet answered, as the application keeps

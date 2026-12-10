@@ -1542,9 +1542,10 @@ export interface RoleFeed {                // one per extension, made before att
 }
 export class Mirror {          // get, rows, size, synced, live, copy(): MirrorCopy | undefined, close()
 }
-export type CommandOutcome = { accepted: true; result: Uint8Array } | { accepted: false; code: string; message: string };
+// result: always set on an outcome read from a Node (empty for none); a value built by hand may omit it
+export type CommandOutcome = { accepted: true; result?: Uint8Array } | { accepted: false; code: string; message: string };
 export type OutcomeStatus = { epoch: Uint8Array } & (
-  | { state: "accepted"; digest: Uint8Array; result: Uint8Array }
+  | { state: "accepted"; digest: Uint8Array; result?: Uint8Array }
   | { state: "rejected"; digest: Uint8Array; code: string; message: string }
   | { state: "pending" } | { state: "unknown" });
 export interface Row { id: string; version: bigint; data: Uint8Array; deleted: boolean; stamp?: Stamp }

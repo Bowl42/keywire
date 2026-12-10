@@ -11,11 +11,13 @@ import {
 import {
   type BlobRead,
   type BlobStreamSource,
+  type CommandOutcome,
   type FeedCursor,
   type FeedEntry,
   type FeedHandler,
   Mirror,
   newCommandId,
+  type OutcomeStatus,
   type PendingCommand,
   type Remote,
 } from "./remote.ts";
@@ -719,11 +721,24 @@ describe("commands", () => {
     ).toEqual(minted);
     const got = await r.outcome(id);
     expect(got.state === "accepted" && got.result).toEqual(text.encode("link"));
-    // The test Node's put sets none, as a Node before results.
-    expect(await r.command("put", payload("c", "a", "1"))).toEqual({
-      accepted: true,
-      result: new Uint8Array(),
-    });
+    // The test Node's put sets none, as a Node before results: the
+    // Remote still sets an empty result, sent and read back.
+    const putId = newCommandId();
+    const put = { id: putId, name: "put", payload: payload("c", "a", "1"), sinceMs: Date.now() };
+    expect(await r.resume(put)).toEqual({ accepted: true, result: new Uint8Array() });
+    const back = await r.outcome(putId);
+    expect(back.state === "accepted" && back.result).toEqual(new Uint8Array());
+    // Values built by hand may omit it.
+    const built: CommandOutcome[] = [
+      { accepted: true },
+      { accepted: true, result: new Uint8Array(1) },
+    ];
+    const status: OutcomeStatus = {
+      state: "accepted",
+      epoch: new Uint8Array(16),
+      digest: new Uint8Array(32),
+    };
+    expect(built.length + status.epoch.length).toBe(18);
     node.commands.set("big", () => ({ accepted: true, result: text.encode("links") }));
     const e = await r.command("big").catch((x) => x);
     expect(e).toBeInstanceOf(Uncertain);
