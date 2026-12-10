@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- TypeScript: a command no longer waits unsent forever while its Remote
+  is connected. One the `watchPending` watchers finished keeping while
+  there was no usable link stayed held on every link after; it now goes
+  on the next. And a link overdue (silent past its idle timeout) that is
+  heard from again, with no new link adopted, now takes the commands it
+  refused meanwhile, and the waiting queries: the Remote checks it again
+  once a second (one timer, while work found it overdue) and starts it as
+  a new link.
 - A command can run outside the State's write transaction. Go
   `State.HandleUnlocked` registers an `UnlockedHandler`, whose
   `UnlockedCall` has no `Tx`: it may call `State.Update` as it goes, each
