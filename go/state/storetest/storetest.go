@@ -299,24 +299,36 @@ func outcomesKeptAndDropped(t *testing.T, open func(*testing.T, bool) state.Stor
 	key := func(i byte) state.CommandKey { return state.CommandKey{Peer: keywire.Key{i}, ID: [16]byte{i}} }
 	update(t, s, func(tx state.StoreTx) error {
 		for i := byte(1); i <= 5; i++ {
-			if err := tx.PutOutcome(key(i), state.Outcome{Name: "cmd", Digest: [32]byte{i}, Rejected: i%2 == 0, Code: "no", Message: "m", At: uint64(i) * 10}); err != nil {
+			o := state.Outcome{Name: "cmd", Digest: [32]byte{i}, Rejected: i%2 == 0, Code: "no", Message: "m", At: uint64(i) * 10}
+			if !o.Rejected {
+				// Accepted with a result of 10 × i bytes, replaced once.
+				o.Result = bytes.Repeat([]byte{i}, 99)
+				if err := tx.PutOutcome(key(i), o); err != nil {
+					return err
+				}
+				o.Result = bytes.Repeat([]byte{i}, 10*int(i))
+			}
+			if err := tx.PutOutcome(key(i), o); err != nil {
 				return err
 			}
 		}
-		if n, _ := tx.Outcomes(); n != 5 {
-			t.Errorf("outcomes %d", n)
+		if n, size, _ := tx.Outcomes(); n != 5 || size != 90 {
+			t.Errorf("outcomes %d of %d result bytes", n, size)
 		}
 		return tx.SetOutcomeMeta(state.OutcomeMeta{Epoch: [16]byte{1}, StoreEpoch: [16]byte{2}, Clock: 7, AgeMs: 8})
 	})
 	update(t, s, func(tx state.StoreTx) error {
 		o, ok, _ := tx.Outcome(key(2))
-		if !ok || o.Name != "cmd" || o.Digest != ([32]byte{2}) || !o.Rejected || o.Code != "no" || o.Message != "m" || o.At != 20 {
+		if !ok || o.Name != "cmd" || o.Digest != ([32]byte{2}) || !o.Rejected || o.Code != "no" || o.Message != "m" || o.At != 20 || len(o.Result) != 0 {
+			t.Errorf("outcome %+v", o)
+		}
+		if o, ok, _ := tx.Outcome(key(3)); !ok || o.Rejected || !bytes.Equal(o.Result, bytes.Repeat([]byte{3}, 30)) {
 			t.Errorf("outcome %+v", o)
 		}
 		// Older than 35: 10, 20, 30; at most 2 of them, oldest first.
-		n, err := tx.DropOutcomes(35, 2)
-		if err != nil || n != 2 {
-			t.Errorf("dropped %d %v", n, err)
+		n, size, err := tx.DropOutcomes(35, 2)
+		if err != nil || n != 2 || size != 10 {
+			t.Errorf("dropped %d of %d result bytes: %v", n, size, err)
 		}
 		return nil
 	})
@@ -326,8 +338,8 @@ func outcomesKeptAndDropped(t *testing.T, open func(*testing.T, bool) state.Stor
 				t.Errorf("outcome %d kept %v", i+1, ok)
 			}
 		}
-		if n, _ := tx.Outcomes(); n != 3 {
-			t.Errorf("outcomes %d", n)
+		if n, size, _ := tx.Outcomes(); n != 3 || size != 80 {
+			t.Errorf("outcomes %d of %d result bytes", n, size)
 		}
 		m, ok, _ := tx.OutcomeMeta()
 		if !ok || m != (state.OutcomeMeta{Epoch: [16]byte{1}, StoreEpoch: [16]byte{2}, Clock: 7, AgeMs: 8}) {
@@ -336,8 +348,8 @@ func outcomesKeptAndDropped(t *testing.T, open func(*testing.T, bool) state.Stor
 		return tx.DropAllOutcomes()
 	})
 	update(t, s, func(tx state.StoreTx) error {
-		if n, _ := tx.Outcomes(); n != 0 {
-			t.Errorf("outcomes %d", n)
+		if n, size, _ := tx.Outcomes(); n != 0 || size != 0 {
+			t.Errorf("outcomes %d of %d result bytes", n, size)
 		}
 		return nil
 	})
@@ -606,7 +618,7 @@ func readersConverge(t *testing.T, open func(*testing.T, bool) state.Store) {
 func outcomeReadIsSnapshot(t *testing.T, open func(*testing.T, bool) state.Store) {
 	s := mustOpen(t, open)
 	key := state.CommandKey{Peer: keywire.Key{9}, ID: [16]byte{9}}
-	want := state.Outcome{Name: "cmd", Digest: [32]byte{9}, At: 5}
+	want := state.Outcome{Name: "cmd", Digest: [32]byte{9}, Result: []byte("made"), At: 5}
 	update(t, s, func(tx state.StoreTx) error {
 		if err := tx.PutOutcome(key, want); err != nil {
 			return err
@@ -630,7 +642,7 @@ func outcomeReadIsSnapshot(t *testing.T, open func(*testing.T, bool) state.Store
 		return nil
 	})
 	o, ok, err := s.Outcome(ctx(t), key)
-	if err != nil || !ok || o != want {
+	if err != nil || !ok || o.Name != want.Name || o.Digest != want.Digest || o.At != want.At || !bytes.Equal(o.Result, want.Result) {
 		t.Fatalf("after the commit: %+v %v %v", o, ok, err)
 	}
 	if _, ok, _ := s.Outcome(ctx(t), state.CommandKey{ID: [16]byte{1}}); ok {

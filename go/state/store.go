@@ -74,13 +74,18 @@ type StoreTx interface {
 	Tombstones(collection string) (int, error)
 	// OldestTombstone is the id of the tombstone of the lowest version.
 	OldestTombstone(collection string) (string, bool, error)
+	// Outcome reads key's outcome, Result included; the caller must not
+	// modify it.
 	Outcome(key CommandKey) (Outcome, bool, error)
+	// PutOutcome records o, Result included, which it may keep: the
+	// caller does not modify it afterwards.
 	PutOutcome(key CommandKey, o Outcome) error
-	// Outcomes counts the outcomes held.
-	Outcomes() (int, error)
+	// Outcomes counts the outcomes held and the bytes of their Results.
+	Outcomes() (count, resultBytes int, err error)
 	// DropOutcomes drops at most max outcomes with At < before, oldest
-	// first, and returns how many it dropped.
-	DropOutcomes(before uint64, max int) (int, error)
+	// first, and returns how many it dropped and the bytes of their
+	// Results.
+	DropOutcomes(before uint64, max int) (count, resultBytes int, err error)
 	DropAllOutcomes() error
 	OutcomeMeta() (OutcomeMeta, bool, error)
 	SetOutcomeMeta(m OutcomeMeta) error
@@ -138,6 +143,9 @@ type Outcome struct {
 	Rejected bool
 	Code     string
 	Message  string
+	// Result is what an accepted command's handler set (Call.SetResult):
+	// at most MaxCommandResult bytes, empty if none. A rejection has none.
+	Result []byte
 	// At is the outcome clock, in ms, at the commit that recorded it.
 	At uint64
 }

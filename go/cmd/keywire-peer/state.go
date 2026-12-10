@@ -221,6 +221,22 @@ func register(st *state.State, logs *state.MemLogs) {
 	must(st.Handle("feed-drop", func(_ context.Context, c state.Call) error {
 		return c.Tx.DropFeed(string(c.Payload))
 	}, state.Members))
+	// mint: counter id; counts its runs in counters/id and answers the
+	// result "minted <id> <runs>", so a resend getting the same result
+	// shows the handler did not run again.
+	must(st.Handle("mint", func(_ context.Context, c state.Call) error {
+		id := string(c.Payload)
+		n := 0
+		if v, ok, err := c.Tx.Get("counters", id); err != nil {
+			return err
+		} else if ok {
+			n, _ = strconv.Atoi(string(v))
+		}
+		if err := c.Tx.Put("counters", id, []byte(strconv.Itoa(n+1))); err != nil {
+			return err
+		}
+		return c.SetResult(fmt.Appendf(nil, "minted %s %d", id, n+1))
+	}, state.Members))
 	must(st.Handle("refuse", func(context.Context, state.Call) error {
 		return &state.Rejection{Code: "refused", Message: "always"}
 	}, state.Members))

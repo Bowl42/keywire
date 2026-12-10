@@ -1791,8 +1791,12 @@ func (*CommandResult_Accepted) isCommandResult_Outcome() {}
 
 func (*CommandResult_Rejected) isCommandResult_Outcome() {}
 
+// result: what the command's handler set, at most MaxCommandResult bytes;
+// empty if it set none (an older Node sets none). Added within version 1:
+// a receiver that skips it still settles the command (spec/state.md, 5.6).
 type Accepted struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Result        []byte                 `protobuf:"bytes,1,opt,name=result,proto3" json:"result,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1825,6 +1829,13 @@ func (x *Accepted) ProtoReflect() protoreflect.Message {
 // Deprecated: Use Accepted.ProtoReflect.Descriptor instead.
 func (*Accepted) Descriptor() ([]byte, []int) {
 	return file_keywire_state_v1_state_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *Accepted) GetResult() []byte {
+	if x != nil {
+		return x.Result
+	}
+	return nil
 }
 
 // As Failure's code and message.
@@ -3114,9 +3125,9 @@ const file_keywire_state_v1_state_proto_rawDesc = "" +
 	"\rCommandResult\x128\n" +
 	"\baccepted\x18\x01 \x01(\v2\x1a.keywire.state.v1.AcceptedH\x00R\baccepted\x128\n" +
 	"\brejected\x18\x02 \x01(\v2\x1a.keywire.state.v1.RejectedH\x00R\brejectedB\t\n" +
-	"\aoutcome\"\n" +
-	"\n" +
-	"\bAccepted\"8\n" +
+	"\aoutcome\"\"\n" +
+	"\bAccepted\x12\x16\n" +
+	"\x06result\x18\x01 \x01(\fR\x06result\"8\n" +
 	"\bRejected\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"\x1d\n" +

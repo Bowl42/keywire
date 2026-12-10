@@ -201,6 +201,7 @@ CREATE TABLE IF NOT EXISTS keywire_state_outcomes (
 	code TEXT NOT NULL,
 	message TEXT NOT NULL,
 	at INTEGER NOT NULL,
+	result BLOB,
 	PRIMARY KEY (peer, id)
 );
 CREATE INDEX IF NOT EXISTS keywire_state_outcomes_at ON keywire_state_outcomes (at);
@@ -297,6 +298,33 @@ func checkFile(ctx context.Context, c *sql.Conn) error {
 	return errors.New("keywire: sqlitestore found no main database")
 }
 
+// addResultColumn adds the outcomes' result column to tables made before
+// it, within schema 1: a release that predates it names its columns and
+// leaves it NULL, no result, so both open the same tables.
+func (s *Store) addResultColumn(ctx context.Context, c *sql.Conn) error {
+	rows, err := c.QueryContext(ctx, s.q("SELECT name FROM pragma_table_info('keywire_state_outcomes')"))
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		found = found || name == "result"
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil || found {
+		return err
+	}
+	_, err = c.ExecContext(ctx, s.q("ALTER TABLE keywire_state_outcomes ADD COLUMN result BLOB"))
+	return err
+}
+
 // checkConn checks that c is in WAL mode with synchronous=FULL, so a
 // returned Update is durable.
 func checkConn(ctx context.Context, c *sql.Conn) error {
@@ -316,6 +344,9 @@ func checkConn(ctx context.Context, c *sql.Conn) error {
 
 func (s *Store) setup(ctx context.Context, c *sql.Conn) error {
 	if _, err := c.ExecContext(ctx, s.q(schema+feedSchema)); err != nil {
+		return err
+	}
+	if err := s.addResultColumn(ctx, c); err != nil {
 		return err
 	}
 	var version int
@@ -594,19 +625,19 @@ func (s *Store) q(query string) string {
 	return v.(string)
 }
 
-const outcomeQuery = "SELECT name, digest, rejected, code, message, at FROM keywire_state_outcomes WHERE peer = ? AND id = ?"
+const outcomeQuery = "SELECT name, digest, rejected, code, message, at, result FROM keywire_state_outcomes WHERE peer = ? AND id = ?"
 
 func readOutcome(sc scanner) (state.Outcome, bool, error) {
 	var o state.Outcome
 	var digest []byte
 	var at int64
-	switch err := sc.Scan(&o.Name, &digest, &o.Rejected, &o.Code, &o.Message, &at); {
+	switch err := sc.Scan(&o.Name, &digest, &o.Rejected, &o.Code, &o.Message, &at, &o.Result); {
 	case errors.Is(err, sql.ErrNoRows):
 		return state.Outcome{}, false, nil
 	case err != nil:
 		return state.Outcome{}, false, err
 	}
-	if len(digest) != 32 {
+	if len(digest) != 32 || o.Rejected && len(o.Result) != 0 {
 		return state.Outcome{}, false, errors.New("keywire: sqlitestore found a bad outcome")
 	}
 	o.Digest, o.At = [32]byte(digest), uint64(at)

@@ -1,6 +1,7 @@
 package sqlitestore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -830,4 +831,44 @@ func TestStateUpdateWithNative(t *testing.T) {
 	if data, ok, err := st.Get(t.Context(), "c", "row"); err != nil || !ok || data.Data[0] != 1 {
 		t.Fatalf("row %v %v %v", data, ok, err)
 	}
+}
+
+// Tables made before results gain the result column at Open, keeping
+// their outcomes; an outcome written as a release before results wrote
+// it, naming its columns, reads with none.
+func TestSQLiteAddsResultColumn(t *testing.T) {
+	s, db := newStore(t)
+	key := state.CommandKey{ID: [16]byte{1}}
+	if err := s.Update(t.Context(), func(tx state.StoreTx) error {
+		return tx.PutOutcome(key, state.Outcome{Name: "cmd", Digest: [32]byte{1}, At: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("ALTER TABLE keywire_state_outcomes DROP COLUMN result"); err != nil {
+		t.Fatal(err)
+	}
+	again := openStore(t, db, Limits{})
+	if _, err := db.Exec("INSERT INTO keywire_state_outcomes (peer, id, name, digest, rejected, code, message, at) VALUES (?, ?, 'cmd', ?, 0, '', '', 2)",
+		make([]byte, 32), bytes.Repeat([]byte{2}, 16), make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := again.Update(t.Context(), func(tx state.StoreTx) error {
+		for _, id := range [][16]byte{{1}, [16]byte(bytes.Repeat([]byte{2}, 16))} {
+			if o, ok, err := tx.Outcome(state.CommandKey{ID: id}); err != nil || !ok || o.Result != nil {
+				t.Fatalf("outcome %x: %+v %v %v", id, o, ok, err)
+			}
+		}
+		if err := tx.PutOutcome(state.CommandKey{ID: [16]byte{3}}, state.Outcome{Name: "cmd", Digest: [32]byte{3}, Result: []byte("r"), At: 3}); err != nil {
+			return err
+		}
+		n, size, err := tx.Outcomes()
+		if err != nil || n != 3 || size != 1 {
+			t.Fatalf("outcomes %d of %d result bytes: %v", n, size, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Opened again, the column is there and nothing is added twice.
+	openStore(t, db, Limits{})
 }

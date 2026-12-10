@@ -203,7 +203,12 @@ message CommandResult {
   }
 }
 
-message Accepted {}
+// result: what the command's handler set, at most MaxCommandResult bytes;
+// empty if it set none (an older Node sets none). Added within version 1:
+// a receiver that skips it still settles the command (spec/state.md, 5.6).
+message Accepted {
+  bytes result = 1;
+}
 
 // As Failure's code and message.
 message Rejected {
