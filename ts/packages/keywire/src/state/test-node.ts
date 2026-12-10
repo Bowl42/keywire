@@ -40,7 +40,11 @@ interface HeldRow {
   deleted: boolean;
 }
 
-type Outcome = { accepted: true } | { accepted: false; code: string; message: string };
+// An accepted outcome's result is sent as it is; none sends none, as a
+// Node before results did.
+type Outcome =
+  | { accepted: true; result?: Uint8Array }
+  | { accepted: false; code: string; message: string };
 // A handler's Failure is answered and not recorded, as Go's busy and
 // internal are.
 type Handled = Outcome | { failure: string };
@@ -370,7 +374,7 @@ export class TestNode {
           case: "commandResult",
           value: {
             outcome: o.accepted
-              ? { case: "accepted", value: {} }
+              ? { case: "accepted", value: { result: o.result ?? new Uint8Array(0) } }
               : { case: "rejected", value: { code: o.code, message: o.message } },
           },
         });
@@ -388,7 +392,7 @@ export class TestNode {
             outcome: !o
               ? { case: "unknown", value: {} }
               : o.accepted
-                ? { case: "accepted", value: {} }
+                ? { case: "accepted", value: { result: o.result ?? new Uint8Array(0) } }
                 : { case: "rejected", value: { code: o.code, message: o.message } },
           },
         });

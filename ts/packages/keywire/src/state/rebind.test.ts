@@ -138,12 +138,13 @@ test("pending commands replay on the replacement and release their obsolete stre
   await expect.poll(() => node.unanswered).toBe(1);
   node.answer = true;
   node.link(d.ext);
-  expect(await command).toEqual({ accepted: true });
+  expect(await command).toEqual({ accepted: true, result: new Uint8Array() });
   await expect.poll(() => node.unanswered).toBe(0);
   expect(node.ran).toBe(1);
   old();
   expect(await r.command("put", new TextEncoder().encode("items\0b\0new"))).toEqual({
     accepted: true,
+    result: new Uint8Array(),
   });
   expect(node.ran).toBe(2);
 });
@@ -171,7 +172,7 @@ test("a command held for persistence takes the replacement link when released", 
   node.link(d.ext);
   await expect.poll(() => node.served.filter((s) => s.request === "info").length).toBe(2);
   saved.resolve();
-  expect(await command).toEqual({ accepted: true });
+  expect(await command).toEqual({ accepted: true, result: new Uint8Array() });
   expect(opened).toBe(1);
   expect(node.ran).toBe(1);
 });
@@ -207,7 +208,7 @@ test("an obsolete command failure cannot settle the replacement attempt", async 
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(r.pendingCommands()).toHaveLength(1);
   answer.resolve();
-  expect(await result).toEqual({ accepted: true });
+  expect(await result).toEqual({ accepted: true, result: new Uint8Array() });
 });
 
 test("late old cleanup cannot cancel a replacement subscription's retry", async () => {

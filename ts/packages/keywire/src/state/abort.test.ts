@@ -239,7 +239,7 @@ test.skipIf(!NodeBuffer)(
     expect([...saved.payload]).toEqual(b.want);
     node.link(d.ext);
     await expect.poll(() => r.state).toBe("connected");
-    expect(await r.resume(saved)).toEqual({ accepted: true });
+    expect(await r.resume(saved)).toEqual({ accepted: true, result: new Uint8Array() });
     expect(got.map((p) => [...p])).toEqual([b.want]);
   },
 );
@@ -391,14 +391,14 @@ async function pendingThenLinked(name: string) {
 
 test("an accepted command's outbox copy is zeroed; a PendingCommand saved before keeps its bytes", async () => {
   const { r, b, done, saved, got } = await pendingThenLinked("keep");
-  expect(await done).toEqual({ accepted: true });
+  expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
   expect(copies).toHaveLength(1);
   expect(zeroed(copies[0])).toBe(true);
   expect([...saved.payload]).toEqual(b.want);
   expect([...b.view]).toEqual(b.want);
   // Resumed, it is the same command: answered from its outcome, the Node
   // having run it once, with its bytes.
-  expect(await r.resume(saved)).toEqual({ accepted: true });
+  expect(await r.resume(saved)).toEqual({ accepted: true, result: new Uint8Array() });
   expect(got).toEqual([b.want]);
   expect(zeroed(copies[1])).toBe(true);
   expect([...saved.payload]).toEqual(b.want);
@@ -441,7 +441,7 @@ test("an uncertain command's outbox copy is zeroed once settled; a PendingComman
   // answers from it without running it again.
   await expect.poll(() => r.state).toBe("connected");
   const { epoch: _, ...unsent } = saved;
-  expect(await r.resume(unsent)).toEqual({ accepted: true });
+  expect(await r.resume(unsent)).toEqual({ accepted: true, result: new Uint8Array() });
   expect(got).toEqual([b.want]);
   expect(zeroed(copies[1])).toBe(true);
 });

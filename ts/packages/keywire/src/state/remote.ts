@@ -136,8 +136,11 @@ export interface NodeInfo {
   maxBlob: number;
 }
 
+// A command's result is what its handler set (Go Call.SetResult): empty
+// if it set none or the Node predates results. A resend under the same id
+// within the outcome window gets the same result.
 export type CommandOutcome =
-  | { accepted: true }
+  | { accepted: true; result: Uint8Array }
   | { accepted: false; code: string; message: string };
 
 // OutcomeStatus is what reading a command's outcome back finds
@@ -145,7 +148,7 @@ export type CommandOutcome =
 // "unknown" is not proof the command never runs.
 export type OutcomeStatus =
   | { state: "unknown" | "pending"; epoch: Uint8Array }
-  | { state: "accepted"; epoch: Uint8Array; digest: Uint8Array }
+  | { state: "accepted"; epoch: Uint8Array; digest: Uint8Array; result: Uint8Array }
   | { state: "rejected"; epoch: Uint8Array; digest: Uint8Array; code: string; message: string };
 
 // PendingCommand is a command not yet answered, as the application keeps
@@ -345,6 +348,14 @@ type Body = MessageInitShape<typeof EnvelopeSchema>["body"];
 
 const sameBytes = (a: Uint8Array | undefined, b: Uint8Array | undefined) =>
   !!a && !!b && compareBytes(a, b) === 0;
+
+// commandResult is an accepted command's result, refused past this
+// device's maxCommandResult: the command ran, so the outbox makes it
+// uncertain, as any answer breaking the protocol.
+function commandResult(r: Uint8Array, most: number): Uint8Array {
+  if (r.length > most) throw new InvalidExchange("a command result past maxCommandResult");
+  return r;
+}
 
 function failureOf(env: Envelope): Failure | undefined {
   if (env.body.case !== "failure") return undefined;
@@ -1013,7 +1024,12 @@ export class Remote {
       }
       if (r.digest.length !== 32) throw new InvalidExchange("a command digest is 32 bytes");
       if (o.case === "accepted")
-        return { state: "accepted", epoch: r.outcomeEpoch, digest: r.digest };
+        return {
+          state: "accepted",
+          epoch: r.outcomeEpoch,
+          digest: r.digest,
+          result: commandResult(o.value.result, this.#s.limits.maxCommandResult),
+        };
       if (o.case === "rejected")
         return {
           state: "rejected",
@@ -2685,8 +2701,10 @@ export class Outbox {
       if (p.stream !== stream || p.link !== link || !this.#pending.includes(p)) return;
       if (env.body.case !== "commandResult") throw new InvalidExchange("not a command result");
       const o = env.body.value.outcome;
-      if (o.case === "accepted") this.#settle(p, () => p.resolve({ accepted: true }));
-      else if (o.case === "rejected") {
+      if (o.case === "accepted") {
+        const result = commandResult(o.value.result, this.s.limits.maxCommandResult);
+        this.#settle(p, () => p.resolve({ accepted: true, result }));
+      } else if (o.case === "rejected") {
         const r = rejection(o.value.code, o.value.message);
         this.#settle(p, () => p.resolve({ accepted: false, ...r }));
       } else throw new InvalidExchange("a command result with no outcome");
