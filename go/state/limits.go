@@ -21,9 +21,12 @@ type Limits struct {
 	// own: a power of two from 64 KiB to 16 MiB, alike on every device
 	// (spec/state.md, section 2.9). MaxBlob bounds one blob, at most
 	// MaxBlobChunks chunks.
-	ChunkSize                                     int
-	MaxBlob                                       uint64
-	Querying, Reading, Writing, Commanding        int
+	ChunkSize                              int
+	MaxBlob                                uint64
+	Querying, Reading, Writing, Commanding int
+	// UnlockedCommanding bounds the commands registered with
+	// HandleUnlocked in flight at once, Commanding the others.
+	UnlockedCommanding                            int
 	ChannelsPerConn, SyncsPerConn, MaxCollections int
 	TxRows, TxBytes                               int
 	LiveRows, LiveBytes                           int
@@ -58,7 +61,7 @@ func DefaultLimits() Limits {
 		PageEntries: 1024, PageBytes: 256 * kib,
 		MaxQueryArgs: 64 * kib, MaxQueryResult: 512 * kib, MaxChannelMessage: 512 * kib,
 		ChunkSize: mib, MaxBlob: 4 * gib,
-		Querying: 8, Reading: 16, Writing: 4, Commanding: 64,
+		Querying: 8, Reading: 16, Writing: 4, Commanding: 64, UnlockedCommanding: 16,
 		ChannelsPerConn: 16, SyncsPerConn: 2, MaxCollections: 64,
 		TxRows: 4096, TxBytes: 64 * mib,
 		LiveRows: 100000, LiveBytes: 256 * mib,
@@ -101,6 +104,7 @@ func (l Limits) WithDefaults() (Limits, error) {
 		{"Writing", &l.Writing, d.Writing, 1, 1024},
 		{"ChunkSize", &l.ChunkSize, d.ChunkSize, MinChunkSize, MaxChunkSize},
 		{"Commanding", &l.Commanding, d.Commanding, 1, 4096},
+		{"UnlockedCommanding", &l.UnlockedCommanding, d.UnlockedCommanding, 1, 4096},
 		{"ChannelsPerConn", &l.ChannelsPerConn, d.ChannelsPerConn, 1, 4096},
 		{"SyncsPerConn", &l.SyncsPerConn, d.SyncsPerConn, 1, 16},
 		{"MaxCollections", &l.MaxCollections, d.MaxCollections, 1, 1024},
