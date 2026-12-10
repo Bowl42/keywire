@@ -166,10 +166,11 @@ chooses, `payload` at most MaxPayload bytes.
 - **Key**: (the sending device's static key, `id`).
 - **Digest**: SHA-256 of `"keywire state command" 0x00 | len(name) u16 |
   name | payload`, integers big-endian.
-- **Outcome**: digest, accepted or rejected with code and message, and
-  `at`, the State's outcome clock (below) at the commit that recorded it.
-  A code is 1 to 64 bytes of `[a-z0-9_]`; a message at most 256 bytes of
-  UTF-8.
+- **Outcome**: digest, accepted with its result or rejected with code
+  and message, and `at`, the State's outcome clock (below) at the commit
+  that recorded it. A code is 1 to 64 bytes of `[a-z0-9_]`; a message at
+  most 256 bytes of UTF-8. A result is at most MaxCommandResult bytes,
+  empty if the handler set none; a rejection has none.
 
 Execution on the Node, in order:
 
@@ -200,9 +201,20 @@ Execution on the Node, in order:
    run. Else `reserved` rises by one. Expiry never shares a transaction
    with a handler, so no rollback can undo the room a reservation counts
    on.
-4. Transaction A runs the handler. On success it records `accepted` in
-   the same transaction and commits: the handler's store writes and the
-   outcome commit together or not at all.
+4. Transaction A runs the handler. On success it records `accepted`, with
+   the result the handler set (`Call.SetResult`), in the same transaction
+   and commits: the handler's store writes, the outcome and its result
+   commit together or not at all. A result past MaxCommandResult, set at
+   any time during the handler, fails the command as any other error
+   (step 5, `internal`), whatever the handler returned. A result's bytes
+   are reserved once the handler returned, as the count was in step 3,
+   against MaxOutcomeBytes, which bounds the bytes of the results held
+   (`storedBytes`, read at Open, plus `reservedBytes`; an empty result
+   needs no room): past it, A is discarded, the State drops at most 64
+   expired outcomes in a transaction of its own and runs the handler
+   again in a new A; if still past it, `busy`. So a handler may run more than once for one
+   outcome, as after a failed commit, and only its `Tx` writes of the
+   run that commits are kept.
 5. On a `*Rejection`, transaction A is discarded and transaction B
    records `rejected`, within the reservation. Any other error, or a
    commit of A or B that failed and kept nothing, records nothing and
@@ -210,7 +222,8 @@ Execution on the Node, in order:
    with `ErrIndeterminate` is not such a failure: its outcome may have
    committed, so it answers `indeterminate`, and the State stops (4.1).
 6. The reservation is released when the command ends, on every path: on
-   a commit it becomes one of `stored`; on any failure it is dropped.
+   a commit it becomes one of `stored`, its result's bytes part of
+   `storedBytes`; on any failure it is dropped.
 
 The handler's `Call` carries the command's key (`Peer` and `ID`), name and
 payload. Only `Tx` writes commit with the outcome, feed appends
@@ -219,8 +232,13 @@ and any effect outside the store happen outside the transaction: a crash
 or failed commit may keep them without the outcome, and a resend runs the
 handler again, so they must be idempotent by the key or written as rows.
 
-The reply is `accepted` or `rejected{code, message}`; effects are seen
-only through subscriptions.
+The reply is `accepted{result}` or `rejected{code, message}`; other
+effects are seen only through subscriptions. The result is what makes a
+state change that hands something back safe to retry: a handler that
+creates something and sets its id, or a one-time link, as the result
+answers a resend, a waiting duplicate (step 2) and a read-back with the
+same bytes, the handler not run again. A query, which has no outcome,
+should not change state to the same end.
 
 **Retention.** An outcome is kept until the **outcome clock** has advanced
 OutcomeAge past its `at`, and never dropped younger to make room (`busy`
@@ -313,7 +331,7 @@ resumed command kept with an epoch counts as sent, since an earlier run
 may have sent it, and goes at once.
 
 **Go client.** `Client` is connection-scoped and has no outbox: `Command`
-sends once; if the connection ends, or `ctx` ends, after the command was
+and `CommandResult`, which returns the result, send once; if the connection ends, or `ctx` ends, after the command was
 sent and before the answer, or the Node answers `indeterminate`, it
 returns `ErrOutcomeUnknown`, and the
 caller may send again with the same id within the same window.
@@ -327,8 +345,9 @@ read-back is authorized for that command's name, as a resend would be
 (below). The answer carries the Node's current `outcome_epoch` and one
 of:
 
-- `accepted` or `rejected{code, message}`, with the recorded digest: the
-  command ran and this is its answer, as a resend would get it;
+- `accepted{result}` or `rejected{code, message}`, with the recorded
+  digest: the command ran and this is its answer, as a resend would get
+  it;
 - `pending`: a reservation under that key is held now (the command is in
   flight); a reservation takes precedence over a recorded outcome;
 - `unknown`: no outcome is recorded under that key now.
@@ -937,6 +956,7 @@ type Limits struct {
 	LiveRows, LiveBytes                             int
 	MaxOutcomes                                     int
 	OutcomeAge                                      time.Duration
+	MaxCommandResult, MaxOutcomeBytes               int // 2.4; MaxCommandResult derived when zero (7)
 	Authorizing, AuthorizeQueue                     int
 }
 func DefaultLimits() Limits
@@ -1005,6 +1025,11 @@ type Call struct {
 	Payload []byte
 	Tx      Tx
 }
+// SetResult sets the result an accepted command answers with, copying b;
+// a later call replaces it. Past MaxCommandResult it returns an error and
+// the command fails (internal) whatever the handler returns; after the
+// handler returned it returns an error and does nothing (2.4).
+func (c Call) SetResult(b []byte) error
 type Rejection struct{ Code, Message string }
 func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error // WithMaxPayload, WithAdmit, WithReadTimeout, WithDeadline
 func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit, WithReadTimeout, WithDeadline
@@ -1174,6 +1199,7 @@ type ClientOptions struct {
 func NewClient(c Opener, o ClientOptions) (*Client, error) // ForPeer(n, key), or a guest's *keywire.Conn to a Node
 func (cl *Client) Info(ctx context.Context) (Info, error)
 func (cl *Client) Command(ctx context.Context, id [16]byte, name string, payload []byte) error // nil, *Rejection, *Failure, ErrOutcomeUnknown
+func (cl *Client) CommandResult(ctx context.Context, id [16]byte, name string, payload []byte) ([]byte, error) // Command, with the accepted command's result
 func (cl *Client) Outcome(ctx context.Context, id [16]byte) (OutcomeStatus, error)             // 2.4, reading an outcome back
 func (cl *Client) Query(ctx context.Context, name string, args []byte) ([]byte, error)
 func (cl *Client) Subscribe(ctx context.Context, collection string, from *Cursor) (*Subscription, error)
@@ -1232,6 +1258,7 @@ type OutcomeStatus struct {
 	Digest   [32]byte // Accepted and Rejected
 	Code     string   // Rejected
 	Message  string
+	Result   []byte   // Accepted
 }
 
 type Info struct {
@@ -1509,9 +1536,9 @@ export interface RoleFeed {                // one per extension, made before att
 }
 export class Mirror {          // get, rows, size, synced, live, copy(): MirrorCopy | undefined, close()
 }
-export type CommandOutcome = { accepted: true } | { accepted: false; code: string; message: string };
+export type CommandOutcome = { accepted: true; result: Uint8Array } | { accepted: false; code: string; message: string };
 export type OutcomeStatus = { epoch: Uint8Array } & (
-  | { state: "accepted"; digest: Uint8Array }
+  | { state: "accepted"; digest: Uint8Array; result: Uint8Array }
   | { state: "rejected"; digest: Uint8Array; code: string; message: string }
   | { state: "pending" } | { state: "unknown" });
 export interface Row { id: string; version: bigint; data: Uint8Array; deleted: boolean; stamp?: Stamp }
@@ -1717,8 +1744,8 @@ type StoreTx interface {
 	OldestTombstone(collection string) (string, bool, error) // lowest version
 	Outcome(key CommandKey) (Outcome, bool, error)
 	PutOutcome(key CommandKey, o Outcome) error
-	Outcomes() (int, error)                          // outcomes held
-	DropOutcomes(before uint64, max int) (int, error) // at most max with At < before, oldest first
+	Outcomes() (count, resultBytes int, err error)   // outcomes held, and their results' bytes
+	DropOutcomes(before uint64, max int) (count, resultBytes int, err error) // at most max with At < before, oldest first
 	DropAllOutcomes() error
 	OutcomeMeta() (OutcomeMeta, bool, error)
 	SetOutcomeMeta(m OutcomeMeta) error
@@ -1845,6 +1872,17 @@ the entries. In an Update it reads a feed's meta once and writes it once
 at commit; a trim deletes by key range and sums the sizes it removes in
 SQL, and `ReadFeed`, like `ReadRows`, reads the sizes of at most limit
 entries before the page's entries, in one read transaction.
+
+**Command results.** A store keeps an outcome's `Result` with it, byte
+for byte, and counts the results' bytes: `Outcomes` returns them beside
+the count, read at Open for `storedBytes` (2.4), and `DropOutcomes` the
+bytes of the results it dropped; a result replaced by `PutOutcome` no
+longer counts. The SQLite store keeps a result in a `result` column of
+its outcomes table, NULL for none, which Open adds to tables made before
+it, within schema 1: a release before results opens the same tables and
+writes NULL, no result, as it names its columns. `Outcomes` sums the
+column in SQL, and `DropOutcomes` sums what it deletes in the same
+transaction, by the same oldest rows.
 
 **Native transactions.** A store's `StoreTx` may also implement
 
@@ -2122,7 +2160,7 @@ Go cases:
 | TombstoneOfAbsentRowIsKept | kept, spending a version |
 | PurgeRaisesFloor | Purge drops a tombstone and raises the floor; Tombstones and OldestTombstone follow |
 | StampsKeptExactly | stamp and data read back byte for byte |
-| OutcomesKeptAndDropped | PutOutcome in the Tx; DropOutcomes by At, oldest first, at most max; DropAllOutcomes; Outcomes counts; OutcomeMeta kept |
+| OutcomesKeptAndDropped | PutOutcome in the Tx, its Result kept, a replaced one's bytes uncounted; DropOutcomes by At, oldest first, at most max, with the bytes of the Results dropped; DropAllOutcomes; Outcomes counts outcomes and Result bytes; OutcomeMeta kept |
 | DiscardIsLocal | Discard drops every row and tombstone of one collection, writes none, raises the floor to the head; others untouched |
 | DropRemovesCollection | Drop removes every row and tombstone of one collection, writes none, consumes one version; the dropped, a never-written and a re-created collection read with floor at the drop's version; others untouched; Drop of a collection not held changes nothing and consumes no version; a failed Update keeps the collection |
 | DropFloorSurvivesReopen | a persistent store keeps the drop floor: an absent collection reads with it after reopening |
@@ -2518,7 +2556,7 @@ message FeedBatch { bool reset = 1; bytes epoch = 2; repeated FeedEntry entries 
 
 message Command { bytes id = 1; string name = 2; bytes payload = 3; } // payload <= MaxPayload or the route's cap
 message CommandResult { oneof outcome { Accepted accepted = 1; Rejected rejected = 2; } }
-message Accepted {}
+message Accepted { bytes result = 1; }   // at most MaxCommandResult; added within version 1 (5.6)
 message Rejected { string code = 1; string message = 2; }  // as Failure's
 
 message ReadOutcome { bytes id = 1; }                     // 16 bytes
@@ -2730,7 +2768,11 @@ bound   = max(65536, rows, logs, feeds, request, answer, sync, summary)
 `request` covers every request (a command, query or channel open with
 its payload or args and a trailer (5.1), and the smaller rest, a blob request's digest, offset
 and chunk size included); `answer` covers results, blob pages and channel
-messages. Info, Failure, ReadOutcome, OutcomeResult, `blob_head`,
+messages. A command's result enters no term: MaxCommandResult is at most
+the bound of the other limits with no shared collection less 128 (7),
+and a `command_result` or `outcome_result` carrying one adds under 100
+bytes to it, so the bound is the same with results as without. Info,
+Failure, ReadOutcome, an OutcomeResult without a result, `blob_head`,
 `blob_ready`, `blob_hashes` (at most 1024 × 32 = 32768 bytes of hashes)
 and the other fixed-size messages are under 65536 by their fixed bounds.
 A chunk never travels in one frame, so ChunkSize does not enter the frame
@@ -2826,6 +2868,18 @@ relies on), comes with a new version, which a peer that does not speak it refuse
 - any change to a frame bound (5.4), MaxTrailer, the trace bound or a
   count; an undeclared field never raises a bound, and its sender keeps
   within the receiver's bounds.
+
+`Accepted.result` (2.4) was added so. A receiver that skips it still
+settles the command as accepted, which is all it can be asked of it: an
+older client has no API that returns a result, so nothing of its
+application waits for one, and the command's effects and its once-per-key
+guarantee do not depend on it. A newer client of an older Node reads it
+absent, an empty result, as no handler there can set one. It changes no
+bound (5.4), and a Node never sends a result past MaxCommandResult, which
+fits within the bound a client of the same limits keeps; a client
+receiving one past its own MaxCommandResult treats it as an answer that
+breaks the protocol, its outcome unknown (Go `ErrOutcomeUnknown`, the
+outbox's `Uncertain`).
 
 A sender writes only the fields its version declares, and the fields it
 adds within the version, in ascending order like every field. It never
@@ -3090,6 +3144,8 @@ pages 1024 hashes, a request's trailer MaxTrailer (1024) bytes (5.1).
 | LiveRows / LiveBytes (live store) | 100000 / 256 MiB | 1 to 2^32-1 / 1 KiB to 2^40 |
 | MaxOutcomes | 100000 | 1 to 2^32-1 |
 | OutcomeAge | 7 days | 1 h to 365 days |
+| MaxCommandResult (one command's result, 2.4; a Client's too) | 512 KiB, or the most if less | 1 to the most: 16 MiB, and the frame bound of the other limits with no shared collection (5.4) less 128 |
+| MaxOutcomeBytes (the results the outcomes hold, Node) | 64 MiB | MaxCommandResult (at least 1 KiB) to 2^40 |
 | Tombstones (owned, per collection) | 10000 | 1 to 2^32-1 |
 | MemStore Rows / Bytes / Collections | 1000000 / 1 GiB / 65536 | at least 1 each |
 | SQLite store Rows / Bytes / Collections | 10000000 / 16 GiB / 65536 | 1 to 2^40 / 1 KiB to 2^46 / 1 to 2^32-1 |
@@ -3143,7 +3199,9 @@ What memory holds, and what bounds it:
   the head or `blob_ready` is checked;
 - commands: Commanding in flight; outcomes MaxOutcomes, each under
   450 + MaxName bytes (the recorded name, 2.4; under 706 bytes at the
-  default MaxName); reservations likewise;
+  default MaxName) beside its result; reservations likewise; the results
+  together MaxOutcomeBytes, those of commands in flight included; a
+  handler's result, until it returns, MaxCommandResult;
 - authorization: Authorizing callbacks running at once (held until each
   returns), AuthorizeQueue checks waiting; one recorded pair and at most
   one check per open stream, which the core's stream limits bound;
@@ -3738,7 +3796,23 @@ Further cases:
   read-back and a query fail `ErrInvalidExchange` / `InvalidExchange`),
   interop read-back Go Node ↔ TS client (the
   digest as Go records it).
-- throughput: `BenchmarkLogStream`, `BenchmarkReadBlob`,
+- command results: `CommandResultReturnedAndReplayed` (the result
+  answered, again on a resend and read back, the handler run once; none
+  set answers empty), `CommandResultReachesInFlightDuplicate`,
+  `CommandResultNotOnRejection` (a result set before a rejection is
+  neither sent nor read back), `CommandResultPastItsBound` (past
+  MaxCommandResult: `internal` though the handler returned nil, its
+  writes discarded, nothing recorded), `CommandResultsWithinOutcomeBytes`
+  (past MaxOutcomeBytes: `busy`, its writes discarded),
+  `CommandResultCompatible` (an `Accepted` without a result reads empty;
+  an undeclared field beside it is skipped), SQLite `AddsResultColumn`
+  (tables made before results keep their outcomes), TS `CommandResult`
+  (taken and read back; none from a Node that sets none; past the
+  client's maxCommandResult the command is `Uncertain` and its read-back
+  breaks the protocol), interop Go Node ↔ TS client (the same result on
+  a resend and read back).
+- throughput: `BenchmarkCommand` (one small command per round trip),
+  `BenchmarkLogStream`, `BenchmarkReadBlob`,
   `BenchmarkWriteBlob` (256 MiB through a Go Node, reporting bytes per
   second and peak heap, at ChunkSize 64 KiB, 1 MiB and 16 MiB); the live path on the SQLite store under load,
   `go/state/sqlitestore/cmd/livebench` (4.1).

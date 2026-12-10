@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+- A command can answer its sender with a result, so a state change that
+  hands something back (the id of what it created, a one-time link) is a
+  command and safe to retry. A Go handler sets it with `Call.SetResult`;
+  it commits with the outcome, in the handler's transaction, so a resend
+  under the same id within OutcomeAge, a duplicate waiting on the command
+  in flight and a read-back all get the same bytes, the handler not run
+  again. A rejection carries none. Go `Client.CommandResult` returns it
+  (`Command` is unchanged and drops it), and `OutcomeStatus.Result`;
+  TypeScript `CommandOutcome` and an accepted `OutcomeStatus` carry
+  `result`, empty if the handler set none.
+- Bound results with two limits. `Limits.MaxCommandResult` (TypeScript
+  `limits.maxCommandResult`) bounds one: 512 KiB by default, at most
+  16 MiB and the frame bound of the other limits less 128, so the frame
+  bound does not change. A handler setting more fails the command
+  `internal`, its writes discarded, whatever it returns; a client taking
+  more treats the answer as breaking the protocol (`ErrOutcomeUnknown`,
+  `Uncertain`). `Limits.MaxOutcomeBytes` (64 MiB by default) bounds the
+  results the outcomes hold together: past it a command is `busy`, its
+  writes discarded, until outcomes expire.
+- Wire: `Accepted` gains `bytes result = 1`, within version 1. An older
+  peer skips it; a newer client of an older Node reads an empty result.
+- Store implementations: `Outcome.Result` must be kept with the outcome,
+  and `StoreTx.Outcomes` and `StoreTx.DropOutcomes` now also return the
+  bytes of the results held or dropped; the conformance suite checks
+  both. The SQLite store adds a `result` column to its outcomes table at
+  Open, within schema 1, so a release before this one still opens the
+  same database.
+
 ## 0.7.6
 
 - Keep a connection carrying live streams through a long silence, in Go
