@@ -480,6 +480,8 @@ export class Remote {
   // blobs are the blob reads and writes in progress, ended by close.
   readonly #blobs = new Set<{ stop(e: Error): void }>();
   #channelsWaiting = 0;
+  // usableTimer checks again a current link found overdue.
+  #usableTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     host: RemoteHost,
@@ -584,8 +586,32 @@ export class Remote {
   #current(): { link: Link; info: NodeInfo } | undefined {
     // An overdue link takes no new work; the Client's next one is adopted
     // as it is made, and what the old one carries goes on meanwhile.
-    if (!this.#link || !this.#info || this.#link.usable?.() === false) return undefined;
+    if (!this.#link || !this.#info) return undefined;
+    if (this.#link.usable?.() === false) {
+      this.#awaitUsable(this.#link);
+      return undefined;
+    }
     return { link: this.#link, info: this.#info };
+  }
+
+  // #awaitUsable checks link, found overdue, until it is usable again, no
+  // longer the current one, or the Remote closes. Nothing tells of a link
+  // heard from again: the work it refused meanwhile goes on it then, as
+  // on a new link. One check at a time.
+  #awaitUsable(link: Link): void {
+    if (this.#usableTimer !== undefined || this.#closed) return;
+    const tick = () => {
+      this.#usableTimer = undefined;
+      if (this.#closed || this.#link !== link || !this.#info) return;
+      if (link.usable?.() === false) {
+        this.#usableTimer = setTimeout(tick, RETRY_MS);
+        return;
+      }
+      this.outbox.start(link, this.#info);
+      for (const w of [...this.#waiters]) w(link);
+      this.#changed();
+    };
+    this.#usableTimer = setTimeout(tick, RETRY_MS);
   }
 
   // linked is told of a link the State's extension runs on to this Node.
@@ -1156,6 +1182,8 @@ export class Remote {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    clearTimeout(this.#usableTimer);
+    this.#usableTimer = undefined;
     for (const s of [...this.#subs]) s.close();
     const stopped = new Stopped("the Remote is closed");
     for (const b of [...this.#blobs]) b.stop(stopped);
@@ -2600,7 +2628,7 @@ export class Outbox {
 
   // #launch sends ps on link. One given the Node's outcome epoch now is
   // held until every watcher has seen it with it, as is one still held:
-  // whatever launches it, it goes only then.
+  // whatever launches it, it goes only once they have.
   #launch(link: Link, info: NodeInfo, ps: Pending[]): void {
     const fresh: Pending[] = [];
     const go: Pending[] = [];
@@ -2608,8 +2636,13 @@ export class Outbox {
       const r = this.#stamp(info, p);
       if (r === "gone") continue;
       if (r === "fresh") fresh.push(p);
-      else if (p.held || !this.#kept(p)) p.held = true;
-      else go.push(p);
+      // One still held goes now if every watcher has seen it: the #flush
+      // that would have sent it may have found no link.
+      else if (!this.#kept(p)) p.held = true;
+      else {
+        p.held = false;
+        go.push(p);
+      }
     }
     if (fresh.length) {
       // Held before any watcher is told: one launching again from within

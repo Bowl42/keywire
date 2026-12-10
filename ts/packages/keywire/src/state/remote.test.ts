@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { KeywireError } from "../errors.ts";
+import type { ExtensionLink } from "../extension.ts";
 import {
   Failure,
   InvalidExchange,
@@ -1206,6 +1207,50 @@ describe("watching the outbox, under change", () => {
     await new Promise((res) => setTimeout(res, 50));
     expect(node.ran).toBe(0);
     saved.resolve();
+    expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
+    expect(node.ran).toBe(1);
+  });
+
+  test("a command its watchers kept while unlinked goes on the next link", async () => {
+    const { node, d, r } = await setup();
+    const saved = Promise.withResolvers<void>();
+    r.watchPending(async (p) => {
+      if (p.some((c) => c.epoch)) await saved.promise;
+    });
+    const done = r.command("put", payload(unique("c"), "a", "1"));
+    await new Promise((res) => setTimeout(res, 20));
+    // The save ends while there is no link: nothing can send it then.
+    node.drop();
+    await expect.poll(() => r.state).toBe("waiting");
+    saved.resolve();
+    await new Promise((res) => setTimeout(res, 20));
+    node.link(d.ext);
+    expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
+    expect(node.ran).toBe(1);
+  });
+
+  test("a command submitted while the link is overdue goes once it is usable again", async () => {
+    const node = new TestNode();
+    const d = await client();
+    const r = d.state.node(node.key);
+    // The link as a Client's connection would be: overdue while silent,
+    // usable again once the peer is heard, the same link throughout.
+    let overdue = false;
+    const links = new Map<ExtensionLink, ExtensionLink>();
+    node.link({
+      connected: (l) => {
+        const o = { ...l, overdue: () => overdue };
+        links.set(l, o);
+        d.ext.connected?.(o);
+      },
+      ended: (l) => d.ext.ended?.(links.get(l)!),
+    });
+    await expect.poll(() => r.state).toBe("connected");
+    overdue = true;
+    const done = r.command("put", payload(unique("c"), "a", "1"));
+    await new Promise((res) => setTimeout(res, 50));
+    expect(node.ran).toBe(0);
+    overdue = false;
     expect(await done).toEqual({ accepted: true, result: new Uint8Array() });
     expect(node.ran).toBe(1);
   });
