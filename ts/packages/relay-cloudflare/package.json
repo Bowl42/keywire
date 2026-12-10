@@ -1,6 +1,6 @@
 {
   "name": "@bowl42/keywire-relay-cloudflare",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "type": "module",
   "sideEffects": false,
   "exports": {
