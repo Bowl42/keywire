@@ -136,6 +136,9 @@ jobs:
             go/otel/go.sum
             interop/legacy/go.sum
 
+      - name: Install published legacy interop dependencies
+        run: go -C interop/legacy mod download
+
       - name: Test the core
         working-directory: go
         run: go test ./...
