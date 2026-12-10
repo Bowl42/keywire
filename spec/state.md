@@ -183,8 +183,9 @@ Execution on the Node, in order:
    is admitted (5.1): its payload's declared length within the
    registration's cap (`too_large`), then its `Admit`, if any, before any
    of the payload is read; nothing below runs for a command refused there.
-2. Key lock: at most Commanding commands are in flight on the State at
-   once (else `busy`). A command whose key is in flight with the same
+2. Key lock: at most Commanding commands, and beside them at most
+   UnlockedCommanding unlocked ones (below), are in flight on the State
+   at once (else `busy`). A command whose key is in flight with the same
    digest waits for that one and gets its outcome; if that one ended
    without an outcome (its requester's connection gone, a failed commit),
    nothing was recorded and the waiter takes the lock and runs the command
@@ -235,6 +236,35 @@ payload. Only `Tx` writes commit with the outcome, feed appends
 and any effect outside the store happen outside the transaction: a crash
 or failed commit may keep them without the outcome, and a resend runs the
 handler again, so they must be idempotent by the key or written as rows.
+
+**Unlocked commands.** A command registered with `HandleUnlocked` runs
+its handler outside any transaction, so work that takes long (network
+calls, starting processes, waiting on a lock of the application's) holds
+up no other write. Steps 1 to 3 and 6 are the same, its key lock counted
+against UnlockedCommanding instead of Commanding; steps 4 and 5 become:
+
+- The handler runs with no `Tx`. It may call `Update` as it goes, each
+  call a transaction of its own that commits on its own: no rejection,
+  error or crash undoes it.
+- Once it returned, one short transaction records the outcome:
+  `accepted` with the result it set (a result's bytes reserved first, as
+  in step 4; past MaxOutcomeBytes once expired outcomes are dropped,
+  `busy`, nothing recorded, the handler not run again), or `rejected` on
+  a `*Rejection`. Any other error, a result failing as in step 4, or a
+  failed commit records nothing and answers `internal`; `ErrIndeterminate`
+  answers `indeterminate`, as in step 5. The record is not cut by the
+  request's context ending once the handler returned.
+- Its context ends when the requesting connection ends, the State closes
+  or the registration's deadline (5.1) passes; a handler returning an
+  error then records nothing.
+
+The key lock holds throughout, so a resend under the key waits for the
+handler and takes its outcome, never running it a second time; once
+recorded, the outcome answers resends and read-backs as any other. A run
+that records nothing (an error, a crash, a failed record) may have
+committed some of its `Update`s and made other effects, and a resend runs
+it again: every effect of an unlocked handler must be idempotent by the
+key.
 
 The reply is `accepted{result}` or `rejected{code, message}`; other
 effects are seen only through subscriptions. The result is what makes a
@@ -956,6 +986,7 @@ type Limits struct {
 	ChunkSize                                       int    // blob chunks; alike on every device (2.9)
 	MaxBlob                                         uint64 // at most MaxBlobChunks × ChunkSize
 	Querying, Reading, Writing, Commanding          int
+	UnlockedCommanding                              int // 2.4: commands of HandleUnlocked in flight, beside Commanding
 	ChannelsPerConn, SyncsPerConn, MaxCollections   int
 	TxRows, TxBytes                                 int
 	LiveRows, LiveBytes                             int
@@ -1038,6 +1069,18 @@ type Call struct {
 func (c Call) SetResult(b []byte) error
 type Rejection struct{ Code, Message string }
 func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOption) error // WithMaxPayload, WithAdmit, WithReadTimeout, WithDeadline
+// An unlocked command's handler runs outside any transaction; it may call
+// Update, whose commits no rejection or error undoes, and its outcome is
+// recorded in a transaction of its own once it returned (2.4).
+type UnlockedHandler func(ctx context.Context, call UnlockedCall) error
+type UnlockedCall struct {
+	Peer    keywire.Peer // Peer.Key and ID form the command key
+	ID      [16]byte
+	Name    string
+	Payload []byte
+}
+func (c UnlockedCall) SetResult(b []byte) error // as Call.SetResult
+func (s *State) HandleUnlocked(name string, h UnlockedHandler, a Access, opts ...HandleOption) error // as Handle; names shared with it
 func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit, WithReadTimeout, WithDeadline
 func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit, WithReadTimeout, WithDeadline
 func (s *State) HandleLogs(prefix string, src LogSource, a Access, opts ...HandleOption) error // Compressed
@@ -3161,6 +3204,7 @@ pages 1024 hashes, a request's trailer MaxTrailer (1024) bytes (5.1).
 | BlobIdle (between chunks of a blob read or write) | 30 s | 1 s to 10 min, at most BlobTimeout |
 | BlobTimeout (one blob read or write attempt, whole) | 1 h | 1 min to 24 h |
 | Commanding (commands in flight, Node) | 64 | 1 to 4096 |
+| UnlockedCommanding (unlocked commands in flight, Node, beside Commanding; 2.4) | 16 | 1 to 4096 |
 | RequestTimeout (first message) | 10 s | 1 s to 5 min |
 | WithReadTimeout (one command, query or channel registration's payload read, from its admission) | RequestTimeout | 1 s to RequestTimeout |
 | WithDeadline (one command, query or channel registration's request, from its admission to its release) | none | 1 s to 24 h |
@@ -3227,7 +3271,7 @@ What memory holds, and what bounds it:
 - Go client: per blob call, one chunk buffer and one hash list, bounded by
   its own ChunkSize and MaxBlob (MaxSize on a read), allocated only once
   the head or `blob_ready` is checked;
-- commands: Commanding in flight; outcomes MaxOutcomes, each under
+- commands: Commanding and UnlockedCommanding in flight; outcomes MaxOutcomes, each under
   450 + MaxName bytes (the recorded name, 2.4; under 706 bytes at the
   default MaxName) beside its result; reservations likewise; the results
   together MaxOutcomeBytes, those of commands in flight included; a
@@ -3435,7 +3479,9 @@ Further cases:
   `ReservationReleasedOnEveryPath` (success, rejection, error, failed
   commit of A and of B, cancellation), `WallClockStepKeepsOutcomes`,
   `OutcomeClockResumesAtOpen`, `ShorterAgeNewOutcomeEpoch`,
-  `RestoredStoreNewOutcomeEpoch`, Go `CancelAfterSendOutcomeUnknown`; TS
+  `RestoredStoreNewOutcomeEpoch`, Go `CancelAfterSendOutcomeUnknown`,
+  `UnlockedCommandHoldsNoWriteLock`, `UnlockedCommandRunsOncePerKey`,
+  `UnlockedCommandRejectionAndError`, `UnlockedCommandingCapBusy`; TS
   `UncertainAfterAge`, `UncertainAfterEpochChange`, `UncertainAfterAbort`,
   `AbortBeforeSendWithdraws`, `UnsentNotUncertain`, `PendingBytesBound`,
   `PendingCommandsAreFullCopies`, `ResumeKeepsIdAndAge`,
