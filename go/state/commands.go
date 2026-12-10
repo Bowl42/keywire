@@ -59,8 +59,9 @@ var (
 // command fails (internal), whatever the handler returns or sets
 // afterwards, its writes discarded; setting an empty result does neither.
 // Once the handler returned it does nothing and returns an error.
-func (c Call) SetResult(b []byte) error {
-	r := c.result
+func (c Call) SetResult(b []byte) error { return c.result.set(b) }
+
+func (r *callResult) set(b []byte) error {
 	if r == nil {
 		return errors.New("keywire: SetResult outside a command handler")
 	}
@@ -94,10 +95,57 @@ func (r *callResult) seal() ([]byte, error) {
 	return r.data, nil
 }
 
+// UnlockedHandler executes a command registered with HandleUnlocked,
+// outside the State's write transaction, so work that takes long (network
+// calls, starting processes, waiting on another lock) blocks no other
+// write. It has no Tx: it may call State.Update as it goes, each call a
+// transaction of its own that commits on its own.
+//
+// Its outcome is recorded in one short transaction once it returned, as a
+// CommandHandler's is: nil records accepted, with the result it set
+// (UnlockedCall.SetResult); a *Rejection records the rejection; any other
+// error records nothing, so a resend runs the command again. Unlike a
+// CommandHandler's, its writes are not undone by a rejection or an error:
+// what its State.Update calls committed stays committed whatever it
+// returns. It may run more than once for one key (a crash, an error, a
+// failed record, or its ctx ending first), so every effect, its
+// State.Update calls included, must be idempotent by the command's key
+// (Peer.Key and ID).
+//
+// The key holds as for a CommandHandler: while it runs, a resend under
+// the same key with the same name and payload waits for it and gets its
+// outcome, never running it a second time; a resend once its outcome is
+// recorded gets that outcome, the handler not run. If it ends without an
+// outcome, a waiting resend runs it.
+//
+// ctx ends when the requesting connection ends, the State closes or the
+// registration's WithDeadline passes: the handler should then stop and
+// return ctx's error, which records nothing. Once it returned nil its
+// outcome is recorded even if the sender has gone meanwhile.
+type UnlockedHandler func(ctx context.Context, call UnlockedCall) error
+
+// UnlockedCall is one command as its UnlockedHandler sees it.
+type UnlockedCall struct {
+	// Peer.Key and ID form the command's key.
+	Peer    keywire.Peer
+	ID      [16]byte
+	Name    string
+	Payload []byte
+	result  *callResult
+}
+
+// SetResult sets what the command answers its sender with, if it is
+// accepted, as Call.SetResult does: the result is recorded with the
+// outcome once the handler returned.
+func (c UnlockedCall) SetResult(b []byte) error { return c.result.set(b) }
+
 // commands is the State's command bookkeeping (spec/state.md, 2.4).
 type commands struct {
 	mu       sync.Mutex
 	inflight map[CommandKey]*flight
+	// unlocked counts the flights of unlocked commands (HandleUnlocked)
+	// in inflight: Commanding bounds the others, UnlockedCommanding these.
+	unlocked int
 	// stored are the outcomes committed; reserved those of commands
 	// between their reservation and their end. storedBytes and
 	// reservedBytes are the bytes of their results, reserved once a
@@ -286,19 +334,34 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 		}
 		c.mu.Lock()
 	}
-	if len(c.inflight) >= s.limits.Commanding {
+	unlocked := reg.unlocked != nil
+	limit, full := "commanding", len(c.inflight)-c.unlocked >= s.limits.Commanding
+	if unlocked {
+		limit, full = "unlocked_commanding", c.unlocked >= s.limits.UnlockedCommanding
+	}
+	if full {
 		c.mu.Unlock()
 		if s.opts.Observer != nil {
-			s.busy(ctx, "commanding", "command")
+			s.busy(ctx, limit, "command")
 		}
 		return commandAnswer{}, errBusy
 	}
 	f := &flight{name: name, digest: digest, done: make(chan struct{})}
 	c.inflight[key] = f
+	if unlocked {
+		c.unlocked++
+	}
 	c.mu.Unlock()
-	f.out, f.err = s.execute(ctx, hctx, key, reg.h, digest, Call{Peer: peer, ID: id, Name: name, Payload: payload})
+	if unlocked {
+		f.out, f.err = s.executeUnlocked(ctx, hctx, key, reg.unlocked, digest, UnlockedCall{Peer: peer, ID: id, Name: name, Payload: payload})
+	} else {
+		f.out, f.err = s.execute(ctx, hctx, key, reg.h, digest, Call{Peer: peer, ID: id, Name: name, Payload: payload})
+	}
 	c.mu.Lock()
 	delete(c.inflight, key)
+	if unlocked {
+		c.unlocked--
+	}
 	c.mu.Unlock()
 	close(f.done)
 	return f.out, f.err
@@ -362,7 +425,7 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 			}
 			call.Tx = t
 			call.result = &callResult{most: s.limits.MaxCommandResult, kept: c.results}
-			herr := s.commandHandler(t.ctx, hctx, h, call)
+			herr := runHandler(s, t.ctx, hctx, h, call)
 			// Nothing the handler kept may write once it returned.
 			t.sealNative()
 			result, rerr := call.result.seal()
@@ -452,6 +515,129 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 		f = &failure{code: f.code, msg: f.msg, reason: f.reason, uncommitted: true}
 	}
 	return commandAnswer{}, f
+}
+
+// executeUnlocked runs an unlocked command's handler outside any
+// transaction, within a reservation, and records its outcome in a short
+// transaction of its own once it returned. The caller holds the key, so
+// nothing else records under it meanwhile.
+func (s *State) executeUnlocked(ctx, hctx context.Context, key CommandKey, h UnlockedHandler, digest [32]byte, call UnlockedCall) (commandAnswer, error) {
+	c := &s.cmd
+	if err := s.stopped(); err != nil {
+		return commandAnswer{}, failInternal(err)
+	}
+	// Recorded already: its answer, read as a read-back reads it.
+	var recorded commandAnswer
+	var ok bool
+	var err error
+	if rs, kept := s.store.(ResultStore); kept && c.results {
+		recorded.Outcome, recorded.result, ok, err = rs.OutcomeResult(ctx, key)
+	} else {
+		recorded.Outcome, ok, err = s.store.Outcome(ctx, key)
+	}
+	switch {
+	case err != nil:
+		return commandAnswer{}, failInternal(err)
+	case ok && recorded.Digest != digest:
+		return commandAnswer{}, errConflict
+	case ok:
+		return recorded, nil
+	case pastDue(hctx):
+		return commandAnswer{}, errTimedOut
+	}
+	// room reserves an outcome's count, or its result's bytes, dropping
+	// expired outcomes once if there is none.
+	room := func(fits func() bool, take func()) error {
+		for expired := false; ; expired = true {
+			c.mu.Lock()
+			if fits() {
+				take()
+				c.mu.Unlock()
+				return nil
+			}
+			c.mu.Unlock()
+			if expired {
+				if s.opts.Observer != nil {
+					s.busy(ctx, "outcomes", "command")
+				}
+				return errBusy
+			}
+			if err := s.expire(ctx); err != nil {
+				return failInternal(err)
+			}
+		}
+	}
+	if err := room(func() bool { return c.stored+c.reserved < s.limits.MaxOutcomes }, func() { c.reserved++ }); err != nil {
+		return commandAnswer{}, err
+	}
+	size := 0
+	release := func(stored bool) {
+		c.mu.Lock()
+		c.reserved--
+		c.reservedBytes -= size
+		if stored {
+			c.stored++
+			c.storedBytes += size
+		}
+		c.mu.Unlock()
+	}
+	call.result = &callResult{most: s.limits.MaxCommandResult, kept: c.results}
+	herr := runHandler(s, ctx, hctx, h, call)
+	result, rerr := call.result.seal()
+	var out commandAnswer
+	var rej *Rejection
+	switch {
+	case errors.As(herr, &rej) && validCode(rej.Code) && validMessage(rej.Message):
+		out = commandAnswer{Outcome: Outcome{Name: call.Name, Digest: digest, Rejected: true, Code: rej.Code, Message: rej.Message}}
+	case herr != nil && pastDue(hctx) && rej == nil:
+		release(false)
+		return commandAnswer{}, errTimedOut
+	case herr == nil && rerr != nil:
+		herr = rerr
+		fallthrough
+	case herr != nil:
+		release(false)
+		// Nothing is recorded under the key: a resend runs it again.
+		f := failInternal(herr).(*failure)
+		return commandAnswer{}, &failure{code: f.code, msg: f.msg, reason: f.reason, uncommitted: true}
+	default:
+		// No result needs no room, even past a MaxOutcomeBytes lowered
+		// since. Past it, the handler's effects stay and nothing is
+		// recorded: busy, and a resend runs it again.
+		if len(result) > 0 {
+			if err := room(func() bool { return c.storedBytes+c.reservedBytes+len(result) <= s.limits.MaxOutcomeBytes }, func() {
+				c.reservedBytes += len(result)
+				size = len(result)
+			}); err != nil {
+				release(false)
+				return commandAnswer{}, err
+			}
+		}
+		out = commandAnswer{Outcome{Name: call.Name, Digest: digest}, result}
+	}
+	// The outcome is recorded whether or not the sender is still there.
+	err = s.updatePurpose(context.WithoutCancel(ctx), "command", func(t *stateTx) error {
+		out.At = c.clock()
+		var err error
+		if c.results && !out.Rejected {
+			err = t.st.(ResultStoreTx).PutOutcomeResult(key, out.Outcome, out.result)
+		} else {
+			err = t.st.PutOutcome(key, out.Outcome)
+		}
+		if err != nil {
+			return err
+		}
+		return t.st.SetOutcomeMeta(c.meta(s))
+	})
+	if err != nil {
+		release(false)
+		if errors.Is(err, ErrIndeterminate) {
+			return commandAnswer{}, errIndeterminate
+		}
+		return commandAnswer{}, failInternal(err)
+	}
+	release(true)
+	return out, nil
 }
 
 // OutcomeState is what a read-back finds of a command (spec/state.md, 2.4).

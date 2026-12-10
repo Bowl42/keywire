@@ -41,7 +41,8 @@ type stateTx struct {
 
 // Update changes state in one transaction: its writes commit together or
 // not at all, then subscribers and watchers learn of them. It must not be
-// called from a command handler, which has its own Tx.
+// called from a CommandHandler, which has its own Tx; an UnlockedHandler
+// may call it.
 func (s *State) Update(ctx context.Context, fn func(Tx) error) error {
 	return s.updateTx(ctx, func(t *stateTx) error { return fn(t) })
 }

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- A command can run outside the State's write transaction. Go
+  `State.HandleUnlocked` registers an `UnlockedHandler`, whose
+  `UnlockedCall` has no `Tx`: it may call `State.Update` as it goes, each
+  a transaction of its own, so a command whose work takes long (network
+  calls, starting processes) holds up no other write. Its outcome and
+  result are recorded in one short transaction once it returned, as for
+  `Handle`: accepted, a `*Rejection` recorded, any other error recorded
+  as nothing. The key holds as before: a resend waits for the run in
+  flight and gets its outcome, and a recorded outcome replays, the
+  handler not run again. Its `Update`s are not undone by a rejection or
+  an error, and a run that records nothing runs again on a resend, so its
+  effects must be idempotent by the key. `Limits.UnlockedCommanding`
+  (16 by default, 1 to 4096) bounds those in flight, beside Commanding;
+  one more is `busy`. Nothing changes on the wire or for `Handle`.
 - A command can answer its sender with a result, so a state change that
   hands something back (the id of what it created, a one-time link) is a
   command and safe to retry. A Go handler sets it with `Call.SetResult`;

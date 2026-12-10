@@ -225,8 +225,10 @@ func streamOpts(kind string, opts []HandleOption) (handleOptions, error) {
 }
 
 type commandReg struct {
-	h      CommandHandler
-	access Access
+	// h, or unlocked for a command registered with HandleUnlocked.
+	h        CommandHandler
+	unlocked UnlockedHandler
+	access   Access
 	admission
 }
 
@@ -339,7 +341,25 @@ func (s *State) Handle(name string, h CommandHandler, a Access, opts ...HandleOp
 	if err != nil {
 		return err
 	}
-	return add(s, "command", name, false, s.reg.commands, &commandReg{h, a, adm}, a)
+	return add(s, "command", name, false, s.reg.commands, &commandReg{h: h, access: a, admission: adm}, a)
+}
+
+// HandleUnlocked registers the handler of command name, for the roles a
+// admits, to run outside the State's write transaction (UnlockedHandler):
+// for a command whose work takes long, which a CommandHandler would hold
+// every other write up for. It shares the names of Handle, and takes the
+// same options. At most UnlockedCommanding such commands are in flight at
+// once, beside the Commanding others; one more is answered busy, its
+// handler not run.
+func (s *State) HandleUnlocked(name string, h UnlockedHandler, a Access, opts ...HandleOption) error {
+	if h == nil {
+		return errors.New("keywire: a state command needs a handler")
+	}
+	_, adm, err := requestOpts("command", opts, s.limits.MaxPayload, s.opts.RequestTimeout, false)
+	if err != nil {
+		return err
+	}
+	return add(s, "command", name, false, s.reg.commands, &commandReg{unlocked: h, access: a, admission: adm}, a)
 }
 
 // HandleQuery has src answer the queries named name, for the roles a

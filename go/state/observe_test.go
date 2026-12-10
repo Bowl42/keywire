@@ -70,7 +70,7 @@ func TestObserveHandlerContext(t *testing.T) {
 				defer stop()
 				cause := errors.New("caller cause")
 				err := s.updatePurpose(parent, "command", func(tx *stateTx) error {
-					return s.commandHandler(tx.ctx, route, func(ctx context.Context, _ Call) error {
+					return runHandler(s, tx.ctx, route, func(ctx context.Context, _ Call) error {
 						if got, ok := ctx.Deadline(); deadline && (!ok || !got.Equal(due)) {
 							t.Errorf("deadline = %v %v", got, ok)
 						}
@@ -119,7 +119,7 @@ func TestObserveNilHandlerAllocations(t *testing.T) {
 	ctx := context.Background()
 	h := func(context.Context, Call) error { return nil }
 	baseline := testing.AllocsPerRun(1000, func() { _ = h(ctx, Call{}) })
-	disabled := testing.AllocsPerRun(1000, func() { _ = s.commandHandler(ctx, ctx, h, Call{}) })
+	disabled := testing.AllocsPerRun(1000, func() { _ = runHandler(s, ctx, ctx, h, Call{}) })
 	if disabled != baseline {
 		t.Fatalf("nil observer allocations %v, baseline %v", disabled, baseline)
 	}
@@ -219,7 +219,7 @@ func TestObserveCallbackPanic(t *testing.T) {
 				t.Error("panic swallowed")
 			}
 		}()
-		_ = s.commandHandler(t.Context(), t.Context(), func(context.Context, Call) error { panic("private") }, Call{})
+		_ = runHandler(s, t.Context(), t.Context(), func(context.Context, Call) error { panic("private") }, Call{})
 	}()
 	spans := r.Spans("state.handler")
 	if len(spans) != 1 || spans[0].End.Class != observe.ClassError {
@@ -285,7 +285,7 @@ func TestObserveHandlerAndStoreAreSiblings(t *testing.T) {
 	r := new(observetest.Recorder)
 	s := openState(t, Options{Observer: r, Store: &observingStore{Store: memStore(t), observer: r}})
 	err := s.updatePurpose(t.Context(), "command", func(tx *stateTx) error {
-		return s.commandHandler(tx.ctx, t.Context(), func(context.Context, Call) error { return nil }, Call{})
+		return runHandler(s, tx.ctx, t.Context(), func(context.Context, Call) error { return nil }, Call{})
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -127,7 +127,8 @@ func handlerContext(parent, route context.Context) (context.Context, func()) {
 	return ctx, done
 }
 
-func (s *State) commandHandler(parent, route context.Context, h CommandHandler, call Call) (err error) {
+// runHandler runs a command's handler, Call or UnlockedCall, observed.
+func runHandler[C Call | UnlockedCall](s *State, parent, route context.Context, h func(context.Context, C) error, call C) (err error) {
 	if s.opts.Observer == nil {
 		return h(route, call)
 	}
