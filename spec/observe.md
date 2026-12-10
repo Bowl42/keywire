@@ -308,11 +308,11 @@ through it:
 | `state.answer` | writing the answer, including its wait for authorization revisions to be checked | `ok`, `refused`, `transport`, `timeout` |
 
 Capacity refusals are events, not waits: Querying, Reading, Writing,
-Commanding and ChannelsPerConn refuse at once with `busy`.
+Commanding, UnlockedCommanding and ChannelsPerConn refuse at once with `busy`.
 
 | Event | When | Attributes |
 |---|---|---|
-| `state.busy` | a request or exchange refused for capacity | `limit` (metric: `querying`, `reading`, `writing`, `commanding`, `channels_per_conn`, `outcomes`, `authorize_queue`, `syncs_per_conn`), `kind` |
+| `state.busy` | a request or exchange refused for capacity | `limit` (metric: `querying`, `reading`, `writing`, `commanding`, `unlocked_commanding`, `channels_per_conn`, `outcomes`, `authorize_queue`, `syncs_per_conn`), `kind` |
 | `state.refused` | a request refused by Access or authorization | `kind`, `stage` (metric: `owner`, `access`, `authorize`, `recheck`), `guest` |
 
 `store.update` and a command's `state.handler` are both children of
