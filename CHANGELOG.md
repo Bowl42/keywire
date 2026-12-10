@@ -11,7 +11,9 @@
   again. A rejection carries none. Go `Client.CommandResult` and
   `Client.OutcomeResult` return it (`Command` and `Outcome` are unchanged
   and drop it); TypeScript `CommandOutcome` and an accepted
-  `OutcomeStatus` carry `result`, empty if the handler set none.
+  `OutcomeStatus` carry an optional `result`, which the `Remote` always
+  sets on an outcome it read from a Node (empty if the handler set none),
+  so a value built by hand as `{ accepted: true }` still type-checks.
 - Bound results with two limits. `Limits.MaxCommandResult` (TypeScript
   `limits.maxCommandResult`) bounds one: 512 KiB by default, at most
   16 MiB and the frame bound of the other limits less 128, so the frame
