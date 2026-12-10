@@ -29,6 +29,15 @@ type Limits struct {
 	LiveRows, LiveBytes                           int
 	MaxOutcomes                                   int
 	OutcomeAge                                    time.Duration
+	// MaxCommandResult bounds what a command's handler may set
+	// (Call.SetResult): at most 16 MiB, and at most the frame bound the
+	// other limits derive with no shared collection less 128, so a result
+	// and its read-back fit a frame. A zero takes 512 KiB, or that bound
+	// if less (spec/state.md, section 7).
+	MaxCommandResult int
+	// MaxOutcomeBytes bounds the bytes of the results the recorded
+	// outcomes hold together: at least MaxCommandResult.
+	MaxOutcomeBytes int
 	// Authorizing bounds Authorize calls running at once, AuthorizeQueue
 	// the checks waiting for one (spec/state.md, section 6).
 	Authorizing, AuthorizeQueue int
@@ -52,11 +61,19 @@ func DefaultLimits() Limits {
 		ChannelsPerConn: 16, SyncsPerConn: 2, MaxCollections: 64,
 		TxRows: 4096, TxBytes: 64 * mib,
 		LiveRows: 100000, LiveBytes: 256 * mib,
-		MaxOutcomes: 100000,
-		OutcomeAge:  7 * day,
+		MaxOutcomes:      100000,
+		OutcomeAge:       7 * day,
+		MaxCommandResult: 512 * kib, MaxOutcomeBytes: 64 * mib,
 		Authorizing: 8, AuthorizeQueue: 256,
 	}
 }
+
+const (
+	// commandResultRoom is what a frame holds beside a command's result:
+	// an OutcomeResult's epoch, digest and framing take under 100 bytes
+	// (spec/state.md, 5.4).
+	commandResultRoom = 128
+)
 
 type intBound struct {
 	name  string
@@ -109,6 +126,19 @@ func (l Limits) WithDefaults() (Limits, error) {
 	}
 	if err := duration("OutcomeAge", &l.OutcomeAge, d.OutcomeAge, time.Hour, 365*day); err != nil {
 		return Limits{}, err
+	}
+	frame, err := frameBound(l, nil)
+	if err != nil {
+		return Limits{}, err
+	}
+	most := frame - commandResultRoom
+	for _, b := range []intBound{
+		{"MaxCommandResult", &l.MaxCommandResult, min(d.MaxCommandResult, most), 1, int64(min(most, 16*mib))},
+		{"MaxOutcomeBytes", &l.MaxOutcomeBytes, d.MaxOutcomeBytes, max(l.MaxCommandResult, kib), 1 << 40},
+	} {
+		if err := b.check(); err != nil {
+			return Limits{}, err
+		}
 	}
 	return l, nil
 }

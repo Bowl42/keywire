@@ -224,14 +224,14 @@ func (cl *Client) observedInfo(ctx context.Context) (Info, error) {
 	}, nil
 }
 
-func (cl *Client) observedCommand(ctx context.Context, id [16]byte, name string, payload []byte) error {
+func (cl *Client) observedCommand(ctx context.Context, id [16]byte, name string, payload []byte) ([]byte, error) {
 	x, err := cl.open(ctx, &statepb.Envelope{Body: &statepb.Envelope_Command{Command: &statepb.Command{Id: id[:], Name: name, Payload: payload}}})
 	if errors.Is(err, errSending) {
 		// The whole command may have arrived before the cut.
-		return fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+		return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer x.st.Reset(keywire.CodeCancel)
 	defer context.AfterFunc(ctx, func() { x.st.Reset(keywire.CodeCancel) })()
@@ -241,24 +241,31 @@ func (cl *Client) observedCommand(ctx context.Context, id [16]byte, name string,
 	case errors.As(err, &f) && f.Code == "indeterminate":
 		// The Node cannot tell whether it committed: unknown, as a lost
 		// answer is.
-		return fmt.Errorf("%w: %w", ErrOutcomeUnknown, f)
+		return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, f)
 	case errors.As(err, &f):
-		return f
+		return nil, f
 	case err != nil:
-		return fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+		return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
 	}
 	switch o := env.GetCommandResult().GetOutcome().(type) {
 	case *statepb.CommandResult_Accepted:
-		return nil
+		// Past this client's MaxCommandResult the command still ran: its
+		// outcome is unknown here, as with any answer breaking the
+		// protocol.
+		r := o.Accepted.GetResult()
+		if len(r) > cl.limits.MaxCommandResult {
+			return nil, fmt.Errorf("%w: %w: a command result past MaxCommandResult", ErrOutcomeUnknown, ErrInvalidExchange)
+		}
+		return r, nil
 	case *statepb.CommandResult_Rejected:
 		// An answer that breaks the protocol may follow a run: the
 		// outcome is unknown, as with TypeScript's Uncertain.
 		if err := checkAnswer(o.Rejected.GetCode(), o.Rejected.GetMessage()); err != nil {
-			return fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+			return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
 		}
-		return &Rejection{Code: o.Rejected.GetCode(), Message: o.Rejected.GetMessage()}
+		return nil, &Rejection{Code: o.Rejected.GetCode(), Message: o.Rejected.GetMessage()}
 	}
-	return fmt.Errorf("%w: %w", ErrOutcomeUnknown, errUnexpected)
+	return nil, fmt.Errorf("%w: %w", ErrOutcomeUnknown, errUnexpected)
 }
 
 func (cl *Client) observedOutcome(ctx context.Context, id [16]byte) (OutcomeStatus, error) {
@@ -280,7 +287,10 @@ func (cl *Client) observedOutcome(ctx context.Context, id [16]byte) (OutcomeStat
 	}
 	switch o := m.GetOutcome().(type) {
 	case *statepb.OutcomeResult_Accepted:
-		st.State = OutcomeAccepted
+		st.State, st.Result = OutcomeAccepted, o.Accepted.GetResult()
+		if len(st.Result) > cl.limits.MaxCommandResult {
+			return OutcomeStatus{}, errUnexpected
+		}
 		err = digest()
 	case *statepb.OutcomeResult_Rejected:
 		st.State, st.Code, st.Message = OutcomeRejected, o.Rejected.GetCode(), o.Rejected.GetMessage()

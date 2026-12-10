@@ -30,8 +30,18 @@ func (cl *Client) Info(ctx context.Context) (result Info, err error) {
 // *Failure if it could not take it, and ErrOutcomeUnknown if the
 // connection or ctx ended after it was sent and before the answer, the
 // Node cannot tell whether its commit took effect, or its answer broke the
-// protocol (then also ErrInvalidExchange).
-func (cl *Client) Command(ctx context.Context, id [16]byte, name string, payload []byte) (err error) {
+// protocol (then also ErrInvalidExchange). It drops the command's result;
+// CommandResult returns it.
+func (cl *Client) Command(ctx context.Context, id [16]byte, name string, payload []byte) error {
+	_, err := cl.CommandResult(ctx, id, name, payload)
+	return err
+}
+
+// CommandResult is Command, returning the result the command's handler
+// set (Call.SetResult) once it is accepted: empty if it set none or the
+// Node predates results. A resend under the same id within the outcome
+// window gets the same result, the handler not run again.
+func (cl *Client) CommandResult(ctx context.Context, id [16]byte, name string, payload []byte) (result []byte, err error) {
 	completed := false
 	if cl.observer != nil {
 		var report *requestObservation
@@ -44,7 +54,7 @@ func (cl *Client) Command(ctx context.Context, id [16]byte, name string, payload
 			}
 		}()
 	}
-	err = cl.observedCommand(ctx, id, name, payload)
+	result, err = cl.observedCommand(ctx, id, name, payload)
 	completed = true
 	return
 }

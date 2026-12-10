@@ -29,6 +29,59 @@ type Call struct {
 	Name    string
 	Payload []byte
 	Tx      Tx
+	result  *callResult
+}
+
+// callResult is what a handler set, until it returned.
+type callResult struct {
+	mu   sync.Mutex
+	most int
+	data []byte
+	// over: a result past most was set; sealed: the handler returned.
+	over, sealed bool
+}
+
+var (
+	errResultTooLarge = errors.New("keywire: a command result past MaxCommandResult")
+	errResultSealed   = errors.New("keywire: a command result set after its handler returned")
+)
+
+// SetResult sets what the command answers its sender with, if it is
+// accepted, copying b; a later call replaces it. The result commits with
+// the outcome, so a resend of the command gets it again, as does its
+// read-back; a rejection carries none. Past MaxCommandResult it returns an
+// error and the command fails (internal), whatever the handler returns or
+// sets afterwards, its writes discarded. Once the handler returned it does
+// nothing and returns an error.
+func (c Call) SetResult(b []byte) error {
+	r := c.result
+	if r == nil {
+		return errors.New("keywire: SetResult outside a command handler")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.sealed:
+		return errResultSealed
+	case len(b) > r.most:
+		r.over, r.data = true, nil
+		return errResultTooLarge
+	case r.over:
+		return errResultTooLarge
+	}
+	r.data = append([]byte(nil), b...)
+	return nil
+}
+
+// seal ends SetResult and returns the result set, or errResultTooLarge.
+func (r *callResult) seal() ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sealed = true
+	if r.over {
+		return nil, errResultTooLarge
+	}
+	return r.data, nil
 }
 
 // commands is the State's command bookkeeping (spec/state.md, 2.4).
@@ -36,9 +89,12 @@ type commands struct {
 	mu       sync.Mutex
 	inflight map[CommandKey]*flight
 	// stored are the outcomes committed; reserved those of commands
-	// between their reservation and their end.
-	stored, reserved int
-	epoch            [16]byte
+	// between their reservation and their end. storedBytes and
+	// reservedBytes are the bytes of their results, reserved once a
+	// handler returned one.
+	stored, reserved           int
+	storedBytes, reservedBytes int
+	epoch                      [16]byte
 	// The outcome clock: base at Open, advancing by the monotonic clock.
 	base    uint64
 	opened  time.Time
@@ -91,7 +147,7 @@ func (c *commands) open(ctx context.Context, s *State) error {
 			}
 			c.epoch = randomEpoch()
 		}
-		if c.stored, err = tx.Outcomes(); err != nil {
+		if c.stored, c.storedBytes, err = tx.Outcomes(); err != nil {
 			return err
 		}
 		return tx.SetOutcomeMeta(OutcomeMeta{Epoch: c.epoch, StoreEpoch: s.epoch, Clock: c.base, AgeMs: c.ageMs})
@@ -229,12 +285,16 @@ func (s *State) runRegistered(ctx context.Context, peer keywire.Peer, reg *comma
 func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHandler, digest [32]byte, call Call) (Outcome, error) {
 	c := &s.cmd
 	reserved := false
+	// size is the bytes of the result reserved, within reserved.
+	size := 0
 	release := func(stored bool) {
 		c.mu.Lock()
 		if reserved {
 			c.reserved--
+			c.reservedBytes -= size
 			if stored {
 				c.stored++
+				c.storedBytes += size
 			}
 		}
 		c.mu.Unlock()
@@ -269,9 +329,11 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 				c.mu.Unlock()
 			}
 			call.Tx = t
+			call.result = &callResult{most: s.limits.MaxCommandResult}
 			herr := s.commandHandler(t.ctx, hctx, h, call)
 			// Nothing the handler kept may write once it returned.
 			t.sealNative()
+			result, rerr := call.result.seal()
 			if herr != nil {
 				var rej *Rejection
 				if pastDue(hctx) && !errors.As(herr, &rej) {
@@ -280,7 +342,23 @@ func (s *State) execute(ctx, hctx context.Context, key CommandKey, h CommandHand
 				failed = true
 				return herr
 			}
-			out = Outcome{Name: call.Name, Digest: digest, At: c.clock()}
+			if rerr != nil {
+				failed = true
+				return rerr
+			}
+			// The result's bytes are reserved as the count was; past
+			// MaxOutcomeBytes, the handler's writes are discarded and the
+			// command waits on expiry as for a count. No result needs no
+			// room, even past a MaxOutcomeBytes lowered since.
+			c.mu.Lock()
+			if len(result) > 0 && c.storedBytes+c.reservedBytes+len(result) > s.limits.MaxOutcomeBytes {
+				c.mu.Unlock()
+				return errNoRoom
+			}
+			c.reservedBytes += len(result)
+			size = len(result)
+			c.mu.Unlock()
+			out = Outcome{Name: call.Name, Digest: digest, Result: result, At: c.clock()}
 			if err := t.st.PutOutcome(key, out); err != nil {
 				return err
 			}
@@ -370,6 +448,9 @@ type OutcomeStatus struct {
 	// Code and Message are the rejection's, with Rejected.
 	Code    string
 	Message string
+	// Result is what the command's handler set, with Accepted; empty if
+	// it set none, or the Node predates results.
+	Result []byte
 }
 
 // readOutcome looks up the outcome of key for a peer of role: a
@@ -396,7 +477,7 @@ func (s *State) readOutcome(ctx context.Context, role Access, key CommandKey, au
 		}
 		if ok {
 			name, found = o.Name, true
-			st.State, st.Digest = OutcomeAccepted, o.Digest
+			st.State, st.Digest, st.Result = OutcomeAccepted, o.Digest, o.Result
 			if o.Rejected {
 				st.State, st.Code, st.Message = OutcomeRejected, o.Code, o.Message
 			}
@@ -428,7 +509,7 @@ func (s *State) readOutcome(ctx context.Context, role Access, key CommandKey, au
 // expire drops at most 64 expired outcomes, in a transaction of its own.
 func (s *State) expire(ctx context.Context) (result error) {
 	c := &s.cmd
-	dropped := 0
+	dropped, size := 0, 0
 	if s.opts.Observer != nil {
 		var end observe.EndFunc
 		ctx, end = startObservation(s.opts.Observer, ctx, observe.Op{Name: "state.outcomes.drop"})
@@ -443,16 +524,17 @@ func (s *State) expire(ctx context.Context) (result error) {
 		if now := c.clock(); now > c.ageMs {
 			before = now - c.ageMs
 		}
-		n, err := t.st.DropOutcomes(before, 64)
+		n, b, err := t.st.DropOutcomes(before, 64)
 		if err != nil {
 			return err
 		}
-		dropped = n
+		dropped, size = n, b
 		return t.st.SetOutcomeMeta(c.meta(s))
 	})
 	if err == nil {
 		c.mu.Lock()
 		c.stored -= dropped
+		c.storedBytes -= size
 		c.mu.Unlock()
 	}
 	return err

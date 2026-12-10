@@ -106,6 +106,8 @@ type memState struct {
 	bytes     int
 	colls     map[string]*memColl
 	outcomes  map[CommandKey]Outcome
+	// outBytes are the bytes of the outcomes' Results.
+	outBytes int
 	// byAge lists outcome keys ascending by At; keys dropped since are
 	// skipped. front is where the live part starts.
 	byAge []ageKey
@@ -214,6 +216,7 @@ type memTx struct {
 	dropped  map[CommandKey]bool
 	dropAll  bool
 	nOut     int
+	outBytes int
 	meta     *OutcomeMeta
 	// feeds are the feeds the transaction touched; nFeeds counts those
 	// held as of it.
@@ -234,7 +237,7 @@ type txColl struct {
 }
 
 func (s *memState) begin(mu *sync.RWMutex) *memTx {
-	return &memTx{s: s, mu: mu, head: s.head, dropFloor: s.dropFloor, rows: s.rows, size: s.bytes, colls: map[string]*txColl{}, nOut: len(s.outcomes), nFeeds: len(s.feeds)}
+	return &memTx{s: s, mu: mu, head: s.head, dropFloor: s.dropFloor, rows: s.rows, size: s.bytes, colls: map[string]*txColl{}, nOut: len(s.outcomes), outBytes: s.outBytes, nFeeds: len(s.feeds)}
 }
 
 func (t *memTx) rlock() func() {
@@ -474,9 +477,12 @@ func (t *memTx) Outcome(key CommandKey) (Outcome, bool, error) {
 }
 
 func (t *memTx) PutOutcome(key CommandKey, o Outcome) error {
-	if _, ok, _ := t.Outcome(key); !ok {
+	if old, ok, _ := t.Outcome(key); ok {
+		t.outBytes -= len(old.Result)
+	} else {
 		t.nOut++
 	}
+	t.outBytes += len(o.Result)
 	if t.outcomes == nil {
 		t.outcomes = map[CommandKey]Outcome{}
 	}
@@ -484,10 +490,10 @@ func (t *memTx) PutOutcome(key CommandKey, o Outcome) error {
 	return nil
 }
 
-func (t *memTx) Outcomes() (int, error) { return t.nOut, nil }
+func (t *memTx) Outcomes() (int, int, error) { return t.nOut, t.outBytes, nil }
 
-func (t *memTx) DropOutcomes(before uint64, most int) (int, error) {
-	n := 0
+func (t *memTx) DropOutcomes(before uint64, most int) (int, int, error) {
+	n, size := 0, 0
 	if !t.dropAll {
 		unlock := t.rlock()
 		for _, a := range t.s.byAge[t.s.front:] {
@@ -505,6 +511,7 @@ func (t *memTx) DropOutcomes(before uint64, most int) (int, error) {
 				t.dropped = map[CommandKey]bool{}
 			}
 			t.dropped[a.key] = true
+			size += len(o.Result)
 			n++
 		}
 		unlock()
@@ -519,6 +526,7 @@ func (t *memTx) DropOutcomes(before uint64, most int) (int, error) {
 		}
 		sort.Slice(mine, func(i, j int) bool { return mine[i].at < mine[j].at })
 		for _, a := range mine[:min(len(mine), most-n)] {
+			size += len(t.outcomes[a.key].Result)
 			delete(t.outcomes, a.key)
 			if t.dropped == nil {
 				t.dropped = map[CommandKey]bool{}
@@ -528,11 +536,12 @@ func (t *memTx) DropOutcomes(before uint64, most int) (int, error) {
 		}
 	}
 	t.nOut -= n
-	return n, nil
+	t.outBytes -= size
+	return n, size, nil
 }
 
 func (t *memTx) DropAllOutcomes() error {
-	t.dropAll, t.outcomes, t.dropped, t.nOut = true, nil, nil, 0
+	t.dropAll, t.outcomes, t.dropped, t.nOut, t.outBytes = true, nil, nil, 0, 0
 	return nil
 }
 
@@ -588,7 +597,7 @@ func (s *memState) apply(t *memTx) {
 			delete(s.colls, name)
 		}
 	}
-	s.head, s.rows, s.bytes = t.head, t.rows, t.size
+	s.head, s.rows, s.bytes, s.outBytes = t.head, t.rows, t.size, t.outBytes
 	s.applyFeeds(t)
 	if t.dropAll {
 		s.outcomes, s.byAge, s.front = map[CommandKey]Outcome{}, nil, 0

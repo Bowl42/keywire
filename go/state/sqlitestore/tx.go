@@ -289,31 +289,42 @@ func (t *tx) PutOutcome(key state.CommandKey, o state.Outcome) error {
 	if o.At > math.MaxInt64 {
 		return errors.New("keywire: sqlitestore outcome time out of range")
 	}
-	_, err := t.exec("INSERT OR REPLACE INTO keywire_state_outcomes (peer, id, name, digest, rejected, code, message, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		key.Peer[:], key.ID[:], o.Name, o.Digest[:], o.Rejected, o.Code, o.Message, int64(o.At))
+	// No result is NULL, as a release before results wrote.
+	var result any
+	if len(o.Result) > 0 {
+		result = o.Result
+	}
+	_, err := t.exec("INSERT OR REPLACE INTO keywire_state_outcomes (peer, id, name, digest, rejected, code, message, at, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		key.Peer[:], key.ID[:], o.Name, o.Digest[:], o.Rejected, o.Code, o.Message, int64(o.At), result)
 	return err
 }
 
-func (t *tx) Outcomes() (int, error) {
-	var n int
-	err := t.row("SELECT count(*) FROM keywire_state_outcomes").Scan(&n)
-	return n, err
+func (t *tx) Outcomes() (int, int, error) {
+	var n, size int
+	err := t.row("SELECT count(*), ifnull(sum(length(result)), 0) FROM keywire_state_outcomes").Scan(&n, &size)
+	return n, size, err
 }
 
-func (t *tx) DropOutcomes(before uint64, most int) (int, error) {
+func (t *tx) DropOutcomes(before uint64, most int) (int, int, error) {
 	if most <= 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	b := int64(math.MaxInt64)
 	if before < math.MaxInt64 {
 		b = int64(before)
 	}
-	res, err := t.exec("DELETE FROM keywire_state_outcomes WHERE rowid IN (SELECT rowid FROM keywire_state_outcomes WHERE at < ? ORDER BY at LIMIT ?)", b, most)
+	// The same rows twice: the transaction holds the write lock.
+	const oldest = "SELECT rowid FROM keywire_state_outcomes WHERE at < ? ORDER BY at, rowid LIMIT ?"
+	var size int
+	if err := t.row("SELECT ifnull(sum(length(result)), 0) FROM keywire_state_outcomes WHERE rowid IN ("+oldest+")", b, most).Scan(&size); err != nil {
+		return 0, 0, err
+	}
+	res, err := t.exec("DELETE FROM keywire_state_outcomes WHERE rowid IN ("+oldest+")", b, most)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	n, err := res.RowsAffected()
-	return int(n), err
+	return int(n), size, err
 }
 
 func (t *tx) DropAllOutcomes() error {
