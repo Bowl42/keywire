@@ -1,4 +1,5 @@
 export const version = 1;
+export const version2 = 2;
 export const envelopeHeaderSize = 97;
 export const minEnvelopeSize = 98;
 export const maxEnvelopeSize = 1536;

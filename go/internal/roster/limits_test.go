@@ -136,14 +136,14 @@ func TestMemberLifetimeLimit(t *testing.T) {
 			if delta != 0 {
 				want = CodeRange
 			}
-			if _, err := scan(encoded(p)); codeOf(err) != want {
+			if _, err := scan(encoded(p), Version); codeOf(err) != want {
 				t.Fatalf("scan: %v", err)
 			}
 			if _, err := Sign(a.priv, network, p); codeOf(err) != want {
 				t.Fatalf("sign: %v", err)
 			}
 			before := s.Records()
-			r, err := s.Apply([][]byte{signPayload(a.priv, network, encoded(p))}, testNow)
+			r, err := s.Apply([][]byte{signPayload(Version, a.priv, network, encoded(p))}, testNow)
 			if err != nil || r.Results[0].Code != want || r.Results[0].Accepted != (delta == 0) {
 				t.Fatalf("apply: %+v %v", r, err)
 			}
@@ -157,7 +157,7 @@ func TestMemberLifetimeLimit(t *testing.T) {
 	}
 	p := payload(memberKind, 1, device("phone-1"))
 	p.Seq, p.ExpiresMs = MaxInteger-1, MaxInteger
-	if _, err := scan(encoded(p)); err != nil {
+	if _, err := scan(encoded(p), Version); err != nil {
 		t.Fatalf("maximum integer: %v", err)
 	}
 }

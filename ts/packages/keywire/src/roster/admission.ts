@@ -33,11 +33,16 @@ export function rebuild(records: Record[]): Projection {
   const genesisKey = graph.genesis?.signer;
   for (const r of records) {
     if (r.p.kind === RecordKind.REVOKE && graph.ever.has(r.signer)) revoked.add(r.noise);
-    // Keep owner-adds signed by a removed genesis so chains rooted at it
-    // keep standing and its own Noise key is blocked.
+    // Keep genesis's self-signed owner-add (so its Noise key is blocked on
+    // retirement) and its pinned owner-adds (so chains rooted at a retired
+    // genesis keep standing while unpinned records from a compromised key
+    // are ignored).
     if (
       r.p.kind === RecordKind.OWNER_ADD &&
-      (graph.active.has(r.signer) || (genesisKey !== undefined && r.signer === genesisKey))
+      (graph.active.has(r.signer) ||
+        (genesisKey !== undefined &&
+          r.signer === genesisKey &&
+          (r.id === graph.genesis!.id || graph.pinned?.has(r.id))))
     ) {
       if (higher(r, adds.get(r.signing), false)) adds.set(r.signing, r);
       continue;

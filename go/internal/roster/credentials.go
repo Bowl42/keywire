@@ -48,6 +48,9 @@ func (s *State) parents() (map[[32]byte]int, map[[32]byte]*record) {
 	for i := 0; i < len(queue); i++ {
 		signer := queue[i]
 		for _, r := range s.graph.adds[signer] {
+			if signer == root && s.graph.pinned != nil && !s.graph.pinned[r.id] {
+				continue
+			}
 			subject := [32]byte(r.p.SubjectSigningKey)
 			if !s.graph.active[subject] || subject == root {
 				continue

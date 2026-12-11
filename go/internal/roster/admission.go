@@ -24,9 +24,12 @@ func (s *State) rebuild() {
 		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_REVOKE && s.graph.ever[r.signer] {
 			revoked[[32]byte(r.p.SubjectNoiseKey)] = true
 		}
-		// Keep owner-adds signed by a removed genesis so chains rooted at it
-		// keep standing and its own Noise key is blocked.
-		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && (s.graph.active[r.signer] || hasGenesis && r.signer == genesisKey) {
+		// Keep genesis's self-signed owner-add (so its Noise key is blocked on
+		// retirement) and its pinned owner-adds (so chains rooted at a retired
+		// genesis keep standing while unpinned records from a compromised key
+		// are ignored).
+		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD &&
+			(s.graph.active[r.signer] || hasGenesis && r.signer == genesisKey && (r.id == s.graph.genesis.id || s.graph.pinned[r.id])) {
 			key := [32]byte(r.p.SubjectSigningKey)
 			if higher(r, adds[key], false) {
 				adds[key] = r

@@ -28,27 +28,28 @@ func parse(envelope []byte, network [32]byte, ds ...domain.Domain) (*record, err
 	if len(envelope) < MinEnvelopeSize || len(envelope) > MaxEnvelopeSize {
 		return nil, fail(CodeSize)
 	}
-	if envelope[0] != Version {
+	ver := envelope[0]
+	if ver != Version && ver != Version2 {
 		return nil, fail(CodeVersion)
 	}
 	signer := [32]byte(envelope[1:33])
 	if !validSigningKey(signer) {
 		return nil, fail(CodeSignerKey)
 	}
-	if !verify(signer, envelope[33:97], network, envelope[97:], ds...) {
+	if !verify(ver, signer, envelope[33:97], network, envelope[97:], ds...) {
 		return nil, fail(CodeSignature)
 	}
 	envelope = bytes.Clone(envelope)
-	p, err := scan(envelope[97:])
+	p, err := scan(envelope[97:], ver)
 	if err != nil {
 		return nil, err
 	}
 	return &record{id: sha256.Sum256(envelope), signer: signer, envelope: envelope, p: p}, nil
 }
 
-func signedMessage(network [32]byte, payload, buf []byte, ds ...domain.Domain) []byte {
+func signedMessage(ver byte, network [32]byte, payload, buf []byte, ds ...domain.Domain) []byte {
 	n := copy(buf, domain.Choose(ds).String()+" roster v1\x00")
-	buf[n] = Version
+	buf[n] = ver
 	n++
 	n += copy(buf[n:], network[:])
 	n += copy(buf[n:], payload)

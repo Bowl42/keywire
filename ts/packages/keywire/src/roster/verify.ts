@@ -38,10 +38,11 @@ export function verify(
   network: Uint8Array,
   payload: Uint8Array,
   domain?: string,
+  ver: number = version,
 ): boolean {
   const message = concatBytes(
     new TextEncoder().encode(`${resolveDomain(domain)} roster v1\x00`),
-    Uint8Array.of(version),
+    Uint8Array.of(ver),
     network,
     payload,
   );

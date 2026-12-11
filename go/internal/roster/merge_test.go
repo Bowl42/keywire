@@ -31,9 +31,84 @@ func TestApplyAuthorization(t *testing.T) {
 		t.Fatal("replayed grant by removed owner counts")
 	}
 	before := s.Records()
-	r, err = s.Apply([][]byte{signed(t, a, network, payload(removeKind, 6, a))}, testNow)
+	r, err = s.Apply([][]byte{signed(t, b, network, payload(removeKind, 6, a))}, testNow)
 	if err != nil || r.Results[0].Code != CodeGenesis || !reflect.DeepEqual(before, s.Records()) {
-		t.Fatal("genesis self-removal changed state")
+		t.Fatal("v1 genesis removal changed state")
+	}
+}
+
+func TestGenesisRetireCompromisedAndRejoin(t *testing.T) {
+	s, keys, network, _ := chain(t, 1)
+	a, b := keys[0], keys[1]
+	evil, a2, d := device("evil"), device("node-a-rejoined"), device("node-d")
+	// Re-joining machine keeps the same NodeID under a brand new keypair.
+	a2.node = a.node
+
+	retire := s.RemovalRecord(a.pub)
+	retire.Seq = testSeq(10)
+	applyOK(t, s, testNow, signed(t, b, network, retire))
+
+	// Compromised genesis key attempts to add an attacker (even with a backdated
+	// seq) and have that attacker remove b. Both must fail.
+	evilAdd := signed(t, a, network, payload(addKind, 1, evil))
+	evilRemoveB := signed(t, evil, network, payload(removeKind, 11, b))
+	res, err := s.Apply([][]byte{evilAdd, evilRemoveB}, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Results[1].Code != CodeNotOwner {
+		t.Fatalf("attacker signed by retired genesis: %+v", res.Results[1])
+	}
+	if _, _, ok := s.Admit(evil.noise, testNow); ok {
+		t.Fatal("owner added by retired genesis was admitted")
+	}
+	if _, _, ok := s.Admit(b.noise, testNow); !ok {
+		t.Fatal("active owner b lost standing")
+	}
+
+	// Retired machine re-joins with a new keypair via b, and can invite d.
+	applyOK(t, s, testNow,
+		signed(t, b, network, payload(addKind, 12, a2)),
+		signed(t, a2, network, payload(addKind, 13, d)),
+	)
+	for _, id := range []identity{b, a2, d} {
+		if _, _, ok := s.Admit(id.noise, testNow); !ok {
+			t.Fatalf("%s not admitted after rejoin", id.name)
+		}
+	}
+}
+
+func TestConcurrentMutualRemovalAfterGenesisRetire(t *testing.T) {
+	a, b, c := device("genesis"), device("node-b"), device("node-c")
+	network := NetworkID(a.pub)
+	genesis := signed(t, a, network, payload(addKind, 1, a))
+	ab := signed(t, a, network, payload(addKind, 2, b))
+	ac := signed(t, a, network, payload(addKind, 3, c))
+
+	base := New(network)
+	applyOK(t, base, testNow, genesis, ab, ac)
+	retire := base.RemovalRecord(a.pub)
+	retire.Seq = testSeq(10)
+	retireEnv := signed(t, b, network, retire)
+
+	remC := signed(t, b, network, payload(removeKind, 20, c))
+	remB := signed(t, c, network, payload(removeKind, 21, b))
+
+	// Both merge orders must leave the exact same non-empty active owner set.
+	for _, order := range [][][]byte{{remC, remB}, {remB, remC}} {
+		s := New(network)
+		applyOK(t, s, testNow, genesis, ab, ac, retireEnv)
+		applyOK(t, s, testNow, order...)
+		owners := s.Owners()
+		if len(owners) != 1 || owners[0].SigningKey != b.pub {
+			t.Fatalf("want only b active, got %+v", owners)
+		}
+		if _, _, ok := s.Admit(b.noise, testNow); !ok {
+			t.Fatal("surviving owner b not admitted")
+		}
+		if _, _, ok := s.Admit(c.noise, testNow); ok {
+			t.Fatal("removed owner c still admitted")
+		}
 	}
 }
 

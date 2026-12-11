@@ -1,7 +1,9 @@
 package roster
 
 import (
+	"bytes"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/Bowl42/keywire/go/internal/wirepb"
@@ -25,9 +27,13 @@ func (s *State) RemovalGrants(signer, target [32]byte, now time.Time) ([]*wirepb
 		excluded[key] = true
 	}
 	excluded[target] = true
-	active := make(map[[32]byte]bool)
 	root := s.graph.genesis.signer
-	s.graph.close(root, active, excluded)
+	pinned := s.graph.pinned
+	if target == root {
+		pinned = s.activeGenesisAdds()
+	}
+	active := make(map[[32]byte]bool)
+	s.graph.close(root, active, excluded, pinned)
 	if excluded[root] {
 		delete(active, root)
 	}
@@ -47,7 +53,7 @@ func (s *State) RemovalGrants(signer, target [32]byte, now time.Time) ([]*wirepb
 		}
 		var best *record
 		for _, r := range s.records {
-			if r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && [32]byte(r.p.SubjectSigningKey) == owner.SigningKey && (s.graph.active[r.signer] || r.signer == root) && higher(r, best, false) {
+			if r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && [32]byte(r.p.SubjectSigningKey) == owner.SigningKey && (s.graph.active[r.signer] || r.signer == root && (pinned == nil || pinned[r.id])) && higher(r, best, false) {
 				best = r
 			}
 		}
@@ -57,4 +63,43 @@ func (s *State) RemovalGrants(signer, target [32]byte, now time.Time) ([]*wirepb
 		grants = append(grants, proto.Clone(r.p).(*wirepb.RecordPayload))
 	}
 	return grants, nil
+}
+
+// RemovalRecord returns the unsigned removal payload for target: a v2
+// RECORD_KIND_GENESIS_RETIRE pinning all currently active genesis owner-adds
+// when target is the genesis owner, or a v1 RECORD_KIND_OWNER_REMOVE otherwise.
+func (s *State) RemovalRecord(target [32]byte) *wirepb.RecordPayload {
+	if NetworkID(target, s.domain) == s.network {
+		pinned := s.activeGenesisAdds()
+		ids := make([][]byte, 0, len(pinned))
+		for id := range pinned {
+			b := id
+			ids = append(ids, b[:])
+		}
+		slices.SortFunc(ids, bytes.Compare)
+		return &wirepb.RecordPayload{
+			Kind:              wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE,
+			SubjectSigningKey: target[:],
+			AcceptedOwnerAdds: ids,
+		}
+	}
+	return &wirepb.RecordPayload{
+		Kind:              wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE,
+		SubjectSigningKey: target[:],
+	}
+}
+
+func (s *State) activeGenesisAdds() map[[32]byte]bool {
+	pinned := make(map[[32]byte]bool)
+	if s.graph.genesis == nil {
+		return pinned
+	}
+	root := s.graph.genesis.signer
+	for _, r := range s.graph.adds[root] {
+		subject := [32]byte(r.p.SubjectSigningKey)
+		if subject != root && s.graph.active[subject] {
+			pinned[r.id] = true
+		}
+	}
+	return pinned
 }

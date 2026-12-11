@@ -4,6 +4,7 @@ import "time"
 
 const (
 	Version            = 1
+	Version2           = 2
 	EnvelopeHeaderSize = 97
 	MinEnvelopeSize    = 98
 	MaxEnvelopeSize    = 1536

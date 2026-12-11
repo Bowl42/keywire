@@ -93,7 +93,9 @@ func TestRemovalGrantsGenesis(t *testing.T) {
 	if len(grants) != 2 {
 		t.Fatalf("want member and network replacement grants, got %v", grants)
 	}
-	records := [][]byte{signed(t, b, network, payload(removeKind, 20, a))}
+	retire := s.RemovalRecord(a.pub)
+	retire.Seq = testSeq(20)
+	records := [][]byte{signed(t, b, network, retire)}
 	for i, p := range grants {
 		p.Seq = testSeq(uint64(21 + i))
 		records = append(records, signed(t, b, network, p))

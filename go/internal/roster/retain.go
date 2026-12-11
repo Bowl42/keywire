@@ -14,11 +14,20 @@ type retentionKey struct {
 	signer  [32]byte
 }
 
-func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*record {
+func retain(records []*record, g ownership, now time.Time) []*record {
 	best := make(map[retentionKey]*record, len(records))
+	var root [32]byte
+	if g.genesis != nil {
+		root = g.genesis.signer
+	}
 	for _, r := range records {
 		kind := r.p.Kind
-		if removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK) {
+		if g.removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK) {
+			continue
+		}
+		// Drop unpinned owner-adds signed by a retired genesis key so a
+		// compromised genesis key cannot fill the roster.
+		if g.retire != nil && kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && r.signer == root && r.id != g.genesis.id && !g.pinned[r.id] {
 			continue
 		}
 		if kind == wirepb.RecordKind_RECORD_KIND_MEMBER && tooOld(r.p.ExpiresMs, now) {
@@ -39,9 +48,11 @@ func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*reco
 			k.subject = [32]byte(r.p.SubjectNoiseKey)
 		case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE:
 			k.subject = [32]byte(r.p.SubjectSigningKey)
+		case wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:
+			k.subject = [32]byte(r.p.SubjectSigningKey)
 		}
 		old := best[k]
-		lowest := kind == wirepb.RecordKind_RECORD_KIND_REVOKE || kind == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE
+		lowest := kind == wirepb.RecordKind_RECORD_KIND_REVOKE || kind == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE || kind == wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE
 		if old == nil || lowest && bytes.Compare(r.id[:], old.id[:]) < 0 || !lowest && higher(r, old, kind == wirepb.RecordKind_RECORD_KIND_MEMBER) {
 			best[k] = r
 		}
