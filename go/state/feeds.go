@@ -98,6 +98,9 @@ func (s *State) declareFeeds(fs []Feed) error {
 		if err := checkAccess(f.Access, true); err != nil {
 			return fmt.Errorf("keywire: state feed %q: %w", f.Name, err)
 		}
+		if f.Access&Local != 0 {
+			return fmt.Errorf("keywire: state feed %q: only commands and queries take Local", f.Name)
+		}
 		if !f.Prefix && !stateshared.ValidName(f.Name, s.limits.MaxName) || f.Prefix && f.Name != "" && !stateshared.ValidName(f.Name, s.limits.MaxName) {
 			return fmt.Errorf("keywire: state feed name %q is not a name", f.Name)
 		}
