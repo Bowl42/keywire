@@ -30,13 +30,20 @@ export function rebuild(records: Record[]): Projection {
   const nodes = new Map<string, Record>();
   const members = new Map<string, Record>();
   let network: Record | undefined;
+  const genesisKey = graph.genesis?.signer;
   for (const r of records) {
     if (r.p.kind === RecordKind.REVOKE && graph.ever.has(r.signer)) revoked.add(r.noise);
+    // Keep owner-adds signed by a removed genesis so chains rooted at it
+    // keep standing and its own Noise key is blocked.
+    if (
+      r.p.kind === RecordKind.OWNER_ADD &&
+      (graph.active.has(r.signer) || (genesisKey !== undefined && r.signer === genesisKey))
+    ) {
+      if (higher(r, adds.get(r.signing), false)) adds.set(r.signing, r);
+      continue;
+    }
     if (!graph.active.has(r.signer)) continue;
     switch (r.p.kind) {
-      case RecordKind.OWNER_ADD:
-        if (higher(r, adds.get(r.signing), false)) adds.set(r.signing, r);
-        break;
       case RecordKind.NODE:
         if (higher(r, nodes.get(r.signer), false)) nodes.set(r.signer, r);
         break;

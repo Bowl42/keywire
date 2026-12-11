@@ -31,9 +31,9 @@ func TestApplyAuthorization(t *testing.T) {
 		t.Fatal("replayed grant by removed owner counts")
 	}
 	before := s.Records()
-	r, err = s.Apply([][]byte{signed(t, b, network, payload(removeKind, 6, a))}, testNow)
+	r, err = s.Apply([][]byte{signed(t, a, network, payload(removeKind, 6, a))}, testNow)
 	if err != nil || r.Results[0].Code != CodeGenesis || !reflect.DeepEqual(before, s.Records()) {
-		t.Fatal("genesis removal changed state")
+		t.Fatal("genesis self-removal changed state")
 	}
 }
 

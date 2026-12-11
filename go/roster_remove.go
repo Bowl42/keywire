@@ -34,6 +34,9 @@ func (r *Roster) removeOwner(s Signer, signing [32]byte) (bool, error) {
 	}
 	records := make([][]byte, 0, len(grants))
 	for _, p := range grants {
+		if p.Kind == wirepb.RecordKind_RECORD_KIND_NETWORK {
+			seq = max(seq, p.Seq)
+		}
 		seq = roster.NextSeq(seq, uint64(max(0, now.UnixMilli())))
 		p.Seq = seq
 		env, err := roster.Sign(s.private, [32]byte(r.id), p, r.domain)

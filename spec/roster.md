@@ -117,7 +117,7 @@ The vectors expect the first failing check's code, so the order matters:
 | 7 | a forbidden field present | `field_forbidden` |
 | 8 | subject noise key all zero, or subject signing key invalid | `key` |
 | 9 | member `expires_ms` beyond `seq` + 31 days | `range` |
-| 10 | self-signed owner-add whose signer's NetworkID is not this Network; owner-remove of the genesis key | `genesis` |
+| 10 | self-signed owner-add whose signer's NetworkID is not this Network; self-signed owner-remove of the genesis key | `genesis` |
 | 11 | member whose `expires_ms` is more than 7 days past | `expired` |
 | 12 | signer never an owner (and record not already held) | `not_owner` |
 | 13 | the merged state exceeds a limit | `limit` |
@@ -138,8 +138,11 @@ From the set of records:
 3. **Removed**: the `subject_signing_key` of every owner-remove signed by an
    ever-owner.
 4. **Active owners**: the same closure from the genesis signer, not
-   entering removed keys (so owners added only through a removed owner lose
-   standing unless another chain reaches them).
+   entering removed keys, excluding the genesis signer itself when it is
+   removed (so owners added through the genesis signer keep standing while
+   the removed genesis owner leaves the active set; owners added only
+   through any other removed owner lose standing unless another chain
+   reaches them).
 
 **Higher** orders two records: for members, greater `expires_ms` first;
 then greater `seq`; then the greater record id (bytewise).
@@ -149,8 +152,10 @@ then greater `seq`; then the greater record id (bytewise).
 <!-- Source: go/internal/roster/admission.go, go/internal/roster/state.go -->
 
 - **Revoked keys**: subjects of revoke records signed by any *ever*-owner.
-- Only records signed by *active* owners count for owner-add, node and
-  member below.
+- Only records signed by *active* owners count for node, member and network
+  below. For owner-add, records signed by active owners or the genesis
+  signer count, so chains rooted at a removed genesis keep standing and a
+  removed genesis Noise key is blocked.
 - **Blocked keys**: the `subject_noise_key` of every owner-add whose subject
   signing key is removed.
 - **Members**: for each Noise key, its highest member record; admitted
@@ -252,10 +257,11 @@ it added a retained record; and whether the retained set changed.
   highest seq of *any* signer is used instead, so the newest name wins.
 - The payload is encoded canonically (deterministic protobuf satisfies the
   rules above) and must itself pass them.
-- *Informative:* when one owner removes another, it first re-signs, with
-  its own key, every admitted member and owner-add whose only chain runs
-  through the removed owner, then the owner-remove; all go in one merge.
-  An owner cannot remove itself or the genesis owner.
+- *Informative:* when one owner removes another (including the genesis
+  owner), it first re-signs, with its own key, every admitted member,
+  owner-add and network name whose only standing runs through the removed
+  owner, then the owner-remove; all go in one merge. An owner cannot remove
+  itself.
 - *Informative:* renewing a member is signing a new member record; nothing
   in the protocol renews automatically.
 - Every record an owner signs in place of a member's (a renewal, nodekit's

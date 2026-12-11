@@ -15,19 +15,28 @@ func (s *State) rebuild() {
 	adds := make(map[[32]byte]*record)
 	nodes := make(map[[32]byte]*record)
 	members := make(map[[32]byte]*record)
+	var genesisKey [32]byte
+	hasGenesis := s.graph.genesis != nil
+	if hasGenesis {
+		genesisKey = s.graph.genesis.signer
+	}
 	for _, r := range s.records {
 		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_REVOKE && s.graph.ever[r.signer] {
 			revoked[[32]byte(r.p.SubjectNoiseKey)] = true
+		}
+		// Keep owner-adds signed by a removed genesis so chains rooted at it
+		// keep standing and its own Noise key is blocked.
+		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && (s.graph.active[r.signer] || hasGenesis && r.signer == genesisKey) {
+			key := [32]byte(r.p.SubjectSigningKey)
+			if higher(r, adds[key], false) {
+				adds[key] = r
+			}
+			continue
 		}
 		if !s.graph.active[r.signer] {
 			continue
 		}
 		switch r.p.Kind {
-		case wirepb.RecordKind_RECORD_KIND_OWNER_ADD:
-			key := [32]byte(r.p.SubjectSigningKey)
-			if higher(r, adds[key], false) {
-				adds[key] = r
-			}
 		case wirepb.RecordKind_RECORD_KIND_NODE:
 			if higher(r, nodes[r.signer], false) {
 				nodes[r.signer] = r

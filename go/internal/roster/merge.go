@@ -155,7 +155,7 @@ func (s *State) semantic(r *record, now time.Time) error {
 			return fail(CodeGenesis)
 		}
 	case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE:
-		if NetworkID([32]byte(r.p.SubjectSigningKey), s.domain) == s.network {
+		if r.signer == [32]byte(r.p.SubjectSigningKey) && NetworkID([32]byte(r.p.SubjectSigningKey), s.domain) == s.network {
 			return fail(CodeGenesis)
 		}
 	}

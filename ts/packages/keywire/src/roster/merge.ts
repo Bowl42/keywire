@@ -108,8 +108,12 @@ function semantic(r: Record, network: Uint8Array, nowMs: number, domain?: string
       }
       break;
     case RecordKind.OWNER_REMOVE:
-      if (bytesToHex(networkID(r.p.subjectSigningKey, domain)) === bytesToHex(network))
+      if (
+        r.signer === r.signing &&
+        bytesToHex(networkID(r.p.subjectSigningKey, domain)) === bytesToHex(network)
+      ) {
         fail("genesis");
+      }
       break;
   }
   if (r.p.kind === RecordKind.MEMBER && tooOld(r.p.expiresMs, nowMs)) fail("expired");

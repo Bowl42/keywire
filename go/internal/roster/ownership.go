@@ -32,6 +32,9 @@ func discover(records []*record) ownership {
 		}
 	}
 	g.close(root, g.active, g.removed)
+	if g.removed[root] {
+		delete(g.active, root)
+	}
 	return g
 }
 

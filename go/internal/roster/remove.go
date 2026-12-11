@@ -14,9 +14,6 @@ func (s *State) RemovalGrants(signer, target [32]byte, now time.Time) ([]*wirepb
 	if signer == target {
 		return nil, errors.New("cannot remove this Node")
 	}
-	if NetworkID(target, s.domain) == s.network {
-		return nil, errors.New("cannot remove genesis")
-	}
 	if !s.graph.active[target] {
 		return nil, errors.New("unknown owner")
 	}
@@ -29,7 +26,11 @@ func (s *State) RemovalGrants(signer, target [32]byte, now time.Time) ([]*wirepb
 	}
 	excluded[target] = true
 	active := make(map[[32]byte]bool)
-	s.graph.close(s.graph.genesis.signer, active, excluded)
+	root := s.graph.genesis.signer
+	s.graph.close(root, active, excluded)
+	if excluded[root] {
+		delete(active, root)
+	}
 	if !active[signer] {
 		return nil, errors.New("remove it from another Node: this Node's chain goes through that owner")
 	}
@@ -46,11 +47,14 @@ func (s *State) RemovalGrants(signer, target [32]byte, now time.Time) ([]*wirepb
 		}
 		var best *record
 		for _, r := range s.records {
-			if r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && [32]byte(r.p.SubjectSigningKey) == owner.SigningKey && s.graph.active[r.signer] && higher(r, best, false) {
+			if r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && [32]byte(r.p.SubjectSigningKey) == owner.SigningKey && (s.graph.active[r.signer] || r.signer == root) && higher(r, best, false) {
 				best = r
 			}
 		}
 		grants = append(grants, proto.Clone(best.p).(*wirepb.RecordPayload))
+	}
+	if r := s.networkRecord(); r != nil && !active[r.signer] {
+		grants = append(grants, proto.Clone(r.p).(*wirepb.RecordPayload))
 	}
 	return grants, nil
 }

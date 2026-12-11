@@ -31,6 +31,7 @@ export function discover(records: Record[]): Ownership {
     if (r.p.kind === RecordKind.OWNER_REMOVE && g.ever.has(r.signer)) g.removed.add(r.signing);
   }
   close(g, root, g.active, g.removed);
+  if (g.removed.has(root)) g.active.delete(root);
   return g;
 }
 
