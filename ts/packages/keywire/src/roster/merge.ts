@@ -65,7 +65,7 @@ export function merge(
     result.results[i]!.accepted = true;
     accepted.set(r.id, r);
   }
-  const retained = retain([...accepted.values()], graph.removed, nowMs);
+  const retained = retain([...accepted.values()], graph, nowMs);
   const projection = rebuild(retained);
   let members = 0;
   for (const a of projection.admitted.values()) {
@@ -110,6 +110,14 @@ function semantic(r: Record, network: Uint8Array, nowMs: number, domain?: string
     case RecordKind.OWNER_REMOVE:
       if (bytesToHex(networkID(r.p.subjectSigningKey, domain)) === bytesToHex(network))
         fail("genesis");
+      break;
+    case RecordKind.GENESIS_RETIRE:
+      if (
+        bytesToHex(networkID(r.p.subjectSigningKey, domain)) !== bytesToHex(network) ||
+        r.signer === r.signing
+      ) {
+        fail("genesis");
+      }
       break;
   }
   if (r.p.kind === RecordKind.MEMBER && tooOld(r.p.expiresMs, nowMs)) fail("expired");

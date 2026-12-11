@@ -1,3 +1,4 @@
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { RecordKind, RecordPayloadSchema } from "../gen/keywire/v1/roster_pb.ts";
 import { decode } from "../strict-proto.ts";
 import { validEndpoint } from "../urls.ts";
@@ -9,9 +10,12 @@ import {
   maxMemberLifetime,
   maxMeta,
   maxNameSize,
+  maxOwners,
   maxRelays,
   minEndpointSize,
   nodeIdSize,
+  version,
+  version2,
 } from "./limits.ts";
 import { validSigningKey } from "./verify.ts";
 
@@ -27,6 +31,7 @@ export interface Payload {
   relays: string[];
   nodeId: Uint8Array;
   temporary: boolean;
+  acceptedOwnerAdds: Uint8Array[];
 }
 
 // Distinguish truncated fields from non-canonical integers before protobuf decoding.
@@ -45,12 +50,14 @@ function readVarint(b: Uint8Array, offset: number): [bigint, number] {
   return fail("varint");
 }
 
-// lastField is the payload's highest field number.
-const lastField = 11;
+// lastField is the payload's highest field number per envelope version.
+const lastFieldV1 = 11;
+const lastFieldV2 = 12;
 
-export function scan(b: Uint8Array): Payload {
+export function scan(b: Uint8Array, ver: number = version): Payload {
   let seen = 0;
   let previous = 0;
+  const maxField = ver === version2 ? lastFieldV2 : lastFieldV1;
   let kind = RecordKind.UNSPECIFIED;
   let seq = 0;
   let expiresMs = 0;
@@ -58,17 +65,18 @@ export function scan(b: Uint8Array): Payload {
   let signing: Uint8Array = new Uint8Array(0);
   const endpoints: string[] = [];
   const relays: string[] = [];
+  const accepted: string[] = [];
   let offset = 0;
   while (offset < b.length) {
     const [tag, next] = readVarint(b, offset);
     offset = next;
     const fieldBig = tag >> 3n;
     const wire = Number(tag & 7n);
-    if (fieldBig < 1n || fieldBig > BigInt(lastField)) fail("field_unknown");
+    if (fieldBig < 1n || fieldBig > BigInt(maxField)) fail("field_unknown");
     const field = Number(fieldBig);
     const want = field === 1 || field === 2 || field === 5 || field === 11 ? 0 : 2;
     if (wire !== want) fail("wire_type");
-    if (field === previous && field !== 7 && field !== 9) fail("field_duplicate");
+    if (field === previous && field !== 7 && field !== 9 && field !== 12) fail("field_duplicate");
     if (field < previous) fail("field_order");
     previous = field;
     seen |= 1 << field;
@@ -77,7 +85,11 @@ export function scan(b: Uint8Array): Payload {
     if (want === 0) {
       if (v === 0n) fail("default_encoded");
       if (field === 1) {
-        if (v > 6n) fail("kind");
+        if (
+          (ver === version && v > 6n) ||
+          (ver === version2 && v !== BigInt(RecordKind.GENESIS_RETIRE))
+        )
+          fail("kind");
         kind = Number(v);
       } else if (field === 11) {
         if (v !== 1n) fail("range");
@@ -120,13 +132,20 @@ export function scan(b: Uint8Array): Payload {
       case 8:
         if (value.length !== nodeIdSize || value.every((c) => c === 0)) fail("node_id");
         break;
+      case 12: {
+        if (value.length !== 32 || accepted.length === maxOwners) fail("key");
+        const hex = bytesToHex(value);
+        if (accepted.length > 0 && hex <= accepted[accepted.length - 1]!) fail("key");
+        accepted.push(hex);
+        break;
+      }
     }
   }
   const [required, allowed] = presence(kind);
-  for (let field = 1; field <= lastField; field++) {
+  for (let field = 1; field <= maxField; field++) {
     if ((required & (1 << field)) !== 0 && (seen & (1 << field)) === 0) fail("field_missing");
   }
-  for (let field = 1; field <= lastField; field++) {
+  for (let field = 1; field <= maxField; field++) {
     if ((seen & (1 << field)) !== 0 && (allowed & (1 << field)) === 0) fail("field_forbidden");
   }
   if (noise.length !== 0 && noise.every((c) => c === 0)) fail("key");
@@ -156,6 +175,9 @@ function presence(kind: RecordKind): [number, number] {
       return [common | (1 << 6), common | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10)];
     case RecordKind.NETWORK:
       required = common | (1 << 6);
+      break;
+    case RecordKind.GENESIS_RETIRE:
+      required = common | (1 << 4) | (1 << 12);
       break;
     default:
       return [1 << 1, 1 << 1];

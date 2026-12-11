@@ -35,7 +35,7 @@ func FuzzScan(f *testing.F) {
 	f.Add([]byte{0x08, 0x81, 0x00})
 	f.Add([]byte{0x32, 0xff})
 	f.Fuzz(func(t *testing.T, b []byte) {
-		p, err := scan(b)
+		p, err := scan(b, Version)
 		if err != nil {
 			return
 		}

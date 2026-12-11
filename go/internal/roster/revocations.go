@@ -34,7 +34,7 @@ func (s *State) Revocations() [][]byte {
 				return d
 			}
 			return MaxOwners
-		case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE:
+		case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE, wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:
 			return MaxOwners + 1
 		default:
 			return MaxOwners + 2

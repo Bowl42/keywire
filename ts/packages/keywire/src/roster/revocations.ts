@@ -6,7 +6,12 @@ import type { Ownership } from "./ownership.ts";
 // revocationKind reports whether a guest roster holds records of kind k:
 // revokes, owner-adds and owner-removes (spec/guest.md).
 export function revocationKind(k: RecordKind): boolean {
-  return k === RecordKind.REVOKE || k === RecordKind.OWNER_ADD || k === RecordKind.OWNER_REMOVE;
+  return (
+    k === RecordKind.REVOKE ||
+    k === RecordKind.OWNER_ADD ||
+    k === RecordKind.OWNER_REMOVE ||
+    k === RecordKind.GENESIS_RETIRE
+  );
 }
 
 // revocationSet is the revocation set a Network guest pushes: every held
@@ -29,7 +34,9 @@ export function revocationSet(held: Record[], graph: Ownership): Uint8Array[] {
   }
   const rank = (r: Record) => {
     if (r.p.kind === RecordKind.OWNER_ADD) return depth.get(r.signer) ?? maxOwners;
-    return r.p.kind === RecordKind.OWNER_REMOVE ? maxOwners + 1 : maxOwners + 2;
+    return r.p.kind === RecordKind.OWNER_REMOVE || r.p.kind === RecordKind.GENESIS_RETIRE
+      ? maxOwners + 1
+      : maxOwners + 2;
   };
   // Array.prototype.sort is stable: id order holds within a rank.
   return held

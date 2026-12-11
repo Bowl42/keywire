@@ -71,9 +71,9 @@ func validSigningKey(key [32]byte) bool {
 	return true
 }
 
-func verify(signer [32]byte, signature []byte, network [32]byte, payload []byte, ds ...domain.Domain) bool {
+func verify(ver byte, signer [32]byte, signature []byte, network [32]byte, payload []byte, ds ...domain.Domain) bool {
 	var buf [maxSigningDomain + 1 + 32 + MaxPayloadSize]byte
-	return VerifyBytes(signer, signature, signedMessage(network, payload, buf[:], ds...))
+	return VerifyBytes(signer, signature, signedMessage(ver, network, payload, buf[:], ds...))
 }
 
 func ValidSigningKey(key [32]byte) bool { return validSigningKey(key) }

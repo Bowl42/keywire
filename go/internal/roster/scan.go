@@ -1,6 +1,7 @@
 package roster
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"unicode"
@@ -32,13 +33,20 @@ func readVarint(b []byte) (uint64, int, error) {
 	return 0, 0, fail(CodeVarint)
 }
 
-// lastField is the payload's highest field number.
-const lastField = 11
+// lastField is the payload's highest field number per envelope version.
+const (
+	lastFieldV1 = 11
+	lastFieldV2 = 12
+)
 
-func scan(b []byte) (*wirepb.RecordPayload, error) {
+func scan(b []byte, ver byte) (*wirepb.RecordPayload, error) {
 	p := new(wirepb.RecordPayload)
 	var seen uint16
 	previous := uint64(0)
+	maxField := uint64(lastFieldV1)
+	if ver == Version2 {
+		maxField = lastFieldV2
+	}
 	for len(b) > 0 {
 		tag, n, err := readVarint(b)
 		if err != nil {
@@ -46,7 +54,7 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 		}
 		b = b[n:]
 		field, wire := tag>>3, tag&7
-		if field < 1 || field > lastField {
+		if field < 1 || field > maxField {
 			return nil, fail(CodeFieldUnknown)
 		}
 		want := uint64(2)
@@ -56,7 +64,7 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 		if wire != want {
 			return nil, fail(CodeWireType)
 		}
-		if field == previous && field != 7 && field != 9 {
+		if field == previous && field != 7 && field != 9 && field != 12 {
 			return nil, fail(CodeFieldDuplicate)
 		}
 		if field < previous {
@@ -75,7 +83,7 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 			}
 			switch field {
 			case 1:
-				if v > 6 {
+				if ver == Version && v > 6 || ver == Version2 && v != uint64(wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE) {
 					return nil, fail(CodeKind)
 				}
 				p.Kind = wirepb.RecordKind(v)
@@ -139,15 +147,23 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 				return nil, fail(CodeNodeID)
 			}
 			p.NodeId = value
+		case 12:
+			if len(value) != 32 || len(p.AcceptedOwnerAdds) == MaxOwners {
+				return nil, fail(CodeKey)
+			}
+			if n := len(p.AcceptedOwnerAdds); n > 0 && bytes.Compare(value, p.AcceptedOwnerAdds[n-1]) <= 0 {
+				return nil, fail(CodeKey)
+			}
+			p.AcceptedOwnerAdds = append(p.AcceptedOwnerAdds, value)
 		}
 	}
 	required, allowed := presence(p.Kind)
-	for field := uint8(1); field <= lastField; field++ {
+	for field := uint8(1); field <= uint8(maxField); field++ {
 		if required&(1<<field) != 0 && seen&(1<<field) == 0 {
 			return nil, fail(CodeFieldMissing)
 		}
 	}
-	for field := uint8(1); field <= lastField; field++ {
+	for field := uint8(1); field <= uint8(maxField); field++ {
 		if seen&(1<<field) != 0 && allowed&(1<<field) == 0 {
 			return nil, fail(CodeFieldForbidden)
 		}
@@ -180,6 +196,8 @@ func presence(kind wirepb.RecordKind) (required, allowed uint16) {
 		return common | 1<<6, common | 1<<6 | 1<<7 | 1<<9 | 1<<10
 	case wirepb.RecordKind_RECORD_KIND_NETWORK:
 		required = common | 1<<6
+	case wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:
+		required = common | 1<<4 | 1<<12
 	default:
 		return 1 << 1, 1 << 1
 	}

@@ -54,6 +54,7 @@ function findParents(graph: Ownership): {
   for (let i = 0; i < queue.length; i++) {
     const signer = queue[i]!;
     for (const r of graph.adds.get(signer) ?? []) {
+      if (signer === root && graph.pinned && !graph.pinned.has(r.id)) continue;
       if (!graph.active.has(r.signing) || r.signing === root) continue;
       const d = depth.get(signer)! + 1;
       const old = depth.get(r.signing);

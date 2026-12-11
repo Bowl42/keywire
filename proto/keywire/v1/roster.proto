@@ -32,17 +32,23 @@ enum RecordKind {
   // owners' network records, the one with the highest seq names the Network
   // (ties: the greater signer key).
   RECORD_KIND_NETWORK = 6;
+  // Retires the genesis owner (envelope version 0x02): removes the genesis
+  // owner from the active set, blocks its Noise key, and pins the exact
+  // record ids of genesis-signed owner-add records that keep standing so a
+  // compromised genesis key cannot add new owners afterwards.
+  RECORD_KIND_GENESIS_RETIRE = 7;
 }
 
 // Which fields a kind requires (R), allows (O) or forbids (-):
 //
-//   kind          seq noise signing expires name endpoints node_id relays meta temporary
-//   member         R    R      O       R     R      -         -       -      O      O
-//   revoke         R    R      -       -     -      -         -       -      -      -
-//   owner-add      R    R      R       -     R      -         R       -      -      -
-//   owner-remove   R    -      R       -     -      -         -       -      -      -
-//   node           R    -      -       -     R      O         -       O      O      -
-//   network        R    -      -       -     R      -         -       -      -      -
+//   kind           seq noise signing expires name endpoints node_id relays meta temporary accepted
+//   member          R    R      O       R     R      -         -       -      O      O        -
+//   revoke          R    R      -       -     -      -         -       -      -      -        -
+//   owner-add       R    R      R       -     R      -         R       -      -      -        -
+//   owner-remove    R    -      R       -     -      -         -       -      -      -        -
+//   node            R    -      -       -     R      O         -       O      O      -        -
+//   network         R    -      -       -     R      -         -       -      -      -        -
+//   genesis-retire  R    -      R       -     -      -         -       -      -      -        R
 message RecordPayload {
   RecordKind kind = 1;
   // Orders a signer's records: max(last own seq + 1, unix ms).
@@ -70,6 +76,10 @@ message RecordPayload {
   // A temporary member was let in for a short time, as a phone a
   // conversation was handed to: no Node extends it unasked.
   bool temporary = 11;
+  // For RECORD_KIND_GENESIS_RETIRE (envelope version 0x02): 1 to 32 distinct
+  // 32-byte SHA-256 record ids of genesis-signed owner-add records that keep
+  // standing after genesis is retired, in strictly ascending byte order.
+  repeated bytes accepted_owner_adds = 12;
 }
 
 // Sent in the first IK handshake message: the dialer's own records and their
