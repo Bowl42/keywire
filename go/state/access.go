@@ -324,6 +324,9 @@ func add[T any](s *State, kind, name string, prefix bool, m map[string]T, v T, a
 	if err := checkAccess(a, false); err != nil {
 		return fmt.Errorf("keywire: state %s %q: %w", kind, name, err)
 	}
+	if a&Local != 0 && kind != "command" && kind != "query" {
+		return fmt.Errorf("keywire: state %s %q: only commands and queries take Local", kind, name)
+	}
 	if _, dup := m[name]; dup {
 		return fmt.Errorf("keywire: state %s %q is registered twice", kind, name)
 	}

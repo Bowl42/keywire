@@ -957,7 +957,7 @@ const DefaultService = 16
 type Mode uint8         // Owned = 1, Shared = 2
 type Storage uint8      // Persistent = 0, Live = 1
 type Participants uint8 // Owners = 0 (default), Admitted = 1
-type Access uint8       // Members = 1 << 0, Nodes = 1 << 1, Guests = 1 << 2; NoPeers = 1 << 7 (alone); zero is refused
+type Access uint8       // Members = 1 << 0, Nodes = 1 << 1, Guests = 1 << 2, Local = 1 << 3 (commands and queries only); NoPeers = 1 << 7 (alone); zero is refused
 
 type Collection struct {
 	Name         string // exact name; or a prefix if Prefix (owned only)
@@ -1082,6 +1082,16 @@ type UnlockedCall struct {
 func (c UnlockedCall) SetResult(b []byte) error // as Call.SetResult
 func (s *State) HandleUnlocked(name string, h UnlockedHandler, a Access, opts ...HandleOption) error // as Handle; names shared with it
 func (s *State) HandleQuery(name string, src QuerySource, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit, WithReadTimeout, WithDeadline
+// Call makes a command or query from the State's own process, for a peer
+// the application vouches for that has no connection (one it
+// authenticated on another transport). Only a registration whose Access
+// has Local may be called so; no connection ever has Local. Authorize is
+// asked for peer, kind and name, then the cap, Admit and WithDeadline
+// apply, as for a request from a connection; a command runs once per
+// peer.Key and id and replays its outcome, a query runs within
+// QueryTimeout. It answers the result, a *Rejection the handler or
+// source gave, or a *Failure with the code a peer would be told.
+func (s *State) Call(ctx context.Context, peer keywire.Peer, kind Kind, id [16]byte, name string, payload []byte) ([]byte, error) // KindCommand or KindQuery
 func (s *State) HandleChannel(name string, h ChannelHandler, a Access, opts ...HandleOption) error // Compressed, WithMaxPayload, WithAdmit, WithReadTimeout, WithDeadline
 func (s *State) HandleLogs(prefix string, src LogSource, a Access, opts ...HandleOption) error // Compressed
 func (s *State) HandleBlobs(prefix string, src BlobSource, a Access, opts ...HandleOption) error // Compressed

@@ -68,6 +68,9 @@ const (
 	Members Access = 1 << 0
 	Nodes   Access = 1 << 1
 	Guests  Access = 1 << 2
+	// Local admits callers in the State's own process, through Call
+	// alone: no connection ever has it. Only commands and queries take it.
+	Local Access = 1 << 3
 	// NoPeers, alone, declares an owned collection for local use only: no
 	// peer may subscribe to it. A registration cannot take it.
 	NoPeers Access = 1 << 7
@@ -78,8 +81,8 @@ const (
 func checkAccess(a Access, local bool) error {
 	switch {
 	case a == 0:
-		return errors.New("keywire: a state Access is required: Members, Nodes, Guests, or NoPeers for a local collection")
-	case a&^(Members|Nodes|Guests|NoPeers) != 0:
+		return errors.New("keywire: a state Access is required: Members, Nodes, Guests, Local, or NoPeers for a local collection")
+	case a&^(Members|Nodes|Guests|Local|NoPeers) != 0:
 		return errors.New("keywire: a state Access has an unknown bit")
 	case a&NoPeers != 0 && a != NoPeers:
 		return errors.New("keywire: state Access NoPeers stands alone")
@@ -367,6 +370,9 @@ func (s *State) declare(cols []Collection) error {
 			}
 			if err := checkAccess(c.Access, true); err != nil {
 				return fmt.Errorf("keywire: state collection %q: %w", c.Name, err)
+			}
+			if c.Access&Local != 0 {
+				return fmt.Errorf("keywire: state collection %q: only commands and queries take Local", c.Name)
 			}
 			if d.Access == NoPeers && c.View != nil {
 				return fmt.Errorf("keywire: state collection %q: a View serves peers, and NoPeers has none", c.Name)

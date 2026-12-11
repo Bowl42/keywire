@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Go `State.Call` makes a command or query from the State's own
+  process, for a peer the application authenticated on another
+  transport. A registration opts in with the new `Access` bit `Local`
+  (commands and queries only; no connection has it). Authorize, the
+  payload cap, Admit and WithDeadline apply as for a peer's request, and
+  a command runs once per key and replays its outcome. Nothing changes on
+  the wire.
 - TypeScript: a command no longer waits unsent forever while its Remote
   is connected. One the `watchPending` watchers finished keeping while
   there was no usable link stayed held on every link after; it now goes
