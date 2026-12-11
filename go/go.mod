@@ -1,6 +1,6 @@
 module github.com/Bowl42/keywire/go
 
-go 1.27
+go 1.27.5
 
 tool google.golang.org/protobuf/cmd/protoc-gen-go
 
@@ -12,7 +12,7 @@ require (
 	github.com/pion/stun/v4 v4.0.1
 	github.com/pion/webrtc/v4 v4.2.29
 	golang.org/x/crypto v0.60.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
 )
