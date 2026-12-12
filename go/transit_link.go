@@ -26,6 +26,10 @@ func (p nestedPath) ReadInto(ctx context.Context, buf []byte) ([]byte, error) {
 	return p.readLimited(ctx, func() []byte { return buf }, transitChunk-4)
 }
 
+func (p nestedPath) ReadPooled(ctx context.Context, get func() []byte) ([]byte, error) {
+	return p.readLimited(ctx, get, transitChunk-4)
+}
+
 func (p nestedPath) Write(ctx context.Context, b []byte) error {
 	if len(b) > transitChunk-4 {
 		return ErrRefused
