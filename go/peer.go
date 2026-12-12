@@ -455,10 +455,10 @@ func (n *Network) primaryLocked(key Key) *Conn {
 	if chosen != nil && chosen.peer.Relayed && best != nil {
 		if _, live := n.conns[chosen]; live && n.usableLocked(chosen) {
 			p := n.paths[key]
-			if p.lease.IsZero() || best.peer.Relayed {
+			if best.peer.Relayed || p.lease.IsZero() && p.guardUntil.IsZero() {
 				return chosen
 			}
-			p.chosen, p.rival, p.lease = nil, nil, time.Time{}
+			p.chosen, p.rival, p.lease, p.guardUntil = nil, nil, time.Time{}, time.Time{}
 		}
 	}
 	return best

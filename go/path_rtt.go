@@ -374,6 +374,7 @@ func (n *Network) comparePathsLocked(p *pathPeer, cur *Conn, usable []*Conn, now
 	if now.Sub(p.rivalSince) < pr.Window {
 		return false
 	}
+	p.guardUntil = time.Time{}
 	p.chosen, p.rival = best, nil
 	best.pathUsed = now
 	// What was found pays off: look again soon.
