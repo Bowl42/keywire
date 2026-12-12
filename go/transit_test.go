@@ -64,6 +64,11 @@ func TestTransitOwner(t *testing.T) {
 			key := f.b.kp.Public
 			node, _ := a.cfg.Roster.NodeOf(key)
 			reverseNode, _ := b.cfg.Roster.NodeOf(f.a.kp.Public)
+			waitFor(t, "primary destination registration", func() bool {
+				aSite.mu.Lock()
+				defer aSite.mu.Unlock()
+				return aSite.nodes[relayNode{testNetwork, node}] != nil
+			})
 			if modern {
 				waitFor(t, "delivery consent", func() bool {
 					bSite.mu.Lock()
