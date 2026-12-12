@@ -196,10 +196,14 @@ func (n *Network) usableLocked(c *Conn) bool {
 }
 
 // classChoice is the class rule's choice among usable connections to one
-// peer: the best class, and of equal classes the newest.
+// peer: the best class, and of equal classes the newest. Transit needs
+// an explicit lease and cannot serve as a fallback.
 func classChoice(conns []*Conn) *Conn {
 	var best *Conn
 	for _, c := range conns {
+		if c.second != "" {
+			continue
+		}
 		if best == nil || pathClass(c) > pathClass(best) || pathClass(c) == pathClass(best) && c.order > best.order {
 			best = c
 		}
@@ -312,10 +316,13 @@ func (n *Network) measurePathsOnce(now time.Time) {
 		if p.chosen != nil {
 			cur = p.chosen
 		}
-		if cur == nil {
-			continue
+		// A transit-only peer can still supply samples. Without a lease
+		// there is no primary or anchor to protect from idle retirement.
+		var anchor *Conn
+		if cur != nil {
+			cur.pathUsed = now
+			anchor = anchorOf(usable)
 		}
-		cur.pathUsed = now
 		if inUse && len(usable) > 1 {
 			for _, c := range usable {
 				if keepAliveFor(c.peer, n.cfg.Limits.KeepAlive) > measureEvery {
@@ -323,12 +330,15 @@ func (n *Network) measurePathsOnce(now time.Time) {
 				}
 			}
 		}
-		if inUse && p.lease.IsZero() && n.comparePathsLocked(p, cur, usable, now) {
+		if cur != nil && inUse && p.lease.IsZero() && n.comparePathsLocked(p, cur, usable, now) {
 			moved = true
 		}
-		anchor := anchorOf(usable)
 		mine := 0
 		for _, c := range conns {
+			// Preserve native paths when all potential fallbacks are silent.
+			if cur == nil && c.second == "" {
+				continue
+			}
 			// The chosen one counts too, as retire counts it.
 			if !c.dialer || c == anchor || c.sess.GoingAway() || !n.alternateFor(c, false, owner) {
 				continue

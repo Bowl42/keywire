@@ -80,7 +80,7 @@ func TestTransitOwner(t *testing.T) {
 			}
 			ctx := testCtx(t)
 			if modern && !a.registerCircuit(ctx, relayConn(a, sites[1]), route) {
-				t.Fatal("lost registration acknowledgment was not recoverable")
+				t.Fatal("repeat registration failed")
 			}
 			primary, err := a.dialRelayed(ctx, sites[0], node)
 			if err != nil {
@@ -107,6 +107,10 @@ func TestTransitOwner(t *testing.T) {
 			if !modern {
 				if err == nil || a.primary(key) != primary {
 					t.Fatal("legacy destination accepted")
+				}
+				var buf [1]byte
+				if _, err := io.ReadFull(old, buf[:]); err != nil || buf[0] != 'x' {
+					t.Fatal("original stream interrupted", err)
 				}
 				return
 			}
