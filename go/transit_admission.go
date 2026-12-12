@@ -129,8 +129,8 @@ func (r *Relay) reserve(t transitTicket, p Peer) (*relaySession, func(), error) 
 }
 
 func (r *Relay) authorizeTransit(l *transitLink, t transitTicket) (Peer, error) {
-	b, err := newFramedStream(l).ReadInto(context.Background(), nil)
-	if err != nil || len(b) > transitChunk {
+	b, err := newFramedStream(l).readLimited(context.Background(), func() []byte { return nil }, transitChunk)
+	if err != nil {
 		return Peer{}, ErrRefused
 	}
 	_, _, p, err := r.verifyRelayHello(l.hs, r.cfg.Transit.Route.Network, b, l.hs.Hash())

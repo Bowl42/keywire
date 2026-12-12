@@ -22,6 +22,10 @@ const (
 // Coalesce the nested header and ciphertext into one outer credit.
 type nestedPath struct{ *framedStream }
 
+func (p nestedPath) ReadInto(ctx context.Context, buf []byte) ([]byte, error) {
+	return p.readLimited(ctx, func() []byte { return buf }, transitChunk-4)
+}
+
 func (p nestedPath) Write(ctx context.Context, b []byte) error {
 	if len(b) > transitChunk-4 {
 		return ErrRefused
@@ -67,6 +71,9 @@ func ticket(node NodeID, key Key, guest bool) (transitTicket, error) {
 // Transit has a separate Noise domain. A first flight alone is replayable.
 // Only authenticated transport data after the reply proves liveness.
 func linkHandshake(ctx context.Context, path msgPath, c Corridor, local Keypair, stage byte, t *transitTicket, dial bool) (*transitLink, error) {
+	if stage < transitCaller || stage > transitProof {
+		return nil, ErrRefused
+	}
 	var first []byte
 	var err error
 	if !dial {
@@ -156,7 +163,7 @@ func (l *transitLink) receive() {
 	defer func() { _ = l.Close() }()
 	for {
 		b, err := l.path.ReadInto(context.Background(), nil)
-		if err != nil || len(b) > transitChunk+16 {
+		if err != nil || len(b) > l.chunk+16 {
 			return
 		}
 		m, err := l.recv.Decrypt(nil, nil, b)

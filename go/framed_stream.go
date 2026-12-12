@@ -30,6 +30,10 @@ func (p *framedStream) ReadInto(ctx context.Context, buf []byte) ([]byte, error)
 // ReadPooled reads the next message into the buffer get returns, which it
 // asks for only once the message's length has arrived.
 func (p *framedStream) ReadPooled(ctx context.Context, get func() []byte) ([]byte, error) {
+	return p.readLimited(ctx, get, maxWireMessage)
+}
+
+func (p *framedStream) readLimited(ctx context.Context, get func() []byte, limit uint32) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		_ = p.Close()
 		return nil, err
@@ -43,7 +47,7 @@ func (p *framedStream) ReadPooled(ctx context.Context, get func() []byte) ([]byt
 		return nil, err
 	}
 	length := binary.BigEndian.Uint32(p.header[:])
-	if length > maxWireMessage {
+	if length > limit {
 		_ = p.Close()
 		return nil, errors.New("keywire: message exceeds limit")
 	}
