@@ -2,6 +2,7 @@ import type { DiscoveryDirectoryObject } from "./directory-object.ts";
 import type { RelayNetwork } from "./relay-network.ts";
 
 export interface Env {
+  TRANSIT_WITHDRAW?: string;
   TRANSIT_BINDING?: string;
   TRANSIT_MANIFEST?: string;
   RELAY_NETWORK: DurableObjectNamespace<RelayNetwork>;

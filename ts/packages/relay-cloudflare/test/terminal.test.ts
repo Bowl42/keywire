@@ -90,6 +90,13 @@ test("a terminal advertises only after the object verifies its key and generatio
     ws.send(concat(ticket, await hs.writeMessage(new Uint8Array())));
     expect((await hs.readMessage(await answer)).length).toBe(0);
     ws.close(1000, "");
+    await harness.update((opts) => ({
+      ...opts,
+      workers: [{ configPath: "./wrangler.jsonc", vars: { TRANSIT_WITHDRAW: home.network } }],
+    }));
+    expect((await harness.fetch(path)).status).toBe(204);
+    expect(await update(4, key)).toBe(404);
+    expect(await update(5, key)).toBe(200);
   } finally {
     await harness.close();
   }

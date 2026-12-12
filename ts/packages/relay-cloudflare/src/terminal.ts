@@ -4,6 +4,7 @@ import type { Env } from "./env.ts";
 
 // Unsupported or expired settings disable only the optional role.
 export function terminal(env: Env) {
+  if (env.TRANSIT_WITHDRAW) return;
   const { TRANSIT_BINDING: b, TRANSIT_MANIFEST: m } = env;
   if (!b || !m || b.length > 5900 || m.length > 144) return;
   try {

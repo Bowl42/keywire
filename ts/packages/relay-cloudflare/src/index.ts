@@ -22,6 +22,13 @@ export default {
     }
     const url = new URL(req.url);
     if (url.pathname === "/.well-known/keywire-transit" && req.method === "GET") {
+      const withdrawal = env.TRANSIT_WITHDRAW;
+      if (
+        withdrawal &&
+        /^[0-9a-f]{64}$/.test(withdrawal) &&
+        (!config.networks.length || config.networks.includes(withdrawal))
+      )
+        return env.RELAY_NETWORK.getByName(withdrawal).fetch(req);
       const pins = terminal(env);
       if (!pins || pins.host !== url.host) return new Response(null, { status: 404 });
       return env.RELAY_NETWORK.getByName(pins.scope).fetch(req);

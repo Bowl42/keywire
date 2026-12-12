@@ -44,10 +44,21 @@ export class RelayNetwork extends DurableObject<Env> {
   #discovery: DiscoveryService | undefined;
   #sweeping = false;
   #terminal = false;
+  #withdrawn = false;
+  protected allowsTransit(): boolean {
+    return true;
+  }
 
   override async fetch(req: Request): Promise<Response> {
     const path = new URL(req.url).pathname;
     if (path === "/.well-known/keywire-transit" && req.method === "GET") {
+      const withdrawal = this.env.TRANSIT_WITHDRAW;
+      if (withdrawal && /^[0-9a-f]{64}$/.test(withdrawal)) {
+        await this.#ready(withdrawal);
+        return new Response(null, {
+          status: this.#withdrawn && this.#network === withdrawal ? 204 : 503,
+        });
+      }
       const pins = terminal(this.env);
       if (!pins || pins.host !== new URL(req.url).host) return new Response(null, { status: 404 });
       await this.#ready(pins.scope);
@@ -59,7 +70,8 @@ export class RelayNetwork extends DurableObject<Env> {
     }
     const network = urlNetwork(path);
     if (network === "") return new Response("no network\n", { status: 400 });
-    const transit = req.headers.get("Sec-WebSocket-Protocol") === TRANSIT;
+    const offered = req.headers.get("Sec-WebSocket-Protocol")?.split(",") ?? [];
+    const transit = offered.some((v) => v.trim() === TRANSIT);
     if (transit && terminal(this.env)?.host !== new URL(req.url).host)
       return new Response(null, { status: 403 });
     const admission = (await this.#ready(network)).admit(
@@ -71,7 +83,6 @@ export class RelayNetwork extends DurableObject<Env> {
       transit,
     );
     if (!admission.ok) return new Response(admission.body, { status: admission.status });
-    const offered = req.headers.get("Sec-WebSocket-Protocol")?.split(",") ?? [];
     const chosen = transit ? TRANSIT : chooseSubprotocol(offered);
     if (chosen === undefined) {
       admission.cancel();
@@ -186,7 +197,9 @@ export class RelayNetwork extends DurableObject<Env> {
     const discovery = this.#discovery;
     const keypair = await this.#keypair();
     const pins = terminal(this.env);
+    if (!pins || pins.scope !== network) this.#withdrawn = await this.#withdraw();
     const enabled =
+      this.allowsTransit() &&
       pins &&
       pins.scope === network &&
       pins.key.every((v, i) => v === keypair.publicKey[i]) &&
@@ -238,12 +251,17 @@ export class RelayNetwork extends DurableObject<Env> {
   }
 
   // Sixteen bounded buckets keep spent tickets across hibernation.
-  // Serialize read-modify-write per bucket. Conflicting admission can retry.
-  readonly #writing = new Set<string>();
+  // Each waiter holds one of the bounded active circuit slots.
+  readonly #writing = new Map<string, Promise<void>>();
   async #remember(nonce: string) {
     const slot = `transit-nonce-${nonce[0]}`;
-    if (this.#writing.has(slot)) return false;
-    this.#writing.add(slot);
+    const prior = this.#writing.get(slot);
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.#writing.set(slot, next);
+    await prior;
     try {
       const old = await this.ctx.storage.get<[string, number][]>(slot);
       const now = Date.now();
@@ -253,7 +271,20 @@ export class RelayNetwork extends DurableObject<Env> {
       await this.ctx.storage.put(slot, live);
       return true;
     } finally {
-      this.#writing.delete(slot);
+      release();
+      if (this.#writing.get(slot) === next) this.#writing.delete(slot);
+    }
+  }
+
+  // Remember the withdrawal even if an older signed manifest is restored.
+  async #withdraw() {
+    const slot = "transit-generation-v1";
+    try {
+      const prev = await this.ctx.storage.get<{ generation: bigint; id: string }>(slot);
+      if (prev?.id) await this.ctx.storage.put(slot, { generation: prev.generation, id: "" });
+      return true;
+    } catch {
+      return false;
     }
   }
 

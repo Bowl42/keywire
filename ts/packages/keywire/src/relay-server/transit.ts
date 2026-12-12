@@ -137,7 +137,7 @@ export class Terminal {
         p.first,
       );
       outer = a.link;
-      requireTransit(!closed && equalBytes(await outer.read(), ok));
+      requireTransit(!closed && equalBytes(await outer.exact(1), ok));
       await outer.write(ok);
       const b = await acceptLink(
         outer.nested(),
@@ -201,8 +201,9 @@ export class Terminal {
       }
       stream = openServiceStream(target.conn, 11);
       stream.keep();
+      const head = await readAtLeast(stream, 1);
       requireTransit(
-        equalBytes(await readAtLeast(stream, 1), ok) &&
+        head[0] === 1 &&
           !closed &&
           this.enabled(p.scope) &&
           this.#core.node(p.scope, node) === target &&
@@ -224,10 +225,13 @@ export class Terminal {
         idle = setTimeout(stop, Math.min(90000, this.#core.limits.keptIdleTimeoutMs));
       };
       progress();
-      await Promise.race([
+      const pumps = [
         copy(inner, stream, stop, progress),
-        copy(stream, inner, stop, progress),
-      ]);
+        copy(stream, inner, stop, progress, head.subarray(1)),
+      ].map((p) => p.catch(stop));
+      await Promise.race(pumps);
+      stop();
+      await Promise.all(pumps);
     } catch {
       this.#core.log("transit ended", p.scope);
     } finally {
@@ -247,10 +251,12 @@ async function copy(
   dst: Link | Stream,
   stop: () => void,
   progress: () => void,
+  first?: Uint8Array<ArrayBuffer>,
 ) {
   let total = 0;
   for (;;) {
-    const data = await src.read();
+    const data = first?.length ? first : await src.read();
+    first = undefined;
     if (!data) return;
     total += data.length;
     requireTransit(total <= 1 << 30);
