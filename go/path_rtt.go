@@ -349,6 +349,9 @@ func (n *Network) measurePathsOnce(now time.Time) {
 			}
 			mine++
 		}
+		if cur == nil {
+			continue
+		}
 		if x, ok := n.exploreLocked(key, p, anchor, cur, conns, mine, owner, inUse, now); ok {
 			explore = append(explore, x)
 		}
