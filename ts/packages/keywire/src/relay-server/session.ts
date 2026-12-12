@@ -15,6 +15,7 @@ export interface RelayPath extends MsgPath {
 // SessionState is one admitted dialer; the counts change only on the
 // Relay's turn.
 export interface SessionState {
+  corridor?: string;
   conn: Conn;
   path: RelayPath;
   network: string;
@@ -87,6 +88,7 @@ export interface SavedRegistration {
 // SavedRelaySession is an idle session as its host keeps it while the Relay
 // is out of memory.
 export interface SavedRelaySession {
+  corridor?: string;
   conn: SavedConn;
   network: string;
   peer: RelayPeer;

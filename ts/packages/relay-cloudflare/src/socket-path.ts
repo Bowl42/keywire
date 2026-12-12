@@ -20,7 +20,11 @@ export class SocketPath implements RelayPath {
   #onError: (err: Error) => void = () => {};
 
   // end hears once that the path ended, from either side.
-  constructor(ws: WebSocket, end: () => void) {
+  constructor(
+    ws: WebSocket,
+    end: () => void,
+    private readonly transit = false,
+  ) {
     this.ws = ws;
     this.#end = end;
   }
@@ -33,7 +37,10 @@ export class SocketPath implements RelayPath {
     }
     const b = new Uint8Array(data);
     this.#buffered += b.length;
-    if (this.#buffered > maxBuffered) {
+    if (
+      this.#buffered > maxBuffered ||
+      (this.transit && (this.#inbox.length >= 8 || b.length < 16 || b.length > 16400))
+    ) {
       this.#fail(new Error("ws: peer exceeded buffer limit"));
       return;
     }

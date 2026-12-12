@@ -106,17 +106,35 @@ func (t *TransitSite) manifest(now time.Time) []byte {
 	return append(b, ed25519.Sign(ed25519.NewKeyFromSeed(t.SigningSeed[:]), b)...)
 }
 
+// TerminalManifest signs an offline, terminal-only capability. The seed
+// stays with the operator. Traffic still requires a live pinned handshake.
+func (c Corridor) TerminalManifest(seed [32]byte, expires time.Time) (binding, manifest []byte, err error) {
+	key := ed25519.NewKeyFromSeed(seed[:])
+	if !c.Valid() || !bytes.Equal(key[32:], c.Last.Sign[:]) || time.Until(expires) <= 0 || time.Until(expires) > 24*time.Hour {
+		return nil, nil, ErrRefused
+	}
+	b := c.prefix(2)
+	b[33] |= 128
+	b = binary.BigEndian.AppendUint64(b, uint64(expires.Unix()))
+	return c.binding(), append(b, ed25519.Sign(key, b)...), nil
+}
+
 func (c Corridor) verifyManifest(b []byte, terminal bool, now time.Time) bool {
 	site, role := c.First, byte(1)
 	if terminal {
 		site, role = c.Last, 2
 	}
 	prefix := c.prefix(role)
+	ttl := 90 * time.Second
+	if terminal && len(b) == len(prefix)+72 && b[33] == transitRegistration|128 {
+		prefix[33] |= 128
+		ttl = 24 * time.Hour
+	}
 	if len(b) != len(prefix)+8+64 || !bytes.HasPrefix(b, prefix) {
 		return false
 	}
 	expires := time.Unix(int64(binary.BigEndian.Uint64(b[len(prefix):])), 0)
-	return expires.After(now) && expires.Sub(now) <= 90*time.Second && ed25519.Verify(site.Sign[:], b[:len(b)-64], b[len(b)-64:])
+	return expires.After(now) && expires.Sub(now) <= ttl && ed25519.Verify(site.Sign[:], b[:len(b)-64], b[len(b)-64:])
 }
 
 func (c Corridor) check(ctx context.Context, terminal bool) error {

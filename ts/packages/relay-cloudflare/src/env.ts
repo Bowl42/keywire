@@ -2,6 +2,8 @@ import type { DiscoveryDirectoryObject } from "./directory-object.ts";
 import type { RelayNetwork } from "./relay-network.ts";
 
 export interface Env {
+  TRANSIT_BINDING?: string;
+  TRANSIT_MANIFEST?: string;
   RELAY_NETWORK: DurableObjectNamespace<RelayNetwork>;
   // DISCOVERY_DIRECTORY holds the listings of every Network's Nodes, for a
   // relay serving discovery; it is never reached without it.

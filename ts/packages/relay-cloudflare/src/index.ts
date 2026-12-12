@@ -2,6 +2,7 @@ import { type RelaySettings, settings } from "./config.ts";
 import { DIRECTORY } from "./directory-object.ts";
 import type { Env } from "./env.ts";
 import { urlNetwork } from "./request.ts";
+import { terminal } from "./terminal.ts";
 
 export { DiscoveryDirectoryObject } from "./directory-object.ts";
 export type { Env } from "./env.ts";
@@ -20,6 +21,13 @@ export default {
       return new Response(`relay misconfigured: ${(error as Error).message}\n`, { status: 500 });
     }
     const url = new URL(req.url);
+    if (url.pathname === "/.well-known/keywire-transit" && req.method === "GET") {
+      const pins = terminal(env);
+      if (!pins || pins.host !== url.host) return new Response(null, { status: 404 });
+      return new Response(pins.manifest, {
+        headers: { "Cache-Control": "no-store", "Content-Type": "application/octet-stream" },
+      });
+    }
     if (url.pathname === "/healthz" && req.method === "GET")
       return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
     if (config.discovery && (url.pathname === "/nearby" || url.pathname === "/reach"))

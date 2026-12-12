@@ -15,6 +15,7 @@ import {
   type SavedRelaySession,
   type SessionState,
 } from "./session.ts";
+import { Terminal } from "./transit.ts";
 import { relayUrlNetwork } from "./url.ts";
 
 // RelayAdmission answers a dial before the host upgrades it: a refusal to
@@ -41,12 +42,14 @@ export class Relay implements RelayCore {
   readonly #handshakes = new Set<RelayPath>();
   #pending = 0;
   #closed = false;
+  readonly #terminal: Terminal | undefined;
 
   constructor(cfg: RelayConfig) {
     this.limits = relayLimits(cfg);
     this.#cfg = { ...cfg, domain: resolveDomain(cfg.domain) };
     this.#networks = (cfg.networks ?? []).map((n) => bytesToHex(n));
     this.#services = new Map(cfg.services ?? []);
+    if (cfg.terminal) this.#terminal = new Terminal(cfg.terminal, this.#cfg, this, this.#sessions);
   }
 
   get closed(): boolean {
@@ -60,7 +63,7 @@ export class Relay implements RelayCore {
 
   // admit answers a dial at urlPath; req, the dial's request, is what
   // RelayConfig.clientAddr resolves its client address from.
-  admit(urlPath: string, req?: RelayRequest): RelayAdmission {
+  admit(urlPath: string, req?: RelayRequest, transit = false): RelayAdmission {
     if (this.#closed) return { ok: false, status: 503, body: "closed\n" };
     if (this.#pending >= this.limits.pendingHandshakes) {
       this.log("pending handshake limit", "");
@@ -70,6 +73,9 @@ export class Relay implements RelayCore {
     if (network === "") return { ok: false, status: 400, body: "no network\n" };
     if (this.#networks.length && !this.#networks.includes(network))
       return { ok: false, status: 403, body: "network not served\n" };
+    const terminal = this.#terminal;
+    if (transit && !terminal?.enabled(network))
+      return { ok: false, status: 403, body: "transit disabled" };
     const from = (req && this.#cfg.clientAddr?.(req)) ?? "";
     this.#pending++;
     let held = true;
@@ -85,6 +91,15 @@ export class Relay implements RelayCore {
           path.close();
           return;
         }
+        if (transit && terminal) {
+          let released = false;
+          held = false;
+          await terminal.serve(path, () => {
+            if (!released) this.#pending--;
+            released = true;
+          });
+          return;
+        }
         held = false;
         const session = await this.#accept(path, network, from, () => this.#pending--);
         if (!session) return;
@@ -96,6 +111,7 @@ export class Relay implements RelayCore {
 
   close(): void {
     this.#closed = true;
+    this.#terminal?.close();
     for (const s of this.#sessions) s.conn.close();
     // Handshakes, which have no session yet, end with their paths.
     for (const path of this.#handshakes) path.close();
@@ -182,6 +198,16 @@ export class Relay implements RelayCore {
         if (s.network === network) count++;
       }
     }
+    const slots = this.#terminal?.counts();
+    if (slots) {
+      total += slots.owner;
+      guestTotal += slots.guest;
+      if (network === slots.scope) {
+        count += slots.owner;
+        guestCount += slots.guest;
+        if (peer.guest && relayGrantee(peer.guest) === "anonymous") granteeCount += slots.guest;
+      }
+    }
     const registers = peer.role === "owner" && peer.node !== "";
     const old = registers ? this.node(network, peer.node) : undefined;
     if (old && !displaces(peer, old.peer)) {
@@ -246,6 +272,7 @@ export class Relay implements RelayCore {
   // install serves session's services and, for a Node, lists it as the
   // Node's; under hibernation, the session is saved each time it settles.
   #install(s: SessionState): void {
+    this.#terminal?.install(s);
     registerService(s.conn, 2, forwardService(this, s));
     const r = s.registration;
     if (r)
@@ -267,7 +294,16 @@ export class Relay implements RelayCore {
     const own = this.#networks.length === 0 || this.#networks.includes(s.network);
     const taken = s.peer.role === "owner" && !!this.node(s.network, s.peer.node);
     let conn: Conn | undefined;
-    if (this.#cfg.hibernation && !this.#closed && own && !taken)
+    if (
+      this.#cfg.hibernation &&
+      !this.#closed &&
+      own &&
+      !taken &&
+      (!s.corridor ||
+        (this.#cfg.terminal &&
+          s.corridor === bytesToHex(this.#cfg.terminal.id) &&
+          this.#terminal?.enabled(s.network)))
+    )
       conn = await Conn.restore(
         path,
         s.conn,
@@ -308,6 +344,7 @@ export class Relay implements RelayCore {
       incoming: 0,
       pairs: s.pairs,
       pairsSince: s.pairsSince,
+      ...(s.corridor ? { corridor: s.corridor } : {}),
     };
     if (registration) session.registration = registration;
     this.#install(session);
@@ -429,6 +466,7 @@ function saved(s: SessionState): SavedRelaySession | undefined {
     since: s.since,
     pairs: s.pairs,
     pairsSince: s.pairsSince,
+    ...(s.corridor ? { corridor: s.corridor } : {}),
     ...(s.registration ? { registration: s.registration.saved() } : {}),
   };
 }

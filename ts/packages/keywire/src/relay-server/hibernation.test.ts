@@ -1,5 +1,6 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { openServiceStream } from "../conn.ts";
 import { dialViaRelay } from "../forward.ts";
 import type { MsgPath } from "../msg-path.ts";
 import { type Bytes, generateKeypair, type Keypair } from "../noise/crypto.ts";
@@ -9,6 +10,7 @@ import { Relay } from "./relay.ts";
 import { DISCOVERY_SERVICE, type RelayService, type RelaySession } from "./service.ts";
 import type { RelayPath, SavedRelaySession } from "./session.ts";
 import { type Cleanup, forward, nodeAt, now, openAt, world } from "./test-relay.ts";
+import type { TerminalPins } from "./transit-policy.ts";
 
 const cleanup: Cleanup = [];
 beforeEach(() => vi.spyOn(Date, "now").mockReturnValue(now));
@@ -99,7 +101,11 @@ class Socket {
 
 // host serves Relays as a hibernating host does: their sockets outlive
 // them, and keep the last state saved of each session.
-function host(keypair: Keypair, services?: ReadonlyMap<number, RelayService>) {
+function host(
+  keypair: Keypair,
+  services?: ReadonlyMap<number, RelayService>,
+  terminal?: TerminalPins,
+) {
   const sockets: Socket[] = [];
   const hibernation = {
     save(path: RelayPath, saved: SavedRelaySession | undefined) {
@@ -108,7 +114,12 @@ function host(keypair: Keypair, services?: ReadonlyMap<number, RelayService>) {
     },
   };
   const relay = () => {
-    const r = new Relay({ keypair, hibernation, ...(services ? { services } : {}) });
+    const r = new Relay({
+      keypair,
+      hibernation,
+      ...(terminal ? { terminal } : {}),
+      ...(services ? { services } : {}),
+    });
     cleanup.push(r);
     return r;
   };
@@ -254,4 +265,45 @@ test("a registration is saved with its session, told again as restored, and ende
   closed.close();
   expect(await closed.restore(h.sockets[0]!.handOff(), node.saved!)).toBe(false);
   expect(t.heard.at(-1)).toBe(`ended ${first.id}`);
+});
+
+test("restores corridor consent only for the same live generation", async () => {
+  const w = await world();
+  const keypair = await generateKeypair();
+  const id = new Uint8Array(32).fill(2);
+  const pins = {
+    id,
+    network: w.network,
+    scope: bytesToHex(w.network),
+    key: keypair.publicKey,
+    first: w.remote.publicKey,
+    host: "terminal.test",
+    generation: 1n,
+    binding: id,
+    manifest: id,
+    expires: now + 60000,
+  };
+  const h = host(keypair, undefined, pins);
+  const relay = h.relay();
+  const { conn } = await nodeAt(
+    relay,
+    w.network,
+    w.remote,
+    w.nodeCredentials,
+    cleanup,
+    undefined,
+    h.wrap,
+  );
+  const st = openServiceStream(conn, 10);
+  await st.write(id);
+  expect(await st.read()).toEqual(Uint8Array.of(1));
+  await st.write(Uint8Array.of(1));
+  expect(await st.read()).toEqual(Uint8Array.of(1));
+  await st.closeWrite();
+  expect(await st.read()).toBeNull();
+  await vi.waitFor(() => expect(h.sockets[0]!.saved?.corridor).toEqual(bytesToHex(id)));
+  const restored = await h.wake();
+  expect(restored.node(pins.scope, bytesToHex(w.nodeId))?.corridor).toEqual(bytesToHex(id));
+  pins.id = new Uint8Array(32).fill(3);
+  expect((await h.wake()).node(pins.scope, bytesToHex(w.nodeId))).toBeUndefined();
 });

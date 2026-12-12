@@ -15,4 +15,5 @@ export {
   type RelaySession,
 } from "./service.ts";
 export type { RelayPath, SavedRegistration, SavedRelaySession } from "./session.ts";
+export { type TerminalPins, TRANSIT, terminalPins } from "./transit-policy.ts";
 export { relayUrlNetwork } from "./url.ts";

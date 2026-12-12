@@ -10,6 +10,7 @@ import {
   type RelayService,
   type SavedRelaySession,
   SUBPROTOCOL,
+  TRANSIT,
 } from "@bowl42/keywire/relay-server";
 import { DiscoveryService } from "@bowl42/keywire/relay-server/discovery";
 import { settings } from "./config.ts";
@@ -17,6 +18,7 @@ import { DIRECTORY } from "./directory-object.ts";
 import type { Env } from "./env.ts";
 import { clientAddress, urlNetwork } from "./request.ts";
 import { SocketPath } from "./socket-path.ts";
+import { terminal } from "./terminal.ts";
 
 // SWEEP_MS is how often the Relay is swept while any socket is open.
 const SWEEP_MS = 60_000;
@@ -46,18 +48,39 @@ export class RelayNetwork extends DurableObject<Env> {
     const path = new URL(req.url).pathname;
     const network = urlNetwork(path);
     if (network === "") return new Response("no network\n", { status: 400 });
-    const admission = (await this.#ready(network)).admit(path, {
-      remoteAddress: clientAddress(req.headers),
-      headers: req.headers,
-    });
+    const transit = req.headers.get("Sec-WebSocket-Protocol") === TRANSIT;
+    if (transit && terminal(this.env)?.host !== new URL(req.url).host)
+      return new Response(null, { status: 403 });
+    const admission = (await this.#ready(network)).admit(
+      path,
+      {
+        remoteAddress: clientAddress(req.headers),
+        headers: req.headers,
+      },
+      transit,
+    );
     if (!admission.ok) return new Response(admission.body, { status: admission.status });
     const offered = req.headers.get("Sec-WebSocket-Protocol")?.split(",") ?? [];
-    const chosen = chooseSubprotocol(offered);
+    const chosen = transit ? TRANSIT : chooseSubprotocol(offered);
     if (chosen === undefined) {
       admission.cancel();
       return new Response("unsupported subprotocol\n", { status: 400 });
     }
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+    if (transit) {
+      // Active circuits cannot hibernate or restore cipher state.
+      const path = new SocketPath(server, () => {}, true);
+      server.accept();
+      server.addEventListener("message", (e) => path.message(e.data));
+      server.addEventListener("close", () => path.ended("closed"));
+      server.addEventListener("error", () => path.ended("error"));
+      void admission.serve(path);
+      return new Response(null, {
+        status: 101,
+        webSocket: client,
+        headers: { "Sec-WebSocket-Protocol": TRANSIT },
+      });
+    }
     if (chosen !== SUBPROTOCOL) {
       // A client of another keywire version, closed at once.
       admission.cancel();
@@ -149,9 +172,17 @@ export class RelayNetwork extends DurableObject<Env> {
     if (directory)
       this.#discovery = new DiscoveryService({ ...s.discovery, domain: s.domain, directory });
     const discovery = this.#discovery;
+    const keypair = await this.#keypair();
+    const pins = terminal(this.env);
+    const enabled =
+      pins &&
+      pins.scope === network &&
+      pins.key.every((v, i) => v === keypair.publicKey[i]) &&
+      (await this.#pin(pins.generation, Array.from(pins.id).join(".")));
     const relay = new Relay({
+      ...(enabled ? { terminal: pins } : {}),
       domain: s.domain,
-      keypair: await this.#keypair(),
+      keypair,
       networks: [id],
       log: (event, prefix) => console.log(`${event} network=${prefix}`),
       hibernation: { save: (path, saved) => this.#save(path, saved) },
@@ -188,6 +219,20 @@ export class RelayNetwork extends DurableObject<Env> {
       } satisfies Attachment);
     } catch {
       // The socket closed meanwhile.
+    }
+  }
+
+  // Only the per-Network object enforces the persistent deployment floor.
+  async #pin(generation: bigint, id: string) {
+    const slot = "transit-generation-v1";
+    try {
+      const prev = await this.ctx.storage.get<{ generation: bigint; id: string }>(slot);
+      if (prev && generation <= prev.generation)
+        return generation === prev.generation && prev.id === id;
+      await this.ctx.storage.put(slot, { generation, id });
+      return true;
+    } catch {
+      return false;
     }
   }
 

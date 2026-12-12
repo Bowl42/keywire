@@ -7,6 +7,7 @@ import type { RelayHibernation } from "./session.ts";
 // must be a positive integer. The counts are over the sessions this Relay
 // holds.
 export interface RelayConfig {
+  terminal?: import("./transit-policy.ts").TerminalPins;
   // domain is the signature namespace admitted by the relay.
   domain?: string;
   // keypair is the relay's static key, which devices learn in the
@@ -83,7 +84,14 @@ export interface RelayConfig {
 export type Limits = Required<
   Omit<
     RelayConfig,
-    "domain" | "keypair" | "networks" | "log" | "hibernation" | "services" | "clientAddr"
+    | "terminal"
+    | "domain"
+    | "keypair"
+    | "networks"
+    | "log"
+    | "hibernation"
+    | "services"
+    | "clientAddr"
   >
 >;
 
