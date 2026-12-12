@@ -418,3 +418,17 @@ unconfigured sites, missing membership and draining paths cannot be selected.
 Lease expiry restores the native selector. Existing streams keep their
 original connection. Control queries can require an existing connection
 and fail if it is lost, without starting a new dial.
+
+A new managed relay cannot displace the usable incumbent on arrival or
+win a native RTT comparison. A usable direct connection takes precedence
+over a managed relay. Losing the incumbent allows immediate fallback,
+including before the next measurement. A lease granted while the peer
+was active lasts until its deadline even if the five-minute activity
+window ends first. It does not extend that activity window.
+
+The Go missed-heartbeat counter counts sent PINGs unanswered after four
+seconds. Replacing the current PING preserves the earlier deadline. A
+timely answer to an older PING prevents a miss without completing a
+newer probe or changing its RTT. Each session tracks up to four pending
+deadlines. Extra PINGs while full still check liveness but are excluded
+from loss accounting.

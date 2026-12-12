@@ -33,7 +33,7 @@ func (c *Config) features() uint64 {
 	}
 	if !c.PathRTT.Disabled {
 		f |= featureAlternates
-		if c.PathRTT.Managed {
+		if c.PathRTT.Managed && c.isOwner() {
 			f |= featureManaged
 		}
 	}

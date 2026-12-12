@@ -440,6 +440,11 @@ func (n *Network) primaryLocked(key Key) *Conn {
 	var chosen *Conn
 	if p := n.paths[key]; p != nil {
 		p.expire(time.Now())
+		// Forget a failed choice before tracking another alternate. Otherwise
+		// its stale guard can let the newest probe displace the live fallback.
+		if p.chosen != nil && !n.usableLocked(p.chosen) {
+			p.chosen, p.rival, p.lease, p.guardUntil = nil, nil, time.Time{}, time.Time{}
+		}
 		chosen = p.chosen
 	}
 	var best *Conn
@@ -457,7 +462,7 @@ func (n *Network) primaryLocked(key Key) *Conn {
 	if chosen != nil && chosen.peer.Relayed && best != nil {
 		if _, live := n.conns[chosen]; live && n.usableLocked(chosen) {
 			p := n.paths[key]
-			if best.peer.Relayed || p.lease.IsZero() && p.guardUntil.IsZero() {
+			if best.peer.Relayed || !n.managed(chosen) && p.lease.IsZero() && p.guardUntil.IsZero() {
 				return chosen
 			}
 			p.chosen, p.rival, p.lease, p.guardUntil = nil, nil, time.Time{}, time.Time{}
@@ -531,7 +536,7 @@ func (n *Network) retire(c *Conn) {
 		inUse := n.pathInUse(key)
 		n.mu.Lock()
 		var incumbent *Conn
-		if p := n.paths[key]; p != nil && time.Now().Before(p.guardUntil) {
+		if p := n.paths[key]; p != nil && (time.Now().Before(p.guardUntil) || time.Now().Before(p.lease)) {
 			incumbent = p.chosen
 		}
 		n.mu.Unlock()

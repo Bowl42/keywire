@@ -743,7 +743,14 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 }
 
 func (n *Network) isOwner() bool {
-	role, _, ok := n.cfg.Roster.Admit(n.cfg.Keypair.Public)
+	return n.cfg.isOwner()
+}
+
+func (c *Config) isOwner() bool {
+	if c.Roster == nil {
+		return false
+	}
+	role, _, ok := c.Roster.Admit(c.Keypair.Public)
 	return ok && role == RoleOwner
 }
 

@@ -280,7 +280,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 		}
 		inUse := now.Sub(p.used) < inUseFor
 		p.expire(now)
-		if p.chosen != nil && (!inUse && !now.Before(p.guardUntil) || !slices.Contains(usable, p.chosen)) {
+		if p.chosen != nil && (!inUse && p.lease.IsZero() && !now.Before(p.guardUntil) || !slices.Contains(usable, p.chosen)) {
 			// Unused for long, the choice lapses and the alternates idle
 			// out; a peer in use again looks for them at once.
 			if !inUse {
@@ -358,6 +358,11 @@ func (n *Network) comparePathsLocked(p *pathPeer, cur *Conn, usable []*Conn, now
 	var fast time.Duration
 	if ok {
 		for _, c := range usable {
+			// Managed relay probes require explicit promotion. Native
+			// forwarding and legacy RTT comparisons remain independent.
+			if c.peer.Relayed && n.managed(c) {
+				continue
+			}
 			if rtt, ok := c.rtts.estimate(); ok && c.second == "" && c != cur && (best == nil || rtt < fast) {
 				best, fast = c, rtt
 			}

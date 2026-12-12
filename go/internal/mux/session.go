@@ -106,6 +106,7 @@ type Session struct {
 	sample           time.Duration
 	samples          uint64
 	missed           uint64
+	heartbeats       [4]heartbeat
 	rxBytes, txBytes atomic.Uint64
 
 	// Send side: credit for reservations, and streams with output to frame.
@@ -583,6 +584,7 @@ func (s *Session) fillRecordLocked(b []byte) []byte {
 	room := func() int { return MaxRecord - len(b) }
 	if s.ping != nil && s.ping.queued {
 		s.ping.sent = time.Now()
+		s.trackHeartbeatLocked(s.ping)
 		s.ping.queued = false
 		b = appendFrame(b, frame{typ: framePing, data: s.ping.payload[:]})
 	}

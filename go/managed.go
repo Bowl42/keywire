@@ -21,7 +21,7 @@ func (n *Network) OpenExistingExtensionStream(ctx context.Context, key Key, serv
 
 func (n *Network) managed(c *Conn) bool {
 	const need = featureManaged | featureAlternates
-	return c != nil && n.cfg.PathRTT.Managed && !n.cfg.PathRTT.Disabled && c.peer.Role == RoleOwner && c.features&need == need
+	return c != nil && n.cfg.PathRTT.Managed && !n.cfg.PathRTT.Disabled && c.peer.Role == RoleOwner && c.features&need == need && n.isOwner()
 }
 
 func (p *pathPeer) expire(now time.Time) {

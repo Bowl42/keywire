@@ -139,7 +139,8 @@ func TestManagedRelayStreams(t *testing.T) {
 }
 
 func TestManagedReplyToLegacy(t *testing.T) {
-	cfg := Config{PathRTT: PathRTT{Managed: true}}
+	cfg := newForwardFixture(t, nil).a.net.cfg
+	cfg.PathRTT.Managed = true
 	if cfg.features()&featureManaged == 0 || replyFeatures(cfg.features(), 0) != 0 {
 		t.Fatal("feature negotiation")
 	}

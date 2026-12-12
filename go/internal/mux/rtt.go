@@ -110,13 +110,41 @@ func (s *Session) Probe(ctx context.Context, timeout time.Duration) error {
 func (s *Session) PathCounters() (missed, rx, tx uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireHeartbeatsLocked(time.Now())
 	return s.missed, s.rxBytes.Load(), s.txBytes.Load()
 }
 
-func (s *Session) queuePingLocked() {
-	if p := s.ping; p != nil && !p.queued && !p.sent.IsZero() && time.Since(p.sent) >= 4*time.Second {
-		s.missed++
+// A new PING supersedes the RTT sample and probe waiter payload, but a
+// reply to the old one still counts for loss until its own deadline.
+type heartbeat struct {
+	payload  [8]byte
+	deadline time.Time
+}
+
+func (s *Session) expireHeartbeatsLocked(now time.Time) {
+	for i := range s.heartbeats {
+		h := &s.heartbeats[i]
+		if !h.deadline.IsZero() && !now.Before(h.deadline) {
+			s.missed++
+			*h = heartbeat{}
+		}
 	}
+}
+
+func (s *Session) trackHeartbeatLocked(p *ping) {
+	s.expireHeartbeatsLocked(p.sent)
+	// Two slots cover the normal 2 s cadence, with two more for probes.
+	// Under a burst, skip extra samples instead of evicting pending ones.
+	for i := range s.heartbeats {
+		h := &s.heartbeats[i]
+		if h.deadline.IsZero() {
+			*h = heartbeat{payload: p.payload, deadline: p.sent.Add(4 * time.Second)}
+			return
+		}
+	}
+}
+
+func (s *Session) queuePingLocked() {
 	// Keep the shared completion when a heartbeat replaces a probe's ping.
 	if s.ping == nil || s.ping.waiters == 0 {
 		s.ping = &ping{done: make(chan struct{})}
@@ -130,6 +158,14 @@ func (s *Session) receivePongLocked(payload []byte) {
 	if s.ending && !s.endQueued && bytes.Equal(payload, s.endPing[:]) {
 		go s.fail(ErrDrained)
 		return
+	}
+	s.expireHeartbeatsLocked(time.Now())
+	for i := range s.heartbeats {
+		h := &s.heartbeats[i]
+		if !h.deadline.IsZero() && bytes.Equal(h.payload[:], payload) {
+			*h = heartbeat{}
+			break
+		}
 	}
 	p := s.ping
 	if p == nil || p.queued || !bytes.Equal(p.payload[:], payload) {
