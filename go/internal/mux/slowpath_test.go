@@ -112,3 +112,33 @@ func TestPongCountsOnce(t *testing.T) {
 		}
 	})
 }
+
+// A probe keeps one ping object across keepalives. Its miss belongs to the
+// payload that missed: the next payload's pong is sampled.
+func TestProbeKeepsNoStaleMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, raw := newPipe()
+		cfg := testConfig
+		cfg.KeepAlive = 15 * time.Second
+		s := New(local, cfg)
+		defer s.Close()
+		pong(t, raw, nextPing(t, raw).data)
+		result := make(chan error, 1)
+		go func() { result <- s.Probe(t.Context(), time.Minute) }()
+		nextPing(t, raw)
+		time.Sleep(5 * time.Second)
+		if missed, _, _ := s.PathCounters(); missed != 1 {
+			t.Fatalf("missed %d", missed)
+		}
+		time.Sleep(10 * time.Second)
+		second := nextPing(t, raw)
+		time.Sleep(100 * time.Millisecond)
+		pong(t, raw, second.data)
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		if got, n := s.RTTSample(); n != 2 || got != 100*time.Millisecond {
+			t.Fatalf("sample %v, samples %d", got, n)
+		}
+	})
+}
