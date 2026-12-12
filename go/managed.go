@@ -155,13 +155,18 @@ func (n *Network) probeSite(ctx context.Context, key Key, site string, transit b
 		n.mu.Unlock()
 		return ErrUnreachable
 	}
-	// Count our alternates below the shared anchor, including the
-	// locally chosen path if it ranks below that anchor. Fold anchorOf
-	// over usable connections without allocating a second connection list.
+	// Match the measurement quota: silent paths still occupy capacity,
+	// but only usable paths can be the anchor or satisfy this probe.
 	var anchor *Conn
 	count := 0
 	for c := range n.conns {
-		if c.peer.Key != key || !n.usableLocked(c) {
+		if c.peer.Key != key || !n.peerConnLocked(c) || c.sess.GoingAway() {
+			continue
+		}
+		if c.dialer && n.alternateFor(c, false, true) {
+			count++
+		}
+		if silent(c) {
 			continue
 		}
 		if c.via == site && c.peer.Relayed && n.negotiatedManaged(c) && (c.second != "") == transit && (!transit || c.dialer) {
@@ -171,11 +176,8 @@ func (n *Network) probeSite(ctx context.Context, key Key, site string, transit b
 		if anchor == nil || outranks(c, anchor) {
 			anchor = c
 		}
-		if c.dialer && n.alternateFor(c, true, true) {
-			count++
-		}
 	}
-	if anchor != nil && anchor.dialer && n.alternateFor(anchor, true, true) {
+	if anchor != nil && anchor.dialer && n.alternateFor(anchor, false, true) {
 		count--
 	}
 	if count >= n.cfg.PathRTT.Alternates {

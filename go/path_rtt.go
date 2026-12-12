@@ -304,7 +304,8 @@ func (n *Network) measurePathsOnce(now time.Time) {
 			moved = true
 			p.choiceChanged = false
 		}
-		if len(conns) == 0 && !inUse {
+		// A pending registration still owns this peer's probe slot across reconnects.
+		if len(conns) == 0 && !inUse && !p.testingRelay {
 			delete(n.paths, key)
 			continue
 		}
