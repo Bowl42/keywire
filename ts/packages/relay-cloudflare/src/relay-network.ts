@@ -56,6 +56,7 @@ export class RelayNetwork extends DurableObject<Env> {
       if (withdrawal && /^[0-9a-f]{64}$/.test(withdrawal)) {
         await this.#ready(withdrawal);
         return new Response(null, {
+          headers: { "Cache-Control": "no-store" },
           status: this.#withdrawn && this.#network === withdrawal ? 204 : 503,
         });
       }
@@ -197,7 +198,7 @@ export class RelayNetwork extends DurableObject<Env> {
     const discovery = this.#discovery;
     const keypair = await this.#keypair();
     const pins = terminal(this.env);
-    if (!pins || pins.scope !== network) this.#withdrawn = await this.#withdraw();
+    if (this.env.TRANSIT_WITHDRAW === network) this.#withdrawn = await this.#withdraw();
     const enabled =
       this.allowsTransit() &&
       pins &&

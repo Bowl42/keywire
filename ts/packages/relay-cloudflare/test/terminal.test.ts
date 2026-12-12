@@ -29,7 +29,7 @@ test("a terminal advertises only after the object verifies its key and generatio
     const signer = generateKeyPairSync("ed25519");
     const pk = signer.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
     const path = "https://b.example/.well-known/keywire-transit";
-    async function update(generation: number, noise: Uint8Array) {
+    async function update(generation: number, noise: Uint8Array, lifetime = 3600) {
       const binding = Buffer.concat([
         Buffer.from("keywire.transit.v1\0"),
         network,
@@ -46,7 +46,7 @@ test("a terminal advertises only after the object verifies its key and generatio
       const body = Buffer.concat([
         createHash("sha256").update(binding).digest(),
         Buffer.from([2, 138]),
-        u64(Math.floor(Date.now() / 1000) + 3600),
+        u64(Math.floor(Date.now() / 1000) + lifetime),
       ]);
       const manifest = Buffer.concat([body, sign(null, body, signer.privateKey)]);
       const vars = {
@@ -62,6 +62,11 @@ test("a terminal advertises only after the object verifies its key and generatio
     expect(await update(3, key)).toBe(200);
     expect(await update(2, key)).toBe(404);
     expect(await update(4, Buffer.alloc(32, 1))).toBe(404);
+    expect(await update(4, key)).toBe(200);
+    expect(await update(4, key, -60)).toBe(404);
+    // Wake the object via ordinary traffic while its manifest is expired.
+    const ordinary = await dialRelay(url, { network, keypair, credentials });
+    ordinary.close();
     expect(await update(4, key)).toBe(200);
     const response = await harness.fetch(`https://b.example/${home.network}`, {
       headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "keywire.transit.v1" },
