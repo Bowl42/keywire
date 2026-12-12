@@ -19,9 +19,17 @@ func (n *Network) OpenExistingExtensionStream(ctx context.Context, key Key, serv
 	return c.openExtensionStream(ctx, service, opts...)
 }
 
+// managed checks live local ownership. Call it outside n.mu because
+// roster admission takes its own lock and calls the configured clock.
 func (n *Network) managed(c *Conn) bool {
+	return n.negotiatedManaged(c) && n.isOwner()
+}
+
+// negotiatedManaged uses only local configuration and the authenticated
+// handshake. Callers granting access check ownership before taking n.mu.
+func (n *Network) negotiatedManaged(c *Conn) bool {
 	const need = featureManaged | featureAlternates
-	return c != nil && n.cfg.PathRTT.Managed && !n.cfg.PathRTT.Disabled && c.peer.Role == RoleOwner && c.features&need == need && n.isOwner()
+	return c != nil && n.cfg.PathRTT.Managed && !n.cfg.PathRTT.Disabled && c.peer.Role == RoleOwner && c.features&need == need
 }
 
 func (p *pathPeer) clearChoice() {
@@ -32,7 +40,7 @@ func (p *pathPeer) clearChoice() {
 
 func (n *Network) relayPreempted(p *pathPeer, best *Conn) bool {
 	return p.chosen != nil && p.chosen.peer.Relayed && best != nil && !best.peer.Relayed &&
-		(!p.lease.IsZero() || !p.guardUntil.IsZero() || n.managed(p.chosen))
+		(!p.lease.IsZero() || !p.guardUntil.IsZero() || n.negotiatedManaged(p.chosen))
 }
 
 func (p *pathPeer) expire(now time.Time) {
@@ -65,12 +73,12 @@ func (n *Network) RelayCandidates(key Key) []RelayCandidate {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	cur := n.primaryLocked(key)
-	if !n.managed(cur) || !cur.peer.Relayed {
+	if !n.negotiatedManaged(cur) || !cur.peer.Relayed {
 		return nil
 	}
 	var out []RelayCandidate
 	for c := range n.conns {
-		if c.peer.Key != key || !c.peer.Relayed || !n.managed(c) || !n.usableLocked(c) || c.second != "" && !c.dialer || !slices.Contains(sites, c.via) {
+		if c.peer.Key != key || !c.peer.Relayed || !n.negotiatedManaged(c) || !n.usableLocked(c) || c.second != "" && !c.dialer || !slices.Contains(sites, c.via) {
 			continue
 		}
 		rtt, count := c.sess.RTTSample()
@@ -101,9 +109,9 @@ func (n *Network) PreferRelay(key Key, current, next uint64, until time.Time) bo
 	}
 	now := time.Now()
 	p := n.paths[key]
-	if p != nil && now.Sub(p.used) < inUseFor && n.managed(cur) && cur.id == current && cur.peer.Relayed && until.After(now) && until.Sub(now) <= time.Minute {
+	if p != nil && now.Sub(p.used) < inUseFor && n.negotiatedManaged(cur) && cur.id == current && cur.peer.Relayed && until.After(now) && until.Sub(now) <= time.Minute {
 		for c := range n.conns {
-			if c.id == next && c.peer.Key == key && c.peer.Node == node && n.managed(c) && c.peer.Relayed && n.usableLocked(c) && (c.second == "" || c.dialer) && slices.Contains(sites, c.via) {
+			if c.id == next && c.peer.Key == key && c.peer.Node == node && n.negotiatedManaged(c) && c.peer.Relayed && n.usableLocked(c) && (c.second == "" || c.dialer) && slices.Contains(sites, c.via) {
 				p.chosen, p.rival, p.lease = c, nil, until
 				c.pathUsed = now
 				n.mu.Unlock()
@@ -139,22 +147,36 @@ func (n *Network) probeSite(ctx context.Context, key Key, site string, transit b
 	n.mu.Lock()
 	cur := n.primaryLocked(key)
 	p := n.paths[key]
-	if !n.managed(cur) || !cur.peer.Relayed || p == nil || p.testingRelay || time.Since(p.used) >= inUseFor {
+	if p != nil && p.testingRelay {
+		n.mu.Unlock()
+		return ErrBusy
+	}
+	if !n.negotiatedManaged(cur) || !cur.peer.Relayed || p == nil || time.Since(p.used) >= inUseFor {
 		n.mu.Unlock()
 		return ErrUnreachable
 	}
+	// Count our alternates below the shared anchor, including the
+	// locally chosen path if it ranks below that anchor. Fold anchorOf
+	// over usable connections without allocating a second connection list.
+	var anchor *Conn
 	count := 0
 	for c := range n.conns {
 		if c.peer.Key != key || !n.usableLocked(c) {
 			continue
 		}
-		if c.via == site && (c.second != "") == transit && (!transit || c.dialer && n.managed(c)) {
+		if c.via == site && c.peer.Relayed && n.negotiatedManaged(c) && (c.second != "") == transit && (!transit || c.dialer) {
 			n.mu.Unlock()
 			return nil
 		}
-		if c.dialer && c != cur && n.alternate(c, true) {
+		if anchor == nil || outranks(c, anchor) {
+			anchor = c
+		}
+		if c.dialer && n.alternateFor(c, true, true) {
 			count++
 		}
+	}
+	if anchor != nil && anchor.dialer && n.alternateFor(anchor, true, true) {
+		count--
 	}
 	if count >= n.cfg.PathRTT.Alternates {
 		n.mu.Unlock()

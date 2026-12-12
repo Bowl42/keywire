@@ -222,7 +222,12 @@ func anchorOf(conns []*Conn) *Conn {
 // is kept as an alternate rather than retired: Node-forwarded, and
 // between two owner Nodes (shared) only where both stated the feature.
 func (n *Network) alternate(c *Conn, shared bool) bool {
-	if n.managed(c) && c.peer.Relayed {
+	return n.alternateFor(c, shared, c.peer.Relayed && n.isOwner())
+}
+
+// alternateFor uses the owner check made before locking the network.
+func (n *Network) alternateFor(c *Conn, shared, owner bool) bool {
+	if owner && c.peer.Relayed && n.negotiatedManaged(c) {
 		return true
 	}
 	return !n.cfg.PathRTT.Disabled && nodeForwarded(c.peer) && (!shared || c.features&featureAlternates != 0)
@@ -324,7 +329,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 		mine := 0
 		for _, c := range conns {
 			// The chosen one counts too, as retire counts it.
-			if !c.dialer || c == anchor || c.sess.GoingAway() || !n.alternate(c, false) {
+			if !c.dialer || c == anchor || c.sess.GoingAway() || !n.alternateFor(c, false, owner) {
 				continue
 			}
 			if c != p.chosen && now.Sub(c.pathUsed) >= pr.Window+alternateIdle && c.sess.StreamCount() == 0 {
@@ -367,7 +372,7 @@ func (n *Network) comparePathsLocked(p *pathPeer, cur *Conn, usable []*Conn, now
 		for _, c := range usable {
 			// Managed relay probes require explicit promotion. Native
 			// forwarding and legacy RTT comparisons remain independent.
-			if c.peer.Relayed && n.managed(c) {
+			if c.peer.Relayed && n.negotiatedManaged(c) {
 				continue
 			}
 			if rtt, ok := c.rtts.estimate(); ok && c.second == "" && c != cur && (best == nil || rtt < fast) {

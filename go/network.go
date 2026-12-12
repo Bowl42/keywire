@@ -641,6 +641,7 @@ func (n *Network) dial(ctx context.Context, url string, remote Key) (result *Con
 // or guest admission is refused.
 func (n *Network) track(c *Conn, accepted bool) *Conn {
 	upgrade := n.upgradesMember(c)
+	managedRelay := c.peer.Relayed && n.managed(c)
 	n.mu.Lock()
 	revoked := c.peer.Role == RoleGuest && c.peer.Guest.shared && c.peer.Guest.epoch != n.guestEpoch
 	if n.closed || revoked || !n.guestSlotLocked(c) {
@@ -648,8 +649,8 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 		_ = c.Close()
 		return nil
 	}
-	if c.peer.Relayed && n.managed(c) {
-		if cur := n.primaryLocked(c.peer.Key); cur != nil && cur.peer.Relayed && n.managed(cur) {
+	if managedRelay {
+		if cur := n.primaryLocked(c.peer.Key); cur != nil && cur.peer.Relayed && n.negotiatedManaged(cur) {
 			p := n.pathPeerLocked(c.peer.Key)
 			if p.chosen == nil {
 				p.chosen = cur
