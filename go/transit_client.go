@@ -5,11 +5,15 @@ import (
 	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/domain"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"google.golang.org/protobuf/proto"
 
 	"time"
 )
 
 func (c Corridor) open(ctx context.Context, local Keypair, node NodeID, h *wirepb.RelayHello) (msgPath, error) {
+	if proto.Size(h) > transitChunk {
+		return nil, errProofTooLarge
+	}
 	// A verifies B before dialing it. The caller independently requires
 	// B's pinned IK response inside that circuit.
 	t, err := ticket(node, local.Public, h.Guest != nil)

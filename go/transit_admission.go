@@ -3,6 +3,7 @@ package keywire
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -140,13 +141,17 @@ func (r *Relay) authorizeTransit(l *transitLink, t transitTicket) (Peer, error) 
 	return p, nil
 }
 
+// errProofTooLarge reports a proof the transit wire cannot carry. It never
+// quotes the proof.
+var errProofTooLarge = fmt.Errorf("%w: transit proof exceeds %d bytes", ErrRefused, transitChunk)
+
 func (l *transitLink) prove(ctx context.Context, hello *wirepb.RelayHello) error {
+	if proto.Size(hello) > transitChunk {
+		return errProofTooLarge
+	}
 	b, err := proto.Marshal(hello)
 	if err != nil {
 		return err
-	}
-	if len(b) > transitChunk {
-		return ErrRefused
 	}
 	if err = newFramedStream(l).Write(ctx, b); err != nil {
 		return err
