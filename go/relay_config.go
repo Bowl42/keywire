@@ -14,6 +14,8 @@ import (
 // it holds. A zero field takes the default its comment states; a negative
 // one is refused.
 type RelayConfig struct {
+	// Transit enables a single directed corridor on one approved Network.
+	Transit *TransitSite
 	// Domain is the signature namespace admitted by this relay; zero uses "keywire".
 	Domain Domain
 	// Keypair is the relay's static key, which devices learn in the

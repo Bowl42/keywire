@@ -208,6 +208,8 @@ func DefaultLimits() Limits {
 // are required; every other field is optional, and its zero value is the
 // default its comment states.
 type Config struct {
+	// Transit opts into an explicitly pinned two-relay corridor.
+	Transit *Corridor
 	// Observer reports operations and events; nil disables observation.
 	Observer observe.Observer
 
@@ -415,6 +417,13 @@ type Network struct {
 // Nodes unless Passive) at once. The caller
 // serves it with ServeHTTP to take connections, and closes it with Close.
 func New(cfg Config) (*Network, error) {
+	if cfg.Transit != nil {
+		c := *cfg.Transit
+		if !c.Valid() || c.Network != cfg.Network {
+			return nil, ErrRefused
+		}
+		cfg.Transit = &c
+	}
 	if !ValidApp(cfg.App) {
 		return nil, errors.New("keywire: Config.App must be 1 to 64 bytes of a-z, 0-9, ., - or _")
 	}

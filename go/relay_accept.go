@@ -13,6 +13,7 @@ const (
 	relayForwarded relayIncomingKind = iota
 	relayPair
 	relayKnock
+	relayTransit
 )
 
 func (n *Network) registerRelayIncoming(c *Conn) {
@@ -58,8 +59,15 @@ func (n *Network) relayIncoming(c *Conn, slots chan struct{}, kind relayIncoming
 		}
 		go func() {
 			defer func() { <-slots }()
-			if kind == relayForwarded {
-				n.acceptForward(c, st)
+			if kind == relayTransit {
+				if _, err := st.Write([]byte{1}); err != nil {
+					<-n.pending
+					st.Reset(CodeCancel)
+					return
+				}
+			}
+			if kind == relayForwarded || kind == relayTransit {
+				n.acceptForward(c, st, kind == relayTransit)
 			} else {
 				n.acceptRelayPairing(c, st, kind == relayKnock)
 			}

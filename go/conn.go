@@ -48,6 +48,7 @@ type Conn struct {
 	tracked     chan struct{}
 	peer        Peer
 	relay       bool
+	second      string
 	via         string
 	probing     atomic.Bool
 	hintServing atomic.Bool

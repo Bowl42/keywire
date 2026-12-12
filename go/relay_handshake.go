@@ -59,6 +59,10 @@ func (r *Relay) handshake(ctx context.Context, path msgPath, url NetworkID) (*no
 	if err != nil {
 		return nil, network, Peer{}, errHandshake
 	}
+	return r.verifyRelayHello(hs, network, payload, binding)
+}
+
+func (r *Relay) verifyRelayHello(hs *noise.Handshake, network NetworkID, payload, binding []byte) (*noise.Handshake, NetworkID, Peer, error) {
 	var hello wirepb.RelayHello
 	if strictpb.Unmarshal(payload, &hello) != nil || len(hello.Records) > roster.MaxCredentials {
 		return nil, network, Peer{}, errHandshake

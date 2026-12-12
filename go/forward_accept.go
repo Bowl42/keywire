@@ -9,10 +9,10 @@ import (
 	"github.com/Bowl42/keywire/go/observe"
 )
 
-func (n *Network) acceptForward(carrier *Conn, st *mux.Stream) {
+func (n *Network) acceptForward(carrier *Conn, st *mux.Stream, transit bool) {
 	defer st.Reset(CodeCancel)
 	release := sync.OnceFunc(func() { <-n.pending })
-	c := n.forwardHandshakePath(st, carrier, release)
+	c := n.forwardHandshakePath(st, carrier, release, transit)
 	release()
 	if c == nil {
 		return
@@ -25,7 +25,7 @@ func (n *Network) acceptForward(carrier *Conn, st *mux.Stream) {
 	}
 }
 
-func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release func()) (result *Conn) {
+func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release func(), transit bool) (result *Conn) {
 	ctx := context.Background()
 	var failure error
 	if n.cfg.Observer != nil {
@@ -68,6 +68,9 @@ func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release fu
 		failure = err
 		return nil
 	}
+	if transit && !(peer.Role == RoleOwner || peer.Guest != nil && peer.Guest.shared && peer.Grantee().Anonymous) {
+		return nil
+	}
 	peer.Forwarded = true
 	peer.Relayed = carrier.relay
 	c := n.acceptedConn(path, hs, peer)
@@ -76,6 +79,10 @@ func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release fu
 	} else {
 		key := carrier.Peer().Key
 		c.via = hex.EncodeToString(key[:])
+	}
+	if transit {
+		c.via = n.cfg.Transit.First.URL
+		c.second = carrier.via
 	}
 	return n.track(c, true)
 }

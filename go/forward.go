@@ -85,7 +85,7 @@ func (n *Network) registerForwarding(c *Conn) {
 		}
 		go func() {
 			defer func() { <-forwarded }()
-			n.acceptForward(c, st)
+			n.acceptForward(c, st, false)
 		}()
 	})
 }

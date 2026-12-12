@@ -1,0 +1,193 @@
+package keywire
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"io"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func transitFixture(t *testing.T, n NetworkID) (Corridor, *Relay, *Relay) {
+	t.Helper()
+	c := Corridor{Network: n, local: true}
+	var configs [2]RelayConfig
+	var servers [2]*httptest.Server
+	for i, site := range []*TransitEndpoint{&c.First, &c.Last} {
+		k, err := GenerateKeypair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		servers[i] = httptest.NewUnstartedServer(nil)
+		*site = TransitEndpoint{Noise: k.Public, Sign: [32]byte(pub), URL: "ws://" + servers[i].Listener.Addr().String() + "/", Generation: 1}
+		configs[i] = RelayConfig{Keypair: k, Transit: &TransitSite{Terminal: i == 1, SigningSeed: [32]byte(priv.Seed())}}
+	}
+	var rs [2]*Relay
+	for i, s := range servers {
+		configs[i].Transit.Route = c
+		rs[i] = relayTestServer(t, configs[i])
+		s.Config.Handler = rs[i]
+		s.Start()
+		t.Cleanup(s.Close)
+	}
+	return c, rs[0], rs[1]
+}
+
+func TestTransitOwner(t *testing.T) {
+	for _, modern := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy", true: "managed"}[modern], func(t *testing.T) {
+			f := newForwardFixture(t, nil)
+			route, aSite, bSite := transitFixture(t, testNetwork)
+			sites := []string{route.First.URL, route.Last.URL}
+			start := func(d *device, opt bool) *Network {
+				cfg := Config{Network: testNetwork, App: testApp, Keypair: d.kp, Roster: d.net.cfg.Roster, Limits: DefaultLimits(), Passive: true, Relays: func() []string { return sites }, PathRTT: PathRTT{Managed: true}}
+				if opt {
+					cfg.Transit = &route
+				}
+				n, err := New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = n.Close() })
+				waitFor(t, "sites", func() bool { return relayConn(n, sites[0]) != nil && relayConn(n, sites[1]) != nil })
+				return n
+			}
+			a, b := start(f.a, true), start(f.b, modern)
+			key := f.b.kp.Public
+			node, _ := a.cfg.Roster.NodeOf(key)
+			ctx := testCtx(t)
+			primary, err := a.dialRelayed(ctx, sites[0], node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := a.OpenStream(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			if _, err = s.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			old, err := b.AcceptStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = old.Close() }()
+			err = a.ProbeTransit(ctx, key)
+			if !modern {
+				if err == nil || a.primary(key) != primary {
+					t.Fatal("legacy destination accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var next uint64
+			for _, p := range a.RelayCandidates(key) {
+				if p.Second == sites[1] {
+					next = p.ID
+				}
+			}
+			if next == 0 || a.primary(key) != primary || !a.PreferRelay(key, primary.id, next, time.Now().Add(time.Minute)) {
+				t.Fatalf("promotion: %+v", a.RelayCandidates(key))
+			}
+			out, err := a.OpenStream(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = out.Close() }()
+			if out.ConnID() != next {
+				t.Fatal("wrong generation")
+			}
+			payload := bytes.Repeat([]byte("transit"), 60000)
+			done := make(chan error, 1)
+			go func() { _, err := out.Write(payload); done <- err }()
+			in, err := b.AcceptStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = in.Close() }()
+			buf := make([]byte, len(payload))
+			if _, err = io.ReadFull(in, buf); err != nil || !bytes.Equal(payload, buf) {
+				t.Fatal("payload", err)
+			}
+			if err = <-done; err != nil {
+				t.Fatal(err)
+			}
+			if !a.PreferRelay(key, next, primary.id, time.Now().Add(time.Minute)) {
+				t.Fatal("rollback")
+			}
+			if _, err = io.ReadFull(old, buf[:1]); err != nil || buf[0] != 'x' {
+				t.Fatal("original stream interrupted")
+			}
+			for _, r := range []*Relay{aSite, bSite} {
+				r.mu.Lock()
+				active := len(r.transit.active)
+				r.mu.Unlock()
+				if active != 1 {
+					t.Fatal(active)
+				}
+			}
+		})
+	}
+}
+
+func TestTransitGuest(t *testing.T) {
+	var route Corridor
+	var last *Relay
+	f := newRevFixture(t, func(cfg *Config) {
+		route, _, last = transitFixture(t, cfg.Network)
+		cfg.Transit = &route
+		cfg.Relays = func() []string { return []string{route.Last.URL} }
+		cfg.GuestRosters, cfg.OnGuestRosterError, cfg.AnonymousGuestsOnly = nil, nil, true
+	})
+	waitFor(t, "guest destination", func() bool { return relayConn(f.node, route.Last.URL) != nil })
+	dial := func(seed byte) (*Conn, error) {
+		anon := guestKey(seed)
+		share, err := f.node.SignShare([16]byte{seed}, Grantee{ID: [32]byte(anon.Public), Anonymous: true}, []byte("grant"), time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return DialAnonymousTransit(testCtx(t), testApp, route, f.cfg.Keypair.Public, anon, share)
+	}
+	for _, i := range []byte{72, 73} {
+		c, err := dial(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+	}
+	if _, err := dial(74); err == nil {
+		t.Fatal("rotated caller escaped shared cap")
+	}
+	last.mu.Lock()
+	defer last.mu.Unlock()
+	if len(last.transit.active) != 2 {
+		t.Fatal("terminal quota")
+	}
+}
+
+func TestTransitCapabilities(t *testing.T) {
+	route, a, _ := transitFixture(t, testNetwork)
+	now := time.Now()
+	data := a.cfg.Transit.manifest(now)
+	if bytes.Contains(data, testNetwork[:]) || !route.verifyManifest(data, false, now) || route.verifyManifest(data, true, now) || route.verifyManifest(data, false, now.Add(time.Minute)) {
+		t.Fatal("capability scope")
+	}
+	route.Last.Generation++
+	if route.verifyManifest(data, false, now) {
+		t.Fatal("accepted old generation")
+	}
+	old := httptest.NewServer(relayTestServer(t, RelayConfig{}))
+	defer old.Close()
+	route.First.URL = "ws" + old.URL[4:]
+	if route.check(testCtx(t), false) == nil {
+		t.Fatal("legacy relay opted in")
+	}
+}

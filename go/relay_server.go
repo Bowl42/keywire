@@ -21,11 +21,12 @@ type relayNode struct {
 	node    NodeID
 }
 type relaySession struct {
-	conn     *Conn
-	path     msgPath
-	network  NetworkID
-	forwards int
-	incoming int
+	transit, registering bool
+	conn                 *Conn
+	path                 msgPath
+	network              NetworkID
+	forwards             int
+	incoming             int
 	// pairs counts devices let in to pair with this Node since pairsSince.
 	pairs      int
 	pairsSince time.Time
@@ -42,6 +43,7 @@ type relaySession struct {
 // a Network. It sees which Networks and Nodes its sessions belong to, never
 // what they carry.
 type Relay struct {
+	transit  transitState
 	cfg      RelayConfig
 	pending  chan struct{}
 	mu       sync.Mutex
@@ -57,6 +59,9 @@ type Relay struct {
 // with ServeHTTP, and answers STUN at STUNPort with ServeSTUN.
 func NewRelay(cfg RelayConfig) (*Relay, error) {
 	if err := cfg.defaults(); err != nil {
+		return nil, err
+	}
+	if err := cfg.checkTransit(); err != nil {
 		return nil, err
 	}
 	cfg.Networks = slices.Clone(cfg.Networks)
@@ -88,6 +93,10 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.workers.Add(1)
 	r.mu.Unlock()
 	defer r.workers.Done()
+	if req.Header.Get("Sec-WebSocket-Protocol") == transitProtocol || req.URL.Path == transitCapabilities {
+		r.serveTransit(w, req)
+		return
+	}
 	var from netip.Addr
 	if r.cfg.ClientAddr != nil {
 		if a, ok := r.cfg.ClientAddr(req); ok {
@@ -166,6 +175,22 @@ func (r *Relay) attachFrom(path msgPath, hs *noise.Handshake, network NetworkID,
 			}
 		}
 	}
+	for _, slot := range r.transit.active {
+		if slot.guest {
+			guestTotal++
+			if slot.network == network {
+				guestCount++
+				if peer.Guest != nil && peer.Grantee().Anonymous {
+					granteeCount++
+				}
+			}
+		} else {
+			total++
+			if slot.network == network {
+				count++
+			}
+		}
+	}
 	var old *relaySession
 	if peer.Role == RoleOwner && peer.Node != (NodeID{}) {
 		old = r.nodes[relayNode{network, peer.Node}]
@@ -209,6 +234,9 @@ func (r *Relay) attachFrom(path msgPath, hs *noise.Handshake, network NetworkID,
 		// goes inside the connections it forwards.
 		cfg.RefuseApplication = true
 		cfg.Services[2] = r.forwardService(session)
+		if t := r.cfg.Transit; t != nil && t.Terminal && registers && network == t.Route.Network {
+			cfg.Services[transitRegistration] = r.registerTransit(session)
+		}
 		if session.registered != nil {
 			for service, svc := range r.cfg.Services {
 				cfg.Services[service] = r.serveRelayService(session, svc)

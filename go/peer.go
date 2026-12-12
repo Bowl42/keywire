@@ -383,6 +383,8 @@ func (n *Network) openTo(ctx context.Context, key Key, open func(*Conn) (*Stream
 // through a relay.
 func pathClass(c *Conn) int {
 	switch {
+	case c.second != "":
+		return 0
 	case c.peer.Relayed:
 		return 1
 	case c.peer.Forwarded:
@@ -442,7 +444,7 @@ func (n *Network) primaryLocked(key Key) *Conn {
 	}
 	var best *Conn
 	for c := range n.conns {
-		if c.peer.Key != key || !n.usableLocked(c) {
+		if c.peer.Key != key || !n.usableLocked(c) || c.second != "" && c != chosen {
 			continue
 		}
 		if c == chosen && !c.peer.Relayed {

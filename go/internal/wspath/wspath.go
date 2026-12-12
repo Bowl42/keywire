@@ -76,16 +76,20 @@ func addrPort(a net.Addr) netip.AddrPort {
 // Noise, not with browser credentials, and nothing is gained by a page
 // connecting that could not be done by any other program.
 func Accept(w http.ResponseWriter, r *http.Request, maxMessage int) (*Conn, error) {
+	return AcceptProtocol(w, r, maxMessage, Subprotocol)
+}
+
+func AcceptProtocol(w http.ResponseWriter, r *http.Request, maxMessage int, protocol string) (*Conn, error) {
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols:       []string{Subprotocol},
+		Subprotocols:       []string{protocol},
 		InsecureSkipVerify: true,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if ws.Subprotocol() != Subprotocol {
+	if ws.Subprotocol() != protocol {
 		_ = ws.Close(websocket.StatusProtocolError, "unsupported subprotocol")
-		return nil, errors.New("wspath: client did not offer " + Subprotocol)
+		return nil, errors.New("wspath: client did not offer " + protocol)
 	}
 	ws.SetReadLimit(int64(maxMessage))
 	c := &Conn{ws: ws}
@@ -138,6 +142,10 @@ func isVersion(p string) bool {
 
 // Dial connects to url offering Subprotocol, which the server must choose.
 func Dial(ctx context.Context, url string, maxMessage int) (*Conn, error) {
+	return DialProtocol(ctx, url, maxMessage, Subprotocol)
+}
+
+func DialProtocol(ctx context.Context, url string, maxMessage int, protocol string) (*Conn, error) {
 	// The socket the upgrade went over: to a proxy, where one is used.
 	var local, remote netip.AddrPort
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
@@ -148,16 +156,16 @@ func Dial(ctx context.Context, url string, maxMessage int) (*Conn, error) {
 		return nil, err
 	}
 	defer cleanup()
-	ws, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: client, Subprotocols: []string{Subprotocol}})
+	ws, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: client, Subprotocols: []string{protocol}})
 	if err != nil {
 		return nil, err
 	}
 	if resp.Body != nil {
 		_ = resp.Body.Close()
 	}
-	if ws.Subprotocol() != Subprotocol {
+	if ws.Subprotocol() != protocol {
 		_ = ws.CloseNow()
-		return nil, errors.New("wspath: server did not accept " + Subprotocol)
+		return nil, errors.New("wspath: server did not accept " + protocol)
 	}
 	ws.SetReadLimit(int64(maxMessage))
 	return &Conn{ws: ws, local: local, remote: remote}, nil

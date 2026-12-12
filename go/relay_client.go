@@ -158,6 +158,7 @@ func (n *Network) dialRelay(ctx context.Context, url string) (result *Conn, resu
 		c.sess.AfterClose(c.downObserved)
 	}
 	n.registerRelayIncoming(c)
+	n.registerTransitTarget(ctx, c)
 	return c, nil
 }
 

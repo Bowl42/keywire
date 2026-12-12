@@ -34,7 +34,7 @@ func (p *pathPeer) expire(now time.Time) {
 // Samples is monotonic for its lifetime. A zero RTT is unknown.
 type RelayCandidate struct {
 	ID                     uint64
-	Via                    string
+	Via, Second            string
 	Current                bool
 	RTT                    time.Duration
 	Samples                uint64
@@ -59,12 +59,12 @@ func (n *Network) RelayCandidates(key Key) []RelayCandidate {
 	}
 	var out []RelayCandidate
 	for c := range n.conns {
-		if c.peer.Key != key || !c.peer.Relayed || !n.managed(c) || !n.usableLocked(c) || !slices.Contains(sites, c.via) {
+		if c.peer.Key != key || !c.peer.Relayed || !n.managed(c) || !n.usableLocked(c) || c.second != "" && (!c.dialer || !slices.Contains(sites, c.second)) || !slices.Contains(sites, c.via) {
 			continue
 		}
 		rtt, count := c.sess.RTTSample()
 		missed, rx, tx := c.sess.PathCounters()
-		out = append(out, RelayCandidate{c.id, c.via, c == cur, rtt, count, missed, rx, tx})
+		out = append(out, RelayCandidate{c.id, c.via, c.second, c == cur, rtt, count, missed, rx, tx})
 	}
 	return out
 }
@@ -92,7 +92,7 @@ func (n *Network) PreferRelay(key Key, current, next uint64, until time.Time) bo
 	p := n.paths[key]
 	if p != nil && now.Sub(p.used) < inUseFor && n.managed(cur) && cur.id == current && cur.peer.Relayed && until.After(now) && until.Sub(now) <= time.Minute {
 		for c := range n.conns {
-			if c.id == next && c.peer.Key == key && c.peer.Node == node && n.managed(c) && c.peer.Relayed && n.usableLocked(c) && slices.Contains(sites, c.via) {
+			if c.id == next && c.peer.Key == key && c.peer.Node == node && n.managed(c) && c.peer.Relayed && n.usableLocked(c) && (c.second == "" || c.dialer && slices.Contains(sites, c.second)) && slices.Contains(sites, c.via) {
 				p.chosen, p.rival, p.lease = c, nil, until
 				c.pathUsed = now
 				n.mu.Unlock()
@@ -110,6 +110,9 @@ func (n *Network) PreferRelay(key Key, current, next uint64, until time.Time) bo
 // ProbeRelay connects to an existing owner through a configured site.
 // It shares the scheduler's dial and alternate limits.
 func (n *Network) ProbeRelay(ctx context.Context, key Key, site string) error {
+	return n.probeSite(ctx, key, site, false)
+}
+func (n *Network) probeSite(ctx context.Context, key Key, site string, transit bool) error {
 	if !n.isOwner() || !slices.Contains(n.relayURLs(), site) {
 		return ErrNotAdmitted
 	}
@@ -134,7 +137,7 @@ func (n *Network) ProbeRelay(ctx context.Context, key Key, site string) error {
 		if c.peer.Key != key || !n.usableLocked(c) {
 			continue
 		}
-		if c.via == site {
+		if c.via == site && (c.second != "") == transit {
 			n.mu.Unlock()
 			return nil
 		}
@@ -149,6 +152,9 @@ func (n *Network) ProbeRelay(ctx context.Context, key Key, site string) error {
 	p.testingRelay = true
 	n.mu.Unlock()
 	defer func() { n.mu.Lock(); p.testingRelay = false; n.mu.Unlock() }()
+	if transit {
+		return n.dialTransit(ctx, node, key)
+	}
 	c, err := n.dialRelayed(ctx, site, node)
 	if err != nil {
 		return err

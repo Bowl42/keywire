@@ -358,7 +358,7 @@ func (n *Network) comparePathsLocked(p *pathPeer, cur *Conn, usable []*Conn, now
 	var fast time.Duration
 	if ok {
 		for _, c := range usable {
-			if rtt, ok := c.rtts.estimate(); ok && c != cur && (best == nil || rtt < fast) {
+			if rtt, ok := c.rtts.estimate(); ok && c.second == "" && c != cur && (best == nil || rtt < fast) {
 				best, fast = c, rtt
 			}
 		}
