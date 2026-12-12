@@ -86,3 +86,28 @@ test("surplus credit and a third unread frame abort the circuit", async () => {
     await vi.waitFor(() => expect(abort).toHaveBeenCalledOnce());
   }
 });
+
+function prefixed(size: number, body = size) {
+  const b = new Uint8Array(4 + body);
+  new DataView(b.buffer).setUint32(0, size);
+  return b;
+}
+
+test("a nested message of 16380 bytes is read and one of 16381 is refused at its prefix", async () => {
+  const { link, put } = await pair();
+  await put(prefixed(16380));
+  expect((await link.nested().read()).length).toBe(16380);
+  // The body follows in full, so a reader that only checked the prefix late
+  // would return it.
+  const refused = expect(link.nested().read()).rejects.toThrow();
+  await put(prefixed(16381, 16380));
+  await put(Uint8Array.of(0));
+  await refused;
+});
+
+test("a message of 16384 bytes is still read as a RelayHello", async () => {
+  const { link, put } = await pair();
+  await put(prefixed(16384, 16380));
+  await put(new Uint8Array(4));
+  expect((await link.message()).length).toBe(16384);
+});

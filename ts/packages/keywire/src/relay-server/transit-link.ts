@@ -150,14 +150,15 @@ export class Link {
     }
     return b;
   }
-  async message() {
+  async message(max = chunk) {
     const size = new DataView((await this.exact(4)).buffer).getUint32(0);
-    requireTransit(size > 0 && size <= chunk);
+    requireTransit(size > 0 && size <= max);
     return this.exact(size);
   }
   nested(): Transport {
     return {
-      read: () => this.message(),
+      // The four-byte prefix and the ciphertext share one outer frame.
+      read: () => this.message(chunk - 4),
       send: async (b) => {
         const buf = new Uint8Array(4 + b.length);
         new DataView(buf.buffer).setUint32(0, b.length);
