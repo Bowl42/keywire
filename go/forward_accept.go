@@ -68,7 +68,7 @@ func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release fu
 		failure = err
 		return nil
 	}
-	if transit && !(peer.Role == RoleOwner || peer.Guest != nil && peer.Guest.shared && peer.Grantee().Anonymous) {
+	if transit && peer.Role != RoleOwner && (peer.Guest == nil || !peer.Guest.shared || !peer.Grantee().Anonymous) {
 		return nil
 	}
 	peer.Forwarded = true
