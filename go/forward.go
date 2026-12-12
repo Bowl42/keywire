@@ -24,12 +24,16 @@ type forwarding struct {
 
 // nodeForwarded reports whether a Node carries the connection to p. Such
 // a connection neither asks for forwards nor carries them: forwarding is
-// one hop. One a relay carries may do both, so that a device that reaches
+// one hop. One a single relay carries may do both, so that a device that reaches
 // no Node directly reaches the others, and is reached, through the one it
 // relays to.
 func nodeForwarded(p Peer) bool { return p.Forwarded && !p.Relayed }
 
 func (n *Network) registerForwarding(c *Conn) {
+	// A two-site circuit terminates here. Neither end serves another hop.
+	if c.second != "" {
+		return
+	}
 	forwards := make(chan struct{}, forwardsPerConn)
 	forwarded := make(chan struct{}, forwardedPerConn)
 	c.registerService(2, func(st *mux.Stream) {

@@ -55,6 +55,9 @@ func (n *Network) dialViaPath(ctx context.Context, via *Conn, target Key, o *dia
 // which knows only the Nodes registered at it, for the id this device's
 // roster has for the Node target.
 func (n *Network) forwardTo(ctx context.Context, via *Conn, target Key) (*mux.Stream, error) {
+	if via.second != "" {
+		return nil, ErrRefused
+	}
 	request := target[:]
 	var name fmt.Stringer = target
 	if via.relay {
