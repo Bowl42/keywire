@@ -29,7 +29,7 @@ func (n *Network) carrier(key Key) *Conn {
 	defer n.mu.Unlock()
 	var best *Conn
 	for c := range n.conns {
-		if c.peer.Key != key || c.second != "" || nodeForwarded(c.peer) || !n.peerConnLocked(c) || c.sess.GoingAway() || silent(c) {
+		if c.peer.Key != key || c.second != "" || nodeForwarded(c.peer) || !n.peerConnLocked(c) || c.retiringLocked() || silent(c) {
 			continue
 		}
 		if best == nil || pathClass(c) > pathClass(best) || pathClass(c) == pathClass(best) && c.order > best.order {

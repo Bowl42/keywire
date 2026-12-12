@@ -189,10 +189,16 @@ func (n *Network) pathInUse(key Key) bool {
 	return p != nil && time.Since(p.used) < inUseFor
 }
 
+// retiringLocked includes the interval between queuing an idle release
+// and issuing GOAWAY outside the network lock.
+func (c *Conn) retiringLocked() bool {
+	return c.idleRetiring || c.sess.GoingAway()
+}
+
 // usableLocked reports whether new streams may take c: a live path to a
 // device, on which no GOAWAY went either way, that is not silent.
 func (n *Network) usableLocked(c *Conn) bool {
-	return n.peerConnLocked(c) && !c.sess.GoingAway() && !silent(c)
+	return n.peerConnLocked(c) && !c.retiringLocked() && !silent(c)
 }
 
 // classChoice is the class rule's choice among usable connections to one
@@ -284,7 +290,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 		var usable []*Conn
 		for _, c := range conns {
 			c.rtts.take(c.sess.RTTSample())
-			if !c.sess.GoingAway() && !silent(c) {
+			if !c.retiringLocked() && !silent(c) {
 				usable = append(usable, c)
 			}
 		}
@@ -340,10 +346,11 @@ func (n *Network) measurePathsOnce(now time.Time) {
 				continue
 			}
 			// The chosen one counts too, as retire counts it.
-			if !c.dialer || c == anchor || c.sess.GoingAway() || !n.alternateFor(c, false, owner) {
+			if !c.dialer || c == anchor || c.retiringLocked() || !n.alternateFor(c, false, owner) {
 				continue
 			}
 			if c != p.chosen && now.Sub(c.pathUsed) >= pr.Window+alternateIdle && c.sess.StreamCount() == 0 {
+				c.idleRetiring = true
 				release = append(release, c)
 				continue
 			}
@@ -356,7 +363,13 @@ func (n *Network) measurePathsOnce(now time.Time) {
 			explore = append(explore, x)
 		}
 	}
+	gate := n.idleReleaseGate
 	n.mu.Unlock()
+	if gate != nil {
+		for _, c := range release {
+			gate(c)
+		}
+	}
 	for _, c := range measure {
 		c.sess.Measure(2 * measureEvery)
 	}

@@ -118,6 +118,8 @@ type Conn struct {
 	// the Network's mu.
 	rtts     rttWindow
 	pathUsed time.Time
+	// idleRetiring commits this connection to GOAWAY under Network.mu.
+	idleRetiring bool
 }
 
 func newConn(path msgPath, hs *noise.Handshake, peer Peer, dialer bool, l Limits, roster *Roster, setup ...func(*Conn, *mux.Config)) *Conn {

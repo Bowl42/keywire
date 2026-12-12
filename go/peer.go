@@ -501,7 +501,7 @@ func (n *Network) retire(c *Conn) {
 		}
 		own := shared || c.dialer
 		switch {
-		case c.sess.GoingAway():
+		case c.retiringLocked():
 			// One overdue, kept only for its streams, holds them
 			// until its path comes back or KeptIdleTimeout: it must not
 			// keep a working path from being taken meanwhile.
@@ -626,7 +626,7 @@ func (n *Network) capPeer(key Key) {
 	for c := range n.conns {
 		if c.peer.Key == key && n.peerConnLocked(c) {
 			all = append(all, c)
-			if !c.sess.GoingAway() && !silent(c) {
+			if !c.retiringLocked() && !silent(c) {
 				usable = append(usable, c)
 			}
 		}

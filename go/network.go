@@ -406,6 +406,8 @@ type Network struct {
 	nextConn   uint64
 	// paths are the peers whose paths are measured, under mu.
 	paths map[Key]*pathPeer
+	// idleReleaseGate is a test barrier after selection and before GOAWAY.
+	idleReleaseGate func(*Conn)
 	// pathDials counts the dials bringing up alternates, at most
 	// maxPathDials.
 	pathDials    atomic.Int32

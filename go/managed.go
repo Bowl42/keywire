@@ -166,7 +166,8 @@ func (n *Network) probeSite(ctx context.Context, key Key, site string, transit b
 		if c.dialer && n.alternateFor(c, false, true) {
 			count++
 		}
-		if silent(c) {
+		// Count the slot until GOAWAY, but never offer a queued release.
+		if c.idleRetiring || silent(c) {
 			continue
 		}
 		if c.via == site && c.peer.Relayed && n.negotiatedManaged(c) && (c.second != "") == transit && (!transit || c.dialer) {
