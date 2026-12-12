@@ -7,6 +7,7 @@ import type { RelayHibernation } from "./session.ts";
 // must be a positive integer. The counts are over the sessions this Relay
 // holds.
 export interface RelayConfig {
+  rememberTransit?: (nonce: string) => Promise<boolean>;
   terminal?: import("./transit-policy.ts").TerminalPins;
   // domain is the signature namespace admitted by the relay.
   domain?: string;
@@ -84,6 +85,7 @@ export interface RelayConfig {
 export type Limits = Required<
   Omit<
     RelayConfig,
+    | "rememberTransit"
     | "terminal"
     | "domain"
     | "keypair"

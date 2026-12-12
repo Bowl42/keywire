@@ -24,9 +24,7 @@ export default {
     if (url.pathname === "/.well-known/keywire-transit" && req.method === "GET") {
       const pins = terminal(env);
       if (!pins || pins.host !== url.host) return new Response(null, { status: 404 });
-      return new Response(pins.manifest, {
-        headers: { "Cache-Control": "no-store", "Content-Type": "application/octet-stream" },
-      });
+      return env.RELAY_NETWORK.getByName(pins.scope).fetch(req);
     }
     if (url.pathname === "/healthz" && req.method === "GET")
       return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });

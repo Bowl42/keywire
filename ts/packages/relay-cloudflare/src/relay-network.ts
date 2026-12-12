@@ -43,9 +43,20 @@ export class RelayNetwork extends DurableObject<Env> {
   // directory, for a relay serving discovery.
   #discovery: DiscoveryService | undefined;
   #sweeping = false;
+  #terminal = false;
 
   override async fetch(req: Request): Promise<Response> {
     const path = new URL(req.url).pathname;
+    if (path === "/.well-known/keywire-transit" && req.method === "GET") {
+      const pins = terminal(this.env);
+      if (!pins || pins.host !== new URL(req.url).host) return new Response(null, { status: 404 });
+      await this.#ready(pins.scope);
+      if (!this.#terminal || this.#network !== pins.scope || Date.now() >= pins.expires)
+        return new Response(null, { status: 404 });
+      return new Response(pins.manifest, {
+        headers: { "Cache-Control": "no-store", "Content-Type": "application/octet-stream" },
+      });
+    }
     const network = urlNetwork(path);
     if (network === "") return new Response("no network\n", { status: 400 });
     const transit = req.headers.get("Sec-WebSocket-Protocol") === TRANSIT;
@@ -70,6 +81,7 @@ export class RelayNetwork extends DurableObject<Env> {
     if (transit) {
       // Active circuits cannot hibernate or restore cipher state.
       const path = new SocketPath(server, () => {}, true);
+      server.binaryType = "arraybuffer";
       server.accept();
       server.addEventListener("message", (e) => path.message(e.data));
       server.addEventListener("close", () => path.ended("closed"));
@@ -179,8 +191,11 @@ export class RelayNetwork extends DurableObject<Env> {
       pins.scope === network &&
       pins.key.every((v, i) => v === keypair.publicKey[i]) &&
       (await this.#pin(pins.generation, Array.from(pins.id).join(".")));
+    this.#terminal = !!enabled;
     const relay = new Relay({
-      ...(enabled ? { terminal: pins } : {}),
+      ...(enabled
+        ? { terminal: pins, rememberTransit: (nonce: string) => this.#remember(nonce) }
+        : {}),
       domain: s.domain,
       keypair,
       networks: [id],
@@ -219,6 +234,26 @@ export class RelayNetwork extends DurableObject<Env> {
       } satisfies Attachment);
     } catch {
       // The socket closed meanwhile.
+    }
+  }
+
+  // Sixteen bounded buckets keep spent tickets across hibernation.
+  // Serialize read-modify-write per bucket. Conflicting admission can retry.
+  readonly #writing = new Set<string>();
+  async #remember(nonce: string) {
+    const slot = `transit-nonce-${nonce[0]}`;
+    if (this.#writing.has(slot)) return false;
+    this.#writing.add(slot);
+    try {
+      const old = await this.ctx.storage.get<[string, number][]>(slot);
+      const now = Date.now();
+      const live = (old ?? []).filter(([, expiry]) => expiry > now);
+      if (live.length >= 256 || live.some(([id]) => id === nonce)) return false;
+      live.push([nonce, now + 30000]);
+      await this.ctx.storage.put(slot, live);
+      return true;
+    } finally {
+      this.#writing.delete(slot);
     }
   }
 

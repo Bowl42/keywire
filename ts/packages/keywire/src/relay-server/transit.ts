@@ -190,6 +190,15 @@ export class Terminal {
         target.incoming--;
         this.#active.delete(nonce);
       };
+      if (this.#cfg.rememberTransit) {
+        requireTransit(await this.#cfg.rememberTransit(nonce));
+        requireTransit(
+          !closed &&
+            this.enabled(p.scope) &&
+            this.#core.node(p.scope, node) === target &&
+            validTicket(t),
+        );
+      }
       stream = openServiceStream(target.conn, 11);
       stream.keep();
       requireTransit(
