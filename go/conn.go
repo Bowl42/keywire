@@ -166,8 +166,22 @@ func newConn(path msgPath, hs *noise.Handshake, peer Peer, dialer bool, l Limits
 	// session.
 	c.sess = mux.Prepare(rec, cfg)
 	c.sess.Start()
+	if h := connStarted.Load(); h != nil {
+		(*h)(c)
+	}
 	return c
 }
+
+// withOrigin records the configured origins a dialed or accepted connection
+// came through. It runs before the read loop starts, so via and second are
+// immutable from the moment the connection is published.
+func withOrigin(via, second string) func(*Conn, *mux.Config) {
+	return func(c *Conn, _ *mux.Config) { c.via, c.second = via, second }
+}
+
+// connStarted is a test seam: it runs once a connection's read loop has
+// started, before newConn returns. Production never sets it.
+var connStarted atomic.Pointer[func(*Conn)]
 
 // Peer is the device at the other end.
 func (c *Conn) Peer() Peer {

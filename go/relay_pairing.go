@@ -76,7 +76,5 @@ func (n *Network) relayPairing(carrier *Conn, st *mux.Stream, knock bool) (resul
 		return nil
 	}
 	peer.Forwarded, peer.Relayed = true, true
-	c := n.acceptedConn(path, hs, peer)
-	c.via = carrier.via
-	return n.track(c, true)
+	return n.track(n.acceptedConn(path, hs, peer, withOrigin(carrier.via, "")), true)
 }

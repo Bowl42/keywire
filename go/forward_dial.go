@@ -116,13 +116,12 @@ func (n *Network) dialForwarded(ctx context.Context, via *Conn, st *mux.Stream, 
 	peer := n.cfg.Roster.peer(target)
 	peer.Forwarded = true
 	peer.Relayed = via.relay
-	c := newConn(path, hs, peer, true, n.cfg.Limits, n.cfg.Roster, n.setupConn)
-	if via.relay {
-		c.via = via.via
-	} else {
+	origin := via.via
+	if !via.relay {
 		key := via.Peer().Key
-		c.via = hex.EncodeToString(key[:])
+		origin = hex.EncodeToString(key[:])
 	}
+	c := newConn(path, hs, peer, true, n.cfg.Limits, n.cfg.Roster, withOrigin(origin, ""), n.setupConn)
 	c = n.track(c, false)
 	if c == nil {
 		return nil, ErrClosed

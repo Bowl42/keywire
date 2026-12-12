@@ -72,8 +72,7 @@ func (n *Network) PairRelay(ctx context.Context, url string, node NodeID, remote
 	}
 	peer := n.cfg.Roster.peer(remote)
 	peer.Forwarded, peer.Relayed = true, true
-	c := newConn(path, phs, peer, true, n.cfg.Limits, n.cfg.Roster, n.setupConn)
-	c.via = url
+	c := newConn(path, phs, peer, true, n.cfg.Limits, n.cfg.Roster, withOrigin(url, ""), n.setupConn)
 	if c = n.track(c, false); c == nil {
 		return nil, ErrClosed
 	}

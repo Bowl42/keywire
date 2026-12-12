@@ -81,12 +81,16 @@ func guestShare(encoded []byte, network NetworkID, grantee Grantee, node Key, ds
 	return &wire, nil
 }
 
-func dialGuestPath(ctx context.Context, path msgPath, cfg Config, network NetworkID, node Key, share *wirepb.Token, relayed bool) (*Conn, error) {
+func dialGuestPath(ctx context.Context, path msgPath, cfg Config, network NetworkID, node Key, share *wirepb.Token, relayed bool, origin ...string) (*Conn, error) {
 	hs, err := dialGuestHandshake(ctx, path, cfg, network, node, share)
 	if err != nil {
 		return nil, err
 	}
-	setup := []func(*Conn, *mux.Config){func(c *Conn, mc *mux.Config) { c.mode = cfg.Compression; cfg.observeConn(c, mc) }}
+	via, second := "", ""
+	if len(origin) == 2 {
+		via, second = origin[0], origin[1]
+	}
+	setup := []func(*Conn, *mux.Config){withOrigin(via, second), func(c *Conn, mc *mux.Config) { c.mode = cfg.Compression; cfg.observeConn(c, mc) }}
 	if share != nil {
 		setup = append(setup, withGuestExtensions(cfg.Limits.ExtensionStreams))
 	}

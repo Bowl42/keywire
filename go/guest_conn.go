@@ -7,8 +7,8 @@ import (
 	"github.com/Bowl42/keywire/go/internal/noise"
 )
 
-func (n *Network) acceptedConn(path msgPath, hs *noise.Handshake, peer Peer) *Conn {
-	c := newConn(path, hs, peer, false, n.cfg.Limits, n.cfg.Roster, n.setupConn, func(c *Conn, cfg *mux.Config) {
+func (n *Network) acceptedConn(path msgPath, hs *noise.Handshake, peer Peer, origin ...func(*Conn, *mux.Config)) *Conn {
+	c := newConn(path, hs, peer, false, n.cfg.Limits, n.cfg.Roster, append(origin, n.setupConn, func(c *Conn, cfg *mux.Config) {
 		if peer.Role != RoleGuest {
 			return
 		}
@@ -32,7 +32,7 @@ func (n *Network) acceptedConn(path msgPath, hs *noise.Handshake, peer Peer) *Co
 				}()
 			}
 		}
-	})
+	})...)
 	// The guest roster its handshake held is the connection's until it
 	// closes.
 	if peer.Guest != nil && peer.Guest.roster != nil {

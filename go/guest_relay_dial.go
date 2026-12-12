@@ -76,14 +76,10 @@ func dialGuestRelay(ctx context.Context, url string, s NetworkID, node Key, toke
 	if err != nil {
 		return nil, err
 	}
-	c, err := dialGuestRelayPath(ctx, ws, cfg, s, node, &wire, t, inviteKey)
-	if err == nil {
-		c.via = url
-	}
-	return c, err
+	return dialGuestRelayPath(ctx, ws, cfg, s, node, &wire, t, inviteKey, url)
 }
 
-func dialGuestRelayPath(ctx context.Context, path msgPath, cfg Config, s NetworkID, node Key, wire *wirepb.Token, t Token, inviteKey ed25519.PrivateKey) (*Conn, error) {
+func dialGuestRelayPath(ctx context.Context, path msgPath, cfg Config, s NetworkID, node Key, wire *wirepb.Token, t Token, inviteKey ed25519.PrivateKey, origin ...string) (*Conn, error) {
 	hs, err := dialGuestRelayHandshake(ctx, path, cfg, s, wire, inviteKey)
 	if err != nil {
 		_ = path.Close()
@@ -118,7 +114,11 @@ func dialGuestRelayPath(ctx context.Context, path msgPath, cfg Config, s Network
 	}
 	// It carries a whole connection.
 	st.Keep()
-	c, err := dialGuestPath(ctx, newFramedStream(st), cfg, s, node, share, true)
+	url := ""
+	if len(origin) > 0 {
+		url = origin[0]
+	}
+	c, err := dialGuestPath(ctx, newFramedStream(st), cfg, s, node, share, true, url, "")
 	if err != nil {
 		return nil, err
 	}

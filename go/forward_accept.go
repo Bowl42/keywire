@@ -71,16 +71,13 @@ func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release fu
 	}
 	peer.Forwarded = true
 	peer.Relayed = carrier.relay
-	c := n.acceptedConn(path, hs, peer)
-	if carrier.relay {
-		c.via = carrier.via
-	} else {
+	via, second := carrier.via, ""
+	if !carrier.relay {
 		key := carrier.Peer().Key
-		c.via = hex.EncodeToString(key[:])
+		via = hex.EncodeToString(key[:])
 	}
 	if transit {
-		c.via = n.cfg.Transit.First.URL
-		c.second = carrier.via
+		via, second = n.cfg.Transit.First.URL, carrier.via
 	}
-	return n.track(c, true)
+	return n.track(n.acceptedConn(path, hs, peer, withOrigin(via, second)), true)
 }

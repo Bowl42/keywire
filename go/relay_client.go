@@ -149,9 +149,8 @@ func (n *Network) dialRelay(ctx context.Context, url string) (result *Conn, resu
 		_ = ws.Close()
 		return nil, err
 	}
-	c := newConn(ws, hs, Peer{Key: Key(hs.RemoteStatic())}, true, n.cfg.Limits, nil, func(c *Conn, cfg *mux.Config) { n.observeConn(c, cfg) })
+	c := newConn(ws, hs, Peer{Key: Key(hs.RemoteStatic())}, true, n.cfg.Limits, nil, withOrigin(url, ""), func(c *Conn, cfg *mux.Config) { n.observeConn(c, cfg) })
 	c.relay = true
-	c.via = url
 	if c.observer != nil {
 		c.since = time.Now()
 		c.upObserved()

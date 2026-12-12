@@ -55,11 +55,9 @@ func DialAnonymousTransit(ctx context.Context, app string, route Corridor, node 
 	if err != nil {
 		return nil, err
 	}
-	conn, err := dialGuestPath(ctx, path, cfg, route.Network, node, wire, true)
+	conn, err := dialGuestPath(ctx, path, cfg, route.Network, node, wire, true, route.First.URL, route.Last.URL)
 	if err != nil {
 		_ = path.Close()
-	} else {
-		conn.via, conn.second = route.First.URL, route.Last.URL
 	}
 	return conn, err
 }
@@ -90,8 +88,7 @@ func (n *Network) dialTransit(ctx context.Context, node NodeID, key Key) error {
 	}
 	peer := cfg.Roster.peer(key)
 	peer.Forwarded, peer.Relayed = true, true
-	c := newConn(path, hs, peer, true, cfg.Limits, cfg.Roster, n.setupConn)
-	c.via, c.second = route.First.URL, route.Last.URL
+	c := newConn(path, hs, peer, true, cfg.Limits, cfg.Roster, withOrigin(route.First.URL, route.Last.URL), n.setupConn)
 	if n.track(c, false) == nil {
 		return ErrClosed
 	}
