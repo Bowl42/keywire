@@ -23,6 +23,7 @@ for await (const line of input) {
   const relay = new Relay({
     keypair,
     networks: [network],
+    ...(config.forwardsPerNode ? { forwardsPerNode: config.forwardsPerNode } : {}),
     terminal: {
       binding: bytes(config.binding),
       manifest: new Uint8Array(manifest),
