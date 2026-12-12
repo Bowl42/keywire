@@ -275,7 +275,9 @@ type Config struct {
 	hostSecret   *hostSecret
 	guestPending chan struct{}
 	guestStarted func()
-	guestEpoch   func() uint64
+	// Set only on the handshake-local copy for a delivered circuit.
+	transitTarget bool
+	guestEpoch    func() uint64
 	// Invites returns the open invites, at most MaxInvites with distinct
 	// nonzero IDs and distinct secrets, or none when no device may pair
 	// with one. It is read once per pairing, when its first message

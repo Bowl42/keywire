@@ -144,8 +144,12 @@ func (r *Roster) Records() [][]byte {
 // leaves a connected member no longer admitted has taken effect when
 // Apply returns, as for Grant.
 func (r *Roster) Apply(envs [][]byte) (ApplyResult, error) {
+	return r.applyCredentials(envs, nil)
+}
+
+func (r *Roster) applyCredentials(envs [][]byte, requiredOwner *Key) (ApplyResult, error) {
 	r.mu.Lock()
-	result, err := r.apply(envs)
+	result, err := r.apply(envs, requiredOwner)
 	watchers := r.notifications(result.Changed && err == nil)
 	r.mu.Unlock()
 	for _, changed := range watchers {
@@ -156,15 +160,23 @@ func (r *Roster) Apply(envs [][]byte) (ApplyResult, error) {
 
 // apply saves a replacement before publishing it. The core only replaces state;
 // it never mutates the records, maps or slices shared with this shallow copy.
-func (r *Roster) apply(envs [][]byte) (ApplyResult, error) {
+func (r *Roster) apply(envs [][]byte, requiredOwner *Key) (ApplyResult, error) {
 	next := *r.state
-	result, err := next.Apply(envs, r.now())
+	now := r.now()
+	result, err := next.Apply(envs, now)
 	out := ApplyResult{Changed: result.Changed, Results: make([]InputResult, len(result.Results))}
 	for i, in := range result.Results {
 		out.Results[i] = InputResult{in.Accepted, ApplyCode(in.Code), in.Changed}
 	}
 	if err != nil {
 		return out, err
+	}
+	// Check the exact candidate state under the same lock as Save. A
+	// refused transit handshake must publish neither records nor events.
+	if requiredOwner != nil {
+		if role, _, ok := next.Admit(*requiredOwner, now); !ok || role != roster.RoleOwner {
+			return ApplyResult{}, errHandshake
+		}
 	}
 	if !out.Changed {
 		return out, nil

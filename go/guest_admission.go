@@ -14,6 +14,11 @@ func admitGuest(cfg Config, hello *wirepb.GuestHello, key Key, now time.Time) (P
 	if !ok {
 		return Peer{}, errHandshake
 	}
+	// A transit guest must already have an anonymous share. Check the
+	// shape before any roster holds, grant callbacks or success reply.
+	if cfg.transitTarget && (hello.GetShare() == nil || len(hello.GetNetwork()) != 0) {
+		return Peer{}, errHandshake
+	}
 	if cfg.AnonymousGuestsOnly && len(hello.GetNetwork()) != 0 {
 		return Peer{}, errHandshake
 	}

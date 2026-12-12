@@ -122,7 +122,7 @@ func (r *Roster) Grant(s Signer, g Grant) error {
 		r.mu.Unlock()
 		return err
 	}
-	result, err := r.apply([][]byte{env})
+	result, err := r.apply([][]byte{env}, nil)
 	// Retention can discard a redundant tombstone without keeping its sequence.
 	if err == nil && result.Results[0].Accepted {
 		r.issued[s.Public()] = p.Seq

@@ -62,14 +62,11 @@ func (n *Network) forwardHandshakePath(st *mux.Stream, carrier *Conn, release fu
 	}
 	cfg := n.cfg
 	cfg.guestStarted = release
+	cfg.transitTarget = transit
 	cfg.guestEpoch = n.guestRevocation
 	hs, peer, err := acceptDevice(ctx, path, cfg, first[headerSize:], first[1])
 	if err != nil {
 		failure = err
-		return nil
-	}
-	if transit && peer.Role != RoleOwner && (peer.Guest == nil || !peer.Guest.shared || !peer.Grantee().Anonymous) {
-		releaseGuest(cfg, peer)
 		return nil
 	}
 	peer.Forwarded = true

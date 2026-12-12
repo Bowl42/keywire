@@ -201,12 +201,16 @@ func acceptIK(ctx context.Context, path msgPath, cfg Config, msg []byte) (*noise
 		return nil, Peer{}, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 	}
 	if peer.Role == 0 && len(credentials.Records) != 0 {
-		if _, err := cfg.Roster.Apply(credentials.Records); err != nil {
+		var requiredOwner *Key
+		if cfg.transitTarget {
+			requiredOwner = &peer.Key
+		}
+		if _, err := cfg.Roster.applyCredentials(credentials.Records, requiredOwner); err != nil {
 			return nil, Peer{}, err
 		}
 		peer = cfg.Roster.peer(peer.Key)
 	}
-	if peer.Role == 0 {
+	if peer.Role == 0 || cfg.transitTarget && peer.Role != RoleOwner {
 		return nil, Peer{}, fmt.Errorf("%w: %s not admitted", handshakeError(ctx, observe.ClassRefused, errHandshake), peer.Key)
 	}
 	local := cfg.features()
