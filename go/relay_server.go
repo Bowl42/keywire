@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -93,7 +94,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.workers.Add(1)
 	r.mu.Unlock()
 	defer r.workers.Done()
-	if req.Header.Get("Sec-WebSocket-Protocol") == transitProtocol || req.URL.Path == transitCapabilities {
+	if offersTransit(req.Header) || req.URL.Path == transitCapabilities {
 		r.serveTransit(w, req)
 		return
 	}
@@ -110,6 +111,19 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	defer r.remove(session)
 	r.wait(session, req.Context())
+}
+
+// An explicit transit offer must never fall through to ordinary relay
+// handling, even when both protocols occur in the same upgrade request.
+func offersTransit(h http.Header) bool {
+	for _, field := range h.Values("Sec-WebSocket-Protocol") {
+		for token := range strings.SplitSeq(field, ",") {
+			if strings.Trim(token, " \t") == transitProtocol {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *Relay) accept(w http.ResponseWriter, req *http.Request, from netip.Addr) *relaySession {
