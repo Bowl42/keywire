@@ -645,6 +645,7 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 			if p.chosen == nil {
 				p.chosen = cur
 			}
+			p.guardUntil = time.Now().Add(time.Minute)
 		}
 	}
 	n.nextConn++

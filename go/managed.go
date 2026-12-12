@@ -89,10 +89,10 @@ func (n *Network) PreferRelay(key Key, current, next uint64, until time.Time) bo
 		}
 	}
 	now := time.Now()
-	if n.managed(cur) && cur.id == current && cur.peer.Relayed && until.After(now) && until.Sub(now) <= time.Minute {
+	p := n.paths[key]
+	if p != nil && now.Sub(p.used) < inUseFor && n.managed(cur) && cur.id == current && cur.peer.Relayed && until.After(now) && until.Sub(now) <= time.Minute {
 		for c := range n.conns {
 			if c.id == next && c.peer.Key == key && c.peer.Node == node && n.managed(c) && c.peer.Relayed && n.usableLocked(c) && slices.Contains(sites, c.via) {
-				p := n.pathPeerLocked(key)
 				p.chosen, p.rival, p.lease = c, nil, until
 				c.pathUsed = now
 				n.mu.Unlock()

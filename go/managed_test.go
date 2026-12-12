@@ -40,7 +40,22 @@ func TestManagedRelayStreams(t *testing.T) {
 				t.Fatal("missing owner")
 			}
 			ctx := testCtx(t)
-			c, err := a.dialRelayed(ctx, sites[0], node)
+			var c *Conn
+			var err error
+			if modern {
+				reverse, _ := b.cfg.Roster.NodeOf(f.a.kp.Public)
+				original, e := b.dialRelayed(ctx, sites[0], reverse)
+				if e != nil {
+					t.Fatal(e)
+				}
+				waitFor(t, "remote path", func() bool { return a.primary(key) != nil })
+				c = a.primary(key)
+				if b.PreferRelay(f.a.kp.Public, original.id, original.id, time.Now().Add(10*time.Second)) {
+					t.Fatal("idle lease")
+				}
+			} else {
+				c, err = a.dialRelayed(ctx, sites[0], node)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -65,6 +80,10 @@ func TestManagedRelayStreams(t *testing.T) {
 			}
 			if err = a.ProbeRelay(ctx, key, sites[1]); err != nil {
 				t.Fatal(err)
+			}
+			b.measurePathsOnce(time.Now())
+			if cur := b.primary(f.a.kp.Public); cur == nil || cur.via != sites[0] || cur.sess.GoingAway() {
+				t.Fatal("probe displaced remote incumbent")
 			}
 			paths := a.RelayCandidates(key)
 			if len(paths) != 2 {

@@ -148,6 +148,7 @@ type pathPeer struct {
 	chosen       *Conn
 	lease        time.Time
 	testingRelay bool
+	guardUntil   time.Time
 	// rival has been measured clearly faster than the one in use since
 	// rivalSince.
 	rival      *Conn
@@ -279,7 +280,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 		}
 		inUse := now.Sub(p.used) < inUseFor
 		p.expire(now)
-		if p.chosen != nil && (!inUse || !slices.Contains(usable, p.chosen)) {
+		if p.chosen != nil && (!inUse && !now.Before(p.guardUntil) || !slices.Contains(usable, p.chosen)) {
 			// Unused for long, the choice lapses and the alternates idle
 			// out; a peer in use again looks for them at once.
 			if !inUse {

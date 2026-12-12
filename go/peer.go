@@ -527,6 +527,12 @@ func (n *Network) retire(c *Conn) {
 	if best != nil {
 		var retiring, kept []*Conn
 		inUse := n.pathInUse(key)
+		n.mu.Lock()
+		var incumbent *Conn
+		if p := n.paths[key]; p != nil && time.Now().Before(p.guardUntil) {
+			incumbent = p.chosen
+		}
+		n.mu.Unlock()
 		for _, other := range mine {
 			switch {
 			case other == best:
@@ -537,7 +543,7 @@ func (n *Network) retire(c *Conn) {
 				if !other.dialer {
 					break
 				}
-				if inUse {
+				if inUse || other == incumbent {
 					kept = append(kept, other)
 				} else {
 					retiring = append(retiring, other)
