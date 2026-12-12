@@ -184,11 +184,17 @@ func TestTransitOwner(t *testing.T) {
 			if aSite.DrainTransit() != 2 || route.check(ctx, false) == nil {
 				t.Fatal("drain left site advertised")
 			}
+			if s.Route() != held || out.Route() != promoted {
+				t.Fatal("route changed while the site drained")
+			}
 			if !a.PreferRelay(key, primary.id, next, time.Now().Add(time.Minute)) {
 				t.Fatal("second promotion")
 			}
 			_ = a.primary(key).Close()
 			waitFor(t, "fallback after circuit loss", func() bool { return a.primary(key) == primary })
+			if s.Route() != held || out.Route() != promoted {
+				t.Fatal("route changed after the rollback")
+			}
 			_ = primary.Close()
 			waitForwardClosed(t, primary, out.conn)
 			if s.Route() != held || out.Route() != promoted {

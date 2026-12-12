@@ -205,3 +205,29 @@ func TestChannelRoute(t *testing.T) {
 		t.Fatal(got, ok)
 	}
 }
+
+func TestChannelRouteServerSide(t *testing.T) {
+	node := openState(t, Options{})
+	seen := make(chan keywire.StreamRoute, 1)
+	must(node.HandleChannel("route", func(ctx context.Context, _ keywire.Peer, _ []byte, ch Channel) error {
+		r, ok := ChannelRoute(ch)
+		if !ok {
+			r = keywire.StreamRoute{}
+		}
+		seen <- r
+		return ch.Send(ctx, []byte{1})
+	}, Nodes))
+	p := newNodePair(t, node)
+	ctx := testCtx(t)
+	ch, err := p.cl.OpenChannel(ctx, "route", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ch.Recv(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := <-seen
+	if r.ConnID == 0 || r.Kind != "direct" || r.Via != "" || r.Second != "" {
+		t.Fatal(r)
+	}
+}
