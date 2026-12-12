@@ -137,7 +137,7 @@ func (n *Network) probeSite(ctx context.Context, key Key, site string, transit b
 		if c.peer.Key != key || !n.usableLocked(c) {
 			continue
 		}
-		if c.via == site && (c.second != "") == transit {
+		if c.via == site && (c.second != "") == transit && (!transit || c.dialer && n.managed(c)) {
 			n.mu.Unlock()
 			return nil
 		}

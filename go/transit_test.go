@@ -2,8 +2,11 @@ package keywire
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
+	"net"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -60,6 +63,14 @@ func TestTransitOwner(t *testing.T) {
 			a, b := start(f.a, true), start(f.b, modern)
 			key := f.b.kp.Public
 			node, _ := a.cfg.Roster.NodeOf(key)
+			reverseNode, _ := b.cfg.Roster.NodeOf(f.a.kp.Public)
+			if modern {
+				waitFor(t, "delivery consent", func() bool {
+					bSite.mu.Lock()
+					defer bSite.mu.Unlock()
+					return bSite.nodes[relayNode{testNetwork, node}].transit && bSite.nodes[relayNode{testNetwork, reverseNode}].transit
+				})
+			}
 			ctx := testCtx(t)
 			primary, err := a.dialRelayed(ctx, sites[0], node)
 			if err != nil {
@@ -134,6 +145,28 @@ func TestTransitOwner(t *testing.T) {
 					t.Fatal(active)
 				}
 			}
+			reverse := f.a.kp.Public
+			b.pathUsed(reverse)
+			if err = b.ProbeTransit(ctx, reverse); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, p := range b.RelayCandidates(reverse) {
+				if p.Second == sites[1] {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("inbound circuit blocked local probe")
+			}
+			if aSite.DrainTransit() != 2 || route.check(ctx, false) == nil {
+				t.Fatal("drain left site advertised")
+			}
+			if !a.PreferRelay(key, primary.id, next, time.Now().Add(time.Minute)) {
+				t.Fatal("second promotion")
+			}
+			_ = a.primary(key).Close()
+			waitFor(t, "fallback after circuit loss", func() bool { return a.primary(key) == primary })
 		})
 	}
 }
@@ -147,7 +180,12 @@ func TestTransitGuest(t *testing.T) {
 		cfg.Relays = func() []string { return []string{route.Last.URL} }
 		cfg.GuestRosters, cfg.OnGuestRosterError, cfg.AnonymousGuestsOnly = nil, nil, true
 	})
-	waitFor(t, "guest destination", func() bool { return relayConn(f.node, route.Last.URL) != nil })
+	waitFor(t, "guest destination", func() bool {
+		last.mu.Lock()
+		defer last.mu.Unlock()
+		s := last.nodes[relayNode{route.Network, NodeID{90}}]
+		return s != nil && s.transit
+	})
 	dial := func(seed byte) (*Conn, error) {
 		anon := guestKey(seed)
 		share, err := f.node.SignShare([16]byte{seed}, Grantee{ID: [32]byte(anon.Public), Anonymous: true}, []byte("grant"), time.Time{})
@@ -156,6 +194,22 @@ func TestTransitGuest(t *testing.T) {
 		}
 		return DialAnonymousTransit(testCtx(t), testApp, route, f.cfg.Keypair.Public, anon, share)
 	}
+	// Pairing uses a separate quota even if all pairing slots are occupied.
+	last.mu.Lock()
+	var pairs []*relaySession
+	for range last.cfg.GuestSessionsPerGrantee {
+		s := &relaySession{network: route.Network, conn: &Conn{peer: Peer{Role: RoleGuest, Guest: &GuestPeer{pairing: true, Anonymous: true}}}}
+		last.sessions[s] = struct{}{}
+		pairs = append(pairs, s)
+	}
+	last.mu.Unlock()
+	defer func() {
+		last.mu.Lock()
+		for _, s := range pairs {
+			delete(last.sessions, s)
+		}
+		last.mu.Unlock()
+	}()
 	for _, i := range []byte{72, 73} {
 		c, err := dial(i)
 		if err != nil {
@@ -189,5 +243,22 @@ func TestTransitCapabilities(t *testing.T) {
 	route.First.URL = "ws" + old.URL[4:]
 	if route.check(testCtx(t), false) == nil {
 		t.Fatal("legacy relay opted in")
+	}
+}
+
+func TestTransitStopReading(t *testing.T) {
+	a, b := net.Pipe()
+	defer func() { _ = b.Close() }()
+	l := &transitLink{path: newFramedStream(a), credit: make(chan struct{}, 2), done: make(chan struct{})}
+	for range 2 {
+		if err := l.takeCredit(time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.takeCredit(time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if _, err := b.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal("credit timeout left peer open", err)
 	}
 }

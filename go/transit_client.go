@@ -9,9 +9,8 @@ import (
 )
 
 func (c Corridor) open(ctx context.Context, local Keypair, node NodeID, h *wirepb.RelayHello) (msgPath, error) {
-	if err := c.check(ctx, true); err != nil {
-		return nil, err
-	}
+	// A verifies B before dialing it. The caller independently requires
+	// B's pinned IK response inside that circuit.
 	t, err := ticket(node, local.Public, h.Guest != nil)
 	if err != nil {
 		return nil, err
@@ -26,7 +25,7 @@ func (c Corridor) open(ctx context.Context, local Keypair, node NodeID, h *wirep
 		_ = a.Close()
 		return nil, err
 	}
-	b, err := linkHandshake(ctx, newFramedStream(a), c, local, transitProof, &t, true)
+	b, err := linkHandshake(ctx, nestedPath{newFramedStream(a)}, c, local, transitProof, &t, true)
 	if err == nil {
 		err = b.prove(ctx, h)
 	}

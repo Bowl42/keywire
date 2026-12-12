@@ -19,6 +19,23 @@ const (
 	transitProof
 )
 
+// Coalesce the nested header and ciphertext into one outer credit.
+type nestedPath struct{ *framedStream }
+
+func (p nestedPath) Write(ctx context.Context, b []byte) error {
+	if len(b) > transitChunk-4 {
+		return ErrRefused
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	msg := make([]byte, 4+len(b))
+	binary.BigEndian.PutUint32(msg, uint32(len(b)))
+	copy(msg[4:], b)
+	_, err := p.stream.Write(msg)
+	return err
+}
+
 const transitChunk = 16 << 10
 
 // A fresh circuit ticket is identical on all three authenticated links.
@@ -106,7 +123,11 @@ func linkHandshake(ctx context.Context, path msgPath, c Corridor, local Keypair,
 		}
 	}
 	send, recv := h.Ciphers()
-	l := &transitLink{path: path, hs: h, send: send, recv: recv, done: make(chan struct{}), in: make(chan []byte, 2), owed: make(chan struct{}, 2), credit: make(chan struct{}, 2)}
+	chunk := transitChunk
+	if stage == transitProof {
+		chunk -= 20
+	}
+	l := &transitLink{chunk: chunk, path: path, hs: h, send: send, recv: recv, done: make(chan struct{}), in: make(chan []byte, 2), owed: make(chan struct{}, 2), credit: make(chan struct{}, 2)}
 	go l.receive()
 	return l, nil
 }
@@ -114,6 +135,7 @@ func linkHandshake(ctx context.Context, path msgPath, c Corridor, local Keypair,
 // Two frames of initial credit per direction. Reads return a frame's
 // credit only after the consumer has taken the entire frame.
 type transitLink struct {
+	chunk        int
 	path         msgPath
 	hs           *noise.Handshake
 	send, recv   *noise.Cipher
@@ -169,15 +191,31 @@ func (l *transitLink) frame(data []byte) error {
 	defer cancel()
 	return l.path.Write(ctx, b)
 }
+func (l *transitLink) takeCredit(timeout time.Duration) error {
+	select {
+	case l.credit <- struct{}{}:
+		return nil
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		_ = l.Close()
+		return context.DeadlineExceeded
+	case <-l.done:
+		return io.ErrClosedPipe
+	case l.credit <- struct{}{}:
+		return nil
+	}
+}
 func (l *transitLink) Write(b []byte) (int, error) {
 	total := 0
 	for len(b) > 0 {
-		select {
-		case <-l.done:
-			return total, io.ErrClosedPipe
-		case l.credit <- struct{}{}:
+		if err := l.takeCredit(30 * time.Second); err != nil {
+			return total, err
 		}
-		n := min(len(b), transitChunk)
+		n := min(len(b), l.chunk)
 		if err := l.frame(b[:n]); err != nil {
 			_ = l.Close()
 			return total, err

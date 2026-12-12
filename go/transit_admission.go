@@ -13,8 +13,9 @@ import (
 )
 
 type transitState struct {
-	active map[[16]byte]transitSlot
-	recent map[[16]byte]time.Time
+	draining bool
+	active   map[[16]byte]transitSlot
+	recent   map[[16]byte]time.Time
 }
 
 type transitSlot struct {
@@ -31,7 +32,7 @@ func (r *Relay) reserve(t transitTicket, p Peer) (*relaySession, func(), error) 
 	route := r.cfg.Transit.Route
 	n := route.Network
 	isGuest := t[72] == 1
-	if r.closed || !t.valid(now) || p.Key != t.caller() || !r.allowed(n) {
+	if r.closed || r.transit.draining || !t.valid(now) || p.Key != t.caller() || !r.allowed(n) {
 		return nil, nil, ErrRefused
 	}
 	if isGuest {
@@ -71,6 +72,9 @@ func (r *Relay) reserve(t transitTicket, p Peer) (*relaySession, func(), error) 
 	var total, network, anonymous, transits, principal, destination int
 	for s := range r.sessions {
 		peer := s.conn.Peer()
+		if peer.Guest != nil && peer.Guest.pairing {
+			continue
+		}
 		if (peer.Role == RoleGuest) != isGuest {
 			continue
 		}
@@ -150,8 +154,29 @@ func (l *transitLink) prove(ctx context.Context, hello *wirepb.RelayHello) error
 	return l.status()
 }
 
+type transitSink struct {
+	dst     io.Writer
+	abort   func()
+	timeout time.Duration
+	idle    *time.Timer
+	limit   time.Duration
+}
+
+func (s transitSink) Write(p []byte) (int, error) {
+	timer := time.AfterFunc(s.timeout, s.abort)
+	defer timer.Stop()
+	n, err := s.dst.Write(p)
+	if n > 0 {
+		s.idle.Reset(s.limit)
+	}
+	return n, err
+}
+
 func (r *Relay) pipeCircuit(t transitTicket, a, b io.ReadWriteCloser) {
 	closeBoth := sync.OnceFunc(func() { _ = a.Close(); _ = b.Close() })
+	limit := min(90*time.Second, r.cfg.KeptIdleTimeout)
+	idle := time.AfterFunc(limit, closeBoth)
+	defer idle.Stop()
 	var wg sync.WaitGroup
 	var counts [2]int64
 	for i := range 2 {
@@ -161,7 +186,7 @@ func (r *Relay) pipeCircuit(t transitTicket, a, b io.ReadWriteCloser) {
 		}
 		wg.Go(func() {
 			defer closeBoth()
-			counts[i], _ = io.CopyBuffer(dst, io.LimitReader(src, 1<<30), make([]byte, transitChunk))
+			counts[i], _ = io.CopyBuffer(transitSink{dst, closeBoth, 30 * time.Second, idle, limit}, io.LimitReader(src, 1<<30), make([]byte, transitChunk))
 		})
 	}
 	wg.Wait()

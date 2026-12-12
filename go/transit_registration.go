@@ -12,7 +12,7 @@ import (
 func (r *Relay) registerTransit(s *relaySession) func(*mux.Stream) {
 	return func(st *mux.Stream) {
 		r.mu.Lock()
-		if r.closed || s.registering || s.transit {
+		if r.closed || r.transit.draining || s.registering || s.transit {
 			r.mu.Unlock()
 			st.Reset(CodeCancel)
 			return
@@ -38,19 +38,41 @@ func (r *Relay) registerTransit(s *relaySession) func(*mux.Stream) {
 		}()
 	}
 }
-func (n *Network) registerTransitTarget(parent context.Context, c *Conn) {
+func (n *Network) registerTransitTarget(c *Conn) {
 	route := n.cfg.Transit
 	if route == nil || !n.isOwner() || route.Network != n.cfg.Network || c.via != route.Last.URL || c.peer.Key != route.Last.Noise {
 		return
 	}
+	go func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-c.Done():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		delay := 15 * time.Second
+		for !n.registerCircuit(ctx, c, *route) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			delay = min(5*time.Minute, 2*delay)
+		}
+	}()
+}
+func (n *Network) registerCircuit(parent context.Context, c *Conn, route Corridor) bool {
 	ctx, cancel := context.WithTimeout(parent, serviceTimeout)
 	defer cancel()
 	if route.check(ctx, true) != nil {
-		return
+		return false
 	}
 	st, err := c.openServiceStream(ctx, transitRegistration)
 	if err != nil {
-		return
+		return false
 	}
 	stop := context.AfterFunc(ctx, func() { st.Reset(CodeCancel) })
 	defer stop()
@@ -58,10 +80,12 @@ func (n *Network) registerTransitTarget(parent context.Context, c *Conn) {
 	c.registerService(transitDelivery, n.relayIncoming(c, make(chan struct{}, forwardedPerConn), relayTransit))
 	id := route.ID()
 	if _, err = st.Write(id[:]); err != nil {
-		return
+		return false
 	}
 	var ack [1]byte
 	if _, err = io.ReadFull(st, ack[:]); err != nil || ack[0] != 1 {
 		st.Reset(CodeCancel)
+		return false
 	}
+	return true
 }

@@ -9,11 +9,22 @@ import (
 	"time"
 )
 
+// DrainTransit withdraws the capability and stops new admissions.
+// Already reserved circuits have their normal lifetime and idle limits.
+func (r *Relay) DrainTransit() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.transit.draining = true
+	return len(r.transit.active)
+}
 func (r *Relay) serveTransit(w http.ResponseWriter, req *http.Request) {
 	release := sync.OnceFunc(func() { <-r.pending })
 	defer release()
 	site := r.cfg.Transit
-	if site == nil || req.Method != http.MethodGet || !r.allowed(site.Route.Network) {
+	r.mu.Lock()
+	draining := r.transit.draining
+	r.mu.Unlock()
+	if draining || site == nil || req.Method != http.MethodGet || !r.allowed(site.Route.Network) {
 		http.NotFound(w, req)
 		return
 	}
@@ -61,7 +72,7 @@ func (r *Relay) serveTransit(w http.ResponseWriter, req *http.Request) {
 		if l.status() != nil || l.reply(nil) != nil {
 			return
 		}
-		l, err = linkHandshake(ctx, newFramedStream(l), site.Route, r.cfg.Keypair, transitProof, &t, false)
+		l, err = linkHandshake(ctx, nestedPath{newFramedStream(l)}, site.Route, r.cfg.Keypair, transitProof, &t, false)
 		if err != nil {
 			return
 		}
