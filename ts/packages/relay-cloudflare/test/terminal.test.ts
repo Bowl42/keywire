@@ -71,6 +71,7 @@ test("a terminal advertises only after the object verifies its key and generatio
     expect(await update(3, key, 3600, 1, "\n")).toBe(404);
     expect(await update(4, Buffer.alloc(32, 1))).toBe(404);
     expect(await update(4, key)).toBe(200);
+    expect(await update(4, key, 86400 + 60)).toBe(404);
     expect(await update(4, key, -60)).toBe(404);
     // Wake the object via ordinary traffic while its manifest is expired.
     const ordinary = await dialRelay(url, { network, keypair, credentials });
