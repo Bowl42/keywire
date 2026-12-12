@@ -39,7 +39,7 @@ func (n *Network) relayIncoming(c *Conn, slots chan struct{}, kind relayIncoming
 		default:
 			if n.cfg.Observer != nil {
 				limit := "forward_conn"
-				if kind != relayForwarded {
+				if kind == relayPair || kind == relayKnock {
 					limit = "RelayPairings"
 				}
 				n.limitObserved(limit, c.peer.Key)
