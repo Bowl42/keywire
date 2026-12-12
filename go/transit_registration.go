@@ -2,6 +2,7 @@ package keywire
 
 import (
 	"context"
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/mux"
 	"io"
 	"time"
@@ -75,7 +76,7 @@ func (n *Network) registerTransitTarget(c *Conn) {
 	}()
 }
 func (n *Network) registerCircuit(parent context.Context, c *Conn, route Corridor) bool {
-	ctx, cancel := context.WithTimeout(parent, serviceTimeout)
+	ctx, cancel := context.WithTimeout(dialpolicy.WithPolicy(parent, n.cfg.DialPolicy), serviceTimeout)
 	defer cancel()
 	if route.check(ctx, true) != nil {
 		return false

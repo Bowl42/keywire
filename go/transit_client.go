@@ -2,6 +2,7 @@ package keywire
 
 import (
 	"context"
+	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/Bowl42/keywire/go/internal/domain"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
 
@@ -73,7 +74,7 @@ func (n *Network) ProbeTransit(ctx context.Context, key Key) error {
 }
 
 func (n *Network) dialTransit(ctx context.Context, node NodeID, key Key) error {
-	ctx, cancel := context.WithTimeout(ctx, transitSetup)
+	ctx, cancel := context.WithTimeout(dialpolicy.WithPolicy(ctx, n.cfg.DialPolicy), transitSetup)
 	defer cancel()
 	cfg := n.cfg
 	route := cfg.Transit
