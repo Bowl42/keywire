@@ -158,6 +158,9 @@ func (s *Session) queuePingLocked() {
 		s.ping = &ping{done: make(chan struct{})}
 	}
 	_, _ = rand.Read(s.ping.payload[:])
+	// A miss belongs to the payload that missed, not to the ping object a
+	// probe keeps across keepalives.
+	s.ping.missed = false
 	s.ping.queued = true
 	s.wakeWriter()
 }
