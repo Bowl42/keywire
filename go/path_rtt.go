@@ -145,10 +145,11 @@ type pathPeer struct {
 	// chosen is the connection new streams take while it stays usable,
 	// once measured clearly faster than the one before; nil leaves the
 	// class rule's choice.
-	chosen       *Conn
-	lease        time.Time
-	testingRelay bool
-	guardUntil   time.Time
+	chosen        *Conn
+	lease         time.Time
+	testingRelay  bool
+	guardUntil    time.Time
+	choiceChanged bool
 	// rival has been measured clearly faster than the one in use since
 	// rivalSince.
 	rival      *Conn
@@ -287,17 +288,23 @@ func (n *Network) measurePathsOnce(now time.Time) {
 				p.exploreAfter, p.exploreWait = time.Time{}, exploreFirst
 			}
 			p.chosen.pathUsed = now
-			p.lease = time.Time{}
-			p.chosen, p.rival = nil, nil
+			p.clearChoice()
+		}
+		// Recovery must preempt a relay even when no new stream is opened.
+		cur := classChoice(usable)
+		if n.relayPreempted(p, cur) {
+			p.clearChoice()
+		}
+		if p.choiceChanged {
 			moved = true
+			p.choiceChanged = false
 		}
 		if len(conns) == 0 && !inUse {
 			delete(n.paths, key)
 			continue
 		}
-		cur := p.chosen
-		if cur == nil {
-			cur = classChoice(usable)
+		if p.chosen != nil {
+			cur = p.chosen
 		}
 		if cur == nil {
 			continue

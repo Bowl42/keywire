@@ -443,7 +443,7 @@ func (n *Network) primaryLocked(key Key) *Conn {
 		// Forget a failed choice before tracking another alternate. Otherwise
 		// its stale guard can let the newest probe displace the live fallback.
 		if p.chosen != nil && !n.usableLocked(p.chosen) {
-			p.chosen, p.rival, p.lease, p.guardUntil = nil, nil, time.Time{}, time.Time{}
+			p.clearChoice()
 		}
 		chosen = p.chosen
 	}
@@ -462,10 +462,10 @@ func (n *Network) primaryLocked(key Key) *Conn {
 	if chosen != nil && chosen.peer.Relayed && best != nil {
 		if _, live := n.conns[chosen]; live && n.usableLocked(chosen) {
 			p := n.paths[key]
-			if best.peer.Relayed || !n.managed(chosen) && p.lease.IsZero() && p.guardUntil.IsZero() {
+			if !n.relayPreempted(p, best) {
 				return chosen
 			}
-			p.chosen, p.rival, p.lease, p.guardUntil = nil, nil, time.Time{}, time.Time{}
+			p.clearChoice()
 		}
 	}
 	return best

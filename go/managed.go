@@ -24,9 +24,20 @@ func (n *Network) managed(c *Conn) bool {
 	return c != nil && n.cfg.PathRTT.Managed && !n.cfg.PathRTT.Disabled && c.peer.Role == RoleOwner && c.features&need == need && n.isOwner()
 }
 
+func (p *pathPeer) clearChoice() {
+	p.chosen, p.rival, p.lease, p.guardUntil = nil, nil, time.Time{}, time.Time{}
+	// A lookup or retirement can notice the change before the next tick.
+	p.choiceChanged = true
+}
+
+func (n *Network) relayPreempted(p *pathPeer, best *Conn) bool {
+	return p.chosen != nil && p.chosen.peer.Relayed && best != nil && !best.peer.Relayed &&
+		(!p.lease.IsZero() || !p.guardUntil.IsZero() || n.managed(p.chosen))
+}
+
 func (p *pathPeer) expire(now time.Time) {
 	if !p.lease.IsZero() && !now.Before(p.lease) {
-		p.chosen, p.rival, p.lease = nil, nil, time.Time{}
+		p.clearChoice()
 	}
 }
 
