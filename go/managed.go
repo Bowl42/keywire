@@ -82,6 +82,12 @@ func (n *Network) PreferRelay(key Key, current, next uint64, until time.Time) bo
 	sites := n.relayURLs()
 	n.mu.Lock()
 	cur := n.primaryLocked(key)
+	for c := range n.conns {
+		if c.peer.Key == key && !c.peer.Relayed && n.usableLocked(c) {
+			n.mu.Unlock()
+			return false
+		}
+	}
 	now := time.Now()
 	if n.managed(cur) && cur.id == current && cur.peer.Relayed && until.After(now) && until.Sub(now) <= time.Minute {
 		for c := range n.conns {

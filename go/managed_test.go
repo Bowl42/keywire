@@ -98,6 +98,10 @@ func TestManagedRelayStreams(t *testing.T) {
 			if _, err = io.ReadFull(read, got[:]); err != nil || string(got[:]) != "xy" {
 				t.Fatalf("drain: %q %v", got, err)
 			}
+			direct, _ := connectForwardTest(t, &device{kp: f.a.kp, net: a}, &device{kp: f.b.kp, net: b})
+			if a.primary(key) != direct || a.PreferRelay(key, next, next, until) {
+				t.Fatal("relay lease masked direct link")
+			}
 		})
 	}
 }
