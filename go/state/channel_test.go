@@ -175,3 +175,33 @@ func TestChannelCap(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestChannelRoute(t *testing.T) {
+	node := openState(t, Options{})
+	must(node.HandleChannel("echo", echoChannel, Nodes))
+	p := newNodePair(t, node)
+	ch, err := p.cl.OpenChannel(testCtx(t), "echo", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, ok := ChannelRoute(ch)
+	if !ok || want.Kind != "direct" || want.ConnID == 0 || want.Via != "" || want.Second != "" || want.MuxID != ch.(*channel).x.st.MuxID() {
+		t.Fatal(want, ok)
+	}
+	for _, other := range []Channel{nil, (*channel)(nil), &channel{}, &channel{x: &conv{}}, &channel{x: &conv{st: &keywire.Stream{}}}, struct{ Channel }{ch}} {
+		if r, ok := ChannelRoute(other); ok || r != (keywire.StreamRoute{}) {
+			t.Fatal(r, ok)
+		}
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = ch.Close() }()
+	for range 100 {
+		if got, ok := ChannelRoute(ch); !ok || got != want {
+			t.Fatal(got, ok)
+		}
+	}
+	<-done
+	if got, ok := ChannelRoute(ch); !ok || got != want {
+		t.Fatal(got, ok)
+	}
+}

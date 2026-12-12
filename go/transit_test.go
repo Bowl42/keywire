@@ -99,6 +99,10 @@ func TestTransitOwner(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = old.Close() }()
+			held := StreamRoute{ConnID: primary.ID(), MuxID: s.MuxID(), Kind: "relayed", Via: sites[0]}
+			if s.Route() != held {
+				t.Fatal("wrong single-site route")
+			}
 			err = a.ProbeTransit(ctx, key)
 			if !modern {
 				if err == nil || a.primary(key) != primary {
@@ -123,7 +127,8 @@ func TestTransitOwner(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = out.Close() }()
-			if out.ConnID() != next {
+			promoted := StreamRoute{ConnID: next, MuxID: out.MuxID(), Kind: "relayed", Via: sites[0], Second: sites[1]}
+			if s.Route() != held || out.Route() != promoted || next == held.ConnID {
 				t.Fatal("wrong generation")
 			}
 			payload := bytes.Repeat([]byte("transit"), 60000)
@@ -134,6 +139,9 @@ func TestTransitOwner(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = in.Close() }()
+			if r := in.Route(); r.Kind != "relayed" || r.Via != "" || r.Second != "" {
+				t.Fatal("inbound sites exposed")
+			}
 			buf := make([]byte, len(payload))
 			if _, err = io.ReadFull(in, buf); err != nil || !bytes.Equal(payload, buf) {
 				t.Fatal("payload", err)
@@ -177,6 +185,11 @@ func TestTransitOwner(t *testing.T) {
 			}
 			_ = a.primary(key).Close()
 			waitFor(t, "fallback after circuit loss", func() bool { return a.primary(key) == primary })
+			_ = primary.Close()
+			waitForwardClosed(t, primary, out.conn)
+			if s.Route() != held || out.Route() != promoted {
+				t.Fatal("route changed after retirement")
+			}
 		})
 	}
 }

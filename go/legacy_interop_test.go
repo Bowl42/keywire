@@ -165,6 +165,9 @@ func TestPublishedLegacyRelayInterop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if r := st.Route(); r.ConnID != guest.ID() || r.Kind != "relayed" || r.Via != urls[0] || r.Second != "" {
+		t.Fatal("wrong guest relay route")
+	}
 	checkInteropEcho(t, st)
 	path := filepath.Join(t.TempDir(), "relays.json")
 	if err := nodekit.RelayFile(path).Save(urls); err != nil {

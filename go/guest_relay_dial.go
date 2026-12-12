@@ -76,7 +76,11 @@ func dialGuestRelay(ctx context.Context, url string, s NetworkID, node Key, toke
 	if err != nil {
 		return nil, err
 	}
-	return dialGuestRelayPath(ctx, ws, cfg, s, node, &wire, t, inviteKey)
+	c, err := dialGuestRelayPath(ctx, ws, cfg, s, node, &wire, t, inviteKey)
+	if err == nil {
+		c.via = url
+	}
+	return c, err
 }
 
 func dialGuestRelayPath(ctx context.Context, path msgPath, cfg Config, s NetworkID, node Key, wire *wirepb.Token, t Token, inviteKey ed25519.PrivateKey) (*Conn, error) {

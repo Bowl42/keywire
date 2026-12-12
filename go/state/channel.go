@@ -374,3 +374,17 @@ func (s *State) serveChannel(ctx context.Context, c *keywire.Conn, x *conv, peer
 
 // errCancelled ends a stream whose peer went away: nothing is told.
 var errCancelled = errors.New("keywire: state stream cancelled")
+
+// ChannelRoute returns the original carrier of a stream-backed channel.
+// A foreign implementation, wrapper or unbacked channel returns zero, false.
+func ChannelRoute(ch Channel) (keywire.StreamRoute, bool) {
+	c, ok := ch.(*channel)
+	if !ok || c == nil || c.x == nil || c.x.st == nil {
+		return keywire.StreamRoute{}, false
+	}
+	r := c.x.st.Route()
+	if r.ConnID == 0 {
+		return keywire.StreamRoute{}, false
+	}
+	return r, true
+}

@@ -408,3 +408,29 @@ func (n *Network) finishDialObserved(ctx context.Context, err error, o *dialObse
 	e.Attrs = append(e.Attrs, observe.MS("stage", o.stage))
 	return e
 }
+
+// StreamRoute identifies the connection and mux stream at acquisition.
+// Kind is direct, relayed, forwarded or unknown. Via and Second are exact
+// configured origins only for locally dialed relayed connections. Treat
+// them as sensitive input and redact them before logging or display.
+type StreamRoute struct {
+	ConnID uint64
+	MuxID  uint64
+	Kind   string
+	Via    string
+	Second string
+}
+
+// Route reports this stream's original carrier, even after close or a
+// change of primary. It reads only immutable connection and stream fields.
+func (s *Stream) Route() StreamRoute {
+	if s == nil || s.conn == nil || s.st == nil {
+		return StreamRoute{Kind: "unknown"}
+	}
+	c := s.conn
+	r := StreamRoute{ConnID: c.ID(), MuxID: s.MuxID(), Kind: c.routeObserved()}
+	if c.dialer && c.peer.Relayed {
+		r.Via, r.Second = c.via, c.second
+	}
+	return r
+}

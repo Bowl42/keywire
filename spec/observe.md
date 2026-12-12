@@ -509,3 +509,18 @@ func WithBatchEvents(bool) Option                    // want state.batch events;
   malformed field does, and an opener checks its own before sending.
 - **No trace context on mux streams.** An extension's protocol is the
   application's, and so is where it carries a trace.
+
+## Local stream routes in Go
+
+`Stream.Route()` returns a `StreamRoute` value. The process-local
+`ConnID` and connection-local `MuxID` identify this acquisition. The
+`Kind` is `direct`, `forwarded`, `relayed` or `unknown` for an unbacked
+stream. Only locally dialed relayed connections supply `Via` (first origin)
+and, for transit, `Second` (terminal origin). These exact configured URLs
+are sensitive. Never emit them verbatim. A stream keeps its original
+route across primary changes and closure.
+
+`state.ChannelRoute(ch)` returns the same value and true for a native
+stream-backed channel, or the zero value and false for foreign, wrapped
+or unbacked channels. Read each newly opened channel separately. The
+lookup is local and adds no wire fields or observer events.

@@ -57,6 +57,8 @@ func DialAnonymousTransit(ctx context.Context, app string, route Corridor, node 
 	conn, err := dialGuestPath(ctx, path, cfg, route.Network, node, wire, true)
 	if err != nil {
 		_ = path.Close()
+	} else {
+		conn.via, conn.second = route.First.URL, route.Last.URL
 	}
 	return conn, err
 }
