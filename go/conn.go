@@ -37,11 +37,12 @@ func (e *pathResetError) Unwrap() error { return e.err }
 
 // Conn is an authenticated, encrypted connection to one Peer.
 type Conn struct {
-	id        uint64
-	observer  observe.Observer
-	transport string
-	terminal  atomic.Pointer[string]
-	endedAt   atomic.Pointer[time.Time]
+	deliveryOnce sync.Once
+	id           uint64
+	observer     observe.Observer
+	transport    string
+	terminal     atomic.Pointer[string]
+	endedAt      atomic.Pointer[time.Time]
 
 	// tracked is closed once a Network keeps the connection, sets net and
 	// has told its extensions; a connection it refuses is closed instead.

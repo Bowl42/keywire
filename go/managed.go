@@ -59,7 +59,7 @@ func (n *Network) RelayCandidates(key Key) []RelayCandidate {
 	}
 	var out []RelayCandidate
 	for c := range n.conns {
-		if c.peer.Key != key || !c.peer.Relayed || !n.managed(c) || !n.usableLocked(c) || c.second != "" && (!c.dialer || !slices.Contains(sites, c.second)) || !slices.Contains(sites, c.via) {
+		if c.peer.Key != key || !c.peer.Relayed || !n.managed(c) || !n.usableLocked(c) || c.second != "" && !c.dialer || !slices.Contains(sites, c.via) {
 			continue
 		}
 		rtt, count := c.sess.RTTSample()
@@ -92,7 +92,7 @@ func (n *Network) PreferRelay(key Key, current, next uint64, until time.Time) bo
 	p := n.paths[key]
 	if p != nil && now.Sub(p.used) < inUseFor && n.managed(cur) && cur.id == current && cur.peer.Relayed && until.After(now) && until.Sub(now) <= time.Minute {
 		for c := range n.conns {
-			if c.id == next && c.peer.Key == key && c.peer.Node == node && n.managed(c) && c.peer.Relayed && n.usableLocked(c) && (c.second == "" || c.dialer && slices.Contains(sites, c.second)) && slices.Contains(sites, c.via) {
+			if c.id == next && c.peer.Key == key && c.peer.Node == node && n.managed(c) && c.peer.Relayed && n.usableLocked(c) && (c.second == "" || c.dialer) && slices.Contains(sites, c.via) {
 				p.chosen, p.rival, p.lease = c, nil, until
 				c.pathUsed = now
 				n.mu.Unlock()

@@ -12,7 +12,7 @@ import (
 func (r *Relay) registerTransit(s *relaySession) func(*mux.Stream) {
 	return func(st *mux.Stream) {
 		r.mu.Lock()
-		if r.closed || r.transit.draining || s.registering || s.transit {
+		if r.closed || r.transit.draining || s.registering {
 			r.mu.Unlock()
 			st.Reset(CodeCancel)
 			return
@@ -30,6 +30,15 @@ func (r *Relay) registerTransit(s *relaySession) func(*mux.Stream) {
 				st.Reset(CodeCancel)
 				return
 			}
+			if _, err := st.Write([]byte{1}); err != nil {
+				st.Reset(CodeCancel)
+				return
+			}
+			var ready [1]byte
+			if _, err := io.ReadFull(st, ready[:]); err != nil || ready[0] != 1 {
+				st.Reset(CodeCancel)
+				return
+			}
 			r.mu.Lock()
 			s.transit = true
 			r.mu.Unlock()
@@ -43,6 +52,7 @@ func (n *Network) registerTransitTarget(c *Conn) {
 	if route == nil || !n.isOwner() || route.Network != n.cfg.Network || c.via != route.Last.URL || c.peer.Key != route.Last.Noise {
 		return
 	}
+
 	go func() {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -77,7 +87,7 @@ func (n *Network) registerCircuit(parent context.Context, c *Conn, route Corrido
 	stop := context.AfterFunc(ctx, func() { st.Reset(CodeCancel) })
 	defer stop()
 	defer func() { _ = st.Close() }()
-	c.registerService(transitDelivery, n.relayIncoming(c, make(chan struct{}, forwardedPerConn), relayTransit))
+
 	id := route.ID()
 	if _, err = st.Write(id[:]); err != nil {
 		return false
@@ -87,5 +97,12 @@ func (n *Network) registerCircuit(parent context.Context, c *Conn, route Corrido
 		st.Reset(CodeCancel)
 		return false
 	}
-	return true
+	c.deliveryOnce.Do(func() {
+		c.registerService(transitDelivery, n.relayIncoming(c, make(chan struct{}, forwardedPerConn), relayTransit))
+	})
+	if _, err = st.Write([]byte{1}); err != nil {
+		return false
+	}
+	_, err = io.ReadFull(st, ack[:])
+	return err == nil && ack[0] == 1
 }

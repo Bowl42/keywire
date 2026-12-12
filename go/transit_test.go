@@ -72,6 +72,9 @@ func TestTransitOwner(t *testing.T) {
 				})
 			}
 			ctx := testCtx(t)
+			if modern && !a.registerCircuit(ctx, relayConn(a, sites[1]), route) {
+				t.Fatal("lost registration acknowledgment was not recoverable")
+			}
 			primary, err := a.dialRelayed(ctx, sites[0], node)
 			if err != nil {
 				t.Fatal(err)

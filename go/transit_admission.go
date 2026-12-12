@@ -110,7 +110,7 @@ func (r *Relay) reserve(t transitTicket, p Peer) (*relaySession, func(), error) 
 		if transits >= 2 || anonymous >= r.cfg.GuestSessionsPerGrantee-2 || network >= r.cfg.GuestSessionsPerNetwork-4 || total >= r.cfg.GuestSessions {
 			return nil, nil, ErrBusy
 		}
-	} else if total >= r.cfg.Sessions || network >= r.cfg.SessionsPerNetwork || transits >= 16 {
+	} else if total >= r.cfg.Sessions-2 || network >= r.cfg.SessionsPerNetwork-2 || transits >= 16 {
 		return nil, nil, ErrBusy
 	}
 	state.recent[nonce] = now.Add(30 * time.Second)

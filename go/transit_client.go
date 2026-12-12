@@ -4,7 +4,7 @@ import (
 	"context"
 	"github.com/Bowl42/keywire/go/internal/domain"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
-	"slices"
+
 	"time"
 )
 
@@ -64,7 +64,7 @@ func DialAnonymousTransit(ctx context.Context, app string, route Corridor, node 
 // ProbeTransit opens an alternate. Only an explicit lease can select it.
 func (n *Network) ProbeTransit(ctx context.Context, key Key) error {
 	r := n.cfg.Transit
-	if r == nil || r.Network != n.cfg.Network || !slices.Contains(n.relayURLs(), r.Last.URL) {
+	if r == nil || r.Network != n.cfg.Network {
 		return ErrNotAdmitted
 	}
 	return n.probeSite(ctx, key, r.First.URL, true)
