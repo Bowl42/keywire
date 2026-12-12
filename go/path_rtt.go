@@ -192,7 +192,7 @@ func (n *Network) pathInUse(key Key) bool {
 // retiringLocked includes the interval between queuing an idle release
 // and issuing GOAWAY outside the network lock.
 func (c *Conn) retiringLocked() bool {
-	return c.idleRetiring || c.sess.GoingAway()
+	return c.retiring || c.sess.GoingAway()
 }
 
 // usableLocked reports whether new streams may take c: a live path to a
@@ -290,7 +290,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 		var usable []*Conn
 		for _, c := range conns {
 			c.rtts.take(c.sess.RTTSample())
-			if !c.retiringLocked() && !silent(c) {
+			if n.usableLocked(c) {
 				usable = append(usable, c)
 			}
 		}
@@ -350,7 +350,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 				continue
 			}
 			if c != p.chosen && now.Sub(c.pathUsed) >= pr.Window+alternateIdle && c.sess.StreamCount() == 0 {
-				c.idleRetiring = true
+				c.retiring = true
 				release = append(release, c)
 				continue
 			}
