@@ -68,7 +68,9 @@ func TestTransitOwner(t *testing.T) {
 				waitFor(t, "delivery consent", func() bool {
 					bSite.mu.Lock()
 					defer bSite.mu.Unlock()
-					return bSite.nodes[relayNode{testNetwork, node}].transit && bSite.nodes[relayNode{testNetwork, reverseNode}].transit
+					forward := bSite.nodes[relayNode{testNetwork, node}]
+					reverse := bSite.nodes[relayNode{testNetwork, reverseNode}]
+					return forward != nil && reverse != nil && forward.transit && reverse.transit && !forward.registering && !reverse.registering
 				})
 			}
 			ctx := testCtx(t)
