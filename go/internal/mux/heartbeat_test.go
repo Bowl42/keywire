@@ -30,8 +30,9 @@ func TestHeartbeatMissed(t *testing.T) {
 		check(1)
 		time.Sleep(time.Millisecond)
 		pong(t, raw, second.data)
-		if _, n := s.RTTSample(); n != 0 {
-			t.Fatal("superseded ping changed RTT")
+		// A late answer to a replaced ping counts, timed from its own send.
+		if got, n := s.RTTSample(); n != 1 || got != 2*time.Second+time.Millisecond {
+			t.Fatalf("replaced ping: sample %v, count %d", got, n)
 		}
 		pong(t, raw, third.data)
 		time.Sleep(4 * time.Second)

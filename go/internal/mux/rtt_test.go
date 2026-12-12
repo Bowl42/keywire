@@ -213,9 +213,13 @@ func TestMeasureSamplesWithoutFailing(t *testing.T) {
 		s.Measure(time.Second)
 		third := nextPing(t, raw)
 		pong(t, raw, second.data)
+		// Its late answer still counts, timed from its own send.
+		if sample, n := s.RTTSample(); sample != 2*time.Second || n != 2 {
+			t.Fatalf("replaced ping: sample %v, count %d", sample, n)
+		}
 		time.Sleep(50 * time.Millisecond)
 		pong(t, raw, third.data)
-		if sample, n := s.RTTSample(); sample != 50*time.Millisecond || n != 2 || s.Err() != nil {
+		if sample, n := s.RTTSample(); sample != 50*time.Millisecond || n != 3 || s.Err() != nil {
 			t.Fatalf("sample %v, count %d, err %v", sample, n, s.Err())
 		}
 	})

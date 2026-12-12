@@ -13,6 +13,9 @@ type ping struct {
 	queued  bool
 	done    chan struct{}
 	waiters int
+	// missed is set once its heartbeat deadline passed: it was counted as
+	// a miss, so its pong is no sample.
+	missed bool
 }
 
 // RTT returns the smoothed round-trip time, or zero before the first pong.
@@ -114,10 +117,12 @@ func (s *Session) PathCounters() (missed, rx, tx uint64) {
 	return s.missed, s.rxBytes.Load(), s.txBytes.Load()
 }
 
-// A new PING supersedes the RTT sample and probe waiter payload, but a
-// reply to the old one still counts for loss until its own deadline.
+// A new PING supersedes the probe waiter payload, but a reply to the old one
+// still answers its own heartbeat: it is a sample timed from that PING's
+// send, or, past the deadline, a miss and no sample.
 type heartbeat struct {
 	payload  [8]byte
+	sent     time.Time
 	deadline time.Time
 }
 
@@ -126,6 +131,9 @@ func (s *Session) expireHeartbeatsLocked(now time.Time) {
 		h := &s.heartbeats[i]
 		if !h.deadline.IsZero() && !now.Before(h.deadline) {
 			s.missed++
+			if p := s.ping; p != nil && p.payload == h.payload {
+				p.missed = true
+			}
 			*h = heartbeat{}
 		}
 	}
@@ -138,7 +146,7 @@ func (s *Session) trackHeartbeatLocked(p *ping) {
 	for i := range s.heartbeats {
 		h := &s.heartbeats[i]
 		if h.deadline.IsZero() {
-			*h = heartbeat{payload: p.payload, deadline: p.sent.Add(4 * time.Second)}
+			*h = heartbeat{payload: p.payload, sent: p.sent, deadline: p.sent.Add(4 * time.Second)}
 			return
 		}
 	}
@@ -159,19 +167,35 @@ func (s *Session) receivePongLocked(payload []byte) {
 		go s.fail(ErrDrained)
 		return
 	}
-	s.expireHeartbeatsLocked(time.Now())
+	now := time.Now()
+	s.expireHeartbeatsLocked(now)
+	// The heartbeat a pong answers gives its sample, whether or not a later
+	// PING has replaced it as the current one.
+	var sentAt time.Time
 	for i := range s.heartbeats {
 		h := &s.heartbeats[i]
 		if !h.deadline.IsZero() && bytes.Equal(h.payload[:], payload) {
+			sentAt = h.sent
 			*h = heartbeat{}
 			break
 		}
 	}
 	p := s.ping
-	if p == nil || p.queued || !bytes.Equal(p.payload[:], payload) {
+	current := p != nil && !p.queued && bytes.Equal(p.payload[:], payload)
+	if current && p.missed {
+		// Counted as a miss already: it completes a probe, but is no sample.
+		close(p.done)
+		s.ping = nil
 		return
 	}
-	sample := max(time.Nanosecond, time.Since(p.sent))
+	if sentAt.IsZero() {
+		// A PING no slot tracked, as under a burst, still samples.
+		if !current {
+			return
+		}
+		sentAt = p.sent
+	}
+	sample := max(time.Nanosecond, now.Sub(sentAt))
 	s.sample = sample
 	s.samples++
 	if s.rtt == 0 {
@@ -179,6 +203,8 @@ func (s *Session) receivePongLocked(payload []byte) {
 	} else {
 		s.rtt += (sample - s.rtt) / 8
 	}
-	close(p.done)
-	s.ping = nil
+	if current {
+		close(p.done)
+		s.ping = nil
+	}
 }
