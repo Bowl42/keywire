@@ -294,16 +294,14 @@ export class Relay implements RelayCore {
     const own = this.#networks.length === 0 || this.#networks.includes(s.network);
     const taken = s.peer.role === "owner" && !!this.node(s.network, s.peer.node);
     let conn: Conn | undefined;
-    if (
-      this.#cfg.hibernation &&
-      !this.#closed &&
-      own &&
-      !taken &&
-      (!s.corridor ||
-        (this.#cfg.terminal &&
-          s.corridor === bytesToHex(this.#cfg.terminal.id) &&
-          this.#terminal?.enabled(s.network)))
-    )
+    // Withdrawal drops corridor consent without retiring the ordinary
+    // owner registration carried by this same socket.
+    const consent =
+      s.corridor &&
+      this.#cfg.terminal &&
+      s.corridor === bytesToHex(this.#cfg.terminal.id) &&
+      this.#terminal?.enabled(s.network);
+    if (this.#cfg.hibernation && !this.#closed && own && !taken)
       conn = await Conn.restore(
         path,
         s.conn,
@@ -344,7 +342,7 @@ export class Relay implements RelayCore {
       incoming: 0,
       pairs: s.pairs,
       pairsSince: s.pairsSince,
-      ...(s.corridor ? { corridor: s.corridor } : {}),
+      ...(consent ? { corridor: s.corridor! } : {}),
     };
     if (registration) session.registration = registration;
     this.#install(session);

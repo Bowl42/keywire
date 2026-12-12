@@ -44,7 +44,6 @@ export class RelayNetwork extends DurableObject<Env> {
   #discovery: DiscoveryService | undefined;
   #sweeping = false;
   #terminal = false;
-  #withdrawn = false;
   protected allowsTransit(): boolean {
     return true;
   }
@@ -54,10 +53,10 @@ export class RelayNetwork extends DurableObject<Env> {
     if (path === "/.well-known/keywire-transit" && req.method === "GET") {
       const withdrawal = this.env.TRANSIT_WITHDRAW;
       if (withdrawal && /^[0-9a-f]{64}$/.test(withdrawal)) {
-        await this.#ready(withdrawal);
+        const withdrawn = await this.#withdraw();
         return new Response(null, {
           headers: { "Cache-Control": "no-store" },
-          status: this.#withdrawn && this.#network === withdrawal ? 204 : 503,
+          status: withdrawn ? 204 : 503,
         });
       }
       const pins = terminal(this.env);
@@ -73,7 +72,7 @@ export class RelayNetwork extends DurableObject<Env> {
     if (network === "") return new Response("no network\n", { status: 400 });
     const offered = req.headers.get("Sec-WebSocket-Protocol")?.split(",") ?? [];
     const transit = offered.some((v) => v.trim() === TRANSIT);
-    if (transit && terminal(this.env)?.host !== new URL(req.url).host)
+    if (transit && (path !== `/${network}` || terminal(this.env)?.host !== new URL(req.url).host))
       return new Response(null, { status: 403 });
     const admission = (await this.#ready(network)).admit(
       path,
@@ -198,7 +197,6 @@ export class RelayNetwork extends DurableObject<Env> {
     const discovery = this.#discovery;
     const keypair = await this.#keypair();
     const pins = terminal(this.env);
-    if (this.env.TRANSIT_WITHDRAW === network) this.#withdrawn = await this.#withdraw();
     const enabled =
       this.allowsTransit() &&
       pins &&

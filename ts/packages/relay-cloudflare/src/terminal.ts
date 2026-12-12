@@ -8,7 +8,11 @@ export function terminal(env: Env) {
   const { TRANSIT_BINDING: b, TRANSIT_MANIFEST: m } = env;
   if (!b || !m || b.length > 5900 || m.length > 144) return;
   try {
-    const decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+    const decode = (s: string) => {
+      const raw = atob(s);
+      if (btoa(raw) !== s) throw new Error("invalid base64");
+      return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+    };
     const p = terminalPins(decode(b), decode(m));
     const networks = settings(env).networks;
     if (networks.length && !networks.includes(p.scope)) return;

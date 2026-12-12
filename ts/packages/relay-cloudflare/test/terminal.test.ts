@@ -29,14 +29,20 @@ test("a terminal advertises only after the object verifies its key and generatio
     const signer = generateKeyPairSync("ed25519");
     const pk = signer.publicKey.export({ format: "der", type: "spki" }).subarray(-32);
     const path = "https://b.example/.well-known/keywire-transit";
-    async function update(generation: number, noise: Uint8Array, lifetime = 3600) {
+    async function update(
+      generation: number,
+      noise: Uint8Array,
+      lifetime = 3600,
+      firstGeneration = 1,
+      suffix = "",
+    ) {
       const binding = Buffer.concat([
         Buffer.from("keywire.transit.v1\0"),
         network,
         Buffer.from("wss://a.example/\0"),
         first.publicKey,
         Buffer.alloc(32, 3),
-        u64(1),
+        u64(firstGeneration),
         Buffer.from("wss://b.example/\0"),
         noise,
         pk,
@@ -51,7 +57,7 @@ test("a terminal advertises only after the object verifies its key and generatio
       const manifest = Buffer.concat([body, sign(null, body, signer.privateKey)]);
       const vars = {
         TRANSIT_BINDING: binding.toString("base64"),
-        TRANSIT_MANIFEST: manifest.toString("base64"),
+        TRANSIT_MANIFEST: manifest.toString("base64") + suffix,
       };
       await harness.update((options) => ({
         ...options,
@@ -61,6 +67,8 @@ test("a terminal advertises only after the object verifies its key and generatio
     }
     expect(await update(3, key)).toBe(200);
     expect(await update(2, key)).toBe(404);
+    expect(await update(3, key, 3600, 2)).toBe(404);
+    expect(await update(3, key, 3600, 1, "\n")).toBe(404);
     expect(await update(4, Buffer.alloc(32, 1))).toBe(404);
     expect(await update(4, key)).toBe(200);
     expect(await update(4, key, -60)).toBe(404);
@@ -68,6 +76,10 @@ test("a terminal advertises only after the object verifies its key and generatio
     const ordinary = await dialRelay(url, { network, keypair, credentials });
     ordinary.close();
     expect(await update(4, key)).toBe(200);
+    const mixed = await harness.fetch(`https://b.example/relay/${home.network}`, {
+      headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "keywire.v1, keywire.transit.v1" },
+    });
+    expect(mixed.status).toBe(403);
     const response = await harness.fetch(`https://b.example/${home.network}`, {
       headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": "keywire.transit.v1" },
     });

@@ -176,11 +176,11 @@ export class Terminal {
       requireTransit(!this.#recent.has(nonce) && !this.#active.has(nonce));
       const target = this.#core.node(p.scope, node);
       if (!target || target.corridor !== bytesToHex(p.id)) {
-        await inner.write(Uint8Array.of(3));
+        await inner.refuse(3);
         return;
       }
       if (!this.#capacity(slot, target)) {
-        await inner.write(Uint8Array.of(2));
+        await inner.refuse(2);
         return;
       }
       this.#recent.set(nonce, now + 30000);

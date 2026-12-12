@@ -94,3 +94,9 @@ unset, it is `keywire`.
 With `DISCOVERY=on`, `DISCOVERY_PAGE` optionally names the http(s) pairing
 page (at most 128 bytes in the shared URL grammar). Listing results carry
 it to publishers, and its origin is allowed automatically for lookups.
+
+For a local two-site test, build the workspace, then run
+`KEYWIRE_WORKERD=1 go test -race -count=1 -tags transitinterop -run '^TestTransitTypeScript$' .`
+from the Go module. The test accepts only loopback WS origins in place of
+public WSS origins. It verifies the Go-signed manifest in workerd.
+Omit the environment variable for the Node terminal.

@@ -97,12 +97,30 @@ export class Link {
     });
     return this.#sending;
   }
+  // Refusals precede teardown. Let the caller consume the status before
+  // resetting the carrier, bounded by the existing setup deadline.
+  async refuse(status: 2 | 3) {
+    await this.write(Uint8Array.of(status));
+    if (this.#pending) await this.#waitCredit();
+  }
+  async #waitCredit() {
+    requireTransit(!this.#closed);
+    // Nested acknowledgements can themselves wait for outer credit,
+    // outside either payload copier's write timeout.
+    const timer = setTimeout(() => this.close(), 30000);
+    try {
+      await new Promise<void>((resolve) => {
+        this.#writer = resolve;
+      });
+      requireTransit(!this.#closed);
+    } finally {
+      clearTimeout(timer);
+      this.#writer = undefined;
+    }
+  }
   async write(data: Bytes) {
     for (let pos = 0; pos < data.length; pos += this.#size) {
-      if (this.#pending === 2)
-        await new Promise<void>((resolve) => {
-          this.#writer = resolve;
-        });
+      if (this.#pending === 2) await this.#waitCredit();
       requireTransit(!this.#closed);
       this.#pending++;
       await this.#frame(data.subarray(pos, pos + this.#size));

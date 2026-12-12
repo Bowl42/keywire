@@ -11,22 +11,29 @@ const prefix = new TextEncoder().encode(`${TRANSIT}\0`);
 // Deployment values are public. Neither the seed nor a signing oracle
 // lives in the Worker. The DO separately checks its live Network key.
 export function terminalPins(binding: Bytes, manifest: Bytes) {
+  return parseTerminalPins(binding, manifest, (origin) => {
+    requireTransit(/^wss:\/\/[^/?#@\\\s]+\/?$/.test(origin));
+    return new URL(origin).host;
+  });
+}
+
+// Only the loopback interop fixture supplies a different origin grammar.
+// The public relay-server entry exports terminalPins alone.
+export function parseTerminalPins(
+  binding: Bytes,
+  manifest: Bytes,
+  hostOf: (origin: string) => string,
+) {
   requireTransit(binding.length < 4400 && equalBytes(binding.slice(0, prefix.length), prefix));
   let pos = prefix.length;
   const network = binding.slice(pos, pos + 32);
+  requireTransit(network.some(Boolean));
   pos += 32;
   function site() {
     const end = binding.indexOf(0, pos);
     requireTransit(end > pos && end - pos <= 2048 && binding.length >= end + 73);
-    const url = new URL(new TextDecoder("utf-8", { fatal: true }).decode(binding.slice(pos, end)));
-    requireTransit(
-      url.protocol === "wss:" &&
-        !url.username &&
-        !url.password &&
-        !url.hash &&
-        !url.search &&
-        url.pathname === "/",
-    );
+    const origin = new TextDecoder("utf-8", { fatal: true }).decode(binding.slice(pos, end));
+    const host = hostOf(origin);
     pos = end + 73;
     const key = binding.slice(end + 1, end + 33);
     const sign = binding.slice(end + 33, end + 65);
@@ -36,7 +43,7 @@ export function terminalPins(binding: Bytes, manifest: Bytes) {
     return {
       key,
       sign,
-      host: url.host,
+      host,
       generation: new DataView(binding.buffer, binding.byteOffset + pos - 8).getBigUint64(0),
     };
   }

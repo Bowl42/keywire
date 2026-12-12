@@ -1,0 +1,11 @@
+{
+  "name": "loopback-terminal",
+  "main": "loopback.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "alias": { "@bowl42/keywire/relay-server": "./loopback-pins.ts" },
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY_NETWORK", "class_name": "RelayNetwork" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayNetwork"] }]
+}

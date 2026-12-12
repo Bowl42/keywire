@@ -305,5 +305,9 @@ test("restores corridor consent only for the same live generation", async () => 
   const restored = await h.wake();
   expect(restored.node(pins.scope, bytesToHex(w.nodeId))?.corridor).toEqual(bytesToHex(id));
   pins.id = new Uint8Array(32).fill(3);
-  expect((await h.wake()).node(pins.scope, bytesToHex(w.nodeId))).toBeUndefined();
+  const next = await h.wake();
+  const ordinary = next.node(pins.scope, bytesToHex(w.nodeId));
+  expect(ordinary).toBeDefined();
+  expect(ordinary?.corridor).toBeUndefined();
+  await conn.probe(2000);
 });
