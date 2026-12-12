@@ -8,9 +8,8 @@ import (
 // The peer opens an application stream as soon as the handshake ends. The
 // dialer takes it and reads its route while the dial is still returning.
 func TestRelayDialRouteAtFirstStream(t *testing.T) {
-	_, f, via, _ := relayFixture(t, RelayConfig{})
 	const origin = "ws://relay.example/"
-	via.via = origin
+	_, f, via, _ := relayFixtureAt(t, RelayConfig{}, origin)
 	ctx := testCtx(t)
 	// Hold the dialing goroutine after the read loop starts, long enough for
 	// the first stream to arrive and be read. A sleep adds no ordering, so

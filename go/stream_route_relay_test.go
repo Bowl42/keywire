@@ -3,9 +3,8 @@ package keywire
 import "testing"
 
 func TestRelayForwardedStreamRoute(t *testing.T) {
-	_, f, via, _ := relayFixture(t, RelayConfig{})
 	const origin = "ws://relay.example/"
-	via.via = origin
+	_, f, via, _ := relayFixtureAt(t, RelayConfig{}, origin)
 	c, err := f.client.net.dialVia(testCtx(t), via, f.b.kp.Public)
 	if err != nil {
 		t.Fatal(err)

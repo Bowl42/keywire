@@ -25,7 +25,7 @@ func relayTestServer(t testing.TB, cfg RelayConfig) *Relay {
 }
 
 // relayTestConnect exercises the wire handshake and mux without a TCP listener.
-func relayTestConnect(t *testing.T, r *Relay, n *Network) (*Conn, *relaySession) {
+func relayTestConnect(t *testing.T, r *Relay, n *Network, origin ...string) (*Conn, *relaySession) {
 	t.Helper()
 	a, b := net.Pipe()
 	local, remote := newFramedStream(a), newFramedStream(b)
@@ -48,7 +48,11 @@ func relayTestConnect(t *testing.T, r *Relay, n *Network) (*Conn, *relaySession)
 	if session == nil {
 		t.Fatal("relay refused session")
 	}
-	c := newConn(local, hs, Peer{}, true, n.cfg.Limits, nil)
+	var url string
+	if len(origin) > 0 {
+		url = origin[0]
+	}
+	c := newConn(local, hs, Peer{}, true, n.cfg.Limits, nil, withOrigin(url, ""))
 	c.relay = true
 	n.registerRelayIncoming(c)
 	t.Cleanup(func() { _ = c.Close(); r.remove(session) })
@@ -57,10 +61,17 @@ func relayTestConnect(t *testing.T, r *Relay, n *Network) (*Conn, *relaySession)
 
 func relayFixture(t *testing.T, cfg RelayConfig) (*Relay, *forwardFixture, *Conn, *relaySession) {
 	t.Helper()
+	return relayFixtureAt(t, cfg, "")
+}
+
+// relayFixtureAt is relayFixture with the carrier's configured origin set
+// before the carrier is published.
+func relayFixtureAt(t *testing.T, cfg RelayConfig, origin string) (*Relay, *forwardFixture, *Conn, *relaySession) {
+	t.Helper()
 	f := newForwardFixture(t, nil)
 	r := relayTestServer(t, cfg)
 	_, s := relayTestConnect(t, r, f.b.net)
-	via, _ := relayTestConnect(t, r, f.client.net)
+	via, _ := relayTestConnect(t, r, f.client.net, origin)
 	return r, f, via, s
 }
 
