@@ -18,6 +18,9 @@ import (
 // paths to it through other Nodes, to measure them. A zero field takes
 // its default.
 type PathRTT struct {
+	// Managed allows two owner Nodes to retain additional relay connections
+	// and lease a preference for new streams. Requires measured paths.
+	Managed bool
 	// Disabled keeps new streams on the class rule alone: this device
 	// brings up no path beside the one in use, keeps no forwarded one
 	// below the best, and states no measured paths feature, as a device
@@ -142,7 +145,9 @@ type pathPeer struct {
 	// chosen is the connection new streams take while it stays usable,
 	// once measured clearly faster than the one before; nil leaves the
 	// class rule's choice.
-	chosen *Conn
+	chosen       *Conn
+	lease        time.Time
+	testingRelay bool
 	// rival has been measured clearly faster than the one in use since
 	// rivalSince.
 	rival      *Conn
@@ -215,6 +220,9 @@ func anchorOf(conns []*Conn) *Conn {
 // is kept as an alternate rather than retired: Node-forwarded, and
 // between two owner Nodes (shared) only where both stated the feature.
 func (n *Network) alternate(c *Conn, shared bool) bool {
+	if n.managed(c) && c.peer.Relayed {
+		return true
+	}
 	return !n.cfg.PathRTT.Disabled && nodeForwarded(c.peer) && (!shared || c.features&featureAlternates != 0)
 }
 
@@ -270,6 +278,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 			}
 		}
 		inUse := now.Sub(p.used) < inUseFor
+		p.expire(now)
 		if p.chosen != nil && (!inUse || !slices.Contains(usable, p.chosen)) {
 			// Unused for long, the choice lapses and the alternates idle
 			// out; a peer in use again looks for them at once.
@@ -277,6 +286,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 				p.exploreAfter, p.exploreWait = time.Time{}, exploreFirst
 			}
 			p.chosen.pathUsed = now
+			p.lease = time.Time{}
 			p.chosen, p.rival = nil, nil
 			moved = true
 		}
@@ -299,7 +309,7 @@ func (n *Network) measurePathsOnce(now time.Time) {
 				}
 			}
 		}
-		if inUse && n.comparePathsLocked(p, cur, usable, now) {
+		if inUse && p.lease.IsZero() && n.comparePathsLocked(p, cur, usable, now) {
 			moved = true
 		}
 		anchor := anchorOf(usable)

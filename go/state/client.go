@@ -557,3 +557,13 @@ func (cl *Client) observedOpenChannel(ctx context.Context, name string, payload 
 	go ch.read()
 	return ch, nil
 }
+
+// ForConnectedPeer opens only on an existing connection. A concurrent
+// disconnect fails the request without initiating a new dial.
+func ForConnectedPeer(n *keywire.Network, key keywire.Key) Opener { return connectedPeer{n, key} }
+
+type connectedPeer peer
+
+func (p connectedPeer) OpenExtensionStream(ctx context.Context, service byte, opts ...keywire.StreamOption) (*keywire.Stream, error) {
+	return p.n.OpenExistingExtensionStream(ctx, p.key, service, opts...)
+}

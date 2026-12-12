@@ -401,3 +401,20 @@ dials use the context policy. Discovery uses the context passed to each request;
 renewal and cleanup. Context policies survive those background operations.
 Using the public-address helper with port mapping requires an explicit trusted
 gateway exception for UPnP; it does not affect PCP/NAT-PMP UDP packets.
+
+### Managed owner relay paths
+
+Bit 2 in the authenticated Features mask opts into managed relay alternates.
+Both ends must also negotiate bit 1 (measured paths) and be owners. An
+implementation without this feature keeps its existing selector. A reply
+to a zero mask still has a zero mask. Registration, relay and discovery
+messages are unchanged.
+
+A controller can test another configured registration for an active relayed
+peer under the measured path limits. It can lease a live relay connection
+for new streams for up to one minute, conditional on the current connection
+ID. Connection IDs are local and never sent to a peer. Stale generations,
+unconfigured sites, missing membership and draining paths cannot be selected.
+Lease expiry restores the native selector. Existing streams keep their
+original connection. Control queries can require an existing connection
+and fail if it is lost, without starting a new dial.

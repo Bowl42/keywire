@@ -639,6 +639,14 @@ func (n *Network) track(c *Conn, accepted bool) *Conn {
 		_ = c.Close()
 		return nil
 	}
+	if c.peer.Relayed && n.managed(c) {
+		if cur := n.primaryLocked(c.peer.Key); cur != nil && cur.peer.Relayed && n.managed(cur) {
+			p := n.pathPeerLocked(c.peer.Key)
+			if p.chosen == nil {
+				p.chosen = cur
+			}
+		}
+	}
 	n.nextConn++
 	c.order = n.nextConn
 	c.net = n

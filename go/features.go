@@ -22,6 +22,7 @@ const (
 	// Node-forwarded connection below the best is retired only by the
 	// side that dialed it (spec/paths.md, Measured paths).
 	featureAlternates uint64 = 1 << 1
+	featureManaged    uint64 = 1 << 2
 )
 
 // features are those this device states.
@@ -32,6 +33,9 @@ func (c *Config) features() uint64 {
 	}
 	if !c.PathRTT.Disabled {
 		f |= featureAlternates
+		if c.PathRTT.Managed {
+			f |= featureManaged
+		}
 	}
 	return f
 }

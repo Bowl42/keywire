@@ -105,7 +105,18 @@ func (s *Session) Probe(ctx context.Context, timeout time.Duration) error {
 	}
 }
 
+// PathCounters reports timed-out heartbeats and transport byte counts.
+// Replacing an unsent ping does not count as a miss.
+func (s *Session) PathCounters() (missed, rx, tx uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.missed, s.rxBytes.Load(), s.txBytes.Load()
+}
+
 func (s *Session) queuePingLocked() {
+	if p := s.ping; p != nil && !p.queued && !p.sent.IsZero() && time.Since(p.sent) >= 4*time.Second {
+		s.missed++
+	}
 	// Keep the shared completion when a heartbeat replaces a probe's ping.
 	if s.ping == nil || s.ping.waiters == 0 {
 		s.ping = &ping{done: make(chan struct{})}

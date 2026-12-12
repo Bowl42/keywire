@@ -103,8 +103,10 @@ type Session struct {
 	ping       *ping
 	rtt        time.Duration
 	// sample is the last round trip measured, and samples how many were.
-	sample  time.Duration
-	samples uint64
+	sample           time.Duration
+	samples          uint64
+	missed           uint64
+	rxBytes, txBytes atomic.Uint64
 
 	// Send side: credit for reservations, and streams with output to frame.
 	connSend uint64
@@ -566,6 +568,7 @@ func (s *Session) writeRecords() error {
 		if err := s.rec.WriteRecord(context.Background(), rec); err != nil {
 			return err
 		}
+		s.txBytes.Add(uint64(len(rec)))
 		if goAway {
 			s.mu.Lock()
 			s.goAwayWritten = true
@@ -708,6 +711,7 @@ func (s *Session) readLoop() {
 			return
 		}
 		s.lastRecv.Store(time.Now().UnixNano())
+		s.rxBytes.Add(uint64(len(b)))
 		if err := s.handleRecord(b); err != nil {
 			s.fail(fmt.Errorf("%w: %v", ErrProtocol, err))
 			return

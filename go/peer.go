@@ -437,6 +437,7 @@ func (n *Network) primary(key Key) *Conn {
 func (n *Network) primaryLocked(key Key) *Conn {
 	var chosen *Conn
 	if p := n.paths[key]; p != nil {
+		p.expire(time.Now())
 		chosen = p.chosen
 	}
 	var best *Conn
@@ -541,6 +542,7 @@ func (n *Network) retire(c *Conn) {
 		n.mu.Lock()
 		var chosen *Conn
 		if p := n.paths[key]; p != nil {
+			p.expire(time.Now())
 			chosen = p.chosen
 		}
 		n.mu.Unlock()
