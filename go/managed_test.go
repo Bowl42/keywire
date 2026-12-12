@@ -18,8 +18,10 @@ func TestManagedRelayStreams(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newForwardFixture(t, nil)
 			var sites []string
+			var relays []*Relay
 			for range 2 {
 				r := relayTestServer(t, RelayConfig{})
+				relays = append(relays, r)
 				srv := httptest.NewServer(r)
 				t.Cleanup(srv.Close)
 				sites = append(sites, "ws"+strings.TrimPrefix(srv.URL, "http")+"/")
@@ -39,11 +41,22 @@ func TestManagedRelayStreams(t *testing.T) {
 			if !ok {
 				t.Fatal("missing owner")
 			}
+			// The client sees its carrier before the relay publishes the node.
+			reverse, ok := b.cfg.Roster.NodeOf(f.a.kp.Public)
+			if !ok {
+				t.Fatal("missing reverse owner")
+			}
+			for _, r := range relays {
+				waitFor(t, "relay destinations", func() bool {
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					return r.nodes[relayNode{testNetwork, node}] != nil && r.nodes[relayNode{testNetwork, reverse}] != nil
+				})
+			}
 			ctx := testCtx(t)
 			var c *Conn
 			var err error
 			if modern {
-				reverse, _ := b.cfg.Roster.NodeOf(f.a.kp.Public)
 				original, e := b.dialRelayed(ctx, sites[0], reverse)
 				if e != nil {
 					t.Fatal(e)
