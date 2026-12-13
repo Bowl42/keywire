@@ -1,7 +1,7 @@
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { expect, test, vi } from "vitest";
 import { paths } from "../guest/test-path.ts";
-import { generateKeypair } from "../noise/crypto.ts";
+import { type Bytes, generateKeypair } from "../noise/crypto.ts";
 import { bytes, type Cleanup, helloOf, nodeAt, now, testRelay, world } from "./test-relay.ts";
 import { circuit, register } from "./test-transit.ts";
 
@@ -29,7 +29,7 @@ async function terminal(delivery: (s: import("../mux/stream.ts").Stream) => void
   const { relay } = testRelay(cleanup, { keypair, terminal: pins });
   const { conn } = await nodeAt(relay, w.network, w.remote, w.nodeCredentials, cleanup);
   await register(conn, pins.id, delivery);
-  async function dial(nonce: number, hello: Uint8Array) {
+  async function dial(nonce: number, hello: Bytes) {
     const { local, remote } = await paths(cleanup);
     const admission = relay.admit(`/${pins.scope}`, undefined, true);
     if (!admission.ok) throw new Error("admission refused");
