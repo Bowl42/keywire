@@ -142,3 +142,43 @@ func TestProbeKeepsNoStaleMiss(t *testing.T) {
 		}
 	})
 }
+
+// With all four heartbeat slots full the current ping is untracked. Its pong
+// is a sample only inside the same 4 s deadline as a tracked ping's; later it
+// is no sample, and it was never counted as a loss, so it is no miss either.
+func TestUntrackedPingSamplesWithinTheDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		wait    time.Duration
+		samples uint64
+	}{{3900 * time.Millisecond, 1}, {5 * time.Second, 0}} {
+		t.Run(tc.wait.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, raw := newPipe()
+				cfg := testConfig
+				cfg.KeepAlive = time.Minute
+				s := New(local, cfg)
+				defer s.Close()
+				nextPing(t, raw)
+				for range 3 {
+					s.Measure(0)
+					nextPing(t, raw)
+				}
+				// The fifth ping finds every slot taken.
+				s.Measure(0)
+				untracked := nextPing(t, raw)
+				time.Sleep(tc.wait)
+				_, before := s.RTTSample()
+				missedBefore, _, _ := s.PathCounters()
+				pong(t, raw, untracked.data)
+				missed, _, _ := s.PathCounters()
+				got, n := s.RTTSample()
+				if n-before != tc.samples || (tc.samples == 1 && got != tc.wait) {
+					t.Fatalf("sample %v, %d new samples, want %d", got, n-before, tc.samples)
+				}
+				if tc.samples == 0 && missed != missedBefore {
+					t.Fatalf("the untracked ping was counted as a miss: %d -> %d", missedBefore, missed)
+				}
+			})
+		})
+	}
+}
