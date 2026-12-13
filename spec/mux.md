@@ -247,9 +247,11 @@ keywire defines, on service 16 by default.
   receiver answers each PING with a PONG echoing that PING's bytes, in the
   order the PINGs were read, so two PINGs read before the first answer is
   written get two PONGs. It keeps at most **4** unanswered PINGs; past
-  that, the oldest go unanswered. A PONG that matches no outstanding PING
-  is ignored. A side need not ping at all
-  (a hibernating relay does not, relay.md) but MUST answer.
+  that, the oldest go unanswered. Earlier receivers answered only the most
+  recent PING, so a sender treats a PING that gets no PONG as a miss, never
+  as a protocol error. A PONG that matches no outstanding PING is ignored.
+  A side need not ping at all (a hibernating relay does not, relay.md) but
+  MUST answer.
 - A side closes the connection after **45 s** with no record from the peer
   (the **idle timeout**), unless it carries a **kept** stream, one whose
   loss matters: an application or extension stream, or one carrying a
