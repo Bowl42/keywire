@@ -115,6 +115,10 @@ export class Terminal {
     let outer: Link | undefined, inner: Link | undefined, stream: Stream | undefined;
     let free: (() => void) | undefined;
     let closed = false;
+    // The status a failure on the nested link is answered with, until the
+    // circuit is ready: refused while the hello and ticket are checked,
+    // unreachable while the target is asked to deliver.
+    let status: 0 | 3 | undefined;
     const stop = () => {
       if (closed) return;
       closed = true;
@@ -148,6 +152,7 @@ export class Terminal {
         a.t,
       );
       inner = b.link;
+      status = 0;
       const t = b.t;
       const hello = decode(RelayHelloSchema, await inner.message());
       const now = Date.now();
@@ -186,6 +191,7 @@ export class Terminal {
       this.#recent.set(nonce, now + 30000);
       this.#active.set(nonce, slot);
       target.incoming++;
+      status = 3;
       free = () => {
         target.incoming--;
         this.#active.delete(nonce);
@@ -209,6 +215,7 @@ export class Terminal {
           this.#core.node(p.scope, node) === target &&
           validTicket(t),
       );
+      status = undefined;
       await inner.write(ok);
       clearTimeout(setup);
       release();
@@ -234,6 +241,8 @@ export class Terminal {
       await Promise.all(pumps);
     } catch {
       this.#core.log("transit ended", p.scope);
+      // Not for a link already closed: it has nowhere to send a status.
+      if (inner && status !== undefined && !closed) await inner.refuse(status).catch(() => {});
     } finally {
       stop();
       free?.();

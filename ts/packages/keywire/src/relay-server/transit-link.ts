@@ -98,8 +98,9 @@ export class Link {
     return this.#sending;
   }
   // Refusals precede teardown. Let the caller consume the status before
-  // resetting the carrier, bounded by the existing setup deadline.
-  async refuse(status: 2 | 3) {
+  // resetting the carrier, bounded by the existing setup deadline. 0 is
+  // refused, 2 busy, 3 unreachable.
+  async refuse(status: 0 | 2 | 3) {
     await this.write(Uint8Array.of(status));
     if (this.#pending) await this.#waitCredit();
   }
