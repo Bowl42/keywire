@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Mux receivers, Go and TypeScript, answer every PING they read, in the
+  order read, up to four unanswered at a time; past that the oldest go
+  unanswered. They used to keep one reply, so a second PING read before
+  the first reply was written replaced it, and the first sender counted a
+  missed heartbeat on a healthy path. `spec/mux.md` (keepalive) says so.
+  Nothing changes on the wire format. A receiver from before this still
+  answers only the latest PING, so the missed heartbeat disappears only
+  when both peers are upgraded.
+
 - Go `State.Call` makes a command or query from the State's own
   process, for a peer the application authenticated on another
   transport. A registration opts in with the new `Access` bit `Local`
