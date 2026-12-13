@@ -16,12 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Bowl42/keywire/go/internal/mux"
 	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
 	"google.golang.org/protobuf/proto"
 )
 
 type terminalFixture struct {
+	first    Keypair
 	route    Corridor
 	endpoint string
 	f        *forwardFixture
@@ -85,7 +87,7 @@ func startTerminal(t *testing.T, forwards int) *terminalFixture {
 		waitFor(t, "site", func() bool { return relayConn(n, endpoint) != nil && relayConn(n, route.First.URL) != nil })
 		return n
 	}
-	return &terminalFixture{route: route, endpoint: endpoint, f: f, a: start(f.a), b: start(f.b)}
+	return &terminalFixture{first: kp, route: route, endpoint: endpoint, f: f, a: start(f.a), b: start(f.b)}
 }
 
 func (x *terminalFixture) open(t *testing.T, hello *wirepb.RelayHello) (msgPath, error) {
@@ -210,4 +212,70 @@ func TestTransitTypeScriptProofLimit(t *testing.T) {
 	if !errors.Is(err, ErrRefused) || err.Error() != "keywire: refused: transit proof exceeds 16384 bytes" {
 		t.Fatal(err)
 	}
+}
+
+// direct runs the terminal's two links as the first site would, with a ticket
+// the caller fixes, and returns the status the terminal answers the nested
+// proof with. The first site itself checks the hello and the ticket before it
+// forwards, so only a direct dial reaches the terminal's own checks.
+func (x *terminalFixture) direct(t *testing.T, tk *transitTicket, caller Keypair, hello *wirepb.RelayHello) error {
+	t.Helper()
+	ctx := testCtx(t)
+	outer, err := x.route.openLink(ctx, x.first, tk, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = outer.Close() }()
+	if _, err = outer.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err = outer.status(); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := linkHandshake(ctx, nestedPath{newFramedStream(outer)}, x.route, caller, transitProof, tk, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = inner.Close() }()
+	return inner.prove(ctx, hello)
+}
+
+// A failure on the terminal's nested link is a status the Go caller maps as
+// Go itself does: refused for a hello it will not admit and for a replayed
+// ticket, unreachable for a delivery the registered target does not confirm.
+func TestTransitTypeScriptFailureStatuses(t *testing.T) {
+	x := startTerminal(t, 0)
+	ctx := testCtx(t)
+	waitFor(t, "registration", func() bool { return x.b.registerCircuit(ctx, relayConn(x.b, x.endpoint), x.route) })
+	node, _ := x.a.cfg.Roster.NodeOf(x.f.b.kp.Public)
+	caller := x.a.cfg.Keypair
+	fresh := func() *transitTicket {
+		tk, err := ticket(node, caller.Public, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &tk
+	}
+	t.Run("admission", func(t *testing.T) {
+		bad := &wirepb.RelayHello{Records: [][]byte{{1, 2, 3}}}
+		if err := x.direct(t, fresh(), caller, bad); !errors.Is(err, ErrRefused) || errors.Is(err, ErrUnreachable) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("replay", func(t *testing.T) {
+		tk := fresh()
+		if err := x.direct(t, tk, caller, x.records()); err != nil {
+			t.Fatal(err)
+		}
+		if err := x.direct(t, tk, caller, x.records()); !errors.Is(err, ErrRefused) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("delivery", func(t *testing.T) {
+		// The target stays registered but no longer confirms a delivery.
+		relayConn(x.b, x.endpoint).registerService(transitDelivery, func(st *mux.Stream) { st.Reset(CodeCancel) })
+		if err := x.direct(t, fresh(), caller, x.records()); !errors.Is(err, ErrUnreachable) {
+			t.Fatal(err)
+		}
+	})
 }
