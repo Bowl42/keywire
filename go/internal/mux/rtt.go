@@ -120,6 +120,10 @@ func (s *Session) PathCounters() (missed, rx, tx uint64) {
 // A new PING supersedes the probe waiter payload, but a reply to the old one
 // still answers its own heartbeat: it is a sample timed from that PING's
 // send, or, past the deadline, a miss and no sample.
+// heartbeatDeadline is how long a PING has to be answered to count as a
+// sample rather than a miss.
+const heartbeatDeadline = 4 * time.Second
+
 type heartbeat struct {
 	payload  [8]byte
 	sent     time.Time
@@ -146,7 +150,7 @@ func (s *Session) trackHeartbeatLocked(p *ping) {
 	for i := range s.heartbeats {
 		h := &s.heartbeats[i]
 		if h.deadline.IsZero() {
-			*h = heartbeat{payload: p.payload, sent: p.sent, deadline: p.sent.Add(4 * time.Second)}
+			*h = heartbeat{payload: p.payload, sent: p.sent, deadline: p.sent.Add(heartbeatDeadline)}
 			return
 		}
 	}
@@ -192,11 +196,18 @@ func (s *Session) receivePongLocked(payload []byte) {
 		return
 	}
 	if sentAt.IsZero() {
-		// A PING no slot tracked, as under a burst, still samples.
+		// A PING no slot tracked, as under a burst, still samples, but only
+		// within the deadline a tracked one has: later it is no sample, and
+		// it was never counted as a loss.
 		if !current {
 			return
 		}
 		sentAt = p.sent
+		if now.Sub(sentAt) >= heartbeatDeadline {
+			close(p.done)
+			s.ping = nil
+			return
+		}
 	}
 	sample := max(time.Nanosecond, now.Sub(sentAt))
 	s.sample = sample
