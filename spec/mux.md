@@ -244,8 +244,11 @@ keywire defines, on service 16 by default.
 - Each side sends a PING with 8 random bytes when the session starts and
   every **15 s**, or every **2 s** when the peer is an owner Node or the
   side measures the connection (paths.md, Measured paths). The
-  receiver answers with PONG echoing the most recent PING's bytes; a PONG
-  that matches no outstanding PING is ignored. A side need not ping at all
+  receiver answers each PING with a PONG echoing that PING's bytes, in the
+  order the PINGs were read, so two PINGs read before the first answer is
+  written get two PONGs. It keeps at most **4** unanswered PINGs; past
+  that, the oldest go unanswered. A PONG that matches no outstanding PING
+  is ignored. A side need not ping at all
   (a hibernating relay does not, relay.md) but MUST answer.
 - A side closes the connection after **45 s** with no record from the peer
   (the **idle timeout**), unless it carries a **kept** stream, one whose
