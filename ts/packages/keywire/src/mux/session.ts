@@ -632,8 +632,9 @@ export class Session {
   #handle(type: number, id: number, data: Bytes | undefined, n: number | undefined): void {
     switch (type) {
       case FrameType.Ping:
-        // A reply is kept for every PING until written. Past the bound the
-        // oldest goes: its sender's heartbeat has expired by then.
+        // A reply is kept for every PING until written. A PING past the
+        // bound is more than the sender tracks: keep the newest, which is
+        // the sender's current ping, and drop the oldest.
         if (this.#pongs.length === MAX_PENDING_PONGS) this.#pongs.shift();
         this.#pongs.push(data!.slice());
         this.#scheduleFlush();
