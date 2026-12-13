@@ -124,6 +124,10 @@ func (s *Session) PathCounters() (missed, rx, tx uint64) {
 // sample rather than a miss.
 const heartbeatDeadline = 4 * time.Second
 
+// heartbeatSlots is how many PINGs a session tracks at once: two cover the
+// normal cadence, two more are for probes.
+const heartbeatSlots = 4
+
 type heartbeat struct {
 	payload  [8]byte
 	sent     time.Time

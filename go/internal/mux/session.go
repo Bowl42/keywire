@@ -106,7 +106,7 @@ type Session struct {
 	sample           time.Duration
 	samples          uint64
 	missed           uint64
-	heartbeats       [4]heartbeat
+	heartbeats       [heartbeatSlots]heartbeat
 	rxBytes, txBytes atomic.Uint64
 
 	// Send side: credit for reservations, and streams with output to frame.
@@ -165,9 +165,9 @@ type control struct {
 	pongN int
 }
 
-// maxPendingPongs matches the heartbeat slots: a peer tracks no more PINGs
-// than that, so a reply it still waits for is never past them.
-const maxPendingPongs = 4
+// maxPendingPongs is the number of heartbeat slots: a peer of this
+// implementation tracks no more PINGs than that.
+const maxPendingPongs = heartbeatSlots
 
 // New makes a session and starts it.
 func New(rec Records, cfg Config) *Session {
@@ -768,8 +768,9 @@ func (s *Session) handleRecord(b []byte) error {
 func (s *Session) handleLocked(f frame) error {
 	switch f.typ {
 	case framePing:
-		// A reply is kept for every PING until written. Past the bound the
-		// oldest goes: its sender's heartbeat has expired by then.
+		// A reply is kept for every PING until written. A PING past the
+		// bound is more than the sender tracks: keep the newest, which is
+		// the sender's current ping, and drop the oldest.
 		if s.ctrl.pongN == maxPendingPongs {
 			s.ctrl.pongN = copy(s.ctrl.pongs[:], s.ctrl.pongs[1:])
 		}
