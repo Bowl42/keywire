@@ -27,14 +27,32 @@ target=wasm32-unknown-unknown
 cd "$crate"
 sysroot=$(rustc --print sysroot)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
+# Cargo keeps the registry name in dependency paths embedded in panics.
+# Map the resolved directory to the crates.io spelling used by the digest.
+registry=$(node -e '
+  const { dirname } = require("node:path");
+  const { execFileSync } = require("node:child_process");
+  const metadata = execFileSync("cargo", ["metadata", "--locked", "--format-version", "1"],
+    { encoding: "utf8", maxBuffer: 1024 * 1024 });
+  const { packages } = JSON.parse(metadata);
+  const zlib = packages.find(pkg => pkg.name === "zlib-rs");
+  process.stdout.write(dirname(dirname(zlib.manifest_path)));
+' 2>/dev/null) || {
+	echo "build-wasm: cannot locate the locked zlib-rs sources" >&2
+	exit 1
+}
+canonical=/cargo/registry/src/index.crates.io-1949cf8c6b5b557f
 # With the rust-src component installed, rustc names the standard
 # library's sources by their path in the sysroot instead of the
 # /rustc/<commit> it uses without; both are written as the latter.
 commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
 # The memory's maximum bounds what the module can ever hold (16 MiB: the
 # pools of keywire/compress need at most about 10); the stack takes 128 KiB.
-RUSTFLAGS="--remap-path-prefix=$crate=/keywire-zlib-wasm --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit -C link-arg=--max-memory=16777216 -C link-arg=-zstack-size=131072" \
-	cargo build --locked --release --target "$target" --target-dir "$crate/target" --quiet
+RUSTFLAGS="--remap-path-prefix=$crate=/keywire-zlib-wasm --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$registry=$canonical --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit -C link-arg=--max-memory=16777216 -C link-arg=-zstack-size=131072" \
+	cargo build --locked --release --target "$target" --target-dir "$crate/target" --quiet 2>/dev/null || {
+	echo "build-wasm: cargo build failed" >&2
+	exit 1
+}
 wasm=$crate/target/$target/release/keywire_zlib_wasm.wasm
 version=$(sed -n '/^name = "zlib-rs"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)
 node - "$wasm" "$out" "$version" "$digest" "$update" <<'JS'
