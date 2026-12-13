@@ -103,6 +103,10 @@ export const WRITE_QUEUE = 1 << 20;
 // MAX_SERVICE is the highest service a session routes: services are a byte.
 const MAX_SERVICE = 255;
 
+// MAX_PENDING_PONGS bounds the replies kept for PINGs not yet answered. It is
+// the Go session's, which matches the four heartbeat slots a peer tracks.
+const MAX_PENDING_PONGS = 4;
+
 // SavedSession is an idle session's state: no streams, nothing to send.
 export interface SavedSession {
   nextId: number;
@@ -159,7 +163,8 @@ export class Session {
   #staged = new Set<Stream>();
   #windows = new Map<number, number>();
   #resets: number[][] = [];
-  #pong: Bytes | undefined;
+  // #pongs are the payloads of the PINGs not yet answered, oldest first.
+  #pongs: Bytes[] = [];
   #flushScheduled = false;
   #stall: ReturnType<typeof setTimeout> | undefined;
   // #goAway stops opening streams; #goAwayWritten once GOAWAY is out,
@@ -223,7 +228,7 @@ export class Session {
       this.#ready.length === 0 &&
       this.#windows.size === 0 &&
       this.#resets.length === 0 &&
-      !this.#pong &&
+      this.#pongs.length === 0 &&
       !this.#flushScheduled &&
       !this.#probe &&
       !this.#goAway;
@@ -577,9 +582,8 @@ export class Session {
   // #fill packs control frames, then stream output in round-robin turns of
   // at most QUANTUM bytes.
   #fill(w: RecordWriter): void {
-    if (this.#pong && w.room >= 10) {
-      w.frame({ type: FrameType.Pong, stream: 0, data: this.#pong });
-      this.#pong = undefined;
+    while (this.#pongs.length > 0 && w.room >= 10) {
+      w.frame({ type: FrameType.Pong, stream: 0, data: this.#pongs.shift()! });
     }
     while (this.#resets.length > 0 && w.room >= MAX_CONTROL) {
       const [stream, n] = this.#resets.shift()!;
@@ -628,7 +632,10 @@ export class Session {
   #handle(type: number, id: number, data: Bytes | undefined, n: number | undefined): void {
     switch (type) {
       case FrameType.Ping:
-        this.#pong = data!.slice();
+        // A reply is kept for every PING until written. Past the bound the
+        // oldest goes: its sender's heartbeat has expired by then.
+        if (this.#pongs.length === MAX_PENDING_PONGS) this.#pongs.shift();
+        this.#pongs.push(data!.slice());
         this.#scheduleFlush();
         return;
       case FrameType.Pong:
