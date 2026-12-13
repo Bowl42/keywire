@@ -2,6 +2,9 @@ package mux
 
 import (
 	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -79,5 +82,49 @@ func TestPendingPongsAreBounded(t *testing.T) {
 	s.mu.Unlock()
 	if owed != 0 {
 		t.Fatalf("%d replies still pending", owed)
+	}
+}
+
+// TestPongVectors reads the PINGs of each shared vector as one record and
+// requires the PONGs it lists, as the TypeScript session does.
+func TestPongVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../../testdata/vectors/mux/pongs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Cases []struct {
+			Name, Record string
+			Pongs        []string
+		}
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range v.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			local, raw := newPipe()
+			s := Prepare(local, testConfig)
+			defer s.Close()
+			record, err := hex.DecodeString(c.Record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.handleRecord(record); err != nil {
+				t.Fatal(err)
+			}
+			got := pongsFor(t, raw, len(c.Pongs))
+			for i, p := range c.Pongs {
+				if hex.EncodeToString(got[i]) != p {
+					t.Fatalf("pong %d answers %x, want %s", i, got[i], p)
+				}
+			}
+			s.mu.Lock()
+			owed := s.ctrl.pongN
+			s.mu.Unlock()
+			if owed != 0 {
+				t.Fatalf("%d replies still pending", owed)
+			}
+		})
 	}
 }

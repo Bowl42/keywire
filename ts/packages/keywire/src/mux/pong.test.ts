@@ -1,4 +1,6 @@
+import { hexToBytes } from "@noble/hashes/utils.js";
 import { afterEach, expect, test } from "vitest";
+import vectors from "../../../../../testdata/vectors/mux/pongs.json";
 import type { Bytes } from "../noise/crypto.ts";
 import { SessionClosed } from "./errors.ts";
 import { encodeFrame, type Frame, FrameType, parseFrame } from "./frame.ts";
@@ -42,6 +44,14 @@ function pongs(link: Capture): string[] {
 // pingsInOneRecord hands the session one record with a PING per payload, so
 // every one is read before the flush that answers them.
 function pingsInOneRecord(payloads: Bytes[]): Capture {
+  return recordRead(
+    payloads.map((data) => encodeFrame({ type: FrameType.Ping, stream: 0, data } satisfies Frame)),
+  );
+}
+
+// recordRead hands a session the frames as one record and returns what it
+// writes.
+function recordRead(frames: Bytes[]): Capture {
   const link = new Capture();
   const s = new Session(link, {
     dialer: false,
@@ -52,9 +62,6 @@ function pingsInOneRecord(payloads: Bytes[]): Capture {
     stallTimeoutMs: 3_600_000,
   });
   open.push(s);
-  const frames: Bytes[] = payloads.map((data) =>
-    encodeFrame({ type: FrameType.Ping, stream: 0, data } satisfies Frame),
-  );
   const record = new Uint8Array(frames.reduce((n, f) => n + f.length, 0));
   let off = 0;
   for (const f of frames) {
@@ -79,4 +86,11 @@ test("pending pongs are bounded to the latest four", async () => {
   const link = pingsInOneRecord(Array.from({ length: 10 }, (_, i) => payload(i + 1)));
   await settle();
   expect(pongs(link)).toEqual([7, 8, 9, 10].map((n) => hex(payload(n))));
+});
+
+// The shared vectors say the same of the Go session.
+test.each(vectors.cases)("shared pong vector: ", async (c) => {
+  const link = recordRead([hexToBytes(c.record)]);
+  await settle();
+  expect(pongs(link)).toEqual(c.pongs);
 });

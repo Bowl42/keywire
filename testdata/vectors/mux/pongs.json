@@ -1,0 +1,40 @@
+{
+  "description": "Mux PING handling, hex. Each input is one record of PING frames read by a session before it writes anything; the session then writes exactly the listed PONG payloads, in order.",
+  "cases": [
+    {
+      "name": "one ping",
+      "record": "05000101010101010101",
+      "pongs": [
+        "0101010101010101"
+      ]
+    },
+    {
+      "name": "two pings in one record are answered in order",
+      "record": "0500010101010101010105000202020202020202",
+      "pongs": [
+        "0101010101010101",
+        "0202020202020202"
+      ]
+    },
+    {
+      "name": "four pings in one record are all answered",
+      "record": "05000101010101010101050002020202020202020500030303030303030305000404040404040404",
+      "pongs": [
+        "0101010101010101",
+        "0202020202020202",
+        "0303030303030303",
+        "0404040404040404"
+      ]
+    },
+    {
+      "name": "past four the oldest go unanswered",
+      "record": "05000101010101010101050002020202020202020500030303030303030305000404040404040404050005050505050505050500060606060606060605000707070707070707050008080808080808080500090909090909090905000a0a0a0a0a0a0a0a",
+      "pongs": [
+        "0707070707070707",
+        "0808080808080808",
+        "0909090909090909",
+        "0a0a0a0a0a0a0a0a"
+      ]
+    }
+  ]
+}
