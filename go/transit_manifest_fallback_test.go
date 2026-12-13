@@ -158,6 +158,18 @@ func TestTransitCallerNeverFallsBackWithoutAValidTerminalManifest(t *testing.T) 
 		return n
 	}
 
+	// A refused circuit is not a lost heartbeat and leaves no lease.
+	missed := func() (m uint64) {
+		for _, p := range a.RelayCandidates(key) {
+			m += p.Missed
+		}
+		return m
+	}
+	lease := func() time.Time {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.paths[key].lease
+	}
 	sign := func(seed [32]byte, prefix []byte, expires time.Time) []byte {
 		b := binary.BigEndian.AppendUint64(prefix, uint64(expires.Unix()))
 		return append(b, ed25519.Sign(ed25519.NewKeyFromSeed(seed[:]), b)...)
@@ -195,7 +207,7 @@ func TestTransitCallerNeverFallsBackWithoutAValidTerminalManifest(t *testing.T) 
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			terminal.serveManifest(tc.serve)
-			asked, circuits, ordinary, conns := terminal.capability.Load(), terminal.circuit.Load(), terminal.ordinary.Load(), connsToKey()
+			asked, circuits, ordinary, conns, lost := terminal.capability.Load(), terminal.circuit.Load(), terminal.ordinary.Load(), connsToKey(), missed()
 			err := a.ProbeTransit(ctx, key)
 			if err == nil || !errors.Is(err, tc.want) {
 				t.Fatalf("probe: %v, want %v", err, tc.want)
@@ -214,6 +226,9 @@ func TestTransitCallerNeverFallsBackWithoutAValidTerminalManifest(t *testing.T) 
 			}
 			if a.primary(key) != primary {
 				t.Fatal("primary changed")
+			}
+			if missed() != lost || !lease().IsZero() {
+				t.Fatal("the refused circuit counted as a loss or left a lease")
 			}
 		})
 	}
