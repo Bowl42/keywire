@@ -89,7 +89,11 @@ test("pending pongs are bounded to the latest four", async () => {
 });
 
 // The shared vectors say the same of the Go session.
-test.each(vectors.cases)("shared pong vector: ", async (c) => {
+test("there are shared pong vectors", () => {
+  expect(vectors.cases.length).toBeGreaterThan(0);
+});
+
+test.each(vectors.cases)("shared pong vector: $name", async (c) => {
   const link = recordRead([hexToBytes(c.record)]);
   await settle();
   expect(pongs(link)).toEqual(c.pongs);

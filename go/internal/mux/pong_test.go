@@ -101,6 +101,9 @@ func TestPongVectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatal(err)
 	}
+	if len(v.Cases) == 0 {
+		t.Fatal("no pong vectors")
+	}
 	for _, c := range v.Cases {
 		t.Run(c.Name, func(t *testing.T) {
 			local, raw := newPipe()
