@@ -155,12 +155,19 @@ type Session struct {
 }
 
 // control holds frames the read loop queues without blocking. All of it is
-// bounded: one window update per stream, one reset per stream, one pong.
+// bounded: one window update per stream, one reset per stream, and at most
+// maxPendingPongs pongs.
 type control struct {
 	windows map[uint64]uint64
 	resets  []frame
-	pong    []byte
+	// pongs holds the payloads of the PINGs not yet answered, oldest first.
+	pongs [maxPendingPongs][8]byte
+	pongN int
 }
+
+// maxPendingPongs matches the heartbeat slots: a peer tracks no more PINGs
+// than that, so a reply it still waits for is never past them.
+const maxPendingPongs = 4
 
 // New makes a session and starts it.
 func New(rec Records, cfg Config) *Session {
@@ -588,10 +595,12 @@ func (s *Session) fillRecordLocked(b []byte) []byte {
 		s.ping.queued = false
 		b = appendFrame(b, frame{typ: framePing, data: s.ping.payload[:]})
 	}
-	if s.ctrl.pong != nil && room() >= 1+1+8 {
-		b = appendFrame(b, frame{typ: framePong, data: s.ctrl.pong})
-		s.ctrl.pong = nil
+	sent := 0
+	for sent < s.ctrl.pongN && room() >= 1+1+8 {
+		b = appendFrame(b, frame{typ: framePong, data: s.ctrl.pongs[sent][:]})
+		sent++
 	}
+	s.ctrl.pongN = copy(s.ctrl.pongs[:], s.ctrl.pongs[sent:s.ctrl.pongN])
 	for len(s.ctrl.resets) > 0 && room() >= maxControl {
 		b = appendFrame(b, s.ctrl.resets[0])
 		s.ctrl.resets = s.ctrl.resets[1:]
@@ -759,7 +768,13 @@ func (s *Session) handleRecord(b []byte) error {
 func (s *Session) handleLocked(f frame) error {
 	switch f.typ {
 	case framePing:
-		s.ctrl.pong = append(s.ctrl.pong[:0], f.data...)
+		// A reply is kept for every PING until written. Past the bound the
+		// oldest goes: its sender's heartbeat has expired by then.
+		if s.ctrl.pongN == maxPendingPongs {
+			s.ctrl.pongN = copy(s.ctrl.pongs[:], s.ctrl.pongs[1:])
+		}
+		copy(s.ctrl.pongs[s.ctrl.pongN][:], f.data)
+		s.ctrl.pongN++
 		s.wakeWriter()
 		return nil
 	case framePong:
