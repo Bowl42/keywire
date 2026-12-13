@@ -108,6 +108,10 @@ func (t *TransitSite) manifest(now time.Time) []byte {
 
 // TerminalManifest signs an offline, terminal-only capability. The seed
 // stays with the operator. Traffic still requires a live pinned handshake.
+// expires must lie in (0, 24 h] from now, and a verifier accepts the
+// capability only while its remaining time is in that range. Issue for 23 h
+// in operation: the hour of margin absorbs clock skew and the time between
+// refreshes.
 func (c Corridor) TerminalManifest(seed [32]byte, expires time.Time) (binding, manifest []byte, err error) {
 	key := ed25519.NewKeyFromSeed(seed[:])
 	if !c.Valid() || !bytes.Equal(key[32:], c.Last.Sign[:]) || time.Until(expires) <= 0 || time.Until(expires) > 24*time.Hour {
