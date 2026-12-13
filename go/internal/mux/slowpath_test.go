@@ -182,3 +182,50 @@ func TestUntrackedPingSamplesWithinTheDeadline(t *testing.T) {
 		})
 	}
 }
+
+// A pong that arrives after its own slot expired finds the expiry itself:
+// nothing called PathCounters first. It is one miss, never a sample, and the
+// same holds when a later ping has replaced it.
+func TestLatePongExpiresItsOwnSlot(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		name := "current"
+		if replaced {
+			name = "replaced"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, raw := newPipe()
+				cfg := testConfig
+				cfg.KeepAlive = time.Minute
+				s := New(local, cfg)
+				defer s.Close()
+				first := nextPing(t, raw)
+				if replaced {
+					s.Measure(0)
+					nextPing(t, raw)
+				}
+				time.Sleep(5 * time.Second)
+				pong(t, raw, first.data)
+				missed, _, _ := s.PathCounters()
+				if _, n := s.RTTSample(); n != 0 {
+					t.Fatalf("late pong gave %d samples", n)
+				}
+				want := uint64(1)
+				if replaced {
+					want = 2
+				}
+				if missed != want {
+					t.Fatalf("missed %d, want %d", missed, want)
+				}
+				// Its repeat gives nothing more.
+				pong(t, raw, first.data)
+				if again, _, _ := s.PathCounters(); again != missed {
+					t.Fatalf("repeat changed misses: %d -> %d", missed, again)
+				}
+				if _, n := s.RTTSample(); n != 0 {
+					t.Fatal("repeat gave a sample")
+				}
+			})
+		})
+	}
+}
