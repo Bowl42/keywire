@@ -76,7 +76,8 @@ test("a spent ticket survives eviction while the registered target stays availab
       );
       try {
         if (replay) {
-          await expect(inner.exact(1)).rejects.toThrow();
+          // A spent ticket is refused, and the caller reads that.
+          expect(await inner.exact(1)).toEqual(Uint8Array.of(0));
           return;
         }
         const status = await inner.exact(1);
