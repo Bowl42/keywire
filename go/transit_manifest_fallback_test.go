@@ -184,6 +184,9 @@ func TestTransitCallerNeverFallsBackWithoutAValidTerminalManifest(t *testing.T) 
 		return r
 	}
 	anotherSeed := [32]byte{7}
+	// Absolute baselines: a fallback that lands after its subtest has
+	// returned still moves them.
+	baseOrdinary, baseConns := terminal.ordinary.Load(), connsToKey()
 	for _, tc := range []struct {
 		name  string
 		serve func(http.ResponseWriter)
@@ -249,4 +252,14 @@ func TestTransitCallerNeverFallsBackWithoutAValidTerminalManifest(t *testing.T) 
 		}
 		t.Fatal("no circuit candidate")
 	})
+
+	// Give a delayed, asynchronous fallback time to arrive: only the valid
+	// circuit may have added anything.
+	time.Sleep(500 * time.Millisecond)
+	if got := terminal.ordinary.Load(); got != baseOrdinary {
+		t.Fatalf("%d ordinary connections reached the terminal after setup", got-baseOrdinary)
+	}
+	if got := connsToKey(); got != baseConns+1 {
+		t.Fatalf("the caller's connections to its destination grew by %d, want 1 (the valid circuit)", got-baseConns)
+	}
 }
