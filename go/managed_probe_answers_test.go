@@ -89,11 +89,6 @@ func newAnswerFixture(t *testing.T) *answerFixture {
 		return n.track(c, true), wire
 	}
 	x.cur, _ = path(probeA, 1)
-	// Tracking a second path probes the first at once. Apart from the
-	// first's own pings, that probe is answered; beside one it can replace
-	// the reply to the other, which then counts as a loss.
-	time.Sleep(time.Second)
-	synctest.Wait()
 	x.alt, x.altWire = path(probeB, 2)
 	if n.primary(x.key) != x.cur {
 		t.Fatal("expected the first path to be primary")
