@@ -36,10 +36,14 @@ type Config struct {
 	OnTerminal func(string)
 
 	// Services route the core services; they are installed before the read
-	// loop starts.
+	// loop starts. A handler runs on the read loop, outside the session
+	// lock, and must hand the stream off without blocking: while it runs no
+	// further record is read, so one that waits for the stream's own data
+	// waits for what only the read loop can deliver.
 	Services [CoreServices]func(*Stream)
 	// Extensions, if set, routes the extension services, shared with other
-	// sessions; without it every extension service is refused.
+	// sessions; without it every extension service is refused. Its handlers
+	// run on the read loop under the same rule as Services.
 	Extensions *ExtensionTable
 	// Owner is passed to extension handlers.
 	Owner             any

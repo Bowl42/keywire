@@ -24,14 +24,18 @@ func (t *ExtensionTable) Set(service byte, h ExtensionHandler) {
 	t.handlers[service-CoreServices] = h
 }
 
-// Service handlers run on the read loop, outside the session lock. They
-// must hand off the stream without blocking further records.
+// serviceDispatch is a stream to hand to the handler of its service once the
+// record that opened it is read.
 type serviceDispatch struct {
 	handler   func(*Stream)
 	extension ExtensionHandler
 	stream    *Stream
 }
 
+// RegisterService installs the handler of an internal service. Like every
+// service handler it runs on the read loop, outside the session lock, and
+// must hand the stream off without blocking: no further record is read
+// while it runs.
 func (s *Session) RegisterService(service byte, handler func(*Stream)) {
 	if service < 1 || service >= CoreServices {
 		panic("mux: invalid internal service")
