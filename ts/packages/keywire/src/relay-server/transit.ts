@@ -191,13 +191,14 @@ export class Terminal {
       this.#recent.set(nonce, now + 30000);
       this.#active.set(nonce, slot);
       target.incoming++;
-      status = 3;
       free = () => {
         target.incoming--;
         this.#active.delete(nonce);
       };
       if (this.#cfg.rememberTransit) {
+        // A ticket spent before a sleep is a replay, refused like one seen now.
         requireTransit(await this.#cfg.rememberTransit(nonce));
+        status = 3;
         requireTransit(
           !closed &&
             this.enabled(p.scope) &&
@@ -205,6 +206,7 @@ export class Terminal {
             validTicket(t),
         );
       }
+      status = 3;
       stream = openServiceStream(target.conn, 11);
       stream.keep();
       const head = await readAtLeast(stream, 1);
