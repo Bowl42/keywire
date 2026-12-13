@@ -1,5 +1,8 @@
 # keywire
 
+> Earlier Git tags and Go module versions are obsolete. Use v0.8.0 or later.
+> The npm packages remain at 0.7.11 pending a separate release.
+
 End-to-end encrypted transport between your own devices. Keys are identity:
 no accounts, no required server; direct paths first, relay as fallback.
 
