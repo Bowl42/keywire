@@ -2,7 +2,6 @@ package keywire
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
@@ -37,24 +36,15 @@ func (r *Roster) removeOwner(s Signer, signing [32]byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	renames := slices.ContainsFunc(grants, func(p *wirepb.RecordPayload) bool { return p.Kind == wirepb.RecordKind_RECORD_KIND_NETWORK })
 	seq := r.issued[s.Public()]
 	for _, d := range r.state.Digests() {
-		// A name taken over must supersede the name learned from any
-		// other owner, as Grant's rename does.
-		if d.Signer == s.Public() || renames {
+		if d.Signer == s.Public() {
 			seq = max(seq, d.MaxSeq)
 		}
 	}
-	records := make([][]byte, 0, len(grants))
-	for _, p := range grants {
-		seq = roster.NextSeq(seq, uint64(max(0, now.UnixMilli())))
-		p.Seq = seq
-		env, err := roster.Sign(s.private, [32]byte(r.id), p, r.domain)
-		if err != nil {
-			return false, err
-		}
-		records = append(records, env)
+	records, seq, err := roster.SignGrants(s.private, [32]byte(r.id), grants, seq, now, r.domain)
+	if err != nil {
+		return false, err
 	}
 	next := *r.state
 	result, err := next.Apply(records, now)

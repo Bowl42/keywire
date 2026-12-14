@@ -345,7 +345,12 @@ it added a retained record; and whether the retained set changed.
   its own key, every admitted member and owner-add whose only chain runs
   through the removed owner, then the owner-remove; all go in one merge.
   An owner cannot remove itself; once the genesis owner is retired, nor
-  the last owner left.
+  the last owner left. Each re-signed record takes the signer's next seq,
+  and a member its old `expires_ms` cut to that seq plus 31 days; a
+  re-signed record that cannot be signed so (its seq would pass
+  2^53 - 1) is left out rather than failing the removal, so no record
+  another key chose the seq or expiry of holds a removal off. (Go:
+  `SignGrants`.)
 - *Informative:* an owner retires the genesis owner once in a Network's
   life (Go: `Roster.RemoveOwner` of the genesis key): in one merge, it
   re-signs every admitted member and the Network's name that only the
@@ -355,8 +360,11 @@ it added a retained record; and whether the retained set changed.
   signs the genesis-retire pinning the highest genesis owner-add of every
   active owner the genesis owner added. It refuses once retired, since its
   own second genesis-retire would void its first, and where it would not
-  itself be an owner after. A network record it re-signs takes the
-  highest seq of any signer, as a rename does.
+  itself be an owner after. The Network's name is re-signed last, with a
+  seq above the names of the owners left only: the genesis key's own,
+  dropped by the retirement, and a removed owner's do not count, whatever
+  seq they carry; past 2^53 - 1 it is left out, the name then being
+  another owner's.
 - *Informative:* renewing a member is signing a new member record; nothing
   in the protocol renews automatically.
 - Every record an owner signs in place of a member's (a renewal, nodekit's

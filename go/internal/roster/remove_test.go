@@ -32,7 +32,7 @@ func TestRemovalGrants(t *testing.T) {
 		p.Seq = testSeq(uint64(21 + i))
 		switch p.Kind {
 		case memberKind:
-			if p.Name != member.name || p.ExpiresMs != payload(memberKind, 10, member).ExpiresMs || originalSeq != testSeq(10) {
+			if p.Name != member.name || p.ExpiresMs != payload(memberKind, 10, member).ExpiresMs || originalSeq != 0 {
 				t.Fatal("member changed")
 			}
 		case addKind:

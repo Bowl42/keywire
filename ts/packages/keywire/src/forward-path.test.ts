@@ -1,6 +1,13 @@
 import { fromBinary } from "@bufbuild/protobuf";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { Conn, defaultLimits, dialPath, prologue, registerService } from "./conn.ts";
+import {
+  Conn,
+  defaultLimits,
+  dialPath,
+  FEATURE_GENESIS_RETIRE,
+  prologue,
+  registerService,
+} from "./conn.ts";
 import { dialVia, dialViaRelay, forwardError } from "./forward.ts";
 import { FramedStream } from "./framed-stream.ts";
 import { ForwardStatus } from "./gen/keywire/v1/forward_pb.ts";
@@ -29,11 +36,10 @@ async function accept(path: MsgPath, keypair: Keypair, credentials: Bytes[] = []
     prologue: prologue(TEST_APP, network, 1),
   });
   const payload = await hs.readMessage(first.subarray(2));
-  if (credentials.length) {
-    expect(fromBinary(CredentialsSchema, payload).records).toEqual(credentials);
-  } else {
-    expect(payload.length).toBe(0);
-  }
+  // The dialer states its features, so the payload is never empty.
+  const stated = fromBinary(CredentialsSchema, payload);
+  expect(stated.records).toEqual(credentials);
+  expect(stated.features).toBe(FEATURE_GENESIS_RETIRE);
   path.send(await hs.writeMessage(new Uint8Array(0)));
   const conn = new Conn(path, hs, hs.remoteStatic!, defaultLimits, false);
   opened.push(conn);

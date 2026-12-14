@@ -1,6 +1,8 @@
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { type Conn, registerService } from "./conn.ts";
+import { type Conn, FEATURE_GENESIS_RETIRE, registerService } from "./conn.ts";
 import { GuestRevocationsSchema, TokenKind } from "./gen/keywire/v1/guest_pb.ts";
 import { RecordKind } from "./gen/keywire/v1/roster_pb.ts";
 import { REVOCATION_SERVICE, startRevocationPush } from "./guest/revocations.ts";
@@ -186,4 +188,39 @@ test("an anonymous guest pushes nothing", async () => {
   await accepted;
   await new Promise((r) => setTimeout(r, 300));
   expect(opened).toBe(0);
+});
+
+test("a genesis-retire goes only to a Node stating feature bit 2", async () => {
+  const f = await connect({ share: false });
+  // The guest Network's genesis owner retired by a second owner.
+  const second = bytes(61);
+  const addSecond = record(f.guestNetwork, f.guestSigner, {
+    kind: RecordKind.OWNER_ADD,
+    subjectSigningKey: ed25519.getPublicKey(second),
+    subjectNoiseKey: bytes(62),
+    name: "Second owner",
+    nodeId: bytes(63, 16),
+  });
+  const retire = record(f.guestNetwork, second, {
+    kind: RecordKind.GENESIS_RETIRE,
+    subjectSigningKey: ed25519.getPublicKey(f.guestSigner),
+    pinnedOwnerAdds: [sha256(addSecond)],
+  });
+  const result = f.opts.roster.apply([addSecond, retire], now);
+  expect(result.results.every((r) => r.accepted)).toBe(true);
+  expect(f.opts.roster.retired()).toBe(true);
+  // The stand-in Node states no features, as an earlier Node: the set
+  // without the genesis-retire, which such a Node takes whole.
+  expect(f.conn.features & FEATURE_GENESIS_RETIRE).toBe(0n);
+  startRevocationPush(f.conn, f.opts.roster, () => {}, 5);
+  await f.next(1);
+  expect(f.pushes[0]).not.toContain(bytesToHex(retire));
+  expect(f.pushes[0]).toEqual(f.opts.roster.revocations(false).map(bytesToHex));
+  // As if it had stated bit 2: the whole set.
+  Object.defineProperty(f.conn, "features", { value: f.conn.features | FEATURE_GENESIS_RETIRE });
+  startRevocationPush(f.conn, f.opts.roster, () => {}, 5);
+  await f.next(2);
+  expect(f.pushes[1]).toEqual(f.opts.roster.revocations().map(bytesToHex));
+  expect(f.pushes[1]).toContain(bytesToHex(retire));
+  expect(f.pushes[1]).toHaveLength(f.pushes[0]!.length + 1);
 });

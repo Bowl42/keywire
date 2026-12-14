@@ -6288,6 +6288,258 @@
       ]
     },
     {
+      "name": "genesis-retire-over-hostile-records",
+      "steps": [
+        {
+          "now": 1800000000000,
+          "apply": [
+            "013e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2ddeb7e50a138614d24c216d5c41f5a5563b762b5a70a501024ed054eb40b393f49a738402f31d05e63ac04a8661b278d0fc3e7d37614f0670c1b74959d75168ff0308031081a0f1c2b1341a20c0757f2189c8503937cfea82cc3a5bec7391ac2531d14231bfba87cf5189adcc22203e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde32066e6f64652d61421079546c4509ebc1b73e360d9e8dd723de",
+            "013e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde14a6cc2bd7d6f60cf539b2fd59e7e920a3b636ae85e46fae78187eea76472e1fc1b96d66bcc38958616fe1f2c5f8c8d614821b31184ae1e2269ce4eb302c840508031082a0f1c2b1341a20a3f9ece5f73914c6f0282cb3d30f4cf950782062b49d8585de3b4bd4713e5d9a222086f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa0532066e6f64652d624210ec31a7646341c9043cee788e6cc937c7",
+            "013e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde66747a4f5053b50d8782a89e4a1d40c9d8f2d5a4444f1f3650250ce3189b45447353eee2bf71592966962cf229b65063890d561080b25fe90ea4ace1c1e4b20c08031083a0f1c2b1341a207cc8e92c3bfd84db82aeaba8cff6e829e30e32035f4979c6fcf4885c9ccd4b592220cbe88a618ffb438746d3739c790264ae47fb4d6a3383d4e464459ae336dfdb1132066e6f64652d6342104d8ef0b1b4a11463f37b6be3b9f11fea",
+            "013e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde14825ab3bf01e53d3e5c4e715b9aca025dca3aa2b620e5bd74f6c55df63e61e157fdf39df24fceb949dd7681871d6fb27aa9e2172ca367a08755d8f81472e10208041087a0f1c2b1342220cbe88a618ffb438746d3739c790264ae47fb4d6a3383d4e464459ae336dfdb11",
+            "013e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2ddedba25ce3fad43635e74217d03ed600e9b441a00e05f852eb808e8c6091f6645912af6b39a6a8d962bb0f86936c5be7f74a2efa462b9e4cf550cf76fe4a48900a080610ffffffffffffff0f32066e6f64652d61",
+            "01cbe88a618ffb438746d3739c790264ae47fb4d6a3383d4e464459ae336dfdb11350dbf7e05dd62bb49a9eacbf9853a4ebb4bc14a0d083ddf0525f6275b594429d3a5c0f4d1118a5669247a2638429e49a01debc3478bf98cdee5b3a4b89e2902080210ffffffffffffff0f1a20a035592046b16c4d023214a3d3fc6c15cd66c4dbd100e77c1a77568be446825f",
+            "013e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde4508c67bfad63de16ba04aada6d88a3b2fb876047881190e2e60c967675f68ba8bbe13e4e9c5a366c5fd1e1f5978e5e33a18ff820e402e9b53e0d0ba767d3000080110d0aff1c2b1341a20645228c102ac9f85fdf32fb259151f6e35ac4a52732e6684dd197e93d7918a8728d0f785c0bb34320770686f6e652d31",
+            "013e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde567a600ab30c80ea7e693a6f54100ff1b375027701d9f687448308b7fac72d5a548b743d051b63260d2d10591067a52efe95924cb8f4b2f5d871197c16cb880208011080f8b580a7351a20e1f6f7978532abad1386789c613030b8891e50ceb0f9823bf2781493bace6ccc28ffbfcafdb035320770686f6e652d32"
+          ],
+          "expect": {
+            "network_name": "node-a",
+            "error": null,
+            "results": [
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              }
+            ],
+            "changed": true,
+            "owners": [
+              {
+                "signing": "3e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde",
+                "noise": "c0757f2189c8503937cfea82cc3a5bec7391ac2531d14231bfba87cf5189adcc",
+                "node_id": "79546c4509ebc1b73e360d9e8dd723de",
+                "name": "node-a",
+                "endpoints": [],
+                "conflict": false
+              },
+              {
+                "signing": "86f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05",
+                "noise": "a3f9ece5f73914c6f0282cb3d30f4cf950782062b49d8585de3b4bd4713e5d9a",
+                "node_id": "ec31a7646341c9043cee788e6cc937c7",
+                "name": "node-b",
+                "endpoints": [],
+                "conflict": false
+              }
+            ],
+            "members": [
+              {
+                "noise": "645228c102ac9f85fdf32fb259151f6e35ac4a52732e6684dd197e93d7918a87",
+                "name": "phone-1",
+                "expires": 1802678402000,
+                "signer": "3e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde"
+              },
+              {
+                "noise": "e1f6f7978532abad1386789c613030b8891e50ceb0f9823bf2781493bace6ccc",
+                "name": "phone-2",
+                "expires": 1834214399999,
+                "signer": "3e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde"
+              }
+            ],
+            "admitted": [
+              {
+                "noise": "c0757f2189c8503937cfea82cc3a5bec7391ac2531d14231bfba87cf5189adcc",
+                "role": 2,
+                "name": "node-a"
+              },
+              {
+                "noise": "a3f9ece5f73914c6f0282cb3d30f4cf950782062b49d8585de3b4bd4713e5d9a",
+                "role": 2,
+                "name": "node-b"
+              },
+              {
+                "noise": "645228c102ac9f85fdf32fb259151f6e35ac4a52732e6684dd197e93d7918a87",
+                "role": 1,
+                "name": "phone-1"
+              },
+              {
+                "noise": "e1f6f7978532abad1386789c613030b8891e50ceb0f9823bf2781493bace6ccc",
+                "role": 1,
+                "name": "phone-2"
+              }
+            ],
+            "not_admitted": [
+              "7cc8e92c3bfd84db82aeaba8cff6e829e30e32035f4979c6fcf4885c9ccd4b59",
+              "b83b7c1b665fd8955aade23a67de2f0c50d5979373249187c2eadb8e04afc92a",
+              "a035592046b16c4d023214a3d3fc6c15cd66c4dbd100e77c1a77568be446825f"
+            ],
+            "retained": [
+              "11877d2fae5e205b9b1331d98a84b2c23474950720eb2e6ef8858763b962f921",
+              "151f6294d012638625fd9e9d52c4ae2df1b9a85bf79f8a30c18ecbbc8aedafd7",
+              "290e80187d7d8d023ad93324a64103bd8f53179810d79a29a4f35a65dfa7a9be",
+              "32c4794ce48359b8da310fbb014a2f7726d4b73a306fdb336ad86710a528da71",
+              "3d55a87f198347e8407bb1f80ca9759143b2c56b68f0c3f67a9cc316ea1e47cb",
+              "86fd2fb4569d2a79e74baefeb6a0fa661964e77d01debd05f737be59db63c477",
+              "b0db025386a72ad956acc95780ac8cea6b3ebebabbbefec0e69e79ad7686966e",
+              "b7d72dc2ee6970ed8983a21d864ac70e9ffb279db4c4683934f10dfb59918401"
+            ],
+            "digests": [
+              {
+                "signer": "3e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde",
+                "max_seq": 9007199254740991,
+                "digest": "13f1f83d1d51967b350c859229e3f6cfb5dc2773532e3c926f2e56adff78ee55"
+              },
+              {
+                "signer": "cbe88a618ffb438746d3739c790264ae47fb4d6a3383d4e464459ae336dfdb11",
+                "max_seq": 9007199254740991,
+                "digest": "62eabcbab98e054500404af966096c22dc11a42d47f6fdd1f70125f203660129"
+              }
+            ]
+          }
+        },
+        {
+          "now": 1800000000000,
+          "apply": [
+            "0186f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05b4bbd9587afe54d5bea6d280702184ba47381c1eaa871722a3b95bd3be619de9fa21b0af615cf92fe31b73b9c8674e287c8b2aa7b153dea03178d7dbe54b6e0c08011080a0f1c2b1341a20645228c102ac9f85fdf32fb259151f6e35ac4a52732e6684dd197e93d7918a872880e885c0bb34320770686f6e652d31",
+            "0186f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa059ce3755ade145be8daa6417181c8a0319efcb5c8de0171d10d0beceee209d6963836cc672fc8689c01df68684e887fc1707fc9f73c884727e91edf5cc7a31e0308011081a0f1c2b1341a20e1f6f7978532abad1386789c613030b8891e50ceb0f9823bf2781493bace6ccc2881e885c0bb34320770686f6e652d32",
+            "0186f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05277b6a83b438bc9c7560e56326a449c69bfa1f491a12d7ae53cb4ca30ee64cf37fdb1059aa8d3057f890c3e916e74e811f2074e39874cd21b4f58d05383e560608021082a0f1c2b1341a20c0757f2189c8503937cfea82cc3a5bec7391ac2531d14231bfba87cf5189adcc",
+            "0186f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05cb1e7d475443a451929da418b92b4b5de7b5c3a6b31f1c55c31529ea88eb87d498ebef489372ca22635d12bdc2efcc5ec842b608c8d599da04dd06382457da0208071083a0f1c2b13422203e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde6220b7d72dc2ee6970ed8983a21d864ac70e9ffb279db4c4683934f10dfb59918401",
+            "0186f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05c1bf8a9bf664e9b7c871220c42ccb42eccee713dbb03541ff906fcab0c195b7d709669d7a869a894f0324b78fd3ecc205303adaaa44219f9470d0bdc824e0a0008061084a0f1c2b13432066e6f64652d61"
+          ],
+          "expect": {
+            "network_name": "node-a",
+            "retired": true,
+            "error": null,
+            "results": [
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              },
+              {
+                "accepted": true,
+                "changed": true
+              }
+            ],
+            "changed": true,
+            "owners": [
+              {
+                "signing": "86f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05",
+                "noise": "a3f9ece5f73914c6f0282cb3d30f4cf950782062b49d8585de3b4bd4713e5d9a",
+                "node_id": "ec31a7646341c9043cee788e6cc937c7",
+                "name": "node-b",
+                "endpoints": [],
+                "conflict": false
+              }
+            ],
+            "members": [
+              {
+                "noise": "645228c102ac9f85fdf32fb259151f6e35ac4a52732e6684dd197e93d7918a87",
+                "name": "phone-1",
+                "expires": 1802678400000,
+                "signer": "86f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05"
+              },
+              {
+                "noise": "e1f6f7978532abad1386789c613030b8891e50ceb0f9823bf2781493bace6ccc",
+                "name": "phone-2",
+                "expires": 1802678400001,
+                "signer": "86f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05"
+              }
+            ],
+            "admitted": [
+              {
+                "noise": "a3f9ece5f73914c6f0282cb3d30f4cf950782062b49d8585de3b4bd4713e5d9a",
+                "role": 2,
+                "name": "node-b"
+              },
+              {
+                "noise": "645228c102ac9f85fdf32fb259151f6e35ac4a52732e6684dd197e93d7918a87",
+                "role": 1,
+                "name": "phone-1"
+              },
+              {
+                "noise": "e1f6f7978532abad1386789c613030b8891e50ceb0f9823bf2781493bace6ccc",
+                "role": 1,
+                "name": "phone-2"
+              }
+            ],
+            "not_admitted": [
+              "c0757f2189c8503937cfea82cc3a5bec7391ac2531d14231bfba87cf5189adcc",
+              "7cc8e92c3bfd84db82aeaba8cff6e829e30e32035f4979c6fcf4885c9ccd4b59",
+              "b83b7c1b665fd8955aade23a67de2f0c50d5979373249187c2eadb8e04afc92a",
+              "a035592046b16c4d023214a3d3fc6c15cd66c4dbd100e77c1a77568be446825f"
+            ],
+            "retained": [
+              "00d5966adef1626552e57f78b42303cb9f75af74136c29eb242c39d51cd219a4",
+              "11877d2fae5e205b9b1331d98a84b2c23474950720eb2e6ef8858763b962f921",
+              "151f6294d012638625fd9e9d52c4ae2df1b9a85bf79f8a30c18ecbbc8aedafd7",
+              "2b9ad560dd7e7b3e758c3821ba0ef44b861b0efdb5da03fdf4f87ec11fdcce66",
+              "32017d9896d98d5319631e8d4fa9200a319edcf3f775246145ed419eb843e384",
+              "32c4794ce48359b8da310fbb014a2f7726d4b73a306fdb336ad86710a528da71",
+              "38e849c0e55588145062a7101e2be3281ae5625caf8a62372c1c96ad90eed27c",
+              "3d55a87f198347e8407bb1f80ca9759143b2c56b68f0c3f67a9cc316ea1e47cb",
+              "6fe6da2ea5700a0f141439db805798d9ab34c783fb14d4ae6f1b31bca5c85f71",
+              "b7d72dc2ee6970ed8983a21d864ac70e9ffb279db4c4683934f10dfb59918401"
+            ],
+            "digests": [
+              {
+                "signer": "3e7d04d3813a4c90546bf2dec79da711152dbdc5f927f152485c6555887f2dde",
+                "max_seq": 1800000000007,
+                "digest": "4ac5f871654ca4a3d8945bded996cbc26134a19122152471a4742d877f76fcf1"
+              },
+              {
+                "signer": "86f14770b6f56d58727d65f274104d73ecf947c2e0ed1330d09818fad8b8fa05",
+                "max_seq": 1800000000004,
+                "digest": "685f8f6b2af64c47f39172b489fea6542338d55b646e64c2a4abb96aae9cf06d"
+              },
+              {
+                "signer": "cbe88a618ffb438746d3739c790264ae47fb4d6a3383d4e464459ae336dfdb11",
+                "max_seq": 9007199254740991,
+                "digest": "62eabcbab98e054500404af966096c22dc11a42d47f6fdd1f70125f203660129"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
       "name": "genesis-retire-refused-forms",
       "steps": [
         {

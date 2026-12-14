@@ -2,10 +2,12 @@ package roster
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"errors"
 	"slices"
 	"time"
 
+	"github.com/Bowl42/keywire/go/internal/domain"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
 	"google.golang.org/protobuf/proto"
 )
@@ -56,13 +58,14 @@ func (s *State) RemovalGrants(signer, target [32]byte, now time.Time) ([]*wirepb
 }
 
 // lostGrants are copies of the admitted members and owners whose grants
-// would stop counting with only active as owners, but for target.
+// would stop counting with only active as owners, but for target, with
+// no seq: whoever signs them gives each its own.
 func (s *State) lostGrants(active map[[32]byte]bool, target [32]byte, now time.Time) []*wirepb.RecordPayload {
 	var grants []*wirepb.RecordPayload
 	for _, member := range s.Members(now) {
 		a := s.admitted[member.NoiseKey]
 		if !active[a.record.signer] {
-			grants = append(grants, proto.Clone(a.record.p).(*wirepb.RecordPayload))
+			grants = append(grants, unsequenced(a.record.p))
 		}
 	}
 	for _, owner := range s.owners {
@@ -75,19 +78,25 @@ func (s *State) lostGrants(active map[[32]byte]bool, target [32]byte, now time.T
 				best = r
 			}
 		}
-		grants = append(grants, proto.Clone(best.p).(*wirepb.RecordPayload))
+		grants = append(grants, unsequenced(best.p))
 	}
 	return grants
 }
 
+func unsequenced(p *wirepb.RecordPayload) *wirepb.RecordPayload {
+	c := proto.Clone(p).(*wirepb.RecordPayload)
+	c.Seq = 0
+	return c
+}
+
 // RetireGrants returns the records signer signs to retire the genesis
-// owner, the genesis-retire last: copies of the grants only the genesis
-// signed that would stop counting (admitted members, the Network's name),
-// a revoke of the genesis Noise key where one fits, and the
+// owner (SignGrants signs them): copies of the members only the genesis
+// signed, a revoke of the genesis Noise key where one fits, the
 // genesis-retire pinning the genesis-signed owner-add of every owner it
-// added directly. It refuses once retired, as a signer's second
-// genesis-retire would void its first, and where no owner would be left
-// or signer would not be one.
+// added directly, and last the Network's name if the genesis signed it,
+// carrying the seq it must rank above. It refuses once retired, as a
+// signer's second genesis-retire would void its first, and where no
+// owner would be left or signer would not be one.
 func (s *State) RetireGrants(signer [32]byte, now time.Time) ([]*wirepb.RecordPayload, error) {
 	if s.graph.genesis == nil {
 		return nil, errors.New("unknown owner")
@@ -127,13 +136,65 @@ func (s *State) RetireGrants(signer [32]byte, now time.Time) ([]*wirepb.RecordPa
 		return nil, errors.New("retire it from another Node: this Node's chain goes only through the genesis owner")
 	}
 	grants := s.lostGrants(active, root, now)
-	if r := s.networkRecord(); r != nil && r.signer == root {
-		grants = append(grants, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_NETWORK, Name: r.p.Name})
-	}
 	noise := [32]byte(s.graph.genesis.p.SubjectNoiseKey)
 	if !s.Revoked(noise) && countRevokes(s.records) < MaxRevokes {
 		grants = append(grants, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_REVOKE, SubjectNoiseKey: noise[:]})
 	}
 	grants = append(grants, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE, SubjectSigningKey: root[:], PinnedOwnerAdds: pins})
+	// The Network's name, last: it need only rank above the names of
+	// the owners left, whose seq it then takes, not above the genesis
+	// key's, whatever that signed.
+	if r := s.networkRecord(); r != nil && r.signer == root {
+		var above uint64
+		for _, n := range s.records {
+			if n.p.Kind == wirepb.RecordKind_RECORD_KIND_NETWORK && active[n.signer] {
+				above = max(above, n.p.Seq)
+			}
+		}
+		grants = append(grants, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_NETWORK, Seq: above, Name: r.p.Name})
+	}
 	return grants, nil
+}
+
+// SignGrants signs the records of a removal or retirement in order, each
+// seq above the last (from lastSeq, the signer's highest) and at least
+// now, and returns them with the highest seq used. A record that carries
+// a seq already is signed above it. What the batch exists for (an
+// owner-remove, a genesis-retire, a revoke) must sign; a grant carried
+// over (a member, an owner-add, the Network's name) that cannot is left
+// out, so that no record another key signed, however its seq or expiry
+// was chosen, holds the batch off: a member is renewed for at most the
+// lifetime its new seq allows, and a grant whose seq would pass 2^53-1
+// is dropped.
+func SignGrants(priv ed25519.PrivateKey, network [32]byte, grants []*wirepb.RecordPayload, lastSeq uint64, now time.Time, ds ...domain.Domain) ([][]byte, uint64, error) {
+	nowMs := uint64(max(0, now.UnixMilli()))
+	records := make([][]byte, 0, len(grants))
+	for _, g := range grants {
+		p := proto.Clone(g).(*wirepb.RecordPayload)
+		carried := p.Kind == wirepb.RecordKind_RECORD_KIND_MEMBER || p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD || p.Kind == wirepb.RecordKind_RECORD_KIND_NETWORK
+		seq := NextSeq(lastSeq, nowMs)
+		if p.Seq != 0 {
+			seq = max(seq, p.Seq+1)
+		}
+		if seq > MaxInteger {
+			if carried {
+				continue
+			}
+			return nil, lastSeq, fail(CodeRange)
+		}
+		p.Seq = seq
+		if p.Kind == wirepb.RecordKind_RECORD_KIND_MEMBER {
+			p.ExpiresMs = min(p.ExpiresMs, seq+uint64(MaxMemberLifetime.Milliseconds()), MaxInteger)
+		}
+		env, err := Sign(priv, network, p, ds...)
+		if err != nil {
+			if carried {
+				continue
+			}
+			return nil, lastSeq, err
+		}
+		records = append(records, env)
+		lastSeq = seq
+	}
+	return records, lastSeq, nil
 }

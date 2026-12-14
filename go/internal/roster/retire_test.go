@@ -229,10 +229,10 @@ func TestRetireGrants(t *testing.T) {
 	for _, p := range grants {
 		kinds = append(kinds, p.Kind)
 	}
-	if !slices.Equal(kinds, []wirepb.RecordKind{memberKind, networkKind, revokeKind, retireKind}) {
+	if !slices.Equal(kinds, []wirepb.RecordKind{memberKind, revokeKind, retireKind, networkKind}) {
 		t.Fatalf("grants %v", kinds)
 	}
-	if want := pinsOf(f.ab); !slices.EqualFunc(grants[3].PinnedOwnerAdds, want, bytes.Equal) {
+	if want := pinsOf(f.ab); !slices.EqualFunc(grants[2].PinnedOwnerAdds, want, bytes.Equal) {
 		t.Fatal("pins")
 	}
 	applyOK(t, s, testNow, signAll(t, f.c, f.network, 20, grants)...)
@@ -425,6 +425,20 @@ func TestRetireConvergence(t *testing.T) {
 	})
 	s := applyAll(t, f.network, [][][]byte{partial}, keys, true)
 	wantOwners(t, s, f.b)
+	survived := viewOf(s, keys)
+	for range 50 {
+		order := slices.Clone(partial)
+		rng.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+		var batches [][][]byte
+		for len(order) > 0 {
+			k := 1 + rng.IntN(len(order))
+			batches = append(batches, order[:k])
+			order = order[k:]
+		}
+		if got := viewOf(applyAll(t, f.network, batches, keys, true), keys); !sameView(got, survived) {
+			t.Fatal("batches of the surviving records differ")
+		}
+	}
 	if _, _, ok := s.Admit(f.phone.noise, testNow); !ok {
 		t.Fatal("b's member not admitted")
 	}
@@ -478,5 +492,38 @@ func TestRetireRevocations(t *testing.T) {
 	}
 	if _, _, err := RestoreRevocations(f.network, guest.Records(), testNow); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// SignGrants signs what a removal exists for or fails, and leaves out a
+// carried-over grant it cannot sign rather than fail the batch.
+func TestSignGrants(t *testing.T) {
+	f := newRetireFixture(t)
+	lifetime := uint64(MaxMemberLifetime.Milliseconds())
+	member := payload(memberKind, 0, f.phone)
+	member.Seq, member.ExpiresMs = 0, testSeq(365*24*3600*1000)
+	name := &wirepb.RecordPayload{Kind: networkKind, Seq: MaxInteger, Name: "Home"}
+	revoke := &wirepb.RecordPayload{Kind: revokeKind, SubjectNoiseKey: f.a.noise[:]}
+	retirement := payload(retireKind, 0, f.a)
+	retirement.Seq = 0
+	envs, last, err := SignGrants(f.b.priv, f.network, []*wirepb.RecordPayload{member, revoke, retirement, name}, 0, testNow)
+	if err != nil || len(envs) != 3 || last != testSeq(2) {
+		t.Fatalf("%d records to %d: %v", len(envs), last, err)
+	}
+	r, err := parse(envs[0], f.network)
+	if err != nil || r.p.Seq != testSeq(0) || r.p.ExpiresMs != r.p.Seq+lifetime {
+		t.Fatalf("member %v: %v", r.p, err)
+	}
+	if member.Seq != 0 || name.Seq != MaxInteger {
+		t.Fatal("grants changed")
+	}
+	// A name above another owner's is signed above it.
+	name.Seq = testSeq(50)
+	if envs, last, err := SignGrants(f.b.priv, f.network, []*wirepb.RecordPayload{name}, 0, testNow); err != nil || len(envs) != 1 || last != testSeq(51) {
+		t.Fatalf("name to %d: %v", last, err)
+	}
+	// What the batch exists for fails it.
+	if _, _, err := SignGrants(f.b.priv, f.network, []*wirepb.RecordPayload{retirement}, MaxInteger, testNow); codeOf(err) != CodeRange {
+		t.Fatalf("a genesis-retire past the greatest seq: %v", err)
 	}
 }

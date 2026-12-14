@@ -365,7 +365,7 @@ the devices of that Network that push.
 For each guest Network `N` it **tracks**, a Node holds a guest roster: a
 roster of `N` under the Node's own domain, built and kept by the same
 merge, retention and admission rules as any roster (roster.md), holding
-only the records of kinds 2, 3 and 4 that pushes brought it. Nothing else
+only the records of kinds 2, 3, 4 and 7 that pushes brought it. Nothing else
 is ever merged into it: a guest's credentials and a statement's proof are
 merged into a **copy**, used once and dropped.
 
@@ -547,8 +547,10 @@ a hook without `GuestRosters` fails `New`.
 
 - Per guest Network, a guest roster is bounded by the roster limits: at
   most 2048 retained records, of which at most 512 revokes and, with at
-  most 32 ever-owners, at most 1024 owner-adds; each at most 260 bytes,
-  so at most 532480 bytes of envelopes. The store holds at most
+  most 32 ever-owners, at most 1024 owner-adds and 62 genesis-retires
+  (two for each owner but the genesis); a genesis-retire at most 1230
+  bytes and every other record at most 260, so at most 592620 bytes of
+  envelopes. The store holds at most
   `MaxGuestNetworks` times that, or the number of Networks it held at
   `New` times that, whichever is more: tracking never adds a Network past
   the limit.

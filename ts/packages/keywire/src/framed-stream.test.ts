@@ -4,6 +4,7 @@ import {
   Conn,
   defaultLimits,
   dialPath,
+  FEATURE_GENESIS_RETIRE,
   openServiceStream,
   prologue,
   registerService,
@@ -94,9 +95,10 @@ async function accept(
     prologue: prologue(TEST_APP, network, 1),
   });
   const payload = await hs.readMessage(first.subarray(2));
-  if (credentials.length)
-    expect(fromBinary(CredentialsSchema, payload).records).toEqual(credentials);
-  else expect(payload).toEqual(new Uint8Array(0));
+  // The dialer states its features, so the payload is never empty.
+  const stated = fromBinary(CredentialsSchema, payload);
+  expect(stated.records).toEqual(credentials);
+  expect(stated.features).toBe(FEATURE_GENESIS_RETIRE);
   expect(hs.remoteStatic).toEqual(remote);
   path.send(await hs.writeMessage(new Uint8Array(0)));
   return new Conn(path, hs, remote, defaultLimits, false);

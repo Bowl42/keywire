@@ -306,6 +306,30 @@ func mergeVectors(t *testing.T) mergeFile {
 	start("genesis-retire-keeps-removed-owner-blocked")
 	step(testNow, genesis, ab, ac, env(a, 4, 7, c), env(b, 1, 8, c))
 	step(testNow, retire(t, b, a, network, 20, ab))
+	start("genesis-retire-over-hostile-records")
+	// A name and a removed owner's revoke at the greatest seq, and members
+	// whose seq lies ahead of the clock, by 2 s and by a year: the
+	// retirement b signs (RetireGrants, SignGrants) still takes effect,
+	// carrying the name and the members over.
+	hostileName := payload(networkKind, 0, a)
+	hostileName.Seq = MaxInteger
+	hostileRevoke := payload(revokeKind, 0, unknown)
+	hostileRevoke.Seq = MaxInteger
+	lifetime := uint64(MaxMemberLifetime.Milliseconds())
+	skewed := payload(memberKind, 2000, phone)
+	skewed.ExpiresMs = skewed.Seq + lifetime
+	ahead := payload(memberKind, 365*24*3600*1000, phone2)
+	ahead.ExpiresMs = ahead.Seq + lifetime - 1
+	step(testNow, genesis, ab, ac, env(a, 4, 7, c), signed(t, a, network, hostileName), signed(t, c, network, hostileRevoke), signed(t, a, network, skewed), signed(t, a, network, ahead))
+	grants, err := s.RetireGrants(b.pub, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retirement, _, err := SignGrants(b.priv, network, grants, 0, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step(testNow, retirement...)
 	start("genesis-retire-refused-forms")
 	step(testNow, genesis, ab)
 	step(testNow, retire(t, a, a, network, 20, ab), env(b, 4, 21, a))

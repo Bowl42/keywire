@@ -21,8 +21,9 @@ const MaxGuestNetworks = 1 << 20
 var ErrGuestNetworksFull = fmt.Errorf("%w: as many guest Networks are tracked as Limits.MaxGuestNetworks allows", ErrBusy)
 
 // guestRosters are a Node's guest rosters (spec/guest.md): for each guest
-// Network it tracks, the revokes, owner-adds and owner-removes that
-// Network's devices pushed, held in memory only while used.
+// Network it tracks, the revokes, owner-adds, owner-removes and
+// genesis-retires that Network's devices pushed, held in memory only
+// while used.
 type guestRosters struct {
 	store   GuestRosterStore
 	max     int
