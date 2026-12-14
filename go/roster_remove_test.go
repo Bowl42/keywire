@@ -58,6 +58,36 @@ func TestRemoveOwnerAtomic(t *testing.T) {
 	}
 }
 
+func TestRemoveGenesisOwner(t *testing.T) {
+	r, a, _ := genesisTestRoster(t)
+	b, c := NewSigner([32]byte{2}), NewSigner([32]byte{3})
+	grantTest(t, r, a, Grant{Kind: GrantOwnerAdd, Noise: Key{2}, Signing: b.Public(), Name: "Beta"})
+	grantTest(t, r, b, Grant{Kind: GrantOwnerAdd, Noise: Key{3}, Signing: c.Public(), Name: "Gamma"})
+	grantTest(t, r, a, Grant{Kind: GrantMember, Noise: Key{4}, Name: "Tablet", Expires: rosterNow.Add(time.Hour)})
+	grantTest(t, r, a, Grant{Kind: GrantNetwork, Name: "Home"})
+	if err := r.RemoveOwner(b, a.Public()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := r.Admit(Key{1}); ok {
+		t.Fatal("removed genesis admitted")
+	}
+	for _, key := range []Key{{2}, {3}, {4}} {
+		if _, _, ok := r.Admit(key); !ok {
+			t.Fatalf("lost key %x", key[0])
+		}
+	}
+	if name, ok := r.NetworkName(); !ok || name != "Home" {
+		t.Fatalf("network name: %q %v", name, ok)
+	}
+	restored := openTestRoster(t, r.id, r.store)
+	if len(restored.Owners()) != 2 || len(restored.Members()) != 1 {
+		t.Fatalf("restored owners=%d members=%d", len(restored.Owners()), len(restored.Members()))
+	}
+	if name, ok := restored.NetworkName(); !ok || name != "Home" {
+		t.Fatalf("restored network name: %q %v", name, ok)
+	}
+}
+
 func TestRemoveOwnerFailuresDoNotPublish(t *testing.T) {
 	for _, futureExpiry := range []bool{false, true} {
 		t.Run(map[bool]string{false: "save", true: "expiry"}[futureExpiry], func(t *testing.T) {

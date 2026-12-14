@@ -25,7 +25,7 @@ func (r *Roster) removeOwner(s Signer, signing [32]byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	grants = append(grants, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE, SubjectSigningKey: signing[:]})
+	grants = append(grants, r.state.RemovalRecord(signing))
 	seq := r.issued[s.Public()]
 	for _, d := range r.state.Digests() {
 		if d.Signer == s.Public() {
@@ -34,6 +34,9 @@ func (r *Roster) removeOwner(s Signer, signing [32]byte) (bool, error) {
 	}
 	records := make([][]byte, 0, len(grants))
 	for _, p := range grants {
+		if p.Kind == wirepb.RecordKind_RECORD_KIND_NETWORK {
+			seq = max(seq, p.Seq)
+		}
 		seq = roster.NextSeq(seq, uint64(max(0, now.UnixMilli())))
 		p.Seq = seq
 		env, err := roster.Sign(s.private, [32]byte(r.id), p, r.domain)

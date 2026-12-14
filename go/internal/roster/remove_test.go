@@ -68,13 +68,70 @@ func TestRemovalRefusals(t *testing.T) {
 		want           string
 	}{
 		{keys[1].pub, keys[1].pub, "this Node"},
-		{keys[1].pub, keys[0].pub, "genesis"},
 		{keys[2].pub, keys[1].pub, "remove it from another Node"},
 		{keys[0].pub, device("unknown").pub, "unknown"},
 		{device("outsider").pub, keys[1].pub, "not an owner"},
 	} {
 		if _, err := s.RemovalGrants(tc.signer, tc.target, testNow); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("want %q: %v", tc.want, err)
+		}
+	}
+}
+
+func TestRemovalGrantsGenesis(t *testing.T) {
+	s, keys, network, _ := chain(t, 2)
+	a, b, c := keys[0], keys[1], keys[2]
+	member := device("tablet")
+	applyOK(t, s, testNow,
+		signed(t, a, network, payload(memberKind, 10, member)),
+		signed(t, a, network, payload(networkKind, 11, a)),
+	)
+	grants, err := s.RemovalGrants(b.pub, a.pub, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(grants) != 2 {
+		t.Fatalf("want member and network replacement grants, got %v", grants)
+	}
+	retire := s.RemovalRecord(a.pub)
+	retire.Seq = testSeq(20)
+	records := [][]byte{signed(t, b, network, retire)}
+	for i, p := range grants {
+		p.Seq = testSeq(uint64(21 + i))
+		records = append(records, signed(t, b, network, p))
+	}
+	applyOK(t, s, testNow, records...)
+	if _, _, ok := s.Admit(a.noise, testNow); ok {
+		t.Fatal("removed genesis admitted")
+	}
+	for _, owner := range s.Owners() {
+		if owner.SigningKey == a.pub {
+			t.Fatal("removed genesis still listed in owners")
+		}
+	}
+	for _, key := range []identity{b, c, member} {
+		if _, _, ok := s.Admit(key.noise, testNow); !ok {
+			t.Fatalf("lost %s", key.name)
+		}
+	}
+	if name, ok := s.NetworkName(); !ok || name != a.name {
+		t.Fatalf("lost network name: %q %v", name, ok)
+	}
+	// Genesis Noise key is blocked even if re-granted as a member.
+	applyOK(t, s, testNow, signed(t, b, network, payload(memberKind, 30, a)))
+	if _, _, ok := s.Admit(a.noise, testNow); ok {
+		t.Fatal("removed genesis Noise key admitted as member")
+	}
+	// Credentials of remaining owners still verify on a fresh roster.
+	for _, key := range []identity{b, c, member} {
+		creds := s.Credentials(key.noise, testNow)
+		if len(creds) == 0 {
+			t.Fatalf("no credentials for %s", key.name)
+		}
+		fresh := New(network)
+		applyOK(t, fresh, testNow, creds...)
+		if _, _, ok := fresh.Admit(key.noise, testNow); !ok {
+			t.Fatalf("credentials did not admit %s", key.name)
 		}
 	}
 }

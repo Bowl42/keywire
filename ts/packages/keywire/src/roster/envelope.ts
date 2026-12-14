@@ -2,7 +2,13 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes } from "@noble/hashes/utils.js";
 import { resolveDomain } from "../domain.ts";
 import { fail } from "./errors.ts";
-import { envelopeHeaderSize, maxEnvelopeSize, minEnvelopeSize, version } from "./limits.ts";
+import {
+  envelopeHeaderSize,
+  maxEnvelopeSize,
+  minEnvelopeSize,
+  version,
+  version2,
+} from "./limits.ts";
 import { type Payload, scan } from "./scan.ts";
 import { validSigningKey, verify } from "./verify.ts";
 
@@ -25,7 +31,8 @@ export interface Record {
 
 export function parse(envelope: Uint8Array, network: Uint8Array, domain?: string): Record {
   if (envelope.length < minEnvelopeSize || envelope.length > maxEnvelopeSize) fail("size");
-  if (envelope[0] !== version) fail("version");
+  const ver = envelope[0]!;
+  if (ver !== version && ver !== version2) fail("version");
   const signer = envelope.subarray(1, 33);
   if (!validSigningKey(signer)) fail("signer_key");
   if (
@@ -35,12 +42,13 @@ export function parse(envelope: Uint8Array, network: Uint8Array, domain?: string
       network,
       envelope.subarray(envelopeHeaderSize),
       domain,
+      ver,
     )
   ) {
     fail("signature");
   }
   envelope = envelope.slice();
-  const p = scan(envelope.subarray(envelopeHeaderSize));
+  const p = scan(envelope.subarray(envelopeHeaderSize), ver);
   return {
     id: bytesToHex(sha256(envelope)),
     signer: bytesToHex(signer),

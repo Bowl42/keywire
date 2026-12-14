@@ -2,14 +2,24 @@ import { RecordKind } from "../gen/keywire/v1/roster_pb.ts";
 import type { Record } from "./envelope.ts";
 import { revokeRetention } from "./limits.ts";
 import { compare, fresh, higher, tooOld } from "./order.ts";
+import type { Ownership } from "./ownership.ts";
 
-export function retain(records: Record[], removed: Set<string>, nowMs: number): Record[] {
+export function retain(records: Record[], g: Ownership, nowMs: number): Record[] {
   const best = new Map<string, Record>();
+  const root = g.genesis?.signer;
   for (const r of records) {
     const kind = r.p.kind;
     if (
-      removed.has(r.signer) &&
+      g.removed.has(r.signer) &&
       (kind === RecordKind.MEMBER || kind === RecordKind.NODE || kind === RecordKind.NETWORK)
+    )
+      continue;
+    if (
+      g.retire &&
+      kind === RecordKind.OWNER_ADD &&
+      r.signer === root &&
+      r.id !== g.genesis!.id &&
+      !g.pinned?.has(r.id)
     )
       continue;
     if (kind === RecordKind.MEMBER && tooOld(r.p.expiresMs, nowMs)) continue;
@@ -29,12 +39,16 @@ export function retain(records: Record[], removed: Set<string>, nowMs: number): 
         subject = r.noise;
         break;
       case RecordKind.OWNER_REMOVE:
+      case RecordKind.GENESIS_RETIRE:
         subject = r.signing;
         break;
     }
     const key = `${kind}:${subject}:${signer}`;
     const old = best.get(key);
-    const lowest = kind === RecordKind.REVOKE || kind === RecordKind.OWNER_REMOVE;
+    const lowest =
+      kind === RecordKind.REVOKE ||
+      kind === RecordKind.OWNER_REMOVE ||
+      kind === RecordKind.GENESIS_RETIRE;
     if (!old || (lowest ? r.id < old.id : higher(r, old, kind === RecordKind.MEMBER))) {
       best.set(key, r);
     }

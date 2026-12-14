@@ -46,7 +46,7 @@ func BenchmarkScan(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := scan(p); err != nil {
+		if _, err := scan(p, Version); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -59,7 +59,7 @@ func BenchmarkVerify(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if !validSigningKey(a.pub) || !verify(a.pub, env[33:97], network, env[97:]) {
+		if !validSigningKey(a.pub) || !verify(Version, a.pub, env[33:97], network, env[97:]) {
 			b.Fatal("invalid")
 		}
 	}

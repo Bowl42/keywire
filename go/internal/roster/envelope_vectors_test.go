@@ -65,7 +65,7 @@ func envelopeVectors(t *testing.T) envelopeFile {
 		}
 		f.Cases = append(f.Cases, envelopeCase{name, hx(env), e})
 	}
-	raw := func(name string, p []byte, code Code) { add(name, signPayload(a.priv, network, p), code) }
+	raw := func(name string, p []byte, code Code) { add(name, signPayload(Version, a.priv, network, p), code) }
 	valid := func(p *wirepb.RecordPayload) []byte { return signed(t, a, network, p) }
 	for _, kind := range []wirepb.RecordKind{memberKind, revokeKind, addKind, removeKind, nodeKind, networkKind} {
 		subject := phone
@@ -143,11 +143,11 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	add("too-short", base[:97], CodeSize)
 	add("too-long", make([]byte, MaxEnvelopeSize+1), CodeSize)
 	add("empty-payload", base[:97], CodeSize)
-	add(fmt.Sprintf("payload-%d", MaxPayloadSize+1), signPayload(a.priv, network, make([]byte, MaxPayloadSize+1)), CodeSize)
+	add(fmt.Sprintf("payload-%d", MaxPayloadSize+1), signPayload(Version, a.priv, network, make([]byte, MaxPayloadSize+1)), CodeSize)
 	raw("minimum-envelope-truncated-field", []byte{8}, CodeTrailing)
 	raw("maximum-envelope-unknown-field", make([]byte, MaxPayloadSize), CodeFieldUnknown)
 	altered := bytes.Clone(base)
-	altered[0] = 2
+	altered[0] = 3
 	add("unknown-version", altered, CodeVersion)
 	altered = bytes.Clone(base)
 	copy(altered[1:33], fieldPrime[:])
@@ -168,7 +168,7 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	altered = bytes.Clone(base)
 	altered[33] ^= 1
 	add("signature-bit-flipped", altered, CodeSignature)
-	add("wrong-network", signPayload(a.priv, [32]byte{}, base[97:]), CodeSignature)
+	add("wrong-network", signPayload(Version, a.priv, [32]byte{}, base[97:]), CodeSignature)
 	p := encoded(payload(memberKind, 1, phone))
 	raw("unknown-field", append(bytes.Clone(p), 0x60, 1), CodeFieldUnknown)
 	raw("zero-field", []byte{0, 1}, CodeFieldUnknown)

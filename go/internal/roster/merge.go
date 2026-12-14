@@ -29,7 +29,10 @@ func (s *State) Clone() *State {
 
 // RevocationKind reports whether a guest roster holds records of kind k.
 func revocationKind(k wirepb.RecordKind) bool {
-	return k == wirepb.RecordKind_RECORD_KIND_REVOKE || k == wirepb.RecordKind_RECORD_KIND_OWNER_ADD || k == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE
+	return k == wirepb.RecordKind_RECORD_KIND_REVOKE ||
+		k == wirepb.RecordKind_RECORD_KIND_OWNER_ADD ||
+		k == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE ||
+		k == wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE
 }
 
 // Restore verifies a complete stored roster, including grants before their parents.
@@ -123,7 +126,7 @@ func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.
 	for _, r := range accepted {
 		merged = append(merged, r)
 	}
-	retained := retain(merged, g.removed, now)
+	retained := retain(merged, g, now)
 	next := New(s.network, s.domain)
 	next.records = retained
 	next.rebuild()
@@ -156,6 +159,11 @@ func (s *State) semantic(r *record, now time.Time) error {
 		}
 	case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE:
 		if NetworkID([32]byte(r.p.SubjectSigningKey), s.domain) == s.network {
+			return fail(CodeGenesis)
+		}
+	case wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:
+		subject := [32]byte(r.p.SubjectSigningKey)
+		if NetworkID(subject, s.domain) != s.network || r.signer == subject {
 			return fail(CodeGenesis)
 		}
 	}
