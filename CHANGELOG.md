@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 - The genesis owner can be retired: Go `Roster.RemoveOwner` of the genesis
   key, from another owner, signs a genesis-retire record (roster kind 7,
@@ -10,13 +10,67 @@
   nor can an owner it adds, an owner removed, or a second genesis-retire
   of one signer: where retirements conflict, no owner is left
   (`Roster.Orphaned`, TypeScript `orphaned()`) rather than the genesis
-  owner. `Roster.Retired` (`retired()`) tells whether it happened. Every
-  device now states feature bit 2, so it always states features, and a
-  Network guest pushes genesis-retires only to a Node stating it; a
-  loopback view goes only with bit 0. Earlier versions refuse the new
-  record one at a time and keep counting the genesis owner; a stored
-  roster holding one does not open on them. The blocked Noise keys of
-  removed owners now come from every ever-owner's owner-adds.
+  owner. `Roster.Retired` (`retired()`) tells whether it happened. The
+  blocked Noise keys of removed owners now come from every ever-owner's
+  owner-adds. The NetworkID stays the genesis key's hash.
+- A removal no longer fails for records another key signed: a name or
+  revoke at seq 2^53 - 1, or a member whose seq lies ahead of this
+  device's clock. Each record of a removal takes the signer's own next
+  seq; a carried member is renewed for at most 31 days from its new seq;
+  a carried grant that still cannot be signed is left out, while the
+  owner-remove, genesis-retire and revoke the removal exists for must
+  sign.
+- Feature bit 2 (reads genesis-retires): every device now states it, so a
+  device of this version always states features, and one stating none is
+  of an earlier version. A Network guest pushes genesis-retires only to a
+  Node stating bit 2, since an earlier Node refuses a whole push for one
+  record it cannot read. A dialer now sends its loopback view only when it
+  states bit 0 (stream encodings, which alone loopback serves); a view is
+  still taken with any features.
+
+### Networks of mixed versions
+
+- A device of an earlier version refuses a genesis-retire (`kind`) one
+  record at a time, in roster sync and in credentials alike, takes the
+  rest, and keeps counting the genesis owner's grants. The retirement
+  holds only on devices that read it, and fully once every device that
+  admits connections does: upgrade those before retiring.
+- A stored roster holding a genesis-retire does not open on an earlier
+  version, so a device that has taken one cannot be downgraded with it.
+- The roster digest is unchanged. Between a device that reads
+  genesis-retires and one that does not, the digests of the genesis
+  signer and of each genesis-retire's signer never match, so every sync
+  exchange sends those signers' records again: a bounded amount that
+  changes nothing and triggers no further exchange.
+- An earlier device states no bit 2 and so is never pushed a
+  genesis-retire by a Network guest; it still reads every other record
+  of the push. A relay, a statement's signer proof, or a Node meeting a
+  Network guest first sees no genesis-retire: those records still chain
+  to the genesis key.
+- A loopback view now goes only with bit 0, where an earlier version also
+  sends it with only bit 1; either version still takes a view with any
+  features.
+
+### Known limitations
+
+- Go `Roster.Grant(GrantNetwork)` (a rename) still takes the highest seq
+  of every signer, the genesis key's included. A stolen genesis
+  key can sign a name at the largest seq (2^53 - 1) and so make every
+  later rename fail with `range`. It cannot hold off the retirement
+  itself: `RemoveOwner` leaves the re-signed name out past the bound.
+- An orphaned Network (`Orphaned`, `orphaned()`), where retirements
+  conflict, admits no one and cannot be repaired: the only recovery is a
+  new Network.
+
+### Thanks
+
+- @solarhell, whose proposal in #4 led to the genesis-retire record.
+
+## 0.8.0
+
+The Go modules' first release from the rebuilt history (go/v0.8.0,
+go/state/sqlitestore/v0.8.0, go/otel/v0.8.0). The npm packages carried
+these changes from 0.7.7 to 0.7.11.
 
 - Go `State.Call` makes a command or query from the State's own
   process, for a peer the application authenticated on another
