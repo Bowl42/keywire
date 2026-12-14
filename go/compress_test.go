@@ -14,7 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/Bowl42/keywire/go/internal/compress"
+	"github.com/Bowl42/keywire/go/internal/wirepb"
 )
 
 // compressConns connects two devices over a socket on this host, either
@@ -219,6 +222,23 @@ func TestLoopbackViews(t *testing.T) {
 	}
 	if p, _ := ikReply(0, dialer, proof); len(p) != 0 {
 		t.Fatalf("reply %x without features", p)
+	}
+	// Only with stream encodings, which alone loopback serves: features
+	// without them are still stated, with no view.
+	other := featureAlternates | featureGenesisRetire
+	var claim wirepb.Credentials
+	if p, _ := ikPayload(nil, other, dialer, proof); proto.Unmarshal(p, &claim) != nil || claim.Features != other || claim.Loopback != nil || claim.LoopbackProof != nil {
+		t.Fatalf("payload %v without stream encodings", &claim)
+	}
+	r, _ := ikReply(other, dialer, proof)
+	if f, v, _, err := readIKReply(r, other, dialer); err != nil || f != other || v != nil {
+		t.Fatal("a reply without stream encodings", err)
+	}
+	// A responder of an earlier version sends its view with any features
+	// it states, stream encodings or not: taken.
+	earlier, _ := proto.Marshal(&wirepb.HandshakeReply{Features: featureAlternates, Loopback: dialer, LoopbackProof: proof})
+	if f, v, _, err := readIKReply(earlier, featureEncodings|other, dialer); err != nil || f != featureAlternates || !bytes.Equal(v, dialer) {
+		t.Fatal("an earlier responder's view refused", err)
 	}
 }
 

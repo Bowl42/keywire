@@ -17,6 +17,7 @@ export const maxEndpointSize = 128;
 export const maxNameSize = 64;
 export const maxMeta = 256;
 export const nodeIdSize = 16;
+export const maxPins = 32;
 export const maxInteger = 2 ** 53 - 1;
 export const memberGrace = 5 * 60 * 1000;
 export const memberRetention = 7 * 24 * 60 * 60 * 1000;

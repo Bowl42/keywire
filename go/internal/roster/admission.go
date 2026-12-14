@@ -19,7 +19,12 @@ func (s *State) rebuild() {
 		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_REVOKE && s.graph.ever[r.signer] {
 			revoked[[32]byte(r.p.SubjectNoiseKey)] = true
 		}
-		if !s.graph.active[r.signer] {
+		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && s.graph.ever[r.signer] && s.graph.removed[[32]byte(r.p.SubjectSigningKey)] {
+			blocked[[32]byte(r.p.SubjectNoiseKey)] = true
+		}
+		// Records of active owners count, and once the genesis owner is
+		// retired, the genesis owner-adds a retirement pinned.
+		if counted := s.graph.active[r.signer] || r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && s.graph.pinned[r.id]; !counted {
 			continue
 		}
 		switch r.p.Kind {
@@ -37,11 +42,6 @@ func (s *State) rebuild() {
 			if higher(r, members[key], true) {
 				members[key] = r
 			}
-		}
-	}
-	for key, r := range adds {
-		if s.graph.removed[key] {
-			blocked[[32]byte(r.p.SubjectNoiseKey)] = true
 		}
 	}
 	for noise, r := range members {

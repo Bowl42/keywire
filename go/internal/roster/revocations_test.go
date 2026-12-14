@@ -11,7 +11,7 @@ func TestRevocationsOrder(t *testing.T) {
 	removed := signed(t, keys[0], network, payload(removeKind, 10, keys[3]))
 	revoke := signed(t, keys[2], network, payload(revokeKind, 11, member))
 	applyOK(t, s, testNow, signed(t, keys[1], network, payload(memberKind, 12, member)), signed(t, keys[0], network, payload(nodeKind, 13, keys[0])), removed, revoke)
-	got := s.Revocations()
+	got := s.Revocations(true)
 	// Owner-adds by their signer's depth, then owner-removes, then revokes;
 	// no member or node record.
 	want := append(append([][]byte{}, adds...), removed, revoke)

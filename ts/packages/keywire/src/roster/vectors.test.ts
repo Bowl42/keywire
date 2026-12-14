@@ -54,6 +54,7 @@ describe("envelope vectors", () => {
           ...(r.p.meta.length && { meta: hex(r.p.meta) }),
           ...(r.p.nodeId.length && { node_id: hex(r.p.nodeId) }),
           ...(r.p.temporary && { temporary: true }),
+          ...(r.p.pinnedOwnerAdds.length && { pinned_owner_adds: r.p.pinnedOwnerAdds.map(hex) }),
         };
       }
       expect(got).toEqual(c.expect);
@@ -81,6 +82,7 @@ describe("envelope vectors", () => {
       "meta",
       "endpoint",
       "key",
+      "pin",
       "genesis",
       "expired",
       "not_owner",
@@ -99,6 +101,8 @@ function snapshot(s: Roster, r: ApplyResult, now: number, expected: object) {
   }
   return {
     ...(Object.hasOwn(expected, "network_name") && { network_name: s.networkName() ?? "" }),
+    ...(s.retired() && { retired: true }),
+    ...(s.orphaned() && { orphaned: true }),
     error: r.error ?? null,
     results: r.results.map((input) => ({
       accepted: input.accepted,

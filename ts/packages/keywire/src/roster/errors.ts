@@ -19,6 +19,7 @@ export type RosterCode =
   | "endpoint"
   | "key"
   | "node_id"
+  | "pin"
   | "genesis"
   | "not_owner"
   | "expired"

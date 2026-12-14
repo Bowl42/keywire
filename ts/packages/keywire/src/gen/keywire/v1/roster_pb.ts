@@ -10,18 +10,19 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file keywire/v1/roster.proto.
  */
 export const file_keywire_v1_roster: GenFile = /*@__PURE__*/
-  fileDesc("ChdrZXl3aXJlL3YxL3Jvc3Rlci5wcm90bxIKa2V5d2lyZS52MSLxAQoNUmVjb3JkUGF5bG9hZBIkCgRraW5kGAEgASgOMhYua2V5d2lyZS52MS5SZWNvcmRLaW5kEgsKA3NlcRgCIAEoBBIZChFzdWJqZWN0X25vaXNlX2tleRgDIAEoDBIbChNzdWJqZWN0X3NpZ25pbmdfa2V5GAQgASgMEhIKCmV4cGlyZXNfbXMYBSABKAQSDAoEbmFtZRgGIAEoCRIRCgllbmRwb2ludHMYByADKAkSDwoHbm9kZV9pZBgIIAEoDBIOCgZyZWxheXMYCSADKAkSDAoEbWV0YRgKIAEoDBIRCgl0ZW1wb3JhcnkYCyABKAgiWgoLQ3JlZGVudGlhbHMSDwoHcmVjb3JkcxgBIAMoDBIQCghmZWF0dXJlcxgCIAEoBBIQCghsb29wYmFjaxgDIAEoDBIWCg5sb29wYmFja19wcm9vZhgEIAEoDCJMCg5IYW5kc2hha2VSZXBseRIQCghmZWF0dXJlcxgBIAEoBBIQCghsb29wYmFjaxgCIAEoDBIWCg5sb29wYmFja19wcm9vZhgDIAEoDCrBAQoKUmVjb3JkS2luZBIbChdSRUNPUkRfS0lORF9VTlNQRUNJRklFRBAAEhYKElJFQ09SRF9LSU5EX01FTUJFUhABEhYKElJFQ09SRF9LSU5EX1JFVk9LRRACEhkKFVJFQ09SRF9LSU5EX09XTkVSX0FERBADEhwKGFJFQ09SRF9LSU5EX09XTkVSX1JFTU9WRRAEEhQKEFJFQ09SRF9LSU5EX05PREUQBRIXChNSRUNPUkRfS0lORF9ORVRXT1JLEAZCLlosZ2l0aHViLmNvbS9Cb3dsNDIva2V5d2lyZS9nby9pbnRlcm5hbC93aXJlcGJiBnByb3RvMw");
+  fileDesc("ChdrZXl3aXJlL3YxL3Jvc3Rlci5wcm90bxIKa2V5d2lyZS52MSKMAgoNUmVjb3JkUGF5bG9hZBIkCgRraW5kGAEgASgOMhYua2V5d2lyZS52MS5SZWNvcmRLaW5kEgsKA3NlcRgCIAEoBBIZChFzdWJqZWN0X25vaXNlX2tleRgDIAEoDBIbChNzdWJqZWN0X3NpZ25pbmdfa2V5GAQgASgMEhIKCmV4cGlyZXNfbXMYBSABKAQSDAoEbmFtZRgGIAEoCRIRCgllbmRwb2ludHMYByADKAkSDwoHbm9kZV9pZBgIIAEoDBIOCgZyZWxheXMYCSADKAkSDAoEbWV0YRgKIAEoDBIRCgl0ZW1wb3JhcnkYCyABKAgSGQoRcGlubmVkX293bmVyX2FkZHMYDCADKAwiWgoLQ3JlZGVudGlhbHMSDwoHcmVjb3JkcxgBIAMoDBIQCghmZWF0dXJlcxgCIAEoBBIQCghsb29wYmFjaxgDIAEoDBIWCg5sb29wYmFja19wcm9vZhgEIAEoDCJMCg5IYW5kc2hha2VSZXBseRIQCghmZWF0dXJlcxgBIAEoBBIQCghsb29wYmFjaxgCIAEoDBIWCg5sb29wYmFja19wcm9vZhgDIAEoDCrhAQoKUmVjb3JkS2luZBIbChdSRUNPUkRfS0lORF9VTlNQRUNJRklFRBAAEhYKElJFQ09SRF9LSU5EX01FTUJFUhABEhYKElJFQ09SRF9LSU5EX1JFVk9LRRACEhkKFVJFQ09SRF9LSU5EX09XTkVSX0FERBADEhwKGFJFQ09SRF9LSU5EX09XTkVSX1JFTU9WRRAEEhQKEFJFQ09SRF9LSU5EX05PREUQBRIXChNSRUNPUkRfS0lORF9ORVRXT1JLEAYSHgoaUkVDT1JEX0tJTkRfR0VORVNJU19SRVRJUkUQB0IuWixnaXRodWIuY29tL0Jvd2w0Mi9rZXl3aXJlL2dvL2ludGVybmFsL3dpcmVwYmIGcHJvdG8z");
 
 /**
  * Which fields a kind requires (R), allows (O) or forbids (-):
  *
- *   kind          seq noise signing expires name endpoints node_id relays meta temporary
- *   member         R    R      O       R     R      -         -       -      O      O
- *   revoke         R    R      -       -     -      -         -       -      -      -
- *   owner-add      R    R      R       -     R      -         R       -      -      -
- *   owner-remove   R    -      R       -     -      -         -       -      -      -
- *   node           R    -      -       -     R      O         -       O      O      -
- *   network        R    -      -       -     R      -         -       -      -      -
+ *   kind           seq noise signing expires name endpoints node_id relays meta temporary pinned
+ *   member          R    R      O       R     R      -         -       -      O      O        -
+ *   revoke          R    R      -       -     -      -         -       -      -      -        -
+ *   owner-add       R    R      R       -     R      -         R       -      -      -        -
+ *   owner-remove    R    -      R       -     -      -         -       -      -      -        -
+ *   node            R    -      -       -     R      O         -       O      O      -        -
+ *   network         R    -      -       -     R      -         -       -      -      -        -
+ *   genesis-retire  R    -      R       -     -      -         -       -      -      -        R
  *
  * @generated from message keywire.v1.RecordPayload
  */
@@ -104,6 +105,14 @@ export type RecordPayload = Message<"keywire.v1.RecordPayload"> & {
    * @generated from field: bool temporary = 11;
    */
   temporary: boolean;
+
+  /**
+   * The record ids of the genesis-signed owner-adds a genesis-retire keeps
+   * counting: 1 to 32 of 32 bytes, in strictly ascending byte order.
+   *
+   * @generated from field: repeated bytes pinned_owner_adds = 12;
+   */
+  pinnedOwnerAdds: Uint8Array[];
 };
 
 /**
@@ -244,6 +253,14 @@ export enum RecordKind {
    * @generated from enum value: RECORD_KIND_NETWORK = 6;
    */
   NETWORK = 6,
+
+  /**
+   * The genesis owner's grants stop counting: signed by another owner, it
+   * names the genesis-signed owner-adds that keep counting.
+   *
+   * @generated from enum value: RECORD_KIND_GENESIS_RETIRE = 7;
+   */
+  GENESIS_RETIRE = 7,
 }
 
 /**

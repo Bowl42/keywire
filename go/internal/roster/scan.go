@@ -1,6 +1,7 @@
 package roster
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"unicode"
@@ -33,7 +34,7 @@ func readVarint(b []byte) (uint64, int, error) {
 }
 
 // lastField is the payload's highest field number.
-const lastField = 11
+const lastField = 12
 
 func scan(b []byte) (*wirepb.RecordPayload, error) {
 	p := new(wirepb.RecordPayload)
@@ -56,7 +57,7 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 		if wire != want {
 			return nil, fail(CodeWireType)
 		}
-		if field == previous && field != 7 && field != 9 {
+		if field == previous && field != 7 && field != 9 && field != 12 {
 			return nil, fail(CodeFieldDuplicate)
 		}
 		if field < previous {
@@ -75,7 +76,7 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 			}
 			switch field {
 			case 1:
-				if v > 6 {
+				if v > 7 {
 					return nil, fail(CodeKind)
 				}
 				p.Kind = wirepb.RecordKind(v)
@@ -134,6 +135,15 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 				return nil, fail(CodeMeta)
 			}
 			p.Meta = value
+		case 12:
+			if len(value) != 32 {
+				return nil, fail(CodeKey)
+			}
+			n := len(p.PinnedOwnerAdds)
+			if n == MaxPins || n > 0 && bytes.Compare(value, p.PinnedOwnerAdds[n-1]) <= 0 {
+				return nil, fail(CodePin)
+			}
+			p.PinnedOwnerAdds = append(p.PinnedOwnerAdds, value)
 		case 8:
 			if len(value) != NodeIDSize || [NodeIDSize]byte(value) == [NodeIDSize]byte{} {
 				return nil, fail(CodeNodeID)
@@ -180,6 +190,8 @@ func presence(kind wirepb.RecordKind) (required, allowed uint16) {
 		return common | 1<<6, common | 1<<6 | 1<<7 | 1<<9 | 1<<10
 	case wirepb.RecordKind_RECORD_KIND_NETWORK:
 		required = common | 1<<6
+	case wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:
+		required = common | 1<<4 | 1<<12
 	default:
 		return 1 << 1, 1 << 1
 	}

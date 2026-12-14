@@ -1,9 +1,9 @@
 // Stream compression across implementations (spec/compression.md): each
-// side compresses and the other decodes, and a side stating no features,
+// side compresses and the other decodes, and a side without compression,
 // either one, leaves streams uncompressed both ways.
 import { expect, inject, test } from "vitest";
 import { deflate } from "./compress/index.ts";
-import { type Conn, dial, FEATURE_STREAM_ENCODINGS } from "./conn.ts";
+import { type Conn, dial, FEATURE_GENESIS_RETIRE, FEATURE_STREAM_ENCODINGS } from "./conn.ts";
 import type { Stream } from "./mux/stream.ts";
 import type { Bytes } from "./noise/crypto.ts";
 import { importKeypair } from "./noise/import.ts";
@@ -107,10 +107,10 @@ test("TypeScript compresses, Go decodes and compresses back", async () => {
   }
 });
 
-test("TypeScript stating no features with Go: uncompressed both ways", async () => {
+test("TypeScript without the codec with Go: uncompressed both ways", async () => {
   const conn = await connect(echo.url, true);
   try {
-    expect(conn.features).toBe(0n);
+    expect(conn.features).toBe(FEATURE_GENESIS_RETIRE);
     const greeting = await conn.acceptStream();
     expect(greeting.compressed).toBe(false);
     expect((await roundTrip(conn, true)).compressed).toBe(false);
@@ -119,10 +119,10 @@ test("TypeScript stating no features with Go: uncompressed both ways", async () 
   }
 });
 
-test("Go stating no features with TypeScript: uncompressed both ways", async () => {
+test("Go without compression with TypeScript: uncompressed both ways", async () => {
   const conn = await connect(echo.plainURL);
   try {
-    expect(conn.features).toBe(0n);
+    expect(conn.features).toBe(FEATURE_GENESIS_RETIRE);
     const greeting = await conn.acceptStream();
     expect(greeting.compressed).toBe(false);
     expect((await roundTrip(conn, true)).compressed).toBe(false);

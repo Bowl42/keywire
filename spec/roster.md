@@ -34,14 +34,14 @@ version(1) = 0x01 | signer(32) | signature(64) | payload(1..1439)
 A reader parses the payload itself rather than with a general protobuf
 decoder, and rejects any encoding but the canonical one:
 
-- Each tag is a minimal varint; field numbers 1 to 11 only; wire type 0
+- Each tag is a minimal varint; field numbers 1 to 12 only; wire type 0
   (varint) for fields 1, 2, 5, 11 and 2 (length-delimited) for the rest.
-- Fields appear in strictly ascending order. Only `endpoints` (7) and
-  `relays` (9) may repeat, consecutively.
+- Fields appear in strictly ascending order. Only `endpoints` (7),
+  `relays` (9) and `pinned_owner_adds` (12) may repeat, consecutively.
 - Varints are minimal (no trailing `0x00` continuation), at most 10 bytes,
   and the tenth byte at most `0x01`.
 - No field carries its default: varint values and lengths are non-zero.
-- `kind` is 1 to 6; `temporary` is exactly 1; `seq` and `expires_ms` are at
+- `kind` is 1 to 7; `temporary` is exactly 1; `seq` and `expires_ms` are at
   most `2^53 - 1`.
 - `subject_noise_key` and `subject_signing_key` are 32 bytes; the noise key
   is not all zero; the signing key is a valid signing key (identity.md).
@@ -69,18 +69,25 @@ decoder, and rejects any encoding but the canonical one:
   The signing key adds 34 bytes to a record that carries one and none to
   one that does not, within every bound.
 - `node_id` is 16 bytes, not all zero.
+- `pinned_owner_adds`: **1 to 32** entries, each a record id of 32 bytes,
+  in strictly ascending byte order (so none repeated). Each entry is
+  checked as it is read: an empty one is `default_encoded`, one of another
+  length `key`, a 33rd, or one not above the one before it, `pin`. The
+  fullest genesis-retire, `seq` at its bound and 32 entries, is a payload
+  of 1133 bytes and an envelope of **1230**.
 - For a member, `expires_ms <= seq + 2678400000` (31 days).
 
 Fields each kind requires (R), allows (O) or forbids (-):
 
-| kind | seq | noise | signing | expires | name | endpoints | node_id | relays | meta | temporary |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 1 member | R | R | O | R | R | - | - | - | O | O |
-| 2 revoke | R | R | - | - | - | - | - | - | - | - |
-| 3 owner-add | R | R | R | - | R | - | R | - | - | - |
-| 4 owner-remove | R | - | R | - | - | - | - | - | - | - |
-| 5 node | R | - | - | - | R | O | - | O | O | - |
-| 6 network | R | - | - | - | R | - | - | - | - | - |
+| kind | seq | noise | signing | expires | name | endpoints | node_id | relays | meta | temporary | pinned |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 member | R | R | O | R | R | - | - | - | O | O | - |
+| 2 revoke | R | R | - | - | - | - | - | - | - | - | - |
+| 3 owner-add | R | R | R | - | R | - | R | - | - | - | - |
+| 4 owner-remove | R | - | R | - | - | - | - | - | - | - | - |
+| 5 node | R | - | - | - | R | O | - | O | O | - | - |
+| 6 network | R | - | - | - | R | - | - | - | - | - | - |
+| 7 genesis-retire | R | - | R | - | - | - | - | - | - | - | R |
 
 Meaning: a **member** may connect until `expires_ms`, and if it carries
 `subject_signing_key`, sign statements with that key (Statements, below);
@@ -88,7 +95,10 @@ a **revoke** bars a
 Noise key for good; an **owner-add** makes a signing key an owner, with
 its Noise key and NodeID; an **owner-remove** ends an owner's grants (its
 revocations keep counting); a **node** record is an owner's own name, direct
-`endpoints`, `relays` and `meta`; a **network** record names the Network.
+`endpoints`, `relays` and `meta`; a **network** record names the Network;
+a **genesis-retire**, signed by an owner other than the genesis owner,
+ends the genesis owner's grants but for the owner-adds it pins
+(Retirement, below).
 
 ## Rejection codes and check order
 
@@ -104,20 +114,21 @@ The vectors expect the first failing check's code, so the order matters:
 | 4 | signature invalid | `signature` |
 | 5 | payload scanned field by field, in byte order: truncated tag, varint or length | `trailing` |
 | | non-minimal or overlong varint | `varint` |
-| | field number not 1..11 | `field_unknown` |
+| | field number not 1..12 | `field_unknown` |
 | | wrong wire type | `wire_type` |
 | | repeated non-repeatable field | `field_duplicate` |
 | | field number lower than the previous | `field_order` |
 | | zero varint or empty bytes (fields other than 7, 9) | `default_encoded` |
-| | `kind` above 6 | `kind` |
+| | `kind` above 7 | `kind` |
 | | `temporary` not 1, `seq`/`expires_ms` above 2^53-1 | `range` |
-| | key length not 32 | `key` |
+| | key or pinned record id length not 32 | `key` |
+| | more than 32 pinned record ids, or one not above the one before | `pin` |
 | | bad name / meta longer than 256 bytes / endpoint or relay (count or form) / node_id | `name` / `meta` / `endpoint` / `node_id` |
 | 6 | a required field missing (checked by field number) | `field_missing` |
 | 7 | a forbidden field present | `field_forbidden` |
 | 8 | subject noise key all zero, or subject signing key invalid | `key` |
 | 9 | member `expires_ms` beyond `seq` + 31 days | `range` |
-| 10 | self-signed owner-add whose signer's NetworkID is not this Network; owner-remove of the genesis key | `genesis` |
+| 10 | self-signed owner-add whose signer's NetworkID is not this Network; owner-remove of the genesis key; genesis-retire whose subject's NetworkID is not this Network, or signed by its subject | `genesis` |
 | 11 | member whose `expires_ms` is more than 7 days past | `expired` |
 | 12 | signer never an owner (and record not already held) | `not_owner` |
 | 13 | the merged state exceeds a limit | `limit` |
@@ -141,8 +152,78 @@ From the set of records:
    entering removed keys (so owners added only through a removed owner lose
    standing unless another chain reaches them).
 
+Step 4 holds until the genesis owner is retired (below).
+
 **Higher** orders two records: for members, greater `expires_ms` first;
 then greater `seq`; then the greater record id (bytewise).
+
+### Retirement
+
+<!-- Source: go/internal/roster/ownership.go (discover, retires), go/internal/roster/remove.go (RetireGrants) -->
+
+A genesis-retire is an owner-remove of the genesis owner, which no
+owner-remove may name: it ends the genesis owner's **grants** (owner-adds,
+members, node and network records, its own Noise key), and, as with every
+removed owner, not what it **takes away** (revokes, owner-removes,
+genesis-retires), since a take-away signed after the key was stolen cannot
+be told from one signed before. With no order between records but their
+set, the outcome where retirements conflict is that no owner is left,
+never that the genesis owner, or an owner only it vouches for, comes back.
+
+From the records, with `A` the genesis signer:
+
+1. For each ever-owner other than `A`, its genesis-retires: those it
+   signed whose subject is `A`. Those of other subjects or signers fail
+   step 10 or `not_owner`.
+2. **Retired** when any ever-owner other than `A` signed one. Nothing
+   undoes it.
+3. A signer's **pins**: the `pinned_owner_adds` of its genesis-retire if
+   it signed exactly one; **none** if it signed two or more of different
+   record ids, whatever they pin (a signer retires once; two cannot be
+   told apart, and one cannot replace the other).
+4. Once retired, `A` is **removed** too.
+5. For each subject `S` other than `A`, its genesis owner-add is the
+   highest owner-add signed by `A` naming `S`. `S` is a **root** when the
+   record id of that owner-add is among the pins of every signer of a
+   genesis-retire. A higher owner-add by `A` naming `S`, as a stolen key
+   may sign, leaves `S` without a root rather than in its place.
+6. **Active owners**: the closure from the roots over owner-adds signed
+   by active owners, not entering removed keys. `A` is not one, and its
+   other owner-adds count for nothing.
+7. **Orphaned** when retired and no owner is active: nothing is admitted.
+   A Network cannot recover from it; its devices need a new Network.
+
+A pinned genesis owner-add counts for its subject as an active owner's
+owner-add would (Admission, Credentials). Ever-owners are unchanged by
+retirement: an owner the genesis owner added and that no pin names is
+still an ever-owner, whose revokes and owner-removes count and whose
+records a stored roster still restores.
+
+Each step reads only what retention keeps whole (each owner-add key's
+highest, each owner-remove subject, and of each signer's genesis-retires
+whether it has none, one or more), so the result is the same over the
+records of a merge before retention and over those retained, and the
+same whatever the order and batches in which records arrive.
+
+*Informative:* what this guarantees is that no key the retiring owner did
+not pin, nor any owner such a key adds, gains standing; not that an owner
+remains. Any ever-owner's key, the stolen genesis key included, can still
+make the Network orphaned: by a genesis-retire pinning other owner-adds,
+by two genesis-retires, by removing every owner, or by a higher genesis
+owner-add of a pinned subject. Retiring the genesis owner is for a genesis
+key believed stolen or one being given up; retiring early does not guard
+against another owner's stolen key, which cannot take a Network over
+either way.
+
+*Informative:* a device of an earlier version refuses a genesis-retire
+(`kind`) one record at a time, in roster sync and in credentials alike,
+and keeps the genesis owner's grants, as before; the retirement holds
+only on devices that read it, and fully once every device that admits
+connections does. A party that has only the NetworkID and a few
+credentials (a relay, a statement's signer proof, a Node meeting a
+Network guest first) sees no genesis-retire: the NetworkID is the genesis
+key's hash, and those records still chain to it. A stored roster holding
+a genesis-retire does not restore on an earlier version.
 
 ## Admission
 
@@ -150,9 +231,11 @@ then greater `seq`; then the greater record id (bytewise).
 
 - **Revoked keys**: subjects of revoke records signed by any *ever*-owner.
 - Only records signed by *active* owners count for owner-add, node and
-  member below.
-- **Blocked keys**: the `subject_noise_key` of every owner-add whose subject
-  signing key is removed.
+  member below, and once the genesis owner is retired, the genesis
+  owner-adds it pins (Retirement).
+- **Blocked keys**: the `subject_noise_key` of every owner-add signed by an
+  ever-owner whose subject signing key is removed, the genesis key once
+  retired included.
 - **Members**: for each Noise key, its highest member record; admitted
   unless revoked or blocked, while `expires_ms > now - 300000` (5 minutes of
   grace for clock skew). A member's **signing key** is the
@@ -188,13 +271,18 @@ After each merge a device keeps only:
   | revoke | subject noise key |
   | owner-remove | subject signing key |
 
-- not: member, node and network records signed by a removed owner;
+- of genesis-retires, for each signer, the **two** of lowest record id:
+  one stands for its pins, two for its having signed more than one,
+  whichever others arrive;
+
+- not: member, node and network records signed by a removed owner (the
+  genesis owner once retired);
 - not: members whose `expires_ms` is more than 7 days (604800000 ms) past;
 - not: revokes whose `seq` is at least 60 days (5184000000 ms) past, unless a
   retained member or owner-add names the same Noise key.
 
-A Node's guest rosters (guest.md), which hold only revokes, owner-adds
-and owner-removes of another Network, are retained by exactly these
+A Node's guest rosters (guest.md), which hold only revokes, owner-adds,
+owner-removes and genesis-retires of another Network, are retained by exactly these
 rules; holding no member record, they drop an unreferenced revoke 60 days
 after its `seq`.
 
@@ -234,6 +322,7 @@ it added a retained record; and whether the retained set changed.
 | Retained revokes | 512 |
 | Credentials | 16 records |
 | Owner chain depth | 8 |
+| Pinned owner-adds per genesis-retire | 32 |
 | Member lifetime | 31 days from `seq` |
 | Member admission grace | 5 min |
 | Expired member retention | 7 days |
@@ -255,7 +344,19 @@ it added a retained record; and whether the retained set changed.
 - *Informative:* when one owner removes another, it first re-signs, with
   its own key, every admitted member and owner-add whose only chain runs
   through the removed owner, then the owner-remove; all go in one merge.
-  An owner cannot remove itself or the genesis owner.
+  An owner cannot remove itself; once the genesis owner is retired, nor
+  the last owner left.
+- *Informative:* an owner retires the genesis owner once in a Network's
+  life (Go: `Roster.RemoveOwner` of the genesis key): in one merge, it
+  re-signs every admitted member and the Network's name that only the
+  genesis owner signed; revokes the genesis Noise key, unless already
+  revoked or 512 revokes are held (a stolen key filling them must not
+  hold off its retirement; retirement blocks that Noise key anyway); and
+  signs the genesis-retire pinning the highest genesis owner-add of every
+  active owner the genesis owner added. It refuses once retired, since its
+  own second genesis-retire would void its first, and where it would not
+  itself be an owner after. A network record it re-signs takes the
+  highest seq of any signer, as a rename does.
 - *Informative:* renewing a member is signing a new member record; nothing
   in the protocol renews automatically.
 - Every record an owner signs in place of a member's (a renewal, nodekit's
@@ -286,8 +387,9 @@ genesis owner, so that a fresh roster built from them alone admits it.
    member record, or for an owner its highest owner-add).
 2. If it is the genesis owner's self-signed owner-add, stop.
 3. Find the shortest chain of owner-adds from the genesis signer to the
-   record's signer over active owners (breadth first); at equal depth, use
-   the highest owner-add. Give none if the signer is deeper than **8**, or
+   record's signer over active owners (breadth first), once the genesis
+   owner is retired leaving it only by the owner-adds pinned; at equal
+   depth, use the highest owner-add. Give none if the signer is deeper than **8**, or
    for an owner, if the subject would be deeper than 8.
 4. Append, for the signer, the owner-add that made it owner, and move to
    that record's signer; stop after appending the genesis self-signed
@@ -600,6 +702,12 @@ pass are merged once more (their signer's owner-add may have come in a later
 batch). The exchange is bounded by **10 s**; on any error or timeout a side
 resets the stream with code 0. A device runs at most **2** exchanges per
 connection; it resets further incoming sync streams with code 0.
+
+*Informative:* between a device that reads genesis-retires and one that
+does not, the digests of the genesis signer and of each genesis-retire's
+signer never match, as each keeps records the other drops or refuses;
+every exchange sends those signers' records again, a bounded amount that
+changes nothing and so triggers no further exchange.
 
 When a device opens an exchange (informative but expected by peers):
 

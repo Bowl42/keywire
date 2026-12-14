@@ -297,9 +297,10 @@ test("pairing refuses a second message that carries anything", async () => {
 
 test("dialing refuses a second IK message that carries anything but its features", async () => {
   for (const [second, compression, refused] of [
+    // A dialer states features, with a codec or without: it takes a
+    // HandshakeReply, and only one.
     [empty, undefined, undefined],
-    [Uint8Array.of(1), undefined, /payload in message 2/],
-    // A dialer stating features takes a HandshakeReply, and only one.
+    [Uint8Array.of(1), undefined, /malformed/],
     [empty, deflate, undefined],
     [Uint8Array.of(8, 1), deflate, undefined],
     [Uint8Array.of(1), deflate, /malformed/],

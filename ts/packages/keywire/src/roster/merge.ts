@@ -111,6 +111,13 @@ function semantic(r: Record, network: Uint8Array, nowMs: number, domain?: string
       if (bytesToHex(networkID(r.p.subjectSigningKey, domain)) === bytesToHex(network))
         fail("genesis");
       break;
+    case RecordKind.GENESIS_RETIRE:
+      if (
+        r.signer === r.signing ||
+        bytesToHex(networkID(r.p.subjectSigningKey, domain)) !== bytesToHex(network)
+      )
+        fail("genesis");
+      break;
   }
   if (r.p.kind === RecordKind.MEMBER && tooOld(r.p.expiresMs, nowMs)) fail("expired");
 }

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- The genesis owner can be retired: Go `Roster.RemoveOwner` of the genesis
+  key, from another owner, signs a genesis-retire record (roster kind 7,
+  envelope version unchanged) that ends the genesis owner's grants and
+  keeps the owners it added, pinned by their owner-adds; once in a
+  Network's life. A stolen genesis key then cannot take the Network back,
+  nor can an owner it adds, an owner removed, or a second genesis-retire
+  of one signer: where retirements conflict, no owner is left
+  (`Roster.Orphaned`, TypeScript `orphaned()`) rather than the genesis
+  owner. `Roster.Retired` (`retired()`) tells whether it happened. Every
+  device now states feature bit 2, so it always states features, and a
+  Network guest pushes genesis-retires only to a Node stating it; a
+  loopback view goes only with bit 0. Earlier versions refuse the new
+  record one at a time and keep counting the genesis owner; a stored
+  roster holding one does not open on them. The blocked Noise keys of
+  removed owners now come from every ever-owner's owner-adds.
+
 - Go `State.Call` makes a command or query from the State's own
   process, for a peer the application authenticated on another
   transport. A registration opts in with the new `Access` bit `Local`

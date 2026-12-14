@@ -201,10 +201,18 @@ type guestPusher struct {
 	roster   *Roster
 	changed  chan struct{}
 	debounce time.Duration
+	// retires says the Node stated it reads genesis-retire records: one
+	// that does not refuses the whole set for one record it cannot read,
+	// so it is pushed the set without them.
+	retires bool
 }
 
 func startGuestPusher(c *Conn, r *Roster) *guestPusher {
-	p := &guestPusher{c: c, roster: r, changed: make(chan struct{}, 1), debounce: revocationDebounce}
+	return startPusher(c, r, c.features&featureGenesisRetire != 0)
+}
+
+func startPusher(c *Conn, r *Roster, retires bool) *guestPusher {
+	p := &guestPusher{c: c, roster: r, changed: make(chan struct{}, 1), debounce: revocationDebounce, retires: retires}
 	go p.run()
 	return p
 }
@@ -218,7 +226,7 @@ func (p *guestPusher) notify() {
 }
 
 func (p *guestPusher) run() {
-	last := p.roster.revocations()
+	last := p.roster.revocations(p.retires)
 	p.push(last)
 	for {
 		select {
@@ -239,7 +247,7 @@ func (p *guestPusher) run() {
 				break wait
 			}
 		}
-		set := p.roster.revocations()
+		set := p.roster.revocations(p.retires)
 		if slices.EqualFunc(set, last, bytes.Equal) {
 			continue
 		}
@@ -278,11 +286,12 @@ func (p *guestPusher) push(set [][]byte) {
 	}
 }
 
-// revocations is the roster's revocation set, in the order it is pushed.
-func (r *Roster) revocations() [][]byte {
+// revocations is the roster's revocation set, in the order it is pushed,
+// with genesis-retires or without.
+func (r *Roster) revocations(retires bool) [][]byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.state.Revocations()
+	return r.state.Revocations(retires)
 }
 
 // notifyGuestPushers tells this Network's guest connections with a share

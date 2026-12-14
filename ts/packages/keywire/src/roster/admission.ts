@@ -32,7 +32,17 @@ export function rebuild(records: Record[]): Projection {
   let network: Record | undefined;
   for (const r of records) {
     if (r.p.kind === RecordKind.REVOKE && graph.ever.has(r.signer)) revoked.add(r.noise);
-    if (!graph.active.has(r.signer)) continue;
+    if (
+      r.p.kind === RecordKind.OWNER_ADD &&
+      graph.ever.has(r.signer) &&
+      graph.removed.has(r.signing)
+    )
+      blocked.add(r.noise);
+    if (
+      !graph.active.has(r.signer) &&
+      !(r.p.kind === RecordKind.OWNER_ADD && graph.pinned.has(r.id))
+    )
+      continue;
     switch (r.p.kind) {
       case RecordKind.OWNER_ADD:
         if (higher(r, adds.get(r.signing), false)) adds.set(r.signing, r);
@@ -52,9 +62,6 @@ export function rebuild(records: Record[]): Projection {
           network = r;
         break;
     }
-  }
-  for (const [key, r] of adds) {
-    if (graph.removed.has(key)) blocked.add(r.noise);
   }
   for (const [noise, r] of members) {
     if (!revoked.has(noise) && !blocked.has(noise)) {

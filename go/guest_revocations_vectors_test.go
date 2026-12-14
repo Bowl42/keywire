@@ -2,6 +2,7 @@ package keywire
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"testing"
 	"time"
@@ -156,7 +157,7 @@ func TestRevocationVectors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		set := state.Revocations()
+		set := state.Revocations(true)
 		var batches []string
 		for _, b := range revocationBatches(set) {
 			batches = append(batches, guestHex(encodeRevocationMessage(t, b)))
@@ -209,6 +210,20 @@ func TestRevocationVectors(t *testing.T) {
 	addMerge("an unknown field", base, protowire.AppendVarint(unknown, 1), false, "decode", true)
 	big := protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), make([]byte, 65537-4))
 	addMerge("a message of 65537 bytes", base, big, false, "decode", true)
+	// The genesis owner retired by the second, which pins its own
+	// owner-add: the device the second admitted stays admitted.
+	pinned := sha256.Sum256(addSecond)
+	genesisKey := n.genesis.Public()
+	retirement := func(by Signer) []byte {
+		return n.sign(by, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE, SubjectSigningKey: genesisKey[:], PinnedOwnerAdds: [][]byte{pinned[:]}})
+	}
+	retire := retirement(second)
+	addSet("a genesis-retire after the owner-removes", n.id, [][]byte{retire, removeThird, revokeOther, memberBySecond, addThird, addSecond, genesis})
+	addMerge("a genesis-retire keeping the device's owner", base, msg(retire), true, "", true)
+	addMerge("a genesis-retire before its pinned owner-add", [][]byte{genesis}, msg(retire, addSecond), true, "", true)
+	addMerge("the genesis retiring itself", base, msg(retirement(n.genesis)), false, "genesis", true)
+	// Its removals still count, as every owner's do.
+	addMerge("the retired genesis removing the device's owner", [][]byte{genesis, addSecond, retire}, msg(n.remove(n.genesis, second)), true, "", false)
 	for _, v := range vectors.Merges {
 		accepted, code, admitted := judgeRevocationVector(t, v)
 		if accepted != v.Accepted || code != v.Code || admitted != v.Admitted {

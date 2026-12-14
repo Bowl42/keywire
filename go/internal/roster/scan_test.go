@@ -12,12 +12,15 @@ import (
 
 func writeFuzzSeeds(t *testing.T) {
 	t.Helper()
-	for _, kind := range []int{1, 2, 3, 4, 5, 6} {
+	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7} {
 		p := payloadKind(kind)
 		writeFuzzSeed(t, p.Kind.String(), encoded(p))
 	}
 	writeFuzzSeed(t, "non-minimal", []byte{0x08, 0x81, 0x00})
 	writeFuzzSeed(t, "truncated", []byte{0x32, 0xff})
+	for name, b := range retireSeeds() {
+		writeFuzzSeed(t, name, b)
+	}
 }
 
 func writeFuzzSeed(t *testing.T, name string, payload []byte) {
@@ -28,12 +31,41 @@ func writeFuzzSeed(t *testing.T, name string, payload []byte) {
 	}
 }
 
+// retireSeeds are genesis-retire payloads at and past the bounds of their
+// pins: the most, one too many, out of order, repeated and of a wrong
+// length.
+func retireSeeds() map[string][]byte {
+	pins := func(n int) [][]byte {
+		out := make([][]byte, n)
+		for i := range out {
+			out[i] = bytes.Repeat([]byte{byte(i + 1)}, 32)
+		}
+		return out
+	}
+	with := func(pins [][]byte) []byte {
+		p := payloadKind(7)
+		p.PinnedOwnerAdds = pins
+		return encoded(p)
+	}
+	return map[string][]byte{
+		"retire-most-pins":      with(pins(MaxPins)),
+		"retire-too-many-pins":  with(pins(MaxPins + 1)),
+		"retire-pins-reversed":  with([][]byte{pins(2)[1], pins(2)[0]}),
+		"retire-pin-repeated":   with([][]byte{pins(1)[0], pins(1)[0]}),
+		"retire-pin-short":      with([][]byte{pins(1)[0][:31]}),
+		"retire-pins-on-member": append(append(encoded(payloadKind(1)), 0x62, 32), pins(1)[0]...),
+	}
+}
+
 func FuzzScan(f *testing.F) {
-	for _, kind := range []int{1, 2, 3, 4, 5, 6} {
+	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7} {
 		f.Add(encoded(payloadKind(kind)))
 	}
 	f.Add([]byte{0x08, 0x81, 0x00})
 	f.Add([]byte{0x32, 0xff})
+	for _, b := range retireSeeds() {
+		f.Add(b)
+	}
 	f.Fuzz(func(t *testing.T, b []byte) {
 		p, err := scan(b)
 		if err != nil {
@@ -49,7 +81,7 @@ func FuzzScan(f *testing.F) {
 func TestSign(t *testing.T) {
 	a := device("node-a")
 	network := NetworkID(a.pub)
-	for _, kind := range []int{1, 2, 3, 4, 5, 6} {
+	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7} {
 		p := payloadKind(kind)
 		b := signed(t, a, network, p)
 		r, err := parse(b, network)
@@ -63,7 +95,7 @@ func TestSign(t *testing.T) {
 		t.Fatalf("empty name: %v", err)
 	}
 	p = payload(nodeKind, 1, a)
-	p.ProtoReflect().SetUnknown([]byte{0x60, 1})
+	p.ProtoReflect().SetUnknown([]byte{0x68, 1})
 	if _, err := Sign(a.priv, network, p); codeOf(err) != CodeFieldUnknown {
 		t.Fatalf("unknown field: %v", err)
 	}

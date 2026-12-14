@@ -16,8 +16,19 @@ type retentionKey struct {
 
 func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*record {
 	best := make(map[retentionKey]*record, len(records))
+	// Of each signer's genesis-retires the two lowest ids are kept: one
+	// stands for the signer's pins, two for its having signed more than
+	// one, whatever else arrives.
+	var retires map[[32]byte][2]*record
 	for _, r := range records {
 		kind := r.p.Kind
+		if kind == wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE {
+			if retires == nil {
+				retires = make(map[[32]byte][2]*record)
+			}
+			retires[r.signer] = lowest2(retires[r.signer], r)
+			continue
+		}
 		if removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK) {
 			continue
 		}
@@ -52,7 +63,14 @@ func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*reco
 			subjects[[32]byte(r.p.SubjectNoiseKey)] = true
 		}
 	}
-	retained := make([]*record, 0, len(best))
+	retained := make([]*record, 0, len(best)+2*len(retires))
+	for _, pair := range retires {
+		for _, r := range pair {
+			if r != nil {
+				retained = append(retained, r)
+			}
+		}
+	}
 	for k, r := range best {
 		if k.kind == wirepb.RecordKind_RECORD_KIND_REVOKE && !fresh(r.p.Seq, now, RevokeRetention) && !subjects[k.subject] {
 			continue
@@ -61,4 +79,17 @@ func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*reco
 	}
 	slices.SortFunc(retained, func(a, b *record) int { return bytes.Compare(a.id[:], b.id[:]) })
 	return retained
+}
+
+// lowest2 adds r to the two lowest-id records of pair, lowest first.
+func lowest2(pair [2]*record, r *record) [2]*record {
+	switch {
+	case pair[0] == nil || bytes.Compare(r.id[:], pair[0].id[:]) < 0:
+		return [2]*record{r, pair[0]}
+	case r.id == pair[0].id:
+		return pair
+	case pair[1] == nil || bytes.Compare(r.id[:], pair[1].id[:]) < 0:
+		return [2]*record{pair[0], r}
+	}
+	return pair
 }

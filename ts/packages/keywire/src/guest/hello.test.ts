@@ -2,6 +2,7 @@ import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { hexToBytes as h } from "@noble/hashes/utils.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import vectors from "../../../../../testdata/vectors/guest/hello.json";
+import { FEATURE_GENESIS_RETIRE } from "../conn.ts";
 import { GuestHelloSchema, TokenSchema } from "../gen/keywire/v1/guest_pb.ts";
 import { guestHello } from "../guest.ts";
 import { keypairFromPrivate } from "../noise/testutil.ts";
@@ -49,7 +50,12 @@ test("the device's own roster produces the exact Go hello bytes", async () => {
           }
         : {}),
     };
-    expect(toBinary(GuestHelloSchema, guestHello(opts))).toEqual(h(v.guest_hello));
+    // The vectors carry no features; a guest states genesis-retire
+    // records, and stream encodings with a codec.
+    const ours = guestHello(opts);
+    expect(ours.features).toBe(FEATURE_GENESIS_RETIRE);
+    ours.features = 0n;
+    expect(toBinary(GuestHelloSchema, ours)).toEqual(h(v.guest_hello));
   }
 });
 

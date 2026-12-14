@@ -52,10 +52,16 @@ const PAIR_DONE = Uint8Array.of(1);
 // (spec/compression.md).
 export const FEATURE_STREAM_ENCODINGS = 1n;
 
-// localFeatures are the features a side states in its handshakes: the
-// stream encodings feature only with a codec registered.
+// FEATURE_GENESIS_RETIRE is feature bit 2: the side reads genesis-retire
+// records, so a guest may push them in a revocation set (spec/guest.md).
+// It is internal: not exported from the package.
+export const FEATURE_GENESIS_RETIRE = 4n;
+
+// localFeatures are the features a side states in its handshakes:
+// genesis-retire records always, and the stream encodings feature only
+// with a codec registered.
 export function localFeatures(opts: { compression?: Compression | undefined }): bigint {
-  return opts.compression ? FEATURE_STREAM_ENCODINGS : 0n;
+  return FEATURE_GENESIS_RETIRE | (opts.compression ? FEATURE_STREAM_ENCODINGS : 0n);
 }
 
 // CompressionMode chooses what a device compresses of what it sends on
@@ -652,7 +658,7 @@ export interface SavedConn {
 export class Conn {
   readonly peer: Bytes;
   // features are the bits both sides stated in the handshake
-  // (FEATURE_STREAM_ENCODINGS).
+  // (FEATURE_STREAM_ENCODINGS, FEATURE_GENESIS_RETIRE).
   readonly features: bigint;
   // loopback says the handshake established the connection as end-to-end
   // loopback (spec/compression.md, Loopback): never, in TypeScript, which

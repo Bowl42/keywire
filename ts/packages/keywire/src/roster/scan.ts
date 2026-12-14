@@ -9,6 +9,7 @@ import {
   maxMemberLifetime,
   maxMeta,
   maxNameSize,
+  maxPins,
   maxRelays,
   minEndpointSize,
   nodeIdSize,
@@ -27,6 +28,7 @@ export interface Payload {
   relays: string[];
   nodeId: Uint8Array;
   temporary: boolean;
+  pinnedOwnerAdds: Uint8Array[];
 }
 
 // Distinguish truncated fields from non-canonical integers before protobuf decoding.
@@ -46,7 +48,7 @@ function readVarint(b: Uint8Array, offset: number): [bigint, number] {
 }
 
 // lastField is the payload's highest field number.
-const lastField = 11;
+const lastField = 12;
 
 export function scan(b: Uint8Array): Payload {
   let seen = 0;
@@ -58,6 +60,7 @@ export function scan(b: Uint8Array): Payload {
   let signing: Uint8Array = new Uint8Array(0);
   const endpoints: string[] = [];
   const relays: string[] = [];
+  const pins: Uint8Array[] = [];
   let offset = 0;
   while (offset < b.length) {
     const [tag, next] = readVarint(b, offset);
@@ -68,7 +71,7 @@ export function scan(b: Uint8Array): Payload {
     const field = Number(fieldBig);
     const want = field === 1 || field === 2 || field === 5 || field === 11 ? 0 : 2;
     if (wire !== want) fail("wire_type");
-    if (field === previous && field !== 7 && field !== 9) fail("field_duplicate");
+    if (field === previous && field !== 7 && field !== 9 && field !== 12) fail("field_duplicate");
     if (field < previous) fail("field_order");
     previous = field;
     seen |= 1 << field;
@@ -77,7 +80,7 @@ export function scan(b: Uint8Array): Payload {
     if (want === 0) {
       if (v === 0n) fail("default_encoded");
       if (field === 1) {
-        if (v > 6n) fail("kind");
+        if (v > 7n) fail("kind");
         kind = Number(v);
       } else if (field === 11) {
         if (v !== 1n) fail("range");
@@ -120,6 +123,12 @@ export function scan(b: Uint8Array): Payload {
       case 8:
         if (value.length !== nodeIdSize || value.every((c) => c === 0)) fail("node_id");
         break;
+      case 12:
+        if (value.length !== 32) fail("key");
+        if (pins.length === maxPins || (pins.length > 0 && compareBytes(value, pins.at(-1)!) <= 0))
+          fail("pin");
+        pins.push(value);
+        break;
     }
   }
   const [required, allowed] = presence(kind);
@@ -157,10 +166,22 @@ function presence(kind: RecordKind): [number, number] {
     case RecordKind.NETWORK:
       required = common | (1 << 6);
       break;
+    case RecordKind.GENESIS_RETIRE:
+      required = common | (1 << 4) | (1 << 12);
+      break;
     default:
       return [1 << 1, 1 << 1];
   }
   return [required, required];
+}
+
+// compareBytes orders a and b bytewise, a shorter prefix first.
+export function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a[i] !== b[i]) return a[i]! - b[i]!;
+  }
+  return a.length - b.length;
 }
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

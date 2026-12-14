@@ -887,3 +887,52 @@ func TestRevocationBatches(t *testing.T) {
 		}
 	}
 }
+
+// TestGuestRevocationGenesisRetire: a guest whose Network retired its
+// genesis owner pushes the genesis-retire to a Node stating it reads them,
+// whose guest roster then counts nothing the genesis signs; to a Node that
+// does not, it pushes the set without it, which that Node takes whole.
+func TestGuestRevocationGenesisRetire(t *testing.T) {
+	f := newRevFixture(t)
+	g := newGuestNet(t, 30)
+	second := NewSigner([32]byte{40})
+	grantTest(t, g.base, g.genesis, Grant{Kind: GrantOwnerAdd, Signing: second.Public(), Noise: guestKey(40).Public, Node: NodeID{40}, Name: "Second owner"})
+	if err := g.base.RemoveOwner(second, g.genesis.Public()); err != nil {
+		t.Fatal(err)
+	}
+	if !g.base.Retired() || g.base.Orphaned() {
+		t.Fatal("not retired")
+	}
+	retires := func(records [][]byte) int {
+		n := 0
+		for _, env := range records {
+			var p wirepb.RecordPayload
+			if len(env) > roster.EnvelopeHeaderSize && proto.Unmarshal(env[roster.EnvelopeHeaderSize:], &p) == nil && p.Kind == wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE {
+				n++
+			}
+		}
+		return n
+	}
+	full, without := g.base.revocations(true), g.base.revocations(false)
+	if retires(full) != 1 || retires(without) != 0 || len(without) != len(full)-1 {
+		t.Fatalf("sets of %d and %d records", len(full), len(without))
+	}
+	// To a Node that does not state the feature: the set without it.
+	old := g.device(t, 31, second)
+	c := f.rawDial(old)
+	if c.features&featureGenesisRetire == 0 {
+		t.Fatal("the feature not stated")
+	}
+	startPusher(c, old.cfg.Roster, false)
+	f.waitStored(g.id, "the set without genesis-retires was not saved", func(r [][]byte) bool { return holds(r, without...) })
+	if records, _ := f.store.records(t, g.id); retires(records) != 0 {
+		t.Fatal("a genesis-retire pushed to a Node not stating the feature")
+	}
+	// To one that does: the whole set, after which the retired genesis
+	// owner's grants no longer count on the Node.
+	f.mustDial(g.device(t, 32, second))
+	f.waitStored(g.id, "the genesis-retire was not saved", func(r [][]byte) bool { return retires(r) == 1 })
+	if len(f.hook.codes()) != 0 {
+		t.Fatalf("pushes reported %v", f.hook.codes())
+	}
+}

@@ -93,10 +93,26 @@ export class Roster {
   }
 
   // revocations is the revocation set a Network guest pushes to the Node
-  // it is a guest of: every owner-add from genesis, owner-remove and
-  // revoke, in the order spec/guest.md gives (Go: State.Revocations).
-  revocations(): Uint8Array[] {
-    return revocationSet(this.held, this.projection.graph);
+  // it is a guest of: every owner-add from genesis, owner-remove,
+  // genesis-retire (unless retires is false, for a Node that does not
+  // state it reads them) and revoke, in the order spec/guest.md gives (Go:
+  // State.Revocations).
+  revocations(retires = true): Uint8Array[] {
+    return revocationSet(this.held, this.projection.graph, retires);
+  }
+
+  // retired reports whether the genesis owner, the one whose key the
+  // NetworkID was derived from, has been retired: its grants no longer
+  // count here (spec/roster.md, Retirement; Go: Roster.Retired).
+  retired(): boolean {
+    return this.projection.graph.retired;
+  }
+
+  // orphaned reports whether the genesis owner has been retired and no
+  // owner is left: the roster admits no one and cannot be repaired; the
+  // devices need a new Network (Go: Roster.Orphaned).
+  orphaned(): boolean {
+    return this.projection.graph.retired && this.projection.graph.active.size === 0;
   }
 
   records(): Uint8Array[] {

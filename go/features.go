@@ -22,11 +22,14 @@ const (
 	// Node-forwarded connection below the best is retired only by the
 	// side that dialed it (spec/paths.md, Measured paths).
 	featureAlternates uint64 = 1 << 1
+	// featureGenesisRetire is genesis-retire records: the device reads
+	// them, so a guest may push them in a revocation set (spec/guest.md).
+	featureGenesisRetire uint64 = 1 << 2
 )
 
 // features are those this device states.
 func (c *Config) features() uint64 {
-	var f uint64
+	f := featureGenesisRetire
 	if !c.DisableCompression {
 		f |= featureEncodings
 	}
@@ -48,9 +51,10 @@ func replyFeatures(local, dialer uint64) uint64 {
 
 // ikPayload is the first IK message's payload: Credentials with the
 // dialer's records, features and loopback view, or nothing when it has
-// none of them. The view goes only with features.
+// none of them. The view goes only with stream encodings, which alone
+// loopback serves.
 func ikPayload(records [][]byte, features uint64, loopback, proof []byte) ([]byte, error) {
-	if features == 0 {
+	if features&featureEncodings == 0 {
 		loopback, proof = nil, nil
 	}
 	if len(records) == 0 && features == 0 {
@@ -60,17 +64,22 @@ func ikPayload(records [][]byte, features uint64, loopback, proof []byte) ([]byt
 }
 
 // ikReply is the second IK message's payload: the responder's features,
-// loopback view and proof, the view and proof only with features.
+// loopback view and proof, the view and proof only with stream encodings.
 func ikReply(features uint64, loopback, proof []byte) ([]byte, error) {
 	if features == 0 {
 		return nil, nil
+	}
+	if features&featureEncodings == 0 {
+		loopback, proof = nil, nil
 	}
 	return proto.Marshal(&wirepb.HandshakeReply{Features: features, Loopback: loopback, LoopbackProof: proof})
 }
 
 // readIKReply reads the responder's features, loopback view and proof
 // from the second IK message: a dialer that stated no features takes no
-// payload at all, and one that stated no loopback view takes none.
+// payload at all, and one that stated no loopback view takes none. A view
+// is taken with any features, as an earlier responder sends one without
+// stream encodings.
 func readIKReply(payload []byte, stated uint64, mine []byte) (features uint64, view, proof []byte, err error) {
 	if len(payload) == 0 {
 		return 0, nil, nil, nil

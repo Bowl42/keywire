@@ -15,7 +15,7 @@ func (s *State) Apply(envs [][]byte, now time.Time) (Result, error) {
 }
 
 // ApplyRevocations is Apply for a guest roster: a record of any kind but
-// revoke, owner-add and owner-remove is rejected CodeKind.
+// revoke, owner-add, owner-remove and genesis-retire is rejected CodeKind.
 func (s *State) ApplyRevocations(envs [][]byte, now time.Time) (Result, error) {
 	return s.apply(envs, now, MaxBatch, revocationKind)
 }
@@ -29,7 +29,7 @@ func (s *State) Clone() *State {
 
 // RevocationKind reports whether a guest roster holds records of kind k.
 func revocationKind(k wirepb.RecordKind) bool {
-	return k == wirepb.RecordKind_RECORD_KIND_REVOKE || k == wirepb.RecordKind_RECORD_KIND_OWNER_ADD || k == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE
+	return k == wirepb.RecordKind_RECORD_KIND_REVOKE || k == wirepb.RecordKind_RECORD_KIND_OWNER_ADD || k == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE || k == wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE
 }
 
 // Restore verifies a complete stored roster, including grants before their parents.
@@ -41,7 +41,7 @@ func Restore(network [32]byte, envs [][]byte, now time.Time, ds ...domain.Domain
 }
 
 // RestoreRevocations is Restore for a stored guest roster: every record
-// must be a revoke, owner-add or owner-remove.
+// must be a revoke, owner-add, owner-remove or genesis-retire.
 func RestoreRevocations(network [32]byte, envs [][]byte, now time.Time, ds ...domain.Domain) (*State, Result, error) {
 	return restore(network, envs, now, revocationKind, ds...)
 }
@@ -156,6 +156,10 @@ func (s *State) semantic(r *record, now time.Time) error {
 		}
 	case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE:
 		if NetworkID([32]byte(r.p.SubjectSigningKey), s.domain) == s.network {
+			return fail(CodeGenesis)
+		}
+	case wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:
+		if r.signer == [32]byte(r.p.SubjectSigningKey) || NetworkID([32]byte(r.p.SubjectSigningKey), s.domain) != s.network {
 			return fail(CodeGenesis)
 		}
 	}

@@ -1,5 +1,5 @@
 import { create, toBinary } from "@bufbuild/protobuf";
-import { openServiceStream } from "../conn.ts";
+import { FEATURE_GENESIS_RETIRE, openServiceStream } from "../conn.ts";
 import { GuestRevocationsSchema } from "../gen/keywire/v1/guest_pb.ts";
 import type { GuestConn } from "../guest-conn.ts";
 import { CODE_CANCEL } from "../mux/frame.ts";
@@ -109,7 +109,10 @@ export function startRevocationPush(
   stop: () => void,
   debounceMs = revocationDebounceMs,
 ): RevocationPush {
-  let last = roster.revocations();
+  // A Node that does not state it reads genesis-retires refuses the whole
+  // set for one record it cannot read: it is sent the set without them.
+  const retires = (conn.features & FEATURE_GENESIS_RETIRE) !== 0n;
+  let last = roster.revocations(retires);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   let dirty = false;
@@ -119,7 +122,7 @@ export function startRevocationPush(
     try {
       while (dirty && !closed) {
         dirty = false;
-        const set = roster.revocations();
+        const set = roster.revocations(retires);
         if (sameSet(set, last)) continue;
         last = set;
         await pushRevocations(conn, set);

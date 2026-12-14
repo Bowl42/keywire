@@ -252,11 +252,11 @@ of `N`.
 ### Revocation set
 
 A device's **revocation set** is every record its roster retains of kind 2
-(revoke), 3 (owner-add) and 4 (owner-remove): every revoke and
-owner-remove, and the owner-adds from genesis that decide who is an
-ever-owner and who an active owner (roster.md, Ownership), so that the
-revokes and owner-removes verify at a party holding nothing else. Member,
-node and network records are never in it.
+(revoke), 3 (owner-add), 4 (owner-remove) and 7 (genesis-retire): every
+revoke, owner-remove and genesis-retire, and the owner-adds from genesis
+that decide who is an ever-owner and who an active owner (roster.md,
+Ownership, Retirement), so that the rest verify at a party holding nothing
+else. Member, node and network records are never in it.
 
 Each record authenticates itself: its signature binds `N`'s NetworkID and
 the domain (roster.md, Envelope: `"<domain> roster v1" | 0x00 | 0x01 |
@@ -265,10 +265,11 @@ the owner-adds beside it. Whoever pushes a record cannot make it say
 anything `N`'s owners did not sign; the pusher's identity matters only to
 bound abuse: who may push, how often, how much.
 
-*Informative:* the largest record of the set is an owner-add of **260**
-bytes (payload: `kind` 2, `seq` 9, `subject_noise_key` 34,
-`subject_signing_key` 34, `name` 66, `node_id` 18); a revoke and an
-owner-remove are at most **142**.
+*Informative:* the largest record of the set is a genesis-retire of
+**1230** bytes (roster.md, Canonical payload); an owner-add is at most
+**260** (payload: `kind` 2, `seq` 9, `subject_noise_key` 34,
+`subject_signing_key` 34, `name` 66, `node_id` 18), a revoke and an
+owner-remove at most **142**.
 
 ### Revocation push (service 8)
 
@@ -286,7 +287,7 @@ message is one **batch**:
 // guest of, one batch per message.
 message GuestRevocations {
   // records are roster envelopes of the guest's own Network, of kinds
-  // revoke, owner-add and owner-remove only: 1 to 512.
+  // revoke, owner-add, owner-remove and genesis-retire only: 1 to 512.
   repeated bytes records = 1;
 }
 ```
@@ -300,9 +301,13 @@ The guest:
    change during a push makes one more push after it.
 2. orders the set: owner-adds first, by ascending depth of their signer
    from the genesis signer over ever-owners (the genesis self-signed
-   owner-add first), then owner-removes, then revokes; within each, by
-   record id (bytewise). Each record's signer is then an ever-owner by the
-   records of its own batch or of an earlier one.
+   owner-add first), then owner-removes, then genesis-retires, then
+   revokes; within each, by record id (bytewise). Each record's signer is
+   then an ever-owner by the records of its own batch or of an earlier
+   one. It leaves genesis-retires out on a connection whose Node did not
+   state feature bit 2 (compression.md): such a Node, of an earlier
+   version, refuses a whole batch for one record of a kind it does not
+   know, and with it the revokes beside it.
 3. fills batches in that order, each with at most **512** records and an
    encoded message of at most 65536 bytes, every record in exactly one
    batch, writes them, and closes its write side.
@@ -311,7 +316,8 @@ The guest:
    connection until its set changes again. The connection stays open.
 
 *Informative:* at 263 bytes a record with its framing, a batch of 65536
-bytes holds at least 249 records; a typical set (a few owners, a few
+bytes holds at least 249 records of the other kinds, and at least 53
+genesis-retires at their largest; a typical set (a few owners, a few
 revokes) is one batch.
 
 The Node holds the guest roster for the whole push, from the stream's
@@ -327,7 +333,7 @@ and, before it reads the next:
 1. decodes it in closed form (no unknown field), counting `records` before
    any is allocated: 1 to 512, each 98 to 1536 bytes;
 2. parses every record as an envelope (roster.md, checks 1 to 9), each of
-   kind 2, 3 or 4;
+   kind 2, 3, 4 or 7;
 3. merges the batch, as one merge of at most 512 envelopes (roster.md,
    Merge), into a copy of the guest roster of the connection's guest
    Network; every input must be accepted. A record identical to a held
@@ -447,7 +453,7 @@ fails closed.
   `ErrGuestRosterMissing`), never an empty roster: only a Network saved
   with no records loads as empty. The Node restores them as a stored roster (at most
   2048 records, each at most 1536 bytes, checked before any is parsed; one
-  merge at the storage limit, roster.md), each of kind 2, 3 or 4 and
+  merge at the storage limit, roster.md), each of kind 2, 3, 4 or 7 and
   accepted. A Load error, or a record that is not, fails closed: the
   Network's guests are refused, its pushes refused and its statements fail,
   each time, until a Load succeeds; the Node reports it (Errors, below).
@@ -520,7 +526,7 @@ at most once per batch or event:
 | Event | `code` | `err` |
 |---|---|---|
 | a pushed batch refused: decoding or its bounds (step 1) | `decode` | what failed |
-| a record of a refused batch not of kind 2, 3 or 4, or not parsing (step 2) | `kind`, or the record's rejection code (roster.md) | what failed |
+| a record of a refused batch not of kind 2, 3, 4 or 7, or not parsing (step 2) | `kind`, or the record's rejection code (roster.md) | what failed |
 | a refused batch's merge (step 3): the first input not accepted | its rejection code (roster.md), such as `signature`, `not_owner` or `limit` | what failed |
 | `Load` failing, or a loaded record refused | `load` | the store's error, or the record's code |
 | `Save` failing (a batch, or a tracking) | `save` | the store's error |
@@ -657,7 +663,14 @@ pushes nothing.
   (a flipped byte in one record, a member or node record, a record of
   another Network or domain, a signer's owner-add only in a later batch,
   513 records, a record of 1537 bytes, a message of 65537 bytes); and
-  fixed credentials admitted or refused by the result.
+  fixed credentials admitted or refused by the result. They include a
+  retired genesis owner: a set with a genesis-retire after the
+  owner-removes, a genesis-retire taken before its pinned owner-add in
+  one batch, one signed by the genesis key refused, and the retired
+  genesis owner's owner-remove still counting.
+- Go: a guest whose Network retired its genesis owner pushes the
+  genesis-retire to a Node stating feature bit 2, and the set without it
+  otherwise, which the Node takes whole.
 - Go and TS interop (`go/cmd/keywire-peer` as the Node, TS as the guest),
   and Go alone:
   - a push accepted and the guest roster saved; the same push again

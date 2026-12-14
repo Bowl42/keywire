@@ -123,10 +123,11 @@ describe.each(backends)("%s guest", (_name, backend) => {
       keypair: f.keypair,
       anonymous: true as const,
     };
-    // Nothing, or only its features with a codec registered.
-    expect(toBinary(GuestHelloSchema, guestHello(opts))).toEqual(new Uint8Array());
+    // Only its features: genesis-retire records, and stream encodings with
+    // a codec registered.
+    expect(toBinary(GuestHelloSchema, guestHello(opts))).toEqual(Uint8Array.of(0x20, 4));
     expect(toBinary(GuestHelloSchema, guestHello({ ...opts, compression: deflate }))).toEqual(
-      Uint8Array.of(0x20, 1),
+      Uint8Array.of(0x20, 5),
     );
     const share = f.token(TokenKind.SHARE, { anonymous: true, grantee: f.keypair.publicKey });
     expect(guestHello({ ...opts, share }).records).toEqual([]);

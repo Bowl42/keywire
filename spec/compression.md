@@ -20,7 +20,8 @@ section.
 |---|---|---|
 | 0 | 1 | stream encodings, with encoding 1 (deflate), this document |
 | 1 | 2 | measured paths: between two owner Nodes, a Node-forwarded connection below the best is retired only by its dialer (paths.md, Measured paths) |
-| 2-63 | | reserved; a side ignores bits it does not know |
+| 2 | 4 | genesis-retire records: the side reads them (roster.md, Retirement), so a Network guest may push them to it (guest.md, Revocation push) |
+| 3-63 | | reserved; a side ignores bits it does not know |
 
 Where the features travel, by handshake (handshake.md, guest.md):
 
@@ -45,12 +46,17 @@ Where the features travel, by handshake (handshake.md, guest.md):
 - Relay sessions (pattern `0x04`) and a relay's links carry no application
   streams and state no features.
 - *Informative:* in Go, `Config.DisableCompression` has a device leave
-  out bit 0, and `Config.PathRTT.Disabled` bit 1; with both it states no
-  features, as an implementation without this section. In TypeScript a
-  device states the feature only when the application registers the codec
-  from the separate entry point `@bowl42/keywire/compress` (the `compression`
-  option); without it, it states none and its bundle carries no
-  compression code.
+  out bit 0, and `Config.PathRTT.Disabled` bit 1. In TypeScript a device
+  states bit 0 only when the application registers the codec from the
+  separate entry point `@bowl42/keywire/compress` (the `compression`
+  option); without it, its bundle carries no compression code. Both
+  always state bit 2, so a device of this version always states features;
+  one stating none is of an earlier version.
+- *Informative:* bit 2 says what a device reads, not what it may receive:
+  a record it cannot read is refused one at a time anywhere else (roster
+  sync, credentials), and only a guest's revocation push, refused whole
+  for one record, depends on it. An implementation need not tell the
+  application what its peers state.
 
 ## Loopback
 
@@ -66,13 +72,15 @@ in the IK handshake (`0x01`), from what each side sees of its socket:
   `::ffff:a.b.c.d`) and a 2-byte big-endian port. A connection that runs
   over a relay, a forwarding Node, WebRTC, or any path that is not a
   socket of its own has no view.
-- The dialer states its view in `Credentials.loopback`, only with
-  features. The responder states its own in `HandshakeReply.loopback`
-  only when the dialer stated one, and only with features; a dialer
+- The dialer states its view in `Credentials.loopback`, only when it
+  states bit 0 (stream encodings, which alone loopback serves). The
+  responder states its own in `HandshakeReply.loopback` only when the
+  dialer stated one, and only when it states bit 0 itself; a dialer
   refuses a reply's view when it stated none.
 - A side refuses (a handshake error) a view of another size than 36
   bytes, one with an address that is not a loopback address, or one
-  stated without features.
+  stated without features. It takes one stated with features but without
+  bit 0, as an earlier version sends with only bit 1.
 - Mirrored views do not prove one host: a tunnel can listen on one host
   and connect from the same loopback address and port on another, and
   network namespaces each have their own loopback. So each side also

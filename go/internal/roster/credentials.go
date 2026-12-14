@@ -34,7 +34,8 @@ func (s *State) Credentials(noiseKey [32]byte, now time.Time) [][]byte {
 	}
 }
 
-// parents chooses shortest chains first, then the highest grant at each depth.
+// parents chooses shortest chains first, then the highest grant at each
+// depth; once the genesis owner is retired, its only grants are those pinned.
 func (s *State) parents() (map[[32]byte]int, map[[32]byte]*record) {
 	depth := make(map[[32]byte]int)
 	parents := make(map[[32]byte]*record)
@@ -49,7 +50,7 @@ func (s *State) parents() (map[[32]byte]int, map[[32]byte]*record) {
 		signer := queue[i]
 		for _, r := range s.graph.adds[signer] {
 			subject := [32]byte(r.p.SubjectSigningKey)
-			if !s.graph.active[subject] || subject == root {
+			if !s.graph.active[subject] || subject == root || signer == root && s.graph.retired && !s.graph.pinned[r.id] {
 				continue
 			}
 			d := depth[signer] + 1

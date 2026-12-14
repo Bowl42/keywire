@@ -1,11 +1,13 @@
 package roster
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ const (
 	removeKind  = wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE
 	nodeKind    = wirepb.RecordKind_RECORD_KIND_NODE
 	networkKind = wirepb.RecordKind_RECORD_KIND_NETWORK
+	retireKind  = wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE
 )
 
 var testNow = time.UnixMilli(1800000000000)
@@ -83,8 +86,31 @@ func payload(kind wirepb.RecordKind, seq uint64, subject identity) *wirepb.Recor
 		p.Endpoints = []string{"wss://" + subject.name + ".example:8443/ws"}
 	case networkKind:
 		p.Name = subject.name
+	case retireKind:
+		p.SubjectSigningKey = subject.pub[:]
+		p.PinnedOwnerAdds = [][]byte{bytes.Repeat([]byte{0x11}, 32)}
 	}
 	return p
+}
+
+// retire is subject's genesis-retire pinning the owner-adds envs, as
+// signer signs it.
+func retire(t testing.TB, signer, subject identity, network [32]byte, seq uint64, envs ...[]byte) []byte {
+	t.Helper()
+	p := payload(retireKind, seq, subject)
+	p.PinnedOwnerAdds = pinsOf(envs...)
+	return signed(t, signer, network, p)
+}
+
+// pinsOf are the record ids of envs in ascending order.
+func pinsOf(envs ...[]byte) [][]byte {
+	pins := make([][]byte, 0, len(envs))
+	for _, env := range envs {
+		id := sha256.Sum256(env)
+		pins = append(pins, id[:])
+	}
+	slices.SortFunc(pins, bytes.Compare)
+	return pins
 }
 
 func testSeq(offset uint64) uint64 { return uint64(testNow.UnixMilli()) + offset }

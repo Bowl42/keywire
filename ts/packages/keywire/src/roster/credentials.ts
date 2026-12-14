@@ -39,7 +39,8 @@ export function nameCredentials(network: Record | undefined, graph: Ownership): 
   }
 }
 
-// Choose shortest chains first, then the highest grant at each depth.
+// Choose shortest chains first, then the highest grant at each depth;
+// once the genesis owner is retired, its only grants are those pinned.
 function findParents(graph: Ownership): {
   depth: Map<string, number>;
   parents: Map<string, Record>;
@@ -54,7 +55,12 @@ function findParents(graph: Ownership): {
   for (let i = 0; i < queue.length; i++) {
     const signer = queue[i]!;
     for (const r of graph.adds.get(signer) ?? []) {
-      if (!graph.active.has(r.signing) || r.signing === root) continue;
+      if (
+        !graph.active.has(r.signing) ||
+        r.signing === root ||
+        (signer === root && graph.retired && !graph.pinned.has(r.id))
+      )
+        continue;
       const d = depth.get(signer)! + 1;
       const old = depth.get(r.signing);
       if (old === undefined) {

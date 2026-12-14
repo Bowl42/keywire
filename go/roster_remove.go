@@ -2,12 +2,17 @@ package keywire
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
 )
 
 // RemoveOwner publishes the removal and replacement grants together.
+// Removing the genesis owner retires it (spec/roster.md, Retirement): its
+// grants stop counting but for the owner-adds of the owners it added
+// directly, kept as they are now; this can be done once in a Network's
+// life, and only from an owner whose chain does not go only through it.
 func (r *Roster) RemoveOwner(s Signer, signing [32]byte) error {
 	r.mu.Lock()
 	changed, err := r.removeOwner(s, signing)
@@ -21,14 +26,23 @@ func (r *Roster) RemoveOwner(s Signer, signing [32]byte) error {
 
 func (r *Roster) removeOwner(s Signer, signing [32]byte) (bool, error) {
 	now := r.now()
-	grants, err := r.state.RemovalGrants(s.Public(), signing, now)
+	var grants []*wirepb.RecordPayload
+	var err error
+	if r.state.IsGenesis(signing) {
+		grants, err = r.state.RetireGrants(s.Public(), now)
+	} else {
+		grants, err = r.state.RemovalGrants(s.Public(), signing, now)
+		grants = append(grants, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE, SubjectSigningKey: signing[:]})
+	}
 	if err != nil {
 		return false, err
 	}
-	grants = append(grants, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE, SubjectSigningKey: signing[:]})
+	renames := slices.ContainsFunc(grants, func(p *wirepb.RecordPayload) bool { return p.Kind == wirepb.RecordKind_RECORD_KIND_NETWORK })
 	seq := r.issued[s.Public()]
 	for _, d := range r.state.Digests() {
-		if d.Signer == s.Public() {
+		// A name taken over must supersede the name learned from any
+		// other owner, as Grant's rename does.
+		if d.Signer == s.Public() || renames {
 			seq = max(seq, d.MaxSeq)
 		}
 	}

@@ -90,8 +90,8 @@ func main() {
 	if _, err := fresh.Apply(roster.Records()); err != nil {
 		log.Fatal(err)
 	}
-	// The plain Node states no features, as an implementation without
-	// compression would.
+	// The plain Node states no compression, as an implementation without
+	// it would.
 	plain, err := keywire.OpenRoster(network, keywire.MemoryRosterStore(), time.Now)
 	if err != nil {
 		log.Fatal(err)

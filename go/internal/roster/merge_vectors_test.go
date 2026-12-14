@@ -44,6 +44,8 @@ type inputVector struct {
 
 type mergeExpect struct {
 	NetworkName string           `json:"network_name,omitempty"`
+	Retired     bool             `json:"retired,omitempty"`
+	Orphaned    bool             `json:"orphaned,omitempty"`
 	Error       *Code            `json:"error"`
 	Results     []inputVector    `json:"results"`
 	Changed     bool             `json:"changed"`
@@ -75,6 +77,7 @@ type mergeFile struct {
 func snapshot(s *State, r Result, err error, now time.Time, queries [][32]byte) mergeExpect {
 	e := mergeExpect{Results: []inputVector{}, Owners: []ownerVector{}, Members: []memberVector{}, Admitted: []admittedVector{}, NotAdmitted: []string{}, Retained: []string{}, Digests: []digestVector{}, Changed: r.Changed}
 	e.NetworkName, _ = s.NetworkName()
+	e.Retired, e.Orphaned = s.Retired(), s.Orphaned()
 	if err != nil {
 		c := codeOf(err)
 		e.Error = &c
@@ -264,6 +267,48 @@ func mergeVectors(t *testing.T) mergeFile {
 	renewed.ExpiresMs += 7200000
 	renewed.SubjectSigningKey = phone.pub[:]
 	step(testNow, signed(t, a, network, renewed))
+	ad := env(a, 3, 6, d)
+	start("genesis-retire")
+	step(testNow, genesis, ab, ac, memberA, env(a, 6, 7, a), env(b, 1, 8, phone2))
+	// The genesis signer's grants stop counting: its member and name
+	// records are dropped and its own Noise key barred.
+	step(testNow, retire(t, b, a, network, 20, ab, ac))
+	// What it signs later is taken, as it is still an ever-owner, but
+	// counts for nothing.
+	step(testNow, memberA, ad, env(a, 6, 21, a), env(d, 1, 22, phone))
+	// Its owner-remove still counts, as every removal does.
+	step(testNow, env(a, 4, 23, c))
+	start("genesis-retire-before-its-owner-adds")
+	step(testNow, retire(t, b, a, network, 20, ab, ac), ac, genesis, ab)
+	start("genesis-retire-conflicting-pins-orphan")
+	step(testNow, genesis, ab, ac, retire(t, b, a, network, 20, ab, ac))
+	// A stolen genesis key adds d, which pins only its own owner-add:
+	// no owner-add is pinned by both, and no owner is left.
+	step(testNow, ad, retire(t, d, a, network, 21, ad))
+	start("genesis-retire-wider-pins-intersect")
+	step(testNow, genesis, ab, ac, ad, retire(t, d, a, network, 21, ab, ac, ad))
+	step(testNow, retire(t, b, a, network, 20, ab, ac))
+	start("genesis-retire-equivocation-orphans")
+	step(testNow, genesis, ab, ac, ad, retire(t, b, a, network, 20, ab, ac))
+	step(testNow, env(c, 4, 21, b))
+	// b, removed, signs another genesis-retire pinning d: two of b's
+	// cannot be told apart, so b's pins count as none.
+	step(testNow, retire(t, b, a, network, 22, ad))
+	step(testNow, retire(t, b, a, network, 23, ad, ab))
+	start("genesis-retire-higher-owner-add-unroots")
+	step(testNow, genesis, ab, ac, retire(t, b, a, network, 20, ab, ac))
+	stolen := payload(addKind, 30, b)
+	stolen.SubjectNoiseKey = phone.noise[:]
+	step(testNow, signed(t, a, network, stolen))
+	start("genesis-retire-by-removed-owner")
+	step(testNow, genesis, ab, ac, env(a, 4, 7, c))
+	step(testNow, retire(t, c, a, network, 20, ac))
+	start("genesis-retire-keeps-removed-owner-blocked")
+	step(testNow, genesis, ab, ac, env(a, 4, 7, c), env(b, 1, 8, c))
+	step(testNow, retire(t, b, a, network, 20, ab))
+	start("genesis-retire-refused-forms")
+	step(testNow, genesis, ab)
+	step(testNow, retire(t, a, a, network, 20, ab), env(b, 4, 21, a))
 	return f
 }
 

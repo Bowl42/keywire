@@ -23,6 +23,7 @@ const (
 	CodeEndpoint       Code = "endpoint"
 	CodeKey            Code = "key"
 	CodeNodeID         Code = "node_id"
+	CodePin            Code = "pin"
 	CodeGenesis        Code = "genesis"
 	CodeNotOwner       Code = "not_owner"
 	CodeExpired        Code = "expired"

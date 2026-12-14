@@ -5,8 +5,22 @@ import { compare, fresh, higher, tooOld } from "./order.ts";
 
 export function retain(records: Record[], removed: Set<string>, nowMs: number): Record[] {
   const best = new Map<string, Record>();
+  // Of each signer's genesis-retires the two lowest ids are kept: one
+  // stands for the signer's pins, two for its having signed more than
+  // one, whatever else arrives.
+  const retires = new Map<string, Record[]>();
   for (const r of records) {
     const kind = r.p.kind;
+    if (kind === RecordKind.GENESIS_RETIRE) {
+      const pair = retires.get(r.signer) ?? [];
+      if (!pair.some((x) => x.id === r.id)) {
+        pair.push(r);
+        pair.sort((a, b) => compare(a.id, b.id));
+        if (pair.length > 2) pair.pop();
+      }
+      retires.set(r.signer, pair);
+      continue;
+    }
     if (
       removed.has(r.signer) &&
       (kind === RecordKind.MEMBER || kind === RecordKind.NODE || kind === RecordKind.NETWORK)
@@ -43,7 +57,7 @@ export function retain(records: Record[], removed: Set<string>, nowMs: number): 
   for (const r of best.values()) {
     if (r.p.kind === RecordKind.MEMBER || r.p.kind === RecordKind.OWNER_ADD) subjects.add(r.noise);
   }
-  const retained: Record[] = [];
+  const retained: Record[] = [...retires.values()].flat();
   for (const r of best.values()) {
     if (
       r.p.kind === RecordKind.REVOKE &&

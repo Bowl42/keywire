@@ -9,6 +9,7 @@ import {
   type Conn,
   checkLoopbackView,
   dialPath,
+  FEATURE_GENESIS_RETIRE,
   FEATURE_STREAM_ENCODINGS,
 } from "./conn.ts";
 import { FramedStream } from "./framed-stream.ts";
@@ -124,8 +125,8 @@ async function roundTrip(dialed: Conn, accepted: Conn, compress: boolean) {
 
 test("both stating the feature, a stream asking for compression is compressed", async () => {
   const { dialed, accepted, wire } = await connect(false, false);
-  expect(dialed.features).toBe(FEATURE_STREAM_ENCODINGS);
-  expect(accepted.features).toBe(FEATURE_STREAM_ENCODINGS);
+  expect(dialed.features).toBe(FEATURE_STREAM_ENCODINGS | FEATURE_GENESIS_RETIRE);
+  expect(accepted.features).toBe(FEATURE_STREAM_ENCODINGS | FEATURE_GENESIS_RETIRE);
   const before = wire();
   const { st, peer } = await roundTrip(dialed, accepted, true);
   expect(st.compressed).toBe(true);
@@ -143,16 +144,16 @@ test("a stream not asking for compression is not compressed", async () => {
 });
 
 for (const [dialerOff, acceptorOff, name] of [
-  [true, false, "a dialer stating no features (an older one)"],
-  [false, true, "a responder stating no features (an older one)"],
-  [true, true, "neither stating features"],
+  [true, false, "a dialer without the codec"],
+  [false, true, "a responder without the codec"],
+  [true, true, "neither with the codec"],
 ] as const) {
   test(`with ${name}, a stream asking for compression works uncompressed`, async () => {
-    // An older dialer refuses any payload in message 2: the connection
-    // being made shows the responder sent none.
+    // Without the codec a side states only the genesis-retire feature;
+    // sides stating none at all are in handshake-legacy.test.ts.
     const { dialed, accepted } = await connect(dialerOff, acceptorOff);
-    expect(dialed.features).toBe(0n);
-    expect(accepted.features).toBe(0n);
+    expect(dialed.features).toBe(FEATURE_GENESIS_RETIRE);
+    expect(accepted.features).toBe(FEATURE_GENESIS_RETIRE);
     const { st, peer } = await roundTrip(dialed, accepted, true);
     expect(st.compressed).toBe(false);
     expect(peer.compressed).toBe(false);

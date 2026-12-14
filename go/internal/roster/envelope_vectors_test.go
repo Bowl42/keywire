@@ -23,6 +23,7 @@ type payloadVector struct {
 	Relays    []string `json:"relays,omitempty"`
 	Meta      string   `json:"meta,omitempty"`
 	Temporary bool     `json:"temporary,omitempty"`
+	Pinned    []string `json:"pinned_owner_adds,omitempty"`
 }
 
 type envelopeExpect struct {
@@ -47,7 +48,11 @@ type envelopeFile struct {
 }
 
 func decodedVector(p *wirepb.RecordPayload) *payloadVector {
-	return &payloadVector{int32(p.Kind), p.Seq, hx(p.SubjectNoiseKey), hx(p.SubjectSigningKey), p.ExpiresMs, p.Name, p.Endpoints, hx(p.NodeId), p.Relays, hx(p.Meta), p.Temporary}
+	var pinned []string
+	for _, pin := range p.PinnedOwnerAdds {
+		pinned = append(pinned, hx(pin))
+	}
+	return &payloadVector{int32(p.Kind), p.Seq, hx(p.SubjectNoiseKey), hx(p.SubjectSigningKey), p.ExpiresMs, p.Name, p.Endpoints, hx(p.NodeId), p.Relays, hx(p.Meta), p.Temporary, pinned}
 }
 
 func envelopeVectors(t *testing.T) envelopeFile {
@@ -170,7 +175,7 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	add("signature-bit-flipped", altered, CodeSignature)
 	add("wrong-network", signPayload(a.priv, [32]byte{}, base[97:]), CodeSignature)
 	p := encoded(payload(memberKind, 1, phone))
-	raw("unknown-field", append(bytes.Clone(p), 0x60, 1), CodeFieldUnknown)
+	raw("unknown-field", append(bytes.Clone(p), 0x68, 1), CodeFieldUnknown)
 	raw("zero-field", []byte{0, 1}, CodeFieldUnknown)
 	raw("reversed-fields", append([]byte{0x10, 1}, p...), CodeFieldOrder)
 	raw("endpoint-split-around-name", append(append([]byte{8, 5, 16, 1, 58, 6}, []byte("ws://a")...), 50, 1, 'a', 58, 6), CodeFieldOrder)
@@ -187,7 +192,8 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	raw("length-overrun", []byte{8, 1, 16, 1, 26, 32, 1}, CodeTrailing)
 	raw("incomplete-field", append(bytes.Clone(p), 0x80), CodeTrailing)
 	raw("incomplete-value", []byte{8}, CodeTrailing)
-	raw("kind-seven", []byte{8, 7}, CodeKind)
+	raw("kind-eight", []byte{8, 8}, CodeKind)
+	raw("kind-seven-missing-fields", []byte{8, 7}, CodeFieldMissing)
 	raw("network-missing-name", []byte{8, 6, 16, 1}, CodeFieldMissing)
 	pNetwork := payload(networkKind, 1, a)
 	pNetwork.Endpoints = []string{"ws://a"}
@@ -272,6 +278,7 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	raw("member-signing-key-small-order", encoded(q), CodeKey)
 	q.SubjectSigningKey = fieldPrime[:]
 	raw("member-signing-key-non-canonical", encoded(q), CodeKey)
+	retireVectors(t, a, b, phone, network, add, raw)
 	// The fullest member record: every field at its bound.
 	q = payload(memberKind, 1, phone)
 	q.Seq, q.ExpiresMs = MaxInteger-uint64(MaxMemberLifetime.Milliseconds()), MaxInteger
@@ -285,6 +292,58 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	}
 	add("valid-member-at-field-limits", fullestMember, "")
 	return f
+}
+
+// retireVectors are the genesis-retire cases: the checks on its pins, in
+// the order they are made, and on whom it retires.
+func retireVectors(t *testing.T, a, b, phone identity, network [32]byte, add func(string, []byte, Code), raw func(string, []byte, Code)) {
+	pin := func(i int) []byte { return bytes.Repeat([]byte{byte(i)}, 32) }
+	pins := func(n int) [][]byte {
+		out := make([][]byte, n)
+		for i := range out {
+			out[i] = pin(i + 1)
+		}
+		return out
+	}
+	q := payload(retireKind, 1, a)
+	add("retire-by-genesis", signed(t, a, network, q), CodeGenesis)
+	add("retire-non-owner", signed(t, b, network, q), CodeNotOwner)
+	q = payload(retireKind, 1, b)
+	add("retire-not-genesis", signed(t, a, network, q), CodeGenesis)
+	q = payload(retireKind, 1, a)
+	q.Seq, q.PinnedOwnerAdds = MaxInteger, pins(MaxPins)
+	most := signed(t, b, network, q)
+	if len(most) != 1230 {
+		t.Fatalf("the fullest genesis-retire is %d bytes", len(most))
+	}
+	add("retire-at-pin-limit", most, CodeNotOwner)
+	q.Seq, q.PinnedOwnerAdds = testSeq(1), pins(MaxPins+1)
+	raw("retire-too-many-pins", encoded(q), CodePin)
+	q.PinnedOwnerAdds = [][]byte{pin(2), pin(1)}
+	raw("retire-pins-descending", encoded(q), CodePin)
+	q.PinnedOwnerAdds = [][]byte{pin(1), pin(1)}
+	raw("retire-pin-repeated", encoded(q), CodePin)
+	q.PinnedOwnerAdds = [][]byte{pin(1)[:31]}
+	raw("retire-pin-short", encoded(q), CodeKey)
+	q.PinnedOwnerAdds = [][]byte{append(pin(1), 1)}
+	raw("retire-pin-long", encoded(q), CodeKey)
+	q.PinnedOwnerAdds = [][]byte{pin(2), pin(1)[:31]}
+	raw("retire-pin-short-before-order", encoded(q), CodeKey)
+	pins33 := append(pins(MaxPins), pin(0))
+	q.PinnedOwnerAdds = pins33
+	raw("retire-pin-count-before-order", encoded(q), CodePin)
+	q.PinnedOwnerAdds = nil
+	raw("retire-without-pins", encoded(q), CodeFieldMissing)
+	raw("retire-pin-empty", append(encoded(q), 0x62, 0), CodeDefaultEncoded)
+	q = payload(retireKind, 1, a)
+	q.SubjectNoiseKey = phone.noise[:]
+	raw("retire-with-noise-key", encoded(q), CodeFieldForbidden)
+	q = payload(memberKind, 1, phone)
+	q.PinnedOwnerAdds = pins(1)
+	raw("member-with-pins", encoded(q), CodeFieldForbidden)
+	q = payload(removeKind, 1, b)
+	q.PinnedOwnerAdds = pins(1)
+	raw("owner-remove-with-pins", encoded(q), CodeFieldForbidden)
 }
 
 func testEnvelopeVectors(t *testing.T) {
@@ -315,7 +374,7 @@ func testEnvelopeVectors(t *testing.T) {
 		})
 		seen[c.Expect.Code] = true
 	}
-	for _, code := range []Code{CodeSize, CodeVersion, CodeSignerKey, CodeSignature, CodeFieldUnknown, CodeFieldOrder, CodeFieldDuplicate, CodeWireType, CodeVarint, CodeDefaultEncoded, CodeTrailing, CodeKind, CodeFieldMissing, CodeFieldForbidden, CodeRange, CodeName, CodeMeta, CodeEndpoint, CodeKey, CodeGenesis, CodeExpired, CodeNotOwner} {
+	for _, code := range []Code{CodeSize, CodeVersion, CodeSignerKey, CodeSignature, CodeFieldUnknown, CodeFieldOrder, CodeFieldDuplicate, CodeWireType, CodeVarint, CodeDefaultEncoded, CodeTrailing, CodeKind, CodeFieldMissing, CodeFieldForbidden, CodeRange, CodeName, CodeMeta, CodeEndpoint, CodeKey, CodePin, CodeGenesis, CodeExpired, CodeNotOwner} {
 		if !seen[code] {
 			t.Errorf("missing code %s", code)
 		}

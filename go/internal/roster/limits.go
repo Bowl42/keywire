@@ -23,6 +23,7 @@ const (
 	MaxNameSize        = 64
 	MaxMeta            = 256
 	NodeIDSize         = 16
+	MaxPins            = 32
 	MaxInteger         = 1<<53 - 1
 	MemberGrace        = 5 * time.Minute
 	MemberRetention    = 7 * 24 * time.Hour

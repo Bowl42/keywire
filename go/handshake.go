@@ -81,11 +81,11 @@ type loopbackClaim struct {
 }
 
 // newLoopbackClaim makes a claim where path runs directly over a loopback
-// socket, features are stated, and the host's secret is at hand; nil
-// otherwise.
+// socket, stream encodings are stated, and the host's secret is at hand;
+// nil otherwise.
 func newLoopbackClaim(path msgPath, features uint64, host *hostSecret) (*loopbackClaim, error) {
 	view := loopbackView(path)
-	if features == 0 || view == nil {
+	if features&featureEncodings == 0 || view == nil {
 		return nil, nil
 	}
 	secret := host.get()
@@ -195,7 +195,9 @@ func acceptIK(ctx context.Context, path msgPath, cfg Config, msg []byte) (*noise
 			return nil, Peer{}, handshakeError(ctx, observe.ClassProtocol, errHandshake)
 		}
 	}
-	// A loopback view goes only with features, a proof only with a view.
+	// A loopback view goes only with features, a proof only with a view;
+	// a view is taken with any features, as an earlier dialer sends one
+	// without stream encodings.
 	if checkLoopbackView(credentials.Loopback) != nil || checkLoopbackProof(credentials.LoopbackProof, credentials.Loopback) != nil ||
 		len(credentials.Loopback) != 0 && credentials.Features == 0 {
 		return nil, Peer{}, handshakeError(ctx, observe.ClassProtocol, errHandshake)
@@ -216,7 +218,7 @@ func acceptIK(ctx context.Context, path msgPath, cfg Config, msg []byte) (*noise
 	// agree.
 	var mine, proof []byte
 	loopback := false
-	if local != 0 && len(credentials.LoopbackProof) != 0 {
+	if local&featureEncodings != 0 && len(credentials.LoopbackProof) != 0 {
 		if secret := cfg.hostSecret.get(); secret != nil {
 			e := hs.PeerEphemeral()
 			mine = loopbackView(path)

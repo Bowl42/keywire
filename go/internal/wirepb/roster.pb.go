@@ -40,6 +40,9 @@ const (
 	// owners' network records, the one with the highest seq names the Network
 	// (ties: the greater signer key).
 	RecordKind_RECORD_KIND_NETWORK RecordKind = 6
+	// The genesis owner's grants stop counting: signed by another owner, it
+	// names the genesis-signed owner-adds that keep counting.
+	RecordKind_RECORD_KIND_GENESIS_RETIRE RecordKind = 7
 )
 
 // Enum value maps for RecordKind.
@@ -52,15 +55,17 @@ var (
 		4: "RECORD_KIND_OWNER_REMOVE",
 		5: "RECORD_KIND_NODE",
 		6: "RECORD_KIND_NETWORK",
+		7: "RECORD_KIND_GENESIS_RETIRE",
 	}
 	RecordKind_value = map[string]int32{
-		"RECORD_KIND_UNSPECIFIED":  0,
-		"RECORD_KIND_MEMBER":       1,
-		"RECORD_KIND_REVOKE":       2,
-		"RECORD_KIND_OWNER_ADD":    3,
-		"RECORD_KIND_OWNER_REMOVE": 4,
-		"RECORD_KIND_NODE":         5,
-		"RECORD_KIND_NETWORK":      6,
+		"RECORD_KIND_UNSPECIFIED":    0,
+		"RECORD_KIND_MEMBER":         1,
+		"RECORD_KIND_REVOKE":         2,
+		"RECORD_KIND_OWNER_ADD":      3,
+		"RECORD_KIND_OWNER_REMOVE":   4,
+		"RECORD_KIND_NODE":           5,
+		"RECORD_KIND_NETWORK":        6,
+		"RECORD_KIND_GENESIS_RETIRE": 7,
 	}
 )
 
@@ -93,13 +98,14 @@ func (RecordKind) EnumDescriptor() ([]byte, []int) {
 
 // Which fields a kind requires (R), allows (O) or forbids (-):
 //
-//	kind          seq noise signing expires name endpoints node_id relays meta temporary
-//	member         R    R      O       R     R      -         -       -      O      O
-//	revoke         R    R      -       -     -      -         -       -      -      -
-//	owner-add      R    R      R       -     R      -         R       -      -      -
-//	owner-remove   R    -      R       -     -      -         -       -      -      -
-//	node           R    -      -       -     R      O         -       O      O      -
-//	network        R    -      -       -     R      -         -       -      -      -
+//	kind           seq noise signing expires name endpoints node_id relays meta temporary pinned
+//	member          R    R      O       R     R      -         -       -      O      O        -
+//	revoke          R    R      -       -     -      -         -       -      -      -        -
+//	owner-add       R    R      R       -     R      -         R       -      -      -        -
+//	owner-remove    R    -      R       -     -      -         -       -      -      -        -
+//	node            R    -      -       -     R      O         -       O      O      -        -
+//	network         R    -      -       -     R      -         -       -      -      -        -
+//	genesis-retire  R    -      R       -     -      -         -       -      -      -        R
 type RecordPayload struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Kind  RecordKind             `protobuf:"varint,1,opt,name=kind,proto3,enum=keywire.v1.RecordKind" json:"kind,omitempty"`
@@ -127,9 +133,12 @@ type RecordPayload struct {
 	Meta []byte `protobuf:"bytes,10,opt,name=meta,proto3" json:"meta,omitempty"`
 	// A temporary member was let in for a short time, as a phone a
 	// conversation was handed to: no Node extends it unasked.
-	Temporary     bool `protobuf:"varint,11,opt,name=temporary,proto3" json:"temporary,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Temporary bool `protobuf:"varint,11,opt,name=temporary,proto3" json:"temporary,omitempty"`
+	// The record ids of the genesis-signed owner-adds a genesis-retire keeps
+	// counting: 1 to 32 of 32 bytes, in strictly ascending byte order.
+	PinnedOwnerAdds [][]byte `protobuf:"bytes,12,rep,name=pinned_owner_adds,json=pinnedOwnerAdds,proto3" json:"pinned_owner_adds,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RecordPayload) Reset() {
@@ -237,6 +246,13 @@ func (x *RecordPayload) GetTemporary() bool {
 		return x.Temporary
 	}
 	return false
+}
+
+func (x *RecordPayload) GetPinnedOwnerAdds() [][]byte {
+	if x != nil {
+		return x.PinnedOwnerAdds
+	}
+	return nil
 }
 
 // Sent in the first IK handshake message: the dialer's own records and their
@@ -387,7 +403,7 @@ var File_keywire_v1_roster_proto protoreflect.FileDescriptor
 const file_keywire_v1_roster_proto_rawDesc = "" +
 	"\n" +
 	"\x17keywire/v1/roster.proto\x12\n" +
-	"keywire.v1\"\xdd\x02\n" +
+	"keywire.v1\"\x89\x03\n" +
 	"\rRecordPayload\x12*\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x16.keywire.v1.RecordKindR\x04kind\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12*\n" +
@@ -401,7 +417,8 @@ const file_keywire_v1_roster_proto_rawDesc = "" +
 	"\x06relays\x18\t \x03(\tR\x06relays\x12\x12\n" +
 	"\x04meta\x18\n" +
 	" \x01(\fR\x04meta\x12\x1c\n" +
-	"\ttemporary\x18\v \x01(\bR\ttemporary\"\x86\x01\n" +
+	"\ttemporary\x18\v \x01(\bR\ttemporary\x12*\n" +
+	"\x11pinned_owner_adds\x18\f \x03(\fR\x0fpinnedOwnerAdds\"\x86\x01\n" +
 	"\vCredentials\x12\x18\n" +
 	"\arecords\x18\x01 \x03(\fR\arecords\x12\x1a\n" +
 	"\bfeatures\x18\x02 \x01(\x04R\bfeatures\x12\x1a\n" +
@@ -410,7 +427,7 @@ const file_keywire_v1_roster_proto_rawDesc = "" +
 	"\x0eHandshakeReply\x12\x1a\n" +
 	"\bfeatures\x18\x01 \x01(\x04R\bfeatures\x12\x1a\n" +
 	"\bloopback\x18\x02 \x01(\fR\bloopback\x12%\n" +
-	"\x0eloopback_proof\x18\x03 \x01(\fR\rloopbackProof*\xc1\x01\n" +
+	"\x0eloopback_proof\x18\x03 \x01(\fR\rloopbackProof*\xe1\x01\n" +
 	"\n" +
 	"RecordKind\x12\x1b\n" +
 	"\x17RECORD_KIND_UNSPECIFIED\x10\x00\x12\x16\n" +
@@ -419,7 +436,8 @@ const file_keywire_v1_roster_proto_rawDesc = "" +
 	"\x15RECORD_KIND_OWNER_ADD\x10\x03\x12\x1c\n" +
 	"\x18RECORD_KIND_OWNER_REMOVE\x10\x04\x12\x14\n" +
 	"\x10RECORD_KIND_NODE\x10\x05\x12\x17\n" +
-	"\x13RECORD_KIND_NETWORK\x10\x06B.Z,github.com/Bowl42/keywire/go/internal/wirepbb\x06proto3"
+	"\x13RECORD_KIND_NETWORK\x10\x06\x12\x1e\n" +
+	"\x1aRECORD_KIND_GENESIS_RETIRE\x10\aB.Z,github.com/Bowl42/keywire/go/internal/wirepbb\x06proto3"
 
 var (
 	file_keywire_v1_roster_proto_rawDescOnce sync.Once
