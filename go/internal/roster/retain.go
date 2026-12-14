@@ -22,13 +22,22 @@ func retain(records []*record, g ownership, now time.Time) []*record {
 	}
 	for _, r := range records {
 		kind := r.p.Kind
-		if g.removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK) {
+		if !g.ever[r.signer] {
 			continue
 		}
-		// Drop unpinned owner-adds signed by a retired genesis key so a
-		// compromised genesis key cannot fill the roster.
-		if g.retire != nil && kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && r.signer == root && r.id != g.genesis.id && !g.pinned[r.id] {
+		if g.removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK || (kind == wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE && r != g.retire)) {
 			continue
+		}
+		// Drop unpinned owner-adds and owner-removes signed by a retired genesis
+		// key so a compromised genesis key cannot fill the roster or remove
+		// remaining owners.
+		if g.retire != nil && r.signer == root {
+			if kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD && r.id != g.genesis.id && !g.pinned[r.id] {
+				continue
+			}
+			if kind == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE {
+				continue
+			}
 		}
 		if kind == wirepb.RecordKind_RECORD_KIND_MEMBER && tooOld(r.p.ExpiresMs, now) {
 			continue
@@ -49,7 +58,9 @@ func retain(records []*record, g ownership, now time.Time) []*record {
 		case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE:
 			k.subject = [32]byte(r.p.SubjectSigningKey)
 		case wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:
-			k.subject = [32]byte(r.p.SubjectSigningKey)
+			// Key by signer (bounded by MaxOwners) so an invalid retire from
+			// another signer cannot evict a valid retire record.
+			k.signer = r.signer
 		}
 		old := best[k]
 		lowest := kind == wirepb.RecordKind_RECORD_KIND_REVOKE || kind == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE || kind == wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE

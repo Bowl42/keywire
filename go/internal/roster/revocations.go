@@ -13,6 +13,16 @@ import (
 // owner-remove, then every revoke, each group by record id. Each record's
 // signer is then an ever-owner by the records before it.
 func (s *State) Revocations() [][]byte {
+	return s.revocations(true)
+}
+
+// RevocationsV1 is Revocations without v2 records, for pushing to v1 hosts
+// that do not advertise v2 roster support.
+func (s *State) RevocationsV1() [][]byte {
+	return s.revocations(false)
+}
+
+func (s *State) revocations(includeV2 bool) [][]byte {
 	depth := map[[32]byte]int{}
 	if g := s.graph.genesis; g != nil {
 		depth[g.signer] = 0
@@ -42,9 +52,13 @@ func (s *State) Revocations() [][]byte {
 	}
 	var out []*record
 	for _, r := range s.records {
-		if revocationKind(r.p.Kind) {
-			out = append(out, r)
+		if !revocationKind(r.p.Kind) {
+			continue
 		}
+		if !includeV2 && r.envelope[0] == Version2 {
+			continue
+		}
+		out = append(out, r)
 	}
 	// s.records is sorted by id, so a stable sort keeps id order within a
 	// rank.

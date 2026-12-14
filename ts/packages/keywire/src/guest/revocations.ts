@@ -1,5 +1,5 @@
 import { create, toBinary } from "@bufbuild/protobuf";
-import { openServiceStream } from "../conn.ts";
+import { FEATURE_ROSTER_V2, openServiceStream } from "../conn.ts";
 import { GuestRevocationsSchema } from "../gen/keywire/v1/guest_pb.ts";
 import type { GuestConn } from "../guest-conn.ts";
 import { CODE_CANCEL } from "../mux/frame.ts";
@@ -109,7 +109,8 @@ export function startRevocationPush(
   stop: () => void,
   debounceMs = revocationDebounceMs,
 ): RevocationPush {
-  let last = roster.revocations();
+  const includeV2 = (conn.features & FEATURE_ROSTER_V2) !== 0n;
+  let last = roster.revocations(includeV2);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   let dirty = false;
@@ -119,7 +120,7 @@ export function startRevocationPush(
     try {
       while (dirty && !closed) {
         dirty = false;
-        const set = roster.revocations();
+        const set = roster.revocations(includeV2);
         if (sameSet(set, last)) continue;
         last = set;
         await pushRevocations(conn, set);

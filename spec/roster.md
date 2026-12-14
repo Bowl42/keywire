@@ -112,19 +112,19 @@ The vectors expect the first failing check's code, so the order matters:
 | # | Check | Code |
 |---|---|---|
 | 1 | envelope size outside 98..1536 | `size` |
-| 2 | version byte not `0x01` or `0x02` | `version` |
+| 2 | version byte not `0x01` | `version` |
 | 3 | signer not a valid signing key | `signer_key` |
 | 4 | signature invalid | `signature` |
 | 5 | payload scanned field by field, in byte order: truncated tag, varint or length | `trailing` |
 | | non-minimal or overlong varint | `varint` |
-| | field number not 1..11 | `field_unknown` |
+| | field number not 1..11 (v1) or 1..12 (v2) | `field_unknown` |
 | | wrong wire type | `wire_type` |
 | | repeated non-repeatable field | `field_duplicate` |
 | | field number lower than the previous | `field_order` |
 | | zero varint or empty bytes (fields other than 7, 9) | `default_encoded` |
-| | `kind` above 6 | `kind` |
+| | `kind` not 1..6 (v1) or not 7 (v2) | `kind` |
 | | `temporary` not 1, `seq`/`expires_ms` above 2^53-1 | `range` |
-| | key length not 32 | `key` |
+| | key length not 32; `accepted_owner_adds` entry length not 32, count above 32, or not in strictly ascending byte order | `key` |
 | | bad name / meta longer than 256 bytes / endpoint or relay (count or form) / node_id | `name` / `meta` / `endpoint` / `node_id` |
 | 6 | a required field missing (checked by field number) | `field_missing` |
 | 7 | a forbidden field present | `field_forbidden` |
@@ -148,24 +148,29 @@ From the set of records:
    the key the NetworkID was derived from.
 2. **Genesis retirement**: among `genesis-retire` records signed by a
    non-genesis key reachable from the genesis signer whose
-   `accepted_owner_adds` still reaches the signer, the lowest by record id.
-   When present, only genesis-signed `owner-add` records whose record id is
-   in `accepted_owner_adds` are followed from the genesis signer; any
-   unpinned `owner-add` signed by the retired genesis key is ignored and
-   dropped on retention.
+   `accepted_owner_adds` still reaches the signer, and whose signer is not
+   unambiguously removed by other ever-owners within that pinned graph
+   (excluding `owner-remove` records signed by the genesis signer and
+   unpinned genesis subtrees), the lowest by record id. When present, only
+   genesis-signed `owner-add` records whose record id is in
+   `accepted_owner_adds` are followed from the genesis signer; any
+   unpinned `owner-add` or `owner-remove` signed by the retired genesis key
+   is ignored and dropped on retention.
 3. **Ever-owners**: the closure from the genesis signer over owner-adds
    (signer to subject, restricted to `accepted_owner_adds` at the genesis
    signer when retired), ignoring removal.
 4. **Removed & active owners**: let `allRemoved` be the `subject_signing_key`
-   of every `owner-remove` signed by an ever-owner, plus the genesis signer
-   if retired. Compute the closure from the genesis signer not entering
-   `allRemoved` (and excluding the genesis signer if retired). If at least
-   one active owner remains, that is the active set and `allRemoved` is the
-   removed set. Otherwise (for example, concurrent mutual removal of the
-   last owners after genesis retirement), apply `owner-remove` records in
-   deterministic ascending `(seq, record id)` order, skipping any removal
-   that would empty the active set, so at least one active owner always
-   remains regardless of merge order.
+   of every `owner-remove` signed by an ever-owner (excluding the genesis
+   signer when retired), plus the genesis signer if retired. Compute the
+   closure from the genesis signer not entering `allRemoved` (and excluding
+   the genesis signer if retired). If at least one active owner remains,
+   that is the active set and `allRemoved` is the removed set. Otherwise
+   (for example, concurrent mutual removal of the last owners after genesis
+   retirement), apply `owner-remove` records in deterministic ascending
+   `(signer depth from genesis, record id)` order (never `seq`), skipping
+   removals by already-removed signers or any removal that would empty the
+   active set, so at least one active owner always remains regardless of
+   merge order.
    A retired or removed machine that later rejoins must do so under a new
    keypair added by an active owner; its old keypair stays removed and
    blocked.
@@ -210,8 +215,8 @@ Relays and guest admission check member expiry with no grace
 
 After each merge a device keeps only:
 
-- one record per key, the highest of each group except revoke and
-  owner-remove, which keep the **lowest** record id:
+- one record per key, the highest of each group except revoke,
+  owner-remove and genesis-retire, which keep the **lowest** record id:
 
   | kind | key |
   |---|---|
@@ -220,17 +225,21 @@ After each merge a device keeps only:
   | node, network | signer |
   | revoke | subject noise key |
   | owner-remove | subject signing key |
-  | genesis-retire | subject signing key |
+  | genesis-retire | signer |
 
-- not: member, node and network records signed by a removed owner;
+- not: records whose signer is not an ever-owner;
+- not: member, node, network, and non-active genesis-retire records signed
+  by a removed owner;
+- not: unpinned owner-add (other than genesis's self-signed owner-add) and
+  owner-remove records signed by a retired genesis key;
 - not: members whose `expires_ms` is more than 7 days (604800000 ms) past;
 - not: revokes whose `seq` is at least 60 days (5184000000 ms) past, unless a
   retained member or owner-add names the same Noise key.
 
-A Node's guest rosters (guest.md), which hold only revokes, owner-adds
-and owner-removes of another Network, are retained by exactly these
-rules; holding no member record, they drop an unreferenced revoke 60 days
-after its `seq`.
+A Node's guest rosters (guest.md), which hold only revokes, owner-adds,
+owner-removes and genesis-retire records of another Network, are retained by
+exactly these rules; holding no member record, they drop an unreferenced
+revoke 60 days after its `seq`.
 
 A member's signing key is not a retention key: a member record is kept,
 replaced and dropped by (signer, subject noise key) alone, whatever key it
@@ -289,8 +298,14 @@ it added a retained record; and whether the retained set changed.
 - *Informative:* when one owner removes another (including the genesis
   owner), it first re-signs, with its own key, every admitted member,
   owner-add and network name whose only standing runs through the removed
-  owner, then the owner-remove; all go in one merge. An owner cannot remove
-  itself.
+  owner (and, when retiring genesis, every existing `owner-remove` whose
+  only signer was genesis; or, when removing the owner or ancestor that
+  signed the active `genesis-retire`, a replacement `genesis-retire`), then
+  the removal record; all go in one merge. An owner cannot remove itself.
+- *Informative:* on a connection without handshake feature bit 2
+  (`featureRosterV2`, compression.md), roster sync digests and differing
+  records exclude version `0x02` envelopes so v1 peers do not reject or
+  loop on them.
 - *Informative:* renewing a member is signing a new member record; nothing
   in the protocol renews automatically.
 - Every record an owner signs in place of a member's (a renewal, nodekit's
@@ -375,7 +390,7 @@ A reader rejects, in this order, with these codes:
 | # | Check | Code |
 |---|---|---|
 | 1 | size outside 99..1186 | `size` |
-| 2 | version byte not `0x01` or `0x02` | `version` |
+| 2 | version byte not `0x01` | `version` |
 | 3 | `purpose_len` 0 or above 64, or a purpose byte outside its set; when verifying, a purpose not byte for byte the one the verifier expects | `purpose` |
 | 4 | data above 1024 bytes | `data` |
 | 5 | signer not a valid signing key (identity.md) | `signer_key` |

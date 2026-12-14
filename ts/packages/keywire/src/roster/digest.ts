@@ -1,12 +1,14 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { Record } from "./envelope.ts";
+import { version2 } from "./limits.ts";
 import { compare } from "./order.ts";
 import type { SignerDigest } from "./types.ts";
 
-export function digests(records: Record[]): SignerDigest[] {
+export function digests(records: Record[], includeV2 = true): SignerDigest[] {
   const bySigner = new Map<string, Record[]>();
   for (const r of records) {
+    if (!includeV2 && r.envelope[0] === version2) continue;
     const group = bySigner.get(r.signer) ?? [];
     group.push(r);
     bySigner.set(r.signer, group);

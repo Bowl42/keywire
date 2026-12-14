@@ -22,11 +22,15 @@ const (
 	// Node-forwarded connection below the best is retired only by the
 	// side that dialed it (spec/paths.md, Measured paths).
 	featureAlternates uint64 = 1 << 1
+	// featureRosterV2 is version 2 roster envelopes (RECORD_KIND_GENESIS_RETIRE).
+	// Peers without this bit receive only v1 records in roster sync and guest
+	// revocation pushes.
+	featureRosterV2 uint64 = 1 << 2
 )
 
 // features are those this device states.
 func (c *Config) features() uint64 {
-	var f uint64
+	f := featureRosterV2
 	if !c.DisableCompression {
 		f |= featureEncodings
 	}

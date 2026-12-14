@@ -18,6 +18,7 @@ const (
 	revokeKind  = wirepb.RecordKind_RECORD_KIND_REVOKE
 	addKind     = wirepb.RecordKind_RECORD_KIND_OWNER_ADD
 	removeKind  = wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE
+	retireKind  = wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE
 	nodeKind    = wirepb.RecordKind_RECORD_KIND_NODE
 	networkKind = wirepb.RecordKind_RECORD_KIND_NETWORK
 )

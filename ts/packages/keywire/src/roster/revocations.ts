@@ -1,10 +1,10 @@
 import { RecordKind } from "../gen/keywire/v1/roster_pb.ts";
 import type { Record } from "./envelope.ts";
-import { maxOwners } from "./limits.ts";
+import { maxOwners, version2 } from "./limits.ts";
 import type { Ownership } from "./ownership.ts";
 
 // revocationKind reports whether a guest roster holds records of kind k:
-// revokes, owner-adds and owner-removes (spec/guest.md).
+// revokes, owner-adds, owner-removes and genesis-retire (spec/guest.md).
 export function revocationKind(k: RecordKind): boolean {
   return (
     k === RecordKind.REVOKE ||
@@ -16,9 +16,10 @@ export function revocationKind(k: RecordKind): boolean {
 
 // revocationSet is the revocation set a Network guest pushes: every held
 // owner-add, by ascending depth of its signer from the genesis signer over
-// ever-owners, then every owner-remove, then every revoke, each group by
-// record id (Go: State.Revocations). held is sorted by id.
-export function revocationSet(held: Record[], graph: Ownership): Uint8Array[] {
+// ever-owners, then every owner-remove and genesis-retire, then every revoke,
+// each group by record id (Go: State.Revocations). held is sorted by id.
+// When includeV2 is false, version 2 envelopes are excluded for v1 hosts.
+export function revocationSet(held: Record[], graph: Ownership, includeV2 = true): Uint8Array[] {
   const depth = new Map<string, number>();
   if (graph.genesis) {
     const queue = [graph.genesis.signer];
@@ -40,7 +41,7 @@ export function revocationSet(held: Record[], graph: Ownership): Uint8Array[] {
   };
   // Array.prototype.sort is stable: id order holds within a rank.
   return held
-    .filter((r) => revocationKind(r.p.kind))
+    .filter((r) => revocationKind(r.p.kind) && (includeV2 || r.envelope[0] !== version2))
     .sort((a, b) => rank(a) - rank(b))
     .map((r) => r.envelope.slice());
 }

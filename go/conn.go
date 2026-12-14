@@ -149,6 +149,7 @@ func newConn(path msgPath, hs *noise.Handshake, peer Peer, dialer bool, l Limits
 	}
 	if roster != nil && peer.Role != RoleGuest {
 		c.sync = newRosterSync(roster)
+		c.sync.v2 = hs.Features&featureRosterV2 != 0
 		cfg.Services[1] = c.sync.serve
 	}
 	for _, configure := range setup {

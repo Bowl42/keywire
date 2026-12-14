@@ -20,7 +20,8 @@ section.
 |---|---|---|
 | 0 | 1 | stream encodings, with encoding 1 (deflate), this document |
 | 1 | 2 | measured paths: between two owner Nodes, a Node-forwarded connection below the best is retired only by its dialer (paths.md, Measured paths) |
-| 2-63 | | reserved; a side ignores bits it does not know |
+| 2 | 4 | roster v2 envelopes (`genesis-retire`, roster.md, guest.md): peers without this bit receive only version `0x01` records in roster sync and guest revocation pushes |
+| 3-63 | | reserved; a side ignores bits it does not know |
 
 Where the features travel, by handshake (handshake.md, guest.md):
 
@@ -44,13 +45,12 @@ Where the features travel, by handshake (handshake.md, guest.md):
   force a connection without compression.
 - Relay sessions (pattern `0x04`) and a relay's links carry no application
   streams and state no features.
-- *Informative:* in Go, `Config.DisableCompression` has a device leave
-  out bit 0, and `Config.PathRTT.Disabled` bit 1; with both it states no
-  features, as an implementation without this section. In TypeScript a
-  device states the feature only when the application registers the codec
-  from the separate entry point `@bowl42/keywire/compress` (the `compression`
-  option); without it, it states none and its bundle carries no
-  compression code.
+- *Informative:* both Go and TypeScript always state bit 2 (roster v2). In
+  Go, `Config.DisableCompression` leaves out bit 0 and
+  `Config.PathRTT.Disabled` leaves out bit 1. In TypeScript, bit 0 is
+  stated only when the application registers the codec from the separate
+  entry point `@bowl42/keywire/compress` (the `compression` option), so
+  bundles without it carry no compression code.
 
 ## Loopback
 

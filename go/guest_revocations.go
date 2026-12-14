@@ -218,7 +218,8 @@ func (p *guestPusher) notify() {
 }
 
 func (p *guestPusher) run() {
-	last := p.roster.revocations()
+	v2 := p.c.features&featureRosterV2 != 0
+	last := p.roster.revocations(v2)
 	p.push(last)
 	for {
 		select {
@@ -239,7 +240,7 @@ func (p *guestPusher) run() {
 				break wait
 			}
 		}
-		set := p.roster.revocations()
+		set := p.roster.revocations(v2)
 		if slices.EqualFunc(set, last, bytes.Equal) {
 			continue
 		}
@@ -279,10 +280,13 @@ func (p *guestPusher) push(set [][]byte) {
 }
 
 // revocations is the roster's revocation set, in the order it is pushed.
-func (r *Roster) revocations() [][]byte {
+func (r *Roster) revocations(v2 bool) [][]byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.state.Revocations()
+	if v2 {
+		return r.state.Revocations()
+	}
+	return r.state.RevocationsV1()
 }
 
 // notifyGuestPushers tells this Network's guest connections with a share

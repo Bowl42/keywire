@@ -5,6 +5,7 @@ import {
   type RosterSummary,
   RosterSummarySchema,
 } from "../gen/keywire/v1/sync_pb.ts";
+import { version2 } from "../roster/limits.ts";
 import type { Roster } from "../roster/state.ts";
 import { frameLimit, type RosterFrames, recordLimit } from "./frame.ts";
 
@@ -16,9 +17,9 @@ function compareBytes(a: Uint8Array, b: Uint8Array): number {
   return a.length - b.length;
 }
 
-export function summary(roster: Roster): RosterSummary {
+export function summary(roster: Roster, includeV2 = true): RosterSummary {
   return create(RosterSummarySchema, {
-    signers: roster.digests().map((d) => ({ ...d, maxSeq: BigInt(d.maxSeq) })),
+    signers: roster.digests(includeV2).map((d) => ({ ...d, maxSeq: BigInt(d.maxSeq) })),
   });
 }
 
@@ -38,9 +39,13 @@ export async function readSummary(frames: RosterFrames): Promise<RosterSummary> 
   return message;
 }
 
-export function differingRecords(roster: Roster, remote: RosterSummary): Uint8Array[] {
+export function differingRecords(
+  roster: Roster,
+  remote: RosterSummary,
+  includeV2 = true,
+): Uint8Array[] {
   const signers = new Set<string>();
-  for (const d of summary(roster).signers) {
+  for (const d of summary(roster, includeV2).signers) {
     if (
       !remote.signers.some(
         (r) =>
@@ -51,7 +56,11 @@ export function differingRecords(roster: Roster, remote: RosterSummary): Uint8Ar
     )
       signers.add(bytesToHex(d.signer));
   }
-  return roster.records().filter((env) => signers.has(bytesToHex(env.subarray(1, 33))));
+  return roster
+    .records()
+    .filter(
+      (env) => (includeV2 || env[0] !== version2) && signers.has(bytesToHex(env.subarray(1, 33))),
+    );
 }
 
 export async function readRecords(frames: RosterFrames): Promise<Uint8Array[]> {

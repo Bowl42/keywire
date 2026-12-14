@@ -99,7 +99,7 @@ func TestGuestRevocationPushHoldsItsOwn(t *testing.T) {
 	cb := f.mustDial(b)
 	waitFor(t, "not tracked", func() bool { return len(f.node.GuestNetworks()) == 1 })
 	revoke := g.revoke(t, guestKey(50).Public)
-	go func() { _ = rawPush(t, cb, revocationFrame(t, g.base.revocations()...)) }()
+	go func() { _ = rawPush(t, cb, revocationFrame(t, g.base.revocations(true)...)) }()
 	<-received
 	// Every connection of the Network closes before the batch is merged.
 	for _, c := range liveConns(f.node) {
@@ -139,7 +139,7 @@ func TestGuestRevocationPushAfterForgetAndRetrack(t *testing.T) {
 	waitFor(t, "not tracked", func() bool { return len(f.node.GuestNetworks()) == 1 })
 	revoke := g.revoke(t, guestKey(50).Public)
 	pushed := make(chan error, 1)
-	go func() { pushed <- rawPush(t, ca, revocationFrame(t, g.base.revocations()...)) }()
+	go func() { pushed <- rawPush(t, ca, revocationFrame(t, g.base.revocations(true)...)) }()
 	<-started
 	// Forget drops the Network, but has not yet closed a's connection.
 	forgot := make(chan error, 1)

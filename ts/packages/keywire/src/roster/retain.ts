@@ -9,19 +9,22 @@ export function retain(records: Record[], g: Ownership, nowMs: number): Record[]
   const root = g.genesis?.signer;
   for (const r of records) {
     const kind = r.p.kind;
+    if (!g.ever.has(r.signer)) continue;
     if (
       g.removed.has(r.signer) &&
-      (kind === RecordKind.MEMBER || kind === RecordKind.NODE || kind === RecordKind.NETWORK)
+      (kind === RecordKind.MEMBER ||
+        kind === RecordKind.NODE ||
+        kind === RecordKind.NETWORK ||
+        (kind === RecordKind.GENESIS_RETIRE && r !== g.retire))
     )
       continue;
-    if (
-      g.retire &&
-      kind === RecordKind.OWNER_ADD &&
-      r.signer === root &&
-      r.id !== g.genesis!.id &&
-      !g.pinned?.has(r.id)
-    )
-      continue;
+    // Drop unpinned owner-adds and owner-removes signed by a retired genesis
+    // key so a compromised genesis key cannot fill the roster or remove
+    // remaining owners.
+    if (g.retire && r.signer === root) {
+      if (kind === RecordKind.OWNER_ADD && r.id !== g.genesis!.id && !g.pinned?.has(r.id)) continue;
+      if (kind === RecordKind.OWNER_REMOVE) continue;
+    }
     if (kind === RecordKind.MEMBER && tooOld(r.p.expiresMs, nowMs)) continue;
     let subject = "";
     let signer = "";
@@ -39,8 +42,12 @@ export function retain(records: Record[], g: Ownership, nowMs: number): Record[]
         subject = r.noise;
         break;
       case RecordKind.OWNER_REMOVE:
-      case RecordKind.GENESIS_RETIRE:
         subject = r.signing;
+        break;
+      case RecordKind.GENESIS_RETIRE:
+        // Key by signer (bounded by maxOwners) so an invalid retire from
+        // another signer cannot evict a valid retire record.
+        signer = r.signer;
         break;
     }
     const key = `${kind}:${subject}:${signer}`;

@@ -9,6 +9,7 @@ import {
   type Conn,
   checkLoopbackView,
   dialPath,
+  FEATURE_ROSTER_V2,
   FEATURE_STREAM_ENCODINGS,
 } from "./conn.ts";
 import { FramedStream } from "./framed-stream.ts";
@@ -124,8 +125,8 @@ async function roundTrip(dialed: Conn, accepted: Conn, compress: boolean) {
 
 test("both stating the feature, a stream asking for compression is compressed", async () => {
   const { dialed, accepted, wire } = await connect(false, false);
-  expect(dialed.features).toBe(FEATURE_STREAM_ENCODINGS);
-  expect(accepted.features).toBe(FEATURE_STREAM_ENCODINGS);
+  expect(dialed.features).toBe(FEATURE_STREAM_ENCODINGS | FEATURE_ROSTER_V2);
+  expect(accepted.features).toBe(FEATURE_STREAM_ENCODINGS | FEATURE_ROSTER_V2);
   const before = wire();
   const { st, peer } = await roundTrip(dialed, accepted, true);
   expect(st.compressed).toBe(true);
@@ -151,8 +152,8 @@ for (const [dialerOff, acceptorOff, name] of [
     // An older dialer refuses any payload in message 2: the connection
     // being made shows the responder sent none.
     const { dialed, accepted } = await connect(dialerOff, acceptorOff);
-    expect(dialed.features).toBe(0n);
-    expect(accepted.features).toBe(0n);
+    expect(dialed.features & FEATURE_STREAM_ENCODINGS).toBe(0n);
+    expect(accepted.features & FEATURE_STREAM_ENCODINGS).toBe(0n);
     const { st, peer } = await roundTrip(dialed, accepted, true);
     expect(st.compressed).toBe(false);
     expect(peer.compressed).toBe(false);

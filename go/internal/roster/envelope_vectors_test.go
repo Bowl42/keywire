@@ -284,6 +284,55 @@ func envelopeVectors(t *testing.T) envelopeFile {
 		t.Fatalf("the fullest member record is %d bytes", len(fullestMember))
 	}
 	add("valid-member-at-field-limits", fullestMember, "")
+
+	// Version 2 (genesis-retire) envelope parsing and rejection vectors.
+	pin1 := sha256.Sum256([]byte("pin-1"))
+	pin2 := sha256.Sum256([]byte("pin-2"))
+	if bytes.Compare(pin1[:], pin2[:]) > 0 {
+		pin1, pin2 = pin2, pin1
+	}
+	rawV2 := func(name string, signer identity, p []byte, code Code) {
+		add(name, signPayload(Version2, signer.priv, network, p), code)
+	}
+	retirePayload := &wirepb.RecordPayload{
+		Kind:              retireKind,
+		Seq:               testSeq(1),
+		SubjectSigningKey: a.pub[:],
+		AcceptedOwnerAdds: [][]byte{pin1[:], pin2[:]},
+	}
+	// Valid v2 genesis-retire signed by b (passes all checks 1-11, fails only not_owner since b is not in [genesis]).
+	add("genesis-retire-valid-format", signed(t, b, network, retirePayload), CodeNotOwner)
+	// Version mismatch: kind 7 in v1 envelope, kind 1 in v2 envelope.
+	raw("v1-genesis-retire", encoded(retirePayload), CodeKind)
+	rawV2("v2-member", a, encoded(payload(memberKind, 1, phone)), CodeKind)
+	// Field 12 unknown in v1.
+	raw("v1-accepted-owner-adds", append(encoded(payload(removeKind, 1, b)), 0x62, 32), CodeFieldUnknown)
+	// Genesis checks: self-signed or non-genesis subject.
+	rawV2("genesis-retire-self-signed", a, encoded(retirePayload), CodeGenesis)
+	q = &wirepb.RecordPayload{
+		Kind:              retireKind,
+		Seq:               testSeq(1),
+		SubjectSigningKey: b.pub[:],
+		AcceptedOwnerAdds: [][]byte{pin1[:]},
+	}
+	rawV2("genesis-retire-non-genesis-subject", a, encoded(q), CodeGenesis)
+	// accepted_owner_adds canonical rules: missing, short, unsorted, duplicate, over MaxOwners.
+	q = &wirepb.RecordPayload{Kind: retireKind, Seq: testSeq(1), SubjectSigningKey: a.pub[:]}
+	rawV2("genesis-retire-missing-pinned", b, encoded(q), CodeFieldMissing)
+	q = &wirepb.RecordPayload{Kind: retireKind, Seq: testSeq(1), SubjectSigningKey: a.pub[:], AcceptedOwnerAdds: [][]byte{pin1[:31]}}
+	rawV2("genesis-retire-short-pinned", b, encoded(q), CodeKey)
+	q = &wirepb.RecordPayload{Kind: retireKind, Seq: testSeq(1), SubjectSigningKey: a.pub[:], AcceptedOwnerAdds: [][]byte{pin2[:], pin1[:]}}
+	rawV2("genesis-retire-unsorted-pinned", b, encoded(q), CodeKey)
+	q = &wirepb.RecordPayload{Kind: retireKind, Seq: testSeq(1), SubjectSigningKey: a.pub[:], AcceptedOwnerAdds: [][]byte{pin1[:], pin1[:]}}
+	rawV2("genesis-retire-duplicate-pinned", b, encoded(q), CodeKey)
+	tooMany := make([][]byte, MaxOwners+1)
+	for i := range tooMany {
+		var h [32]byte
+		h[0] = byte(i + 1)
+		tooMany[i] = h[:]
+	}
+	q = &wirepb.RecordPayload{Kind: retireKind, Seq: testSeq(1), SubjectSigningKey: a.pub[:], AcceptedOwnerAdds: tooMany}
+	rawV2("genesis-retire-too-many-pinned", b, encoded(q), CodeKey)
 	return f
 }
 

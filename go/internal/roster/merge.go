@@ -15,7 +15,7 @@ func (s *State) Apply(envs [][]byte, now time.Time) (Result, error) {
 }
 
 // ApplyRevocations is Apply for a guest roster: a record of any kind but
-// revoke, owner-add and owner-remove is rejected CodeKind.
+// revoke, owner-add, owner-remove and genesis-retire is rejected CodeKind.
 func (s *State) ApplyRevocations(envs [][]byte, now time.Time) (Result, error) {
 	return s.apply(envs, now, MaxBatch, revocationKind)
 }
@@ -44,7 +44,7 @@ func Restore(network [32]byte, envs [][]byte, now time.Time, ds ...domain.Domain
 }
 
 // RestoreRevocations is Restore for a stored guest roster: every record
-// must be a revoke, owner-add or owner-remove.
+// must be a revoke, owner-add, owner-remove or genesis-retire.
 func RestoreRevocations(network [32]byte, envs [][]byte, now time.Time, ds ...domain.Domain) (*State, Result, error) {
 	return restore(network, envs, now, revocationKind, ds...)
 }

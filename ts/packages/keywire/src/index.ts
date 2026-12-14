@@ -11,6 +11,7 @@ export {
   type Conn,
   type DialOptions,
   defaultLimits,
+  FEATURE_ROSTER_V2,
   FEATURE_STREAM_ENCODINGS,
   FIRST_EXTENSION_SERVICE,
   LAST_EXTENSION_SERVICE,

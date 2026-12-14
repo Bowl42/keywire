@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/Bowl42/keywire/go/internal/wirepb"
 )
 
 func TestApplyAuthorization(t *testing.T) {
@@ -94,21 +96,270 @@ func TestConcurrentMutualRemovalAfterGenesisRetire(t *testing.T) {
 	remC := signed(t, b, network, payload(removeKind, 20, c))
 	remB := signed(t, c, network, payload(removeKind, 21, b))
 
-	// Both merge orders must leave the exact same non-empty active owner set.
+	// Both merge orders must leave the exact same non-empty active owner set
+	// (deterministic by (depth, record id), independent of seq), with genesis
+	// remaining retired.
+	remCID, remBID := sha256.Sum256(remC), sha256.Sum256(remB)
+	wantSurvivor, wantRemoved := b, c
+	if bytes.Compare(remBID[:], remCID[:]) < 0 {
+		wantSurvivor, wantRemoved = c, b
+	}
 	for _, order := range [][][]byte{{remC, remB}, {remB, remC}} {
 		s := New(network)
 		applyOK(t, s, testNow, genesis, ab, ac, retireEnv)
 		applyOK(t, s, testNow, order...)
 		owners := s.Owners()
-		if len(owners) != 1 || owners[0].SigningKey != b.pub {
-			t.Fatalf("want only b active, got %+v", owners)
+		if len(owners) != 1 || owners[0].SigningKey != wantSurvivor.pub {
+			t.Fatalf("want only %s active, got %+v", wantSurvivor.name, owners)
+		}
+		if _, _, ok := s.Admit(wantSurvivor.noise, testNow); !ok {
+			t.Fatalf("surviving owner %s not admitted", wantSurvivor.name)
+		}
+		if _, _, ok := s.Admit(wantRemoved.noise, testNow); ok {
+			t.Fatalf("removed owner %s still admitted", wantRemoved.name)
+		}
+		if _, _, ok := s.Admit(a.noise, testNow); ok {
+			t.Fatal("retired genesis came back to life")
+		}
+	}
+}
+
+func TestGenesisRetireAdversarial(t *testing.T) {
+	t.Run("retired genesis cannot remove remaining owners", func(t *testing.T) {
+		s, keys, network, _ := chain(t, 1)
+		a, b := keys[0], keys[1]
+		retire := s.RemovalRecord(a.pub)
+		retire.Seq = testSeq(10)
+		applyOK(t, s, testNow, signed(t, b, network, retire))
+
+		// Compromised genesis key attempts to remove b directly.
+		applyOK(t, s, testNow, signed(t, a, network, payload(removeKind, 11, b)))
+		if _, _, ok := s.Admit(b.noise, testNow); !ok {
+			t.Fatal("retired genesis removed active owner b")
+		}
+		if _, _, ok := s.Admit(a.noise, testNow); ok {
+			t.Fatal("retired genesis admitted")
+		}
+	})
+
+	t.Run("removed non-genesis owner cannot retire genesis", func(t *testing.T) {
+		// Chain G -> A -> B; A removes B; removed B tries to issue GENESIS_RETIRE.
+		s, keys, network, _ := chain(t, 2)
+		g, a, b := keys[0], keys[1], keys[2]
+		retireByB := s.RemovalRecord(g.pub)
+		retireByB.Seq = testSeq(20)
+		retireEnv := signed(t, b, network, retireByB)
+
+		applyOK(t, s, testNow, signed(t, a, network, payload(removeKind, 15, b)))
+		applyOK(t, s, testNow, retireEnv)
+		if _, _, ok := s.Admit(g.noise, testNow); !ok {
+			t.Fatal("removed owner b retired genesis")
+		}
+		if _, _, ok := s.Admit(a.noise, testNow); !ok {
+			t.Fatal("active owner a lost standing")
+		}
+		if _, _, ok := s.Admit(b.noise, testNow); ok {
+			t.Fatal("removed owner b regained standing")
+		}
+	})
+
+	t.Run("backdated seq removal by deeper owner cannot beat ancestor", func(t *testing.T) {
+		// Chain G -> A -> B; B retires G; A removes B while B backdates seq=1 to remove A.
+		s, keys, network, _ := chain(t, 2)
+		g, a, b := keys[0], keys[1], keys[2]
+		retire := s.RemovalRecord(g.pub)
+		retire.Seq = testSeq(10)
+		applyOK(t, s, testNow, signed(t, b, network, retire))
+
+		remB := signed(t, a, network, payload(removeKind, 100, b))
+		remA := signed(t, b, network, payload(removeKind, 1, a))
+		applyOK(t, s, testNow, remA, remB)
+		owners := s.Owners()
+		if len(owners) != 1 || owners[0].SigningKey != a.pub {
+			t.Fatalf("ancestor a (depth 1) must beat descendant b (depth 2) regardless of seq: got %+v", owners)
+		}
+	})
+
+	t.Run("invalid lower-id retire does not evict valid retire", func(t *testing.T) {
+		// G adds B and C. C signs an invalid GENESIS_RETIRE (pinning only a fake id
+		// that does not reach C), while B signs a valid GENESIS_RETIRE. Both are
+		// keyed by signer so C's invalid record cannot evict B's valid record.
+		a, b, c := device("genesis"), device("node-b"), device("node-c")
+		network := NetworkID(a.pub)
+		genesis := signed(t, a, network, payload(addKind, 1, a))
+		ab := signed(t, a, network, payload(addKind, 2, b))
+		ac := signed(t, a, network, payload(addKind, 3, c))
+		s := New(network)
+		applyOK(t, s, testNow, genesis, ab, ac)
+
+		validRetire := s.RemovalRecord(a.pub)
+		validRetire.Seq = testSeq(10)
+		validEnv := signed(t, b, network, validRetire)
+		validID := sha256.Sum256(validEnv)
+
+		// Brute-force a seq for C's invalid retire so its SHA-256 id is strictly lower than validID.
+		fakePin := sha256.Sum256([]byte("nonexistent"))
+		var invalidEnv []byte
+		for seq := uint64(1); seq < 1000; seq++ {
+			cand := signed(t, c, network, &wirepb.RecordPayload{
+				Kind:              retireKind,
+				Seq:               testSeq(seq),
+				SubjectSigningKey: a.pub[:],
+				AcceptedOwnerAdds: [][]byte{fakePin[:]},
+			})
+			id := sha256.Sum256(cand)
+			if bytes.Compare(id[:], validID[:]) < 0 {
+				invalidEnv = cand
+				break
+			}
+		}
+		if invalidEnv == nil {
+			t.Fatal("failed to find lower-id invalid retire")
+		}
+		applyOK(t, s, testNow, invalidEnv, validEnv)
+		if _, _, ok := s.Admit(a.noise, testNow); ok {
+			t.Fatal("invalid lower-id retire evicted valid retire")
 		}
 		if _, _, ok := s.Admit(b.noise, testNow); !ok {
-			t.Fatal("surviving owner b not admitted")
+			t.Fatal("b lost standing")
 		}
-		if _, _, ok := s.Admit(c.noise, testNow); ok {
-			t.Fatal("removed owner c still admitted")
+	})
+}
+
+func TestGenesisRetireMergeOrderAndBatchSplits(t *testing.T) {
+	a, b, c, d := device("genesis"), device("node-b"), device("node-c"), device("node-d")
+	phone := device("phone")
+	network := NetworkID(a.pub)
+	genesis := signed(t, a, network, payload(addKind, 1, a))
+	ab := signed(t, a, network, payload(addKind, 2, b))
+	ac := signed(t, a, network, payload(addKind, 3, c))
+	ad := signed(t, a, network, payload(addKind, 4, d))
+	revPhone := signed(t, c, network, payload(revokeKind, 5, phone))
+	remCByA := signed(t, a, network, payload(removeKind, 6, c))
+
+	base := New(network)
+	applyOK(t, base, testNow, genesis, ab, ac, ad, revPhone, remCByA)
+	grants, err := base.RemovalGrants(b.pub, a.pub, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire := base.RemovalRecord(a.pub)
+	retire.Seq = testSeq(10)
+	retireEnv := signed(t, b, network, retire)
+	all := [][]byte{genesis, ab, ac, ad, revPhone, remCByA, retireEnv}
+	for i, g := range grants {
+		g.Seq = testSeq(uint64(11 + i))
+		all = append(all, signed(t, b, network, g))
+	}
+	all = append(all, signed(t, b, network, payload(removeKind, 20, d)))
+
+	ref := New(network)
+	applyOK(t, ref, testNow, all...)
+	refRecords := ref.Records()
+	refDigests := ref.Digests()
+
+	// Try multiple batch sizes and orderings (with genesis+adds present so signers resolve).
+	orders := [][][]byte{
+		all,
+		append(append([][]byte{}, all[:4]...), slices.Clone(all[4:])...),
+	}
+	revTail := slices.Clone(all[4:])
+	slices.Reverse(revTail)
+	orders = append(orders, append(slices.Clone(all[:4]), revTail...))
+
+	for _, order := range orders {
+		for _, batchSize := range []int{1, 2, 3, len(order)} {
+			s := New(network)
+			for i := 0; i < len(order); i += batchSize {
+				end := min(i+batchSize, len(order))
+				if _, err := s.Apply(order[i:end], testNow); err != nil {
+					t.Fatalf("batchSize=%d: %v", batchSize, err)
+				}
+			}
+			if !reflect.DeepEqual(s.Records(), refRecords) {
+				t.Fatalf("batchSize=%d diverged records", batchSize)
+			}
+			if !reflect.DeepEqual(s.Digests(), refDigests) {
+				t.Fatalf("batchSize=%d diverged digests", batchSize)
+			}
 		}
+	}
+}
+
+func TestGenesisRetireRestoreConsistency(t *testing.T) {
+	// G adds A, B, and C; A revokes phone; G removes A; B retires G via RemovalGrants.
+	// Restore() must succeed and preserve A's removal and A's sticky revocation.
+	g, a, b, c, phone := device("genesis"), device("node-a"), device("node-b"), device("node-c"), device("phone")
+	network := NetworkID(g.pub)
+	s := New(network)
+	applyOK(t, s, testNow,
+		signed(t, g, network, payload(addKind, 1, g)),
+		signed(t, g, network, payload(addKind, 2, a)),
+		signed(t, g, network, payload(addKind, 3, b)),
+		signed(t, g, network, payload(addKind, 4, c)),
+		signed(t, a, network, payload(revokeKind, 5, phone)),
+		signed(t, g, network, payload(removeKind, 6, a)),
+	)
+	grants, err := s.RemovalGrants(b.pub, g.pub, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire := s.RemovalRecord(g.pub)
+	retire.Seq = testSeq(10)
+	batch := [][]byte{signed(t, b, network, retire)}
+	for i, p := range grants {
+		p.Seq = testSeq(uint64(11 + i))
+		batch = append(batch, signed(t, b, network, p))
+	}
+	applyOK(t, s, testNow, batch...)
+
+	restored, _, err := Restore(network, s.Records(), testNow)
+	if err != nil {
+		t.Fatalf("Restore after genesis retire with previously removed owner: %v", err)
+	}
+	if !reflect.DeepEqual(restored.Records(), s.Records()) {
+		t.Fatal("restored records differ")
+	}
+	if !restored.Revoked(phone.noise) {
+		t.Fatal("sticky revocation by previously removed owner lost on Restore")
+	}
+	if _, _, ok := restored.Admit(a.noise, testNow); ok {
+		t.Fatal("previously removed owner a re-admitted on Restore")
+	}
+	if _, _, ok := restored.Admit(g.noise, testNow); ok {
+		t.Fatal("retired genesis re-admitted on Restore")
+	}
+	if _, _, ok := restored.Admit(b.noise, testNow); !ok {
+		t.Fatal("active owner b lost on Restore")
+	}
+
+	// Now C removes B (who signed the active GENESIS_RETIRE).
+	// RemovalGrants must re-sign GENESIS_RETIRE under C so genesis stays retired.
+	grants, err = s.RemovalGrants(c.pub, b.pub, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remB := s.RemovalRecord(b.pub)
+	remB.Seq = testSeq(30)
+	batch = [][]byte{signed(t, c, network, remB)}
+	for i, p := range grants {
+		p.Seq = testSeq(uint64(31 + i))
+		batch = append(batch, signed(t, c, network, p))
+	}
+	applyOK(t, s, testNow, batch...)
+
+	restored2, _, err := Restore(network, s.Records(), testNow)
+	if err != nil {
+		t.Fatalf("Restore after removing retiring owner: %v", err)
+	}
+	if _, _, ok := restored2.Admit(g.noise, testNow); ok {
+		t.Fatal("genesis un-retired when retiring owner b was removed")
+	}
+	if _, _, ok := restored2.Admit(b.noise, testNow); ok {
+		t.Fatal("removed owner b still admitted")
+	}
+	if _, _, ok := restored2.Admit(c.noise, testNow); !ok {
+		t.Fatal("active owner c lost")
 	}
 }
 

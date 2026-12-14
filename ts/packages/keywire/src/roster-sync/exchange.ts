@@ -11,6 +11,7 @@ export async function exchange(
   opener: boolean,
   onChange: (records: Uint8Array[]) => void,
   now: () => number,
+  includeV2 = true,
 ): Promise<void> {
   const frames = new RosterFrames(stream);
   const receive = async () => {
@@ -18,13 +19,13 @@ export async function exchange(
     if (applyRecords(roster, records, now())) onChange(roster.records());
   };
   if (opener) {
-    await frames.write(RosterSummarySchema, summary(roster));
+    await frames.write(RosterSummarySchema, summary(roster, includeV2));
     await receive();
   }
   const remote = await readSummary(frames);
-  await writeRecords(frames, differingRecords(roster, remote));
+  await writeRecords(frames, differingRecords(roster, remote, includeV2));
   if (!opener) {
-    await frames.write(RosterSummarySchema, summary(roster));
+    await frames.write(RosterSummarySchema, summary(roster, includeV2));
     await receive();
   }
   await stream.closeWrite();

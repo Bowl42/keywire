@@ -93,10 +93,11 @@ export class Roster {
   }
 
   // revocations is the revocation set a Network guest pushes to the Node
-  // it is a guest of: every owner-add from genesis, owner-remove and
-  // revoke, in the order spec/guest.md gives (Go: State.Revocations).
-  revocations(): Uint8Array[] {
-    return revocationSet(this.held, this.projection.graph);
+  // it is a guest of: every owner-add from genesis, owner-remove,
+  // genesis-retire and revoke, in the order spec/guest.md gives
+  // (Go: State.Revocations).
+  revocations(includeV2 = true): Uint8Array[] {
+    return revocationSet(this.held, this.projection.graph, includeV2);
   }
 
   records(): Uint8Array[] {
@@ -206,8 +207,8 @@ export class Roster {
     );
   }
 
-  digests(): SignerDigest[] {
-    return digests(this.held);
+  digests(includeV2 = true): SignerDigest[] {
+    return digests(this.held, includeV2);
   }
 }
 

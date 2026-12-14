@@ -107,10 +107,10 @@ test("TypeScript compresses, Go decodes and compresses back", async () => {
   }
 });
 
-test("TypeScript stating no features with Go: uncompressed both ways", async () => {
+test("TypeScript stating no compression with Go: uncompressed both ways", async () => {
   const conn = await connect(echo.url, true);
   try {
-    expect(conn.features).toBe(0n);
+    expect(conn.features & FEATURE_STREAM_ENCODINGS).toBe(0n);
     const greeting = await conn.acceptStream();
     expect(greeting.compressed).toBe(false);
     expect((await roundTrip(conn, true)).compressed).toBe(false);
@@ -119,10 +119,10 @@ test("TypeScript stating no features with Go: uncompressed both ways", async () 
   }
 });
 
-test("Go stating no features with TypeScript: uncompressed both ways", async () => {
+test("Go stating no compression with TypeScript: uncompressed both ways", async () => {
   const conn = await connect(echo.plainURL);
   try {
-    expect(conn.features).toBe(0n);
+    expect(conn.features & FEATURE_STREAM_ENCODINGS).toBe(0n);
     const greeting = await conn.acceptStream();
     expect(greeting.compressed).toBe(false);
     expect((await roundTrip(conn, true)).compressed).toBe(false);

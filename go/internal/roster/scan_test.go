@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/Bowl42/keywire/go/internal/wirepb"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -32,16 +33,27 @@ func FuzzScan(f *testing.F) {
 	for _, kind := range []int{1, 2, 3, 4, 5, 6} {
 		f.Add(encoded(payloadKind(kind)))
 	}
+	a := device("node-a")
+	pin := make([]byte, 32)
+	pin[0] = 1
+	f.Add(encoded(&wirepb.RecordPayload{
+		Kind:              retireKind,
+		Seq:               testSeq(1),
+		SubjectSigningKey: a.pub[:],
+		AcceptedOwnerAdds: [][]byte{pin},
+	}))
 	f.Add([]byte{0x08, 0x81, 0x00})
 	f.Add([]byte{0x32, 0xff})
 	f.Fuzz(func(t *testing.T, b []byte) {
-		p, err := scan(b, Version)
-		if err != nil {
-			return
-		}
-		encoded, err := proto.MarshalOptions{Deterministic: true}.Marshal(p)
-		if err != nil || !bytes.Equal(encoded, b) {
-			t.Fatalf("canonical round trip: %x -> %x (%v)", b, encoded, err)
+		for _, ver := range []byte{Version, Version2} {
+			p, err := scan(b, ver)
+			if err != nil {
+				continue
+			}
+			encoded, err := proto.MarshalOptions{Deterministic: true}.Marshal(p)
+			if err != nil || !bytes.Equal(encoded, b) {
+				t.Fatalf("canonical round trip (v%d): %x -> %x (%v)", ver, b, encoded, err)
+			}
 		}
 	})
 }

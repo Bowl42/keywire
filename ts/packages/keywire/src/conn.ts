@@ -52,10 +52,15 @@ const PAIR_DONE = Uint8Array.of(1);
 // (spec/compression.md).
 export const FEATURE_STREAM_ENCODINGS = 1n;
 
-// localFeatures are the features a side states in its handshakes: the
-// stream encodings feature only with a codec registered.
+// FEATURE_ROSTER_V2 is feature bit 2: version 2 roster envelopes
+// (RECORD_KIND_GENESIS_RETIRE). Peers without this bit receive only v1
+// records in roster sync and guest revocation pushes.
+export const FEATURE_ROSTER_V2 = 1n << 2n;
+
+// localFeatures are the features a side states in its handshakes: always
+// FEATURE_ROSTER_V2, plus FEATURE_STREAM_ENCODINGS with a codec registered.
 export function localFeatures(opts: { compression?: Compression | undefined }): bigint {
-  return opts.compression ? FEATURE_STREAM_ENCODINGS : 0n;
+  return FEATURE_ROSTER_V2 | (opts.compression ? FEATURE_STREAM_ENCODINGS : 0n);
 }
 
 // CompressionMode chooses what a device compresses of what it sends on

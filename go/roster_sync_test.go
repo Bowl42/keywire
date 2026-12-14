@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/Bowl42/keywire/go/internal/roster"
 )
 
 // syncNetworks makes three Networks whose rosters admit all three, each
@@ -194,5 +195,69 @@ func TestRosterSyncRevokedStream(t *testing.T) {
 	}
 	if _, err := st.Read(make([]byte, 1)); err == nil {
 		t.Fatal("revoked stream stayed open")
+	}
+}
+
+func TestRosterSyncMixedV1V2(t *testing.T) {
+	n := syncNetworks(t)
+	// Add a second owner so genesis can be retired with a v2 record.
+	ownerB := NewSigner([32]byte{9})
+	noiseB, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantTest(t, n[0].cfg.Roster, testSigner, Grant{
+		Kind:    GrantOwnerAdd,
+		Signing: ownerB.Public(),
+		Noise:   noiseB.Public,
+		Name:    "owner-b",
+	})
+	if err := n[0].cfg.Roster.RemoveOwner(ownerB, testSigner.Public()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify v1 summaries, differing records, and guest revocations exclude v2 envelopes.
+	v2Rev := n[0].cfg.Roster.revocations(true)
+	v1Rev := n[0].cfg.Roster.revocations(false)
+	var hasV2 bool
+	for _, r := range v2Rev {
+		if r[0] == roster.Version2 {
+			hasV2 = true
+		}
+	}
+	if !hasV2 {
+		t.Fatal("expected v2 GENESIS_RETIRE in revocations(true)")
+	}
+	for _, r := range v1Rev {
+		if r[0] == roster.Version2 {
+			t.Fatal("revocations(false) leaked a v2 record")
+		}
+	}
+
+	// Simulate a v1 peer (v2 = false) syncing with n[0]: it receives all v1 records
+	// (including owner-b's owner-add and re-signed member records) and zero v2 records.
+	c, remote := syncLink(t, n[0], n[1])
+	c.sync.v2 = false
+	remote.sync.v2 = false
+	c.sync.initiate(c)
+	waitFor(t, "v1 peer did not receive owner-b", func() bool {
+		return len(n[1].cfg.Roster.Owners()) == 2
+	})
+	for _, env := range n[1].cfg.Roster.Records() {
+		if env[0] == roster.Version2 {
+			t.Fatal("v1 peer received a v2 record")
+		}
+	}
+	// A follow-up exchange must complete cleanly without modifying either side
+	// (no stream reset and no infinite resync loop).
+	before0 := n[0].cfg.Roster.Records()
+	before1 := n[1].cfg.Roster.Records()
+	c.sync.initiate(c)
+	// Confirm both rosters are unchanged after the second exchange.
+	if !reflect.DeepEqual(n[0].cfg.Roster.Records(), before0) {
+		t.Fatal("v2 peer changed on second mixed-version sync")
+	}
+	if !reflect.DeepEqual(n[1].cfg.Roster.Records(), before1) {
+		t.Fatal("v1 peer changed on second mixed-version sync")
 	}
 }

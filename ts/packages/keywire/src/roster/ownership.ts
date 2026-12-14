@@ -32,13 +32,28 @@ export function discover(records: Record[]): Ownership {
   const everAll = new Set<string>();
   close(g, root, everAll);
 
+  // Pick the lowest-id self-consistent GENESIS_RETIRE signed by a non-genesis
+  // owner reachable through its own pinned genesis owner-adds, and not
+  // unambiguously removed by other ever-owners within that pinned graph.
+  // Root-signed OWNER_REMOVE records and unpinned genesis subtrees are
+  // excluded so a compromised genesis key cannot invalidate a retirement.
   for (const r of records) {
     if (r.p.kind !== RecordKind.GENESIS_RETIRE || r.signer === root || !everAll.has(r.signer))
       continue;
     const pinned = new Set(r.p.acceptedOwnerAdds.map((b) => bytesToHex(b)));
-    const reachable = new Set<string>();
-    close(g, root, reachable, undefined, pinned);
-    if (!reachable.has(r.signer)) continue;
+    const everR = new Set<string>();
+    close(g, root, everR, undefined, pinned);
+    if (!everR.has(r.signer)) continue;
+    const removedR = new Set<string>([root]);
+    for (const rem of records) {
+      if (rem.p.kind === RecordKind.OWNER_REMOVE && rem.signer !== root && everR.has(rem.signer)) {
+        removedR.add(rem.signing);
+      }
+    }
+    const activeR = new Set<string>();
+    close(g, root, activeR, removedR, pinned);
+    activeR.delete(root);
+    if (activeR.size > 0 && !activeR.has(r.signer)) continue;
     if (!g.retire || r.id < g.retire.id) {
       g.retire = r;
       g.pinned = pinned;
@@ -47,14 +62,17 @@ export function discover(records: Record[]): Ownership {
 
   close(g, root, g.ever, undefined, g.pinned);
 
+  // Once genesis is retired, OWNER_REMOVE records signed by genesis no longer
+  // count (legitimate pre-retirement removals are re-signed by the retiring
+  // owner), so a compromised genesis key cannot remove remaining owners.
   const removes: Record[] = [];
   const allRemoved = new Set<string>();
   if (g.retire) allRemoved.add(root);
   for (const r of records) {
-    if (r.p.kind === RecordKind.OWNER_REMOVE && g.ever.has(r.signer)) {
-      removes.push(r);
-      allRemoved.add(r.signing);
-    }
+    if (r.p.kind !== RecordKind.OWNER_REMOVE || !g.ever.has(r.signer)) continue;
+    if (g.retire && r.signer === root) continue;
+    removes.push(r);
+    allRemoved.add(r.signing);
   }
 
   const allActive = new Set<string>();
@@ -66,14 +84,24 @@ export function discover(records: Record[]): Ownership {
     return g;
   }
 
-  removes.sort((a, b) => (a.p.seq !== b.p.seq ? a.p.seq - b.p.seq : compare(a.id, b.id)));
+  // Applying every removal would leave no active owner (e.g. concurrent mutual
+  // removal of the last owners after genesis retirement). Apply removals in
+  // deterministic (signer depth from genesis, record id) order — never
+  // attacker-controlled seq — skipping removals by already-removed signers or
+  // any removal that would empty the active set.
+  const signerDepth = depths(g, root);
+  removes.sort((a, b) => {
+    const da = signerDepth.get(a.signer) ?? 0;
+    const db = signerDepth.get(b.signer) ?? 0;
+    return da !== db ? da - db : compare(a.id, b.id);
+  });
   let removed = new Set<string>();
   if (g.retire) removed.add(root);
   let active = new Set<string>();
   close(g, root, active, removed, g.pinned);
   if (g.retire) active.delete(root);
   for (const r of removes) {
-    if (removed.has(r.signing)) continue;
+    if (removed.has(r.signer) || removed.has(r.signing)) continue;
     const candidate = new Set(removed);
     candidate.add(r.signing);
     const nextActive = new Set<string>();
@@ -86,6 +114,22 @@ export function discover(records: Record[]): Ownership {
   g.removed = removed;
   g.active = active;
   return g;
+}
+
+function depths(g: Ownership, root: string): Map<string, number> {
+  const depth = new Map<string, number>([[root, 0]]);
+  const queue = [root];
+  for (let i = 0; i < queue.length; i++) {
+    const signer = queue[i]!;
+    for (const r of g.adds.get(signer) ?? []) {
+      if (signer === root && g.pinned && !g.pinned.has(r.id)) continue;
+      if (!depth.has(r.signing)) {
+        depth.set(r.signing, depth.get(signer)! + 1);
+        queue.push(r.signing);
+      }
+    }
+  }
+  return depth;
 }
 
 function close(

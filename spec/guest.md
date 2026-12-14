@@ -286,7 +286,7 @@ message is one **batch**:
 // guest of, one batch per message.
 message GuestRevocations {
   // records are roster envelopes of the guest's own Network, of kinds
-  // revoke, owner-add and owner-remove only: 1 to 512.
+  // revoke, owner-add, owner-remove and genesis-retire only: 1 to 512.
   repeated bytes records = 1;
 }
 ```
@@ -300,9 +300,12 @@ The guest:
    change during a push makes one more push after it.
 2. orders the set: owner-adds first, by ascending depth of their signer
    from the genesis signer over ever-owners (the genesis self-signed
-   owner-add first), then owner-removes, then revokes; within each, by
-   record id (bytewise). Each record's signer is then an ever-owner by the
-   records of its own batch or of an earlier one.
+   owner-add first), then owner-removes and genesis-retire records, then
+   revokes; within each, by record id (bytewise). On a connection without
+   handshake feature bit 2 (`featureRosterV2`, compression.md), version
+   `0x02` (`genesis-retire`) records are omitted so v1 Nodes do not reject
+   the batch. Each record's signer is then an ever-owner by the records of
+   its own batch or of an earlier one.
 3. fills batches in that order, each with at most **512** records and an
    encoded message of at most 65536 bytes, every record in exactly one
    batch, writes them, and closes its write side.
@@ -327,7 +330,7 @@ and, before it reads the next:
 1. decodes it in closed form (no unknown field), counting `records` before
    any is allocated: 1 to 512, each 98 to 1536 bytes;
 2. parses every record as an envelope (roster.md, checks 1 to 9), each of
-   kind 2, 3 or 4;
+   kind 2, 3, 4 or 7;
 3. merges the batch, as one merge of at most 512 envelopes (roster.md,
    Merge), into a copy of the guest roster of the connection's guest
    Network; every input must be accepted. A record identical to a held
@@ -359,7 +362,7 @@ the devices of that Network that push.
 For each guest Network `N` it **tracks**, a Node holds a guest roster: a
 roster of `N` under the Node's own domain, built and kept by the same
 merge, retention and admission rules as any roster (roster.md), holding
-only the records of kinds 2, 3 and 4 that pushes brought it. Nothing else
+only the records of kinds 2, 3, 4 and 7 that pushes brought it. Nothing else
 is ever merged into it: a guest's credentials and a statement's proof are
 merged into a **copy**, used once and dropped.
 
@@ -447,7 +450,7 @@ fails closed.
   `ErrGuestRosterMissing`), never an empty roster: only a Network saved
   with no records loads as empty. The Node restores them as a stored roster (at most
   2048 records, each at most 1536 bytes, checked before any is parsed; one
-  merge at the storage limit, roster.md), each of kind 2, 3 or 4 and
+  merge at the storage limit, roster.md), each of kind 2, 3, 4 or 7 and
   accepted. A Load error, or a record that is not, fails closed: the
   Network's guests are refused, its pushes refused and its statements fail,
   each time, until a Load succeeds; the Node reports it (Errors, below).

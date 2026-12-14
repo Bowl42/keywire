@@ -15,10 +15,11 @@ type rosterSync struct {
 	timeout time.Duration
 	slots   chan struct{}
 	runner  syncRunner
+	v2      bool
 }
 
 func newRosterSync(r *Roster) *rosterSync {
-	return &rosterSync{roster: r, timeout: rosterSyncTimeout, slots: make(chan struct{}, 2)}
+	return &rosterSync{roster: r, timeout: rosterSyncTimeout, slots: make(chan struct{}, 2), v2: true}
 }
 
 func (s *rosterSync) serve(st *mux.Stream) {
@@ -49,7 +50,7 @@ func (s *rosterSync) runContext(ctx context.Context, st *mux.Stream, opener bool
 
 func (s *rosterSync) exchange(st *mux.Stream, opener bool) error {
 	if opener {
-		if err := writeRosterFrame(st, s.roster.summary()); err != nil {
+		if err := writeRosterFrame(st, s.roster.summary(s.v2)); err != nil {
 			return err
 		}
 		if err := s.receive(st); err != nil {
@@ -60,11 +61,11 @@ func (s *rosterSync) exchange(st *mux.Stream, opener bool) error {
 	if err != nil {
 		return err
 	}
-	if err := writeRosterRecords(st, s.roster.differingRecords(summary)); err != nil {
+	if err := writeRosterRecords(st, s.roster.differingRecords(summary, s.v2)); err != nil {
 		return err
 	}
 	if !opener {
-		if err := writeRosterFrame(st, s.roster.summary()); err != nil {
+		if err := writeRosterFrame(st, s.roster.summary(s.v2)); err != nil {
 			return err
 		}
 		if err := s.receive(st); err != nil {
