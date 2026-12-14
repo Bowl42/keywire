@@ -17,8 +17,9 @@
 # committed.
 #
 # It pushes and publishes nothing; it prints the commands that do. Pushing
-# the VERSION tag runs the release workflow, which packs the tag the same
-# way and publishes both packages with provenance.
+# the VERSION tag, on its own after the others, runs the release workflow,
+# which packs the tag the same way and publishes both packages with
+# provenance.
 set -euo pipefail
 
 version=${1:-}
@@ -63,7 +64,11 @@ git worktree add -q --detach "$work" "$version"
 
 v=${version#v}
 echo "released $version at $(git rev-parse --short "$version^{commit}"), packed in $out; to publish:"
-echo "  git push origin main $version go/$version go/state/sqlitestore/$version go/otel/$version"
-echo "the $version tag runs the release workflow, which publishes both packages to npm; or by hand:"
+echo "  git push origin main go/$version go/state/sqlitestore/$version go/otel/$version"
+echo "  git push origin $version"
+echo "the $version tag, pushed on its own (GitHub fires no push event for more than three tags at once),"
+echo "runs the release workflow, which publishes both packages to npm; if it did not run:"
+echo "  gh workflow run release.yml -f tag=$version"
+echo "or by hand:"
 echo "  npm publish --access public $out/bowl42-keywire-$v.tgz"
 echo "  npm publish --access public $out/bowl42-keywire-relay-cloudflare-$v.tgz"

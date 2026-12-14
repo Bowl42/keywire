@@ -4,10 +4,18 @@ name: release
 # scripts/release.sh's release tag (vX.Y.Z) is pushed, through npm trusted
 # publishing: npm takes this workflow's OIDC identity in place of a token,
 # and the packages carry a provenance statement naming this repository,
-# workflow and commit.
+# workflow and commit. A release tag pushed with more than three others
+# fires no push event; dispatching the workflow with the tag publishes it
+# the same way, from the tag's commit.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (vX.Y.Z)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -26,20 +34,26 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
+      - name: Check the tag's form
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$TAG is not vX.Y.Z" >&2; exit 1; }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ env.TAG }}
           fetch-depth: 0
           persist-credentials: false
 
       # scripts/release.sh tags a commit on main whose packages carry the
       # tag's version; anything else is not a release.
       - name: Check the tag
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
-          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$TAG is not vX.Y.Z" >&2; exit 1; }
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$TAG is not on main" >&2; exit 1; }
+          commit=$(git rev-parse HEAD)
+          [ "$commit" = "$(git rev-parse "refs/tags/$TAG^{commit}")" ] || { echo "the checkout is not $TAG" >&2; exit 1; }
+          git merge-base --is-ancestor "$commit" origin/main || { echo "$TAG is not on main" >&2; exit 1; }
           for pkg in keywire relay-cloudflare; do
             v=$(node -p "require('./ts/packages/$pkg/package.json').version")
             [ "$v" = "${TAG#v}" ] || { echo "ts/packages/$pkg is at $v, not ${TAG#v}" >&2; exit 1; }
@@ -74,8 +88,6 @@ jobs:
       # The core first: the relay package requires it. A version already
       # on npm is left alone, so that a failed run can be run again.
       - name: Publish
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
           v=${TAG#v}
           for name in keywire keywire-relay-cloudflare; do
