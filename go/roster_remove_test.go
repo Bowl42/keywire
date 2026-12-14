@@ -59,28 +59,38 @@ func TestRemoveOwnerAtomic(t *testing.T) {
 }
 
 func TestRemoveOwnerFailuresDoNotPublish(t *testing.T) {
-	for _, futureExpiry := range []bool{false, true} {
-		t.Run(map[bool]string{false: "save", true: "expiry"}[futureExpiry], func(t *testing.T) {
-			r, a, _ := genesisTestRoster(t)
-			b := NewSigner([32]byte{2})
-			grantTest(t, r, a, Grant{Kind: GrantOwnerAdd, Noise: Key{2}, Signing: b.Public(), Name: "Beta"})
-			if futureExpiry {
-				r.now = func() time.Time { return rosterNow.Add(24 * time.Hour) }
-				grantTest(t, r, b, Grant{Kind: GrantMember, Noise: Key{3}, Name: "Tablet", Expires: rosterNow.Add(32 * 24 * time.Hour)})
-				r.now = func() time.Time { return rosterNow }
-			} else {
-				r.store = &failingRosterStore{RosterStore: r.store, err: errors.New("save failed")}
-			}
-			before := r.Records()
-			if err := r.RemoveOwner(a, b.Public()); err == nil {
-				t.Fatal("expected failure")
-			}
-			if !reflect.DeepEqual(before, r.Records()) {
-				t.Fatal("failed removal published")
-			}
-			if _, _, ok := r.Admit(Key{2}); !ok {
-				t.Fatal("owner lost on failure")
-			}
-		})
+	r, a, _ := genesisTestRoster(t)
+	b := NewSigner([32]byte{2})
+	grantTest(t, r, a, Grant{Kind: GrantOwnerAdd, Noise: Key{2}, Signing: b.Public(), Name: "Beta"})
+	r.store = &failingRosterStore{RosterStore: r.store, err: errors.New("save failed")}
+	before := r.Records()
+	if err := r.RemoveOwner(a, b.Public()); err == nil {
+		t.Fatal("expected failure")
+	}
+	if !reflect.DeepEqual(before, r.Records()) {
+		t.Fatal("failed removal published")
+	}
+	if _, _, ok := r.Admit(Key{2}); !ok {
+		t.Fatal("owner lost on failure")
+	}
+}
+
+// TestRemoveOwnerCarriesMemberAheadOfClock: a member the removed owner
+// signed while this device's clock was behind, its expiry past 31 days
+// from now, no longer fails the removal: it is carried over for the 31
+// days its new record allows.
+func TestRemoveOwnerCarriesMemberAheadOfClock(t *testing.T) {
+	r, a, _ := genesisTestRoster(t)
+	b := NewSigner([32]byte{2})
+	grantTest(t, r, a, Grant{Kind: GrantOwnerAdd, Noise: Key{2}, Signing: b.Public(), Name: "Beta"})
+	r.now = func() time.Time { return rosterNow.Add(24 * time.Hour) }
+	grantTest(t, r, b, Grant{Kind: GrantMember, Noise: Key{3}, Name: "Tablet", Expires: rosterNow.Add(32 * 24 * time.Hour)})
+	r.now = func() time.Time { return rosterNow }
+	if err := r.RemoveOwner(a, b.Public()); err != nil {
+		t.Fatal(err)
+	}
+	members := r.Members()
+	if len(members) != 1 || members[0].Signer != a.Public() || members[0].ExpiresMs > members[0].Seq+uint64((31*24*time.Hour).Milliseconds()) {
+		t.Fatalf("members %+v", members)
 	}
 }
