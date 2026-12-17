@@ -1912,3 +1912,35 @@ describe("blobs, review regressions", () => {
     expect(node.writeRequests).toBe(0);
   });
 });
+
+describe("a Node that takes few streams on a link", () => {
+  test("a command goes through at once while mirrors hold every place", async () => {
+    const { node, r } = await setup();
+    node.serveAtMost = 4;
+    const colls = [0, 1, 2, 3].map(() => unique("coll"));
+    const mirrors = colls.map((c) => r.mirror(c));
+    await expect.poll(() => mirrors.every((m) => m.synced)).toBe(true);
+    // Unanswered past RETRY_MS, it would be waiting on a retry timer.
+    const answered = await Promise.race([
+      r.command("put", payload(colls[0]!, "a", "1")),
+      new Promise((res) => setTimeout(() => res("late"), 800)),
+    ]);
+    expect(answered).toEqual({ accepted: true, result: new Uint8Array() });
+    // The mirror that gave its place up starts again and catches up.
+    await expect.poll(() => text1(mirrors[0]!.get("a"))).toBe("1");
+    await expect.poll(() => mirrors.every((m) => m.synced)).toBe(true);
+  });
+
+  test("mirrors past the bound wait for a place rather than retry", async () => {
+    const { node, r } = await setup();
+    node.serveAtMost = 4;
+    const mirrors = Array.from({ length: 10 }, () => r.mirror(unique("coll")));
+    await expect.poll(() => mirrors.filter((m) => m.synced).length).toBe(4);
+    const refused = node.refused;
+    await new Promise((res) => setTimeout(res, 1500));
+    // Retrying every second, the waiting six would be refused again.
+    expect(node.refused).toBe(refused);
+    for (const m of mirrors.filter((m) => m.synced)) m.close();
+    await expect.poll(() => mirrors.filter((m) => m.synced).length).toBe(8);
+  });
+});

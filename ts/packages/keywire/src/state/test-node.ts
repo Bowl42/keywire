@@ -109,6 +109,11 @@ export class TestNode {
       synced: boolean;
     }) => Promise<void>,
   ) => Promise<void>;
+  // serveAtMost, if set, bounds the streams the Node serves at once on a
+  // link, refusing the rest with code 1, as a Node's ExtensionStreams.
+  serveAtMost?: number | undefined;
+  // refused counts the streams refused so.
+  refused = 0;
   // answer, if false, has commands run but go unanswered.
   answer = true;
   // resetCommands, while above 0, has that many commands run, their
@@ -206,6 +211,7 @@ export class TestNode {
     });
     this.#sessions.push(sb);
     let up = true;
+    let serving = 0;
     const link: ExtensionLink = {
       peer: this.key,
       dialer: true,
@@ -221,6 +227,13 @@ export class TestNode {
         } catch {
           return;
         }
+        if (this.serveAtMost !== undefined && serving >= this.serveAtMost) {
+          this.refused++;
+          st.reset(1);
+          continue;
+        }
+        serving++;
+        st.onRemoved(() => serving--);
         void this.serve(st).catch(() => st.reset(0));
       }
     })();

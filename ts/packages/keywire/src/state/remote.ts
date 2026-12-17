@@ -12,7 +12,8 @@ import type {
   RowBatch,
 } from "../gen/keywire/state/v1/state_pb.ts";
 import type { GuestConn } from "../guest-conn.ts";
-import { ResetError } from "../mux/errors.ts";
+import { ResetError, TooManyStreams } from "../mux/errors.ts";
+import { CODE_REFUSED } from "../mux/frame.ts";
 import type { Stream } from "../mux/stream.ts";
 import {
   Failure,
@@ -22,6 +23,7 @@ import {
   TooManyPending,
   Uncertain,
 } from "./errors.ts";
+import { type Hold, StreamGate } from "./gate.ts";
 import { compareBytes, utf8Len, validName } from "./shared.ts";
 import type { Row, RowChanges, Settings } from "./state.ts";
 import { CODE_INVALID, CODE_SLOW, Conv, MAX_VARIANT, rejection, VersionError } from "./wire.ts";
@@ -318,6 +320,8 @@ export interface Channel {
 interface Link {
   peer: Uint8Array;
   open(options?: StreamOptions): Stream;
+  // gate schedules the streams opened on the link (StreamGate).
+  gate: StreamGate;
   // usable says new work may take the link: false while its connection is
   // silent past its idle timeout and kept only for the streams it carries.
   // Absent, it always may.
@@ -337,6 +341,14 @@ const COMPRESSIBLE = new Set([
   "subscribeFeed",
   "readFeed",
 ]);
+
+// LONG_LIVED are the requests whose streams last until closed; the rest
+// end with their answer (StreamGate).
+const LONG_LIVED = new Set(["subscribe", "subscribeLog", "subscribeFeed", "openChannel"]);
+
+// refusedOpen says e is the Node refusing a stream as it opened: it holds
+// as many on the connection as it takes, and ran nothing of it.
+const refusedOpen = (e: unknown) => e instanceof ResetError && e.remote && e.code === CODE_REFUSED;
 
 // openFor opens a stream on link for a request of body: asking for
 // compression where its answers may be compressed, and with this side's
@@ -374,8 +386,34 @@ async function request(
   body: Body,
   opened?: (st: Stream) => void,
 ): Promise<{ conv: Conv; first: Envelope }> {
-  const stream = openFor(link, body);
-  opened?.(stream);
+  const long = LONG_LIVED.has(body?.case ?? "");
+  for (;;) {
+    const hold = await link.gate.wait(long);
+    let stream: Stream;
+    try {
+      stream = openFor(link, body);
+    } catch (e) {
+      if (e instanceof TooManyStreams && hold.refused()) continue;
+      hold.release();
+      throw e;
+    }
+    hold.bind(stream);
+    opened?.(stream);
+    try {
+      return await exchange(stream, s, body);
+    } catch (e) {
+      // Refused for a place on the connection: it waits for one again.
+      if (refusedOpen(e) && hold.refused()) continue;
+      throw e;
+    }
+  }
+}
+
+async function exchange(
+  stream: Stream,
+  s: Settings,
+  body: Body,
+): Promise<{ conv: Conv; first: Envelope }> {
   const conv = new Conv(stream, s.frameBound, s.closed);
   try {
     await conv.send(body);
@@ -621,6 +659,7 @@ export class Remote {
       peer: ext.peer,
       open: (o) => ext.openStream(o),
       usable: () => ext.overdue?.() !== true,
+      gate: new StreamGate(),
     };
     this.#ext.set(ext, link);
     this.#adopt(link);
@@ -637,6 +676,7 @@ export class Remote {
   }
 
   #drop(link: Link): void {
+    link.gate.close();
     if (this.#pending === link) this.#pending = undefined;
     if (this.#link === link) {
       this.#link = undefined;
@@ -734,6 +774,7 @@ export class Remote {
         peer: conn.peer,
         open: (o) => conn.openExtensionStream(service, o),
         usable: () => !conn.overdue,
+        gate: new StreamGate(),
       };
       // Silent past its idle timeout and kept only for the streams it
       // carries, the connection takes no new work: the Remote dials again,
@@ -1185,6 +1226,9 @@ export class Remote {
     clearTimeout(this.#usableTimer);
     this.#usableTimer = undefined;
     for (const s of [...this.#subs]) s.close();
+    for (const link of this.#ext.values()) link.gate.close();
+    this.#link?.gate.close();
+    this.#pending?.gate.close();
     const stopped = new Stopped("the Remote is closed");
     for (const b of [...this.#blobs]) b.stop(stopped);
     this.#blobs.clear();
@@ -1216,6 +1260,10 @@ export abstract class Subscription {
   #closed = false;
   #error: Error | undefined;
   #retry: ReturnType<typeof setTimeout> | undefined;
+  // #waiting stops the wait for a place on #link (StreamGate), while it
+  // waits; #yielded marks a stream ended to give its place to a request.
+  #waiting: (() => void) | undefined;
+  #yielded = false;
 
   constructor(remote: Remote, s: Settings) {
     this.#remote = remote;
@@ -1239,22 +1287,61 @@ export abstract class Subscription {
 
   start(link: Link): void {
     if (this.#closed || this.#error || !this.#remote.linkIs(link)) return;
-    if (this.#link === link && this.#stream) return;
+    if (this.#link === link && (this.#stream || this.#waiting)) return;
     clearTimeout(this.#retry);
+    this.#waiting?.();
+    this.#waiting = undefined;
     this.#link = link;
     // A replacement can arrive before the old stream drains.
     this.#stream?.reset(CODE_CANCEL);
     this.#stream = undefined;
     this.linkedTo(link);
-    let st: Stream;
-    try {
-      st = openFor(link, this.request());
-    } catch {
-      this.#again(link);
-      return;
-    }
-    this.#stream = st;
-    void this.#pump(link, st);
+    this.#queue(link);
+  }
+
+  // #queue opens the stream once the link's gate has a place for it.
+  #queue(link: Link): void {
+    let done = false;
+    const stop = link.gate.admit(
+      true,
+      (hold) => {
+        done = true;
+        this.#waiting = undefined;
+        if (this.#closed || this.#error || this.#link !== link || !this.#remote.linkIs(link)) {
+          hold.release();
+          return;
+        }
+        let st: Stream;
+        try {
+          st = openFor(link, this.request());
+        } catch (e) {
+          if (e instanceof TooManyStreams && hold.refused()) this.#queue(link);
+          else {
+            hold.release();
+            this.#again(link);
+          }
+          return;
+        }
+        hold.bind(st);
+        this.#stream = st;
+        void this.#pump(link, st, hold);
+      },
+      // A gone link starts every subscription again on the next.
+      () => {
+        done = true;
+        this.#waiting = undefined;
+      },
+      () => this.#yield(),
+    );
+    if (!done) this.#waiting = stop;
+  }
+
+  // #yield ends the stream to give its place to a request; it starts
+  // again behind it.
+  #yield(): void {
+    if (!this.#stream) return;
+    this.#yielded = true;
+    this.#stream.reset(CODE_CANCEL);
   }
 
   protected fail(e: Error): void {
@@ -1266,15 +1353,20 @@ export abstract class Subscription {
     if (this.#closed) return;
     this.#closed = true;
     clearTimeout(this.#retry);
+    this.#waiting?.();
+    this.#waiting = undefined;
     this.#stream?.reset(CODE_CANCEL);
     this.#remote.remove(this);
   }
 
-  async #pump(link: Link, st: Stream): Promise<void> {
+  async #pump(link: Link, st: Stream, hold: Hold): Promise<void> {
     const conv = new Conv(st, this.s.frameBound, this.s.closed);
+    let heard = false;
+    let refused = false;
     try {
       await conv.send(this.request());
       for (let env = await conv.recv(); env; env = await conv.recv()) {
+        heard = true;
         if (this.#closed || this.#stream !== st) return;
         const f = failureOf(env);
         if (f) {
@@ -1285,11 +1377,13 @@ export abstract class Subscription {
         if (this.#error) return;
       }
     } catch (e) {
+      // Refused for a place on the connection: it waits for one again.
+      if (!heard && refusedOpen(e) && hold.refused()) refused = true;
       // A message breaking the protocol resets the stream; the link or the
       // stream ended otherwise. Either way it resumes later, unless the
       // subscription finds the end final.
       if (e instanceof InvalidExchange) st.reset(CODE_INVALID);
-      const fatal = this.interrupted(e);
+      const fatal = refused || this.#yielded ? undefined : this.interrupted(e);
       if (fatal) {
         this.#error = fatal;
         return;
@@ -1298,7 +1392,12 @@ export abstract class Subscription {
       st.reset(CODE_CANCEL);
       if (this.#stream === st) {
         this.#stream = undefined;
-        this.#again(link);
+        const yielded = this.#yielded;
+        this.#yielded = false;
+        // One that gave its place up, or found none, waits for one in turn.
+        if ((refused || yielded) && !this.#closed && !this.#error && this.#link === link)
+          this.#queue(link);
+        else this.#again(link);
       }
     }
   }

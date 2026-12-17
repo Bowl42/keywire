@@ -1,6 +1,13 @@
 import type { Bytes } from "../noise/crypto.ts";
 import type { CodecBudget, Compression } from "./codec.ts";
-import { GoingAway, ProtocolError, ResetError, SessionClosed, SessionDrained } from "./errors.ts";
+import {
+  GoingAway,
+  ProtocolError,
+  ResetError,
+  SessionClosed,
+  SessionDrained,
+  TooManyStreams,
+} from "./errors.ts";
 import {
   CODE_REFUSED,
   CONN_WINDOW,
@@ -340,7 +347,7 @@ export class Session {
   openStream(): Stream {
     if (this.#err) throw this.#err;
     if (this.#goAway) throw new GoingAway();
-    if (this.#streams.size >= this.#cfg.maxStreams) throw new Error("mux: too many streams");
+    if (this.#streams.size >= this.#cfg.maxStreams) throw new TooManyStreams();
     const st = new Stream(this, this.#nextId, true);
     this.#nextId += 2;
     this.#streams.set(st.id, st);

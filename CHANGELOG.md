@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- A Remote (TypeScript) no longer has a command refused for good, nor
+  resent every second, where its mirrors, logs and feeds hold every
+  stream the Node takes on the connection. Each link's streams now go
+  through a gate that learns the Node's bound from its first refusal
+  (code 1 as the stream opens), with no number of its own: past it, a
+  stream waits for a place in turn, requests (commands, queries, reads)
+  before long-lived streams, and where a request waits, the newest
+  subscription gives its place up and resumes from its cursor behind it.
+  The gate tries one stream more after 30 s without a refusal, and starts
+  unbounded on each new link. `TooManyStreams` is the mux's own refusal
+  past `maxStreams`, which the gate takes the same way.
+- Go `Limits.ExtensionStreams` now defaults to `MaxStreams` (256), where
+  it was 64: a connection serves extension streams up to its own bound
+  unless told fewer.
+
 ## 0.9.0
 
 - The genesis owner can be retired: Go `Roster.RemoveOwner` of the genesis

@@ -78,6 +78,8 @@ export class Stream {
   removed = false;
   // kept marks a stream a liveness probe must not cut (keep).
   kept = false;
+  // #ended are told once the stream is removed, both sides done with it.
+  #ended: (() => void)[] = [];
   readonly #s: Session;
   readonly #signal = new Signal();
   #needOpen: boolean;
@@ -631,10 +633,18 @@ export class Stream {
   }
 
   #remove(): void {
+    if (this.removed) return;
     this.removed = true;
     this.#writer?.close();
     this.#endIfDrained();
     this.#s.remove(this.id);
+    for (const f of this.#ended.splice(0)) f();
+  }
+
+  // onRemoved calls f once the stream is removed: at once if it is.
+  onRemoved(f: () => void): void {
+    if (this.removed) f();
+    else this.#ended.push(f);
   }
 
   // #endIfDrained has the decoder give its state up where no block can
