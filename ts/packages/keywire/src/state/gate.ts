@@ -51,6 +51,7 @@ export class StreamGate {
   readonly #held = new Set<Held>();
   readonly #waiting: Waiter[] = [];
   #closed: Error | undefined;
+  #probe: ReturnType<typeof setTimeout> | undefined;
   readonly #now: () => number;
 
   constructor(now: () => number = () => performance.now()) {
@@ -98,13 +99,34 @@ export class StreamGate {
     return () => {
       const at = this.#waiting.indexOf(w);
       if (at >= 0) this.#waiting.splice(at, 1);
+      if (this.#waiting.length === 0) this.#unprobe();
     };
   }
 
-  // wait resolves with a hold once a request's stream may open.
-  wait(long: boolean): Promise<Hold> {
+  // wait resolves with a hold once a request's stream may open. signal
+  // aborting takes it out of the queue, and rejects with its reason.
+  wait(long: boolean, signal?: AbortSignal): Promise<Hold> {
     return new Promise((resolve, reject) => {
-      this.admit(long, resolve, reject);
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const abort = () => {
+        stop();
+        reject(signal!.reason);
+      };
+      const stop = this.admit(
+        long,
+        (h) => {
+          signal?.removeEventListener("abort", abort);
+          resolve(h);
+        },
+        (e) => {
+          signal?.removeEventListener("abort", abort);
+          reject(e);
+        },
+      );
+      signal?.addEventListener("abort", abort, { once: true });
     });
   }
 
@@ -112,6 +134,7 @@ export class StreamGate {
   close(why: Error = new SessionClosed("link lost")): void {
     if (this.#closed) return;
     this.#closed = why;
+    this.#unprobe();
     for (const w of this.#waiting.splice(0)) w.fail(why);
   }
 
@@ -167,6 +190,28 @@ export class StreamGate {
       this.#grant(w);
     }
     this.#makeRoom();
+    this.#schedule();
+  }
+
+  // #schedule wakes the gate to probe once probeMs passed since the last
+  // refusal, while streams wait on a full gate: no stream may end to wake
+  // it, long-lived ones holding every place.
+  #schedule(): void {
+    if (this.#waiting.length === 0 || this.#closed || this.#fits()) {
+      this.#unprobe();
+      return;
+    }
+    if (this.#probe !== undefined) return;
+    const left = Math.max(0, this.#lastRefusal + probeMs - this.#now());
+    this.#probe = setTimeout(() => {
+      this.#probe = undefined;
+      this.#pump();
+    }, left);
+  }
+
+  #unprobe(): void {
+    clearTimeout(this.#probe);
+    this.#probe = undefined;
   }
 
   // #makeRoom has the newest long-lived stream that can start again give

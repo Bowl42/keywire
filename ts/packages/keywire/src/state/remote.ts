@@ -379,16 +379,22 @@ function failureOf(env: Envelope): Failure | undefined {
 }
 
 // request opens a stream on link, sends body, and reads the first answer:
-// a Failure becomes one.
+// a Failure becomes one. signal aborting while it waits for a place on the
+// link takes it out of the queue: nothing is opened or sent.
 async function request(
   link: Link,
   s: Settings,
   body: Body,
   opened?: (st: Stream) => void,
+  signal?: AbortSignal,
 ): Promise<{ conv: Conv; first: Envelope }> {
   const long = LONG_LIVED.has(body?.case ?? "");
   for (;;) {
-    const hold = await link.gate.wait(long);
+    const hold = await link.gate.wait(long, signal);
+    if (signal?.aborted) {
+      hold.release();
+      throw signal.reason;
+    }
     let stream: Stream;
     try {
       stream = openFor(link, body);
@@ -446,8 +452,9 @@ async function once(
   s: Settings,
   body: Body,
   opened?: (st: Stream) => void,
+  signal?: AbortSignal,
 ): Promise<Envelope> {
-  const { conv, first } = await request(link, s, body, opened);
+  const { conv, first } = await request(link, s, body, opened, signal);
   conv.stream.reset(CODE_CANCEL);
   return first;
 }
@@ -1052,6 +1059,7 @@ export class Remote {
             (st) => {
               stream = st;
             },
+            inner,
           );
           if (
             env.body.case !== "queryResult" ||
@@ -1136,8 +1144,10 @@ export class Remote {
       throw new RangeError(
         `keywire: a channel payload is at most ${this.#s.limits.maxPayload} bytes`,
       );
-    if (this.#channelsWaiting >= this.#s.maxWaitingQueries && !this.#current())
-      throw new Failure("busy", "too many channels are waiting for a link");
+    // Waiting counts until the channel is open: for a link, and for a
+    // place on it.
+    if (this.#channelsWaiting >= this.#s.maxWaitingQueries)
+      throw new Failure("busy", "too many channels are waiting to open");
     let copy: Uint8Array | undefined = copyOf(payload);
     let stream: Stream | undefined;
     const drop = () => {
@@ -1147,20 +1157,23 @@ export class Remote {
     // The copy is dropped once the open settled, however: opened, before
     // the channel is handed out, refused or failed.
     const work = async (inner?: AbortSignal) => {
+      this.#channelsWaiting++;
       try {
-        this.#channelsWaiting++;
-        let c: Awaited<ReturnType<Remote["nextLink"]>>;
-        try {
-          c = await this.nextLink(inner);
-        } finally {
-          this.#channelsWaiting--;
-        }
+        const c = await this.nextLink(inner);
         if (!copy) throw inner?.reason;
         if (!c) throw new Failure("unreachable", "not connected to the Node");
-        return await openChannel(c.link, this.#s, name, copy, (st) => {
-          stream = st;
-        });
+        return await openChannel(
+          c.link,
+          this.#s,
+          name,
+          copy,
+          (st) => {
+            stream = st;
+          },
+          inner,
+        );
       } finally {
+        this.#channelsWaiting--;
         drop();
       }
     };
@@ -2360,12 +2373,14 @@ async function openChannel(
   name: string,
   payload: Uint8Array,
   opened?: (st: Stream) => void,
+  signal?: AbortSignal,
 ): Promise<Channel> {
   const { conv, first } = await request(
     link,
     s,
     { case: "openChannel", value: { name, payload } },
     opened,
+    signal,
   );
   if (first.body.case !== "channelOpened") {
     conv.stream.reset(CODE_CANCEL);
@@ -2509,6 +2524,9 @@ interface Pending {
   stream: Stream | undefined;
   timer: ReturnType<typeof setTimeout> | undefined;
   retry: ReturnType<typeof setTimeout> | undefined;
+  // waiting stops its send waiting for a place on the link, as it settles
+  // or is sent again.
+  waiting: AbortController | undefined;
   resolve(o: CommandOutcome): void;
   reject(e: Error): void;
   unabort: (() => void) | undefined;
@@ -2615,6 +2633,7 @@ export class Outbox {
         stream: undefined,
         timer: undefined,
         retry: undefined,
+        waiting: undefined,
         resolve,
         reject,
         unabort: undefined,
@@ -2819,6 +2838,9 @@ export class Outbox {
   async #send(link: Link, p: Pending): Promise<void> {
     p.stream?.reset(CODE_CANCEL);
     p.stream = undefined;
+    p.waiting?.abort();
+    const waiting = new AbortController();
+    p.waiting = waiting;
     clearTimeout(p.retry);
     // A link can be adopted again; its stream distinguishes each attempt.
     let stream: Stream | undefined;
@@ -2832,6 +2854,7 @@ export class Outbox {
         (st) => {
           p.stream = stream = st;
         },
+        waiting.signal,
       );
       if (p.stream !== stream || p.link !== link || !this.#pending.includes(p)) return;
       if (env.body.case !== "commandResult") throw new InvalidExchange("not a command result");
@@ -2845,6 +2868,8 @@ export class Outbox {
       } else throw new InvalidExchange("a command result with no outcome");
       return;
     } catch (e) {
+      // Stopped waiting for a place: sent again, or settled.
+      if (waiting.signal.aborted && !stream) return;
       if (p.stream !== stream || p.link !== link || !this.#pending.includes(p)) return;
       // An answer that breaks the protocol may follow a run: the outcome
       // is unknown, and sending again would meet the same answer.
@@ -2887,6 +2912,8 @@ export class Outbox {
     this.#bytes -= p.payload.length;
     p.payload.fill(0);
     p.payload = EMPTY;
+    p.waiting?.abort();
+    p.waiting = undefined;
     p.stream?.reset(CODE_CANCEL);
     p.stream = undefined;
     clearTimeout(p.timer);
