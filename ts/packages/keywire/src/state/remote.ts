@@ -389,8 +389,11 @@ async function request(
   signal?: AbortSignal,
 ): Promise<{ conv: Conv; first: Envelope }> {
   const long = LONG_LIVED.has(body?.case ?? "");
+  // Channels are opened at a caller's will, the rest under bounds of their
+  // own: theirs bounds how many wait for a place.
+  const most = body?.case === "openChannel" ? s.maxWaitingQueries : undefined;
   for (;;) {
-    const hold = await link.gate.wait(long, signal);
+    const hold = await link.gate.wait(long, signal, most);
     if (signal?.aborted) {
       hold.release();
       throw signal.reason;
@@ -1144,10 +1147,8 @@ export class Remote {
       throw new RangeError(
         `keywire: a channel payload is at most ${this.#s.limits.maxPayload} bytes`,
       );
-    // Waiting counts until the channel is open: for a link, and for a
-    // place on it.
-    if (this.#channelsWaiting >= this.#s.maxWaitingQueries)
-      throw new Failure("busy", "too many channels are waiting to open");
+    if (this.#channelsWaiting >= this.#s.maxWaitingQueries && !this.#current())
+      throw new Failure("busy", "too many channels are waiting for a link");
     let copy: Uint8Array | undefined = copyOf(payload);
     let stream: Stream | undefined;
     const drop = () => {
@@ -1157,9 +1158,14 @@ export class Remote {
     // The copy is dropped once the open settled, however: opened, before
     // the channel is handed out, refused or failed.
     const work = async (inner?: AbortSignal) => {
-      this.#channelsWaiting++;
       try {
-        const c = await this.nextLink(inner);
+        this.#channelsWaiting++;
+        let c: Awaited<ReturnType<Remote["nextLink"]>>;
+        try {
+          c = await this.nextLink(inner);
+        } finally {
+          this.#channelsWaiting--;
+        }
         if (!copy) throw inner?.reason;
         if (!c) throw new Failure("unreachable", "not connected to the Node");
         return await openChannel(
@@ -1173,7 +1179,6 @@ export class Remote {
           inner,
         );
       } finally {
-        this.#channelsWaiting--;
         drop();
       }
     };

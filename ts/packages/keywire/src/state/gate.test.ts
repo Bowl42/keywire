@@ -27,6 +27,31 @@ describe("StreamGate", () => {
     expect(g.open).toBe(1);
   });
 
+  test("a wait answered at once leaves nothing on its signal", async () => {
+    const g = new StreamGate();
+    const ac = new AbortController();
+    const add = vi.spyOn(ac.signal, "addEventListener");
+    (await g.wait(false, ac.signal)).release();
+    g.close();
+    await expect(g.wait(false, ac.signal)).rejects.toThrow();
+    expect(add).not.toHaveBeenCalled();
+  });
+
+  test("bounded streams open at once where there is room, and are refused past their bound to wait", async () => {
+    const g = new StreamGate();
+    // Zero may wait, yet one opens where there is room.
+    (await g.wait(true, undefined, 0)).release();
+    await full(g);
+    const waits = g.wait(true, undefined, 1);
+    await expect(g.wait(true, undefined, 1)).rejects.toMatchObject({ code: "busy" });
+    // Unbounded streams still wait.
+    const other = g.wait(true);
+    expect(g.waiting).toBe(2);
+    g.close();
+    await expect(waits).rejects.toThrow();
+    await expect(other).rejects.toThrow();
+  });
+
   test("streams waiting on long-lived ones are let in once the probe is due", async () => {
     vi.useFakeTimers();
     const g = new StreamGate(() => Date.now());

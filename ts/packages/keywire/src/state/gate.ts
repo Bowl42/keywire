@@ -1,5 +1,6 @@
 import { SessionClosed } from "../mux/errors.ts";
 import type { Stream } from "../mux/stream.ts";
+import { Failure } from "./errors.ts";
 
 // probeMs is how long a link goes without a refusal before its gate lets
 // one stream more than it last learned the Node takes: the Node's bound
@@ -25,6 +26,7 @@ interface Waiter {
   go: (h: Hold) => void;
   fail: (e: Error) => void;
   yieldTo?: (() => void) | undefined;
+  bounded: boolean;
 }
 
 interface Held {
@@ -75,20 +77,27 @@ export class StreamGate {
   // admit calls go with a hold once a stream may open, at once where it
   // may now; yield, for a long-lived stream that can start again, lets the
   // gate end it for a request. It returns what stops the wait, or does
-  // nothing once go was called. A closed gate calls fail instead.
+  // nothing once go was called. A closed gate calls fail instead. most,
+  // where given, bounds how many streams given one may wait at once: past
+  // it fail is called with busy, where the stream would wait.
   admit(
     long: boolean,
     go: (h: Hold) => void,
     fail: (e: Error) => void,
     yieldTo?: () => void,
+    most?: number,
   ): () => void {
     if (this.#closed) {
       fail(this.#closed);
       return () => {};
     }
-    const w: Waiter = { long, go, fail, yieldTo };
+    const w: Waiter = { long, go, fail, yieldTo, bounded: most !== undefined };
     if (this.#fits() && this.#waiting.length === 0) {
       this.#grant(w);
+      return () => {};
+    }
+    if (most !== undefined && this.#waiting.filter((x) => x.bounded).length >= most) {
+      fail(new Failure("busy", "too many streams are waiting for a place on the link"));
       return () => {};
     }
     // Requests go before long-lived streams; each kind in turn.
@@ -104,13 +113,17 @@ export class StreamGate {
   }
 
   // wait resolves with a hold once a request's stream may open. signal
-  // aborting takes it out of the queue, and rejects with its reason.
-  wait(long: boolean, signal?: AbortSignal): Promise<Hold> {
+  // aborting takes it out of the queue, and rejects with its reason; most
+  // is admit's.
+  wait(long: boolean, signal?: AbortSignal, most?: number): Promise<Hold> {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(signal.reason);
         return;
       }
+      // settled says admit answered: at once, before the listener is
+      // added, or later, after.
+      let settled = false;
       const abort = () => {
         stop();
         reject(signal!.reason);
@@ -118,15 +131,19 @@ export class StreamGate {
       const stop = this.admit(
         long,
         (h) => {
+          settled = true;
           signal?.removeEventListener("abort", abort);
           resolve(h);
         },
         (e) => {
+          settled = true;
           signal?.removeEventListener("abort", abort);
           reject(e);
         },
+        undefined,
+        most,
       );
-      signal?.addEventListener("abort", abort, { once: true });
+      if (!settled) signal?.addEventListener("abort", abort, { once: true });
     });
   }
 
