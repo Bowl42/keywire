@@ -255,6 +255,12 @@ func TestLimitsNormalize(t *testing.T) {
 			t.Errorf("%s: taken", name)
 		}
 	}
+	// A connection serves extension streams up to its own bound unless told
+	// fewer: a client's subscriptions would leave its requests none.
+	wide := Limits{MaxStreams: 1024}
+	if err := wide.normalize(); err != nil || wide.ExtensionStreams != 1024 {
+		t.Errorf("extension streams with MaxStreams 1024: %d, %v", wide.ExtensionStreams, err)
+	}
 	widest := Limits{StreamWindow: 16 << 20, ConnWindow: 64 << 20}
 	if err := widest.normalize(); err != nil {
 		t.Errorf("widest windows: %v", err)

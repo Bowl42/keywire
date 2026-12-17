@@ -49,3 +49,11 @@ export class SessionDrained extends Error {
     super("mux: session drained");
   }
 }
+
+// TooManyStreams refuses a stream past the session's maxStreams; it opens
+// once one ends.
+export class TooManyStreams extends Error {
+  constructor() {
+    super("mux: too many streams");
+  }
+}

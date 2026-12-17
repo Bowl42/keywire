@@ -62,7 +62,9 @@ type Limits struct {
 	// the peer opened that Extension.Serve is handling, all extensions
 	// together, and on a guest's connection to a Node, those the Node
 	// opened that Conn.AcceptExtensionStream has not taken; past it, a
-	// stream is refused. Default 64.
+	// stream is refused. Default MaxStreams: the connection's own bound,
+	// so that none is refused short of it, a client's long-lived streams
+	// (subscriptions) leaving it no room for a request otherwise.
 	ExtensionStreams int
 	// PeerConns bounds the connections to one device key; past it the
 	// oldest is closed. A key may run as several processes, such as
@@ -136,7 +138,7 @@ func (l *Limits) normalize() error {
 		{&l.GuestConns, &d.GuestConns}, {&l.GuestConnsPerNetwork, &d.GuestConnsPerNetwork},
 		{&l.AcceptQueue, &d.AcceptQueue}, {&l.MaxStreams, &d.MaxStreams}, {&l.AcceptBacklog, &d.AcceptBacklog},
 		{&l.RelayPairings, &d.RelayPairings}, {&l.StreamWindow, &d.StreamWindow}, {&l.ConnWindow, &d.ConnWindow},
-		{&l.PeerConns, &d.PeerConns}, {&l.ExtensionStreams, &d.ExtensionStreams},
+		{&l.PeerConns, &d.PeerConns},
 		{&l.MaxGuestNetworks, &d.MaxGuestNetworks}, {&l.CompressionMemory, &d.CompressionMemory},
 	}
 	for _, f := range ints {
@@ -146,6 +148,12 @@ func (l *Limits) normalize() error {
 		if *f.v == 0 {
 			*f.v = *f.d
 		}
+	}
+	if l.ExtensionStreams < 0 {
+		return errors.New("keywire: limits must not be negative")
+	}
+	if l.ExtensionStreams == 0 {
+		l.ExtensionStreams = l.MaxStreams
 	}
 	durations := []struct{ v, d *time.Duration }{
 		{&l.HandshakeTimeout, &d.HandshakeTimeout}, {&l.PairTimeout, &d.PairTimeout}, {&l.PairIdle, &d.PairIdle},
@@ -189,7 +197,7 @@ func DefaultLimits() Limits {
 		PairIdle:             15 * time.Second,
 		MaxStreams:           256,
 		AcceptBacklog:        32,
-		ExtensionStreams:     64,
+		ExtensionStreams:     256,
 		PeerConns:            8,
 		KeepAlive:            15 * time.Second,
 		IdleTimeout:          45 * time.Second,

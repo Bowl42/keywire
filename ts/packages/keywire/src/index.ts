@@ -49,6 +49,7 @@ export {
   SessionClosed,
   SessionDrained,
   StreamClosed,
+  TooManyStreams,
   WriteQueueFull,
 } from "./mux/errors.ts";
 export type { Stream } from "./mux/stream.ts";
