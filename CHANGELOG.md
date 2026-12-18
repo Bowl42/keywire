@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.2
+
+- Same contents as 0.9.1, published again under a new number: the
+  0.9.1 tag did not start the npm release, so 0.9.1 is on the Go module
+  proxy but not on npm.
+
 ## 0.9.1
 
 - A Remote (TypeScript) no longer has a command refused for good, nor
