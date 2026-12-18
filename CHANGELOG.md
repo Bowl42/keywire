@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.1
 
 - A Remote (TypeScript) no longer has a command refused for good, nor
   resent every second, where its mirrors, logs and feeds hold every
