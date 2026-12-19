@@ -2,6 +2,9 @@
 
 Status: draft, revised after the downstream review. No code yet.
 
+**Fresh raft id per join — DONE in downstream #285** (`4ab2e524`,
+`63901d2e`). Steps 1–4 port that design to keywire.
+
 ## Why
 
 A downstream application has built a raft consensus group on top of
@@ -25,7 +28,7 @@ and `otel` are separate today).
 |---|---|---|
 | Raft node | etcd raft (`go.etcd.io/raft/v3`) wrapper: CheckQuorum, PreVote, ReadOnlySafe, StepDownOnRemoval; quiet ticks for relayed members; bounded read-index requests per leader | not pluggable: the plugin interface becomes internal, kept for tests |
 | Message admission | a member speaks only for itself; leader-only messages from a voter of either half of the configuration, or from a leader a voter vouches for; learners never move the term; proposals and read requests carry no term; forwarded proposals carry normal entries only | identity comes from the Noise handshake and the roster, not from an application lookup |
-| Storage | write-ahead log (salted frame headers, write ids, `recCommit` grouping, torn tail truncated, damage elsewhere is corruption), checkpoint through tmp, rename, directory sync; `fsys` abstraction for crash tests | magics and domain strings become keywire's own; members are full NodeIDs in configuration, meta and snapshot-ref records; every record format carries a version, fixed once in step 1 |
+| Storage | write-ahead log (salted frame headers, write ids, `recCommit` grouping, torn tail truncated, damage elsewhere is corruption), checkpoint through tmp, rename, directory sync; `fsys` abstraction for crash tests | magics and domain strings become keywire's own; each member carries its raft id and full NodeID in configuration, WAL metadata and snapshot refs; every record format carries a version, fixed once in step 1 |
 | Membership | joint changes (`ConfChangeV2`), roles in the change context, learner added then promoted after catching up, staged witness, one change at a time, majority of reachable voters checked before a change, witness hands leadership to a caught-up voter | structural checks only in keywire; the application's rules through a hook (below) |
 | Witness | a Node run as a witness refuses a configuration that gives it another role: at Form, Join, Start, a resumed join, after each committed batch, at install; a change may not turn a witness into another role | also at fetch; a Node is a witness by the replicated configuration or by its own configuration, never by what a peer says of itself |
 | Kernel | apply loop with at-least-once delivery and skip-applied, waiters bounded and expired, snapshots content-addressed and fetched by digest, served only to members or the target of a pending change, Form, Join (with nonce), Start/Stop as a crash, fail-stop on a store error | bound to a `StateMachine` interface; proposals answered by proposal id, not by an application key |
@@ -89,7 +92,8 @@ const (
 	StagedWitness // a witness catching up as a non-voter; set only by a change
 )
 
-type Member struct { Node keywire.NodeID; Role Role }
+type Member struct { ID uint64; Node keywire.NodeID; Role Role }
+type Change struct { Member Member; Remove bool }
 type Epoch  struct { N uint64; Node keywire.NodeID }
 
 type Entry struct { Index, Term uint64; Data []byte } // Data nil: no application payload
@@ -173,7 +177,7 @@ type GroupConfig struct {
 func (s *Service) Open(ctx context.Context, c GroupConfig) (*Group, error)
 
 func (g *Group) Form(ctx context.Context, e Epoch, ms []Member) error
-func (g *Group) Join(ctx context.Context, e Epoch, ms []Member) error
+func (g *Group) Join(ctx context.Context, e Epoch, raftID uint64, ms []Member) error
 func (g *Group) Start() error
 func (g *Group) Stop()
 // Propose waits for Apply's result for this proposal, or ErrApplied.
@@ -204,21 +208,41 @@ An application that answers its own waiters by key does it from Apply or
 Restore, after they are durable, and checks its ledger and registers a
 waiter under the same lock Apply takes, released before Propose.
 
-**Identity.** Members are Nodes (owners): only they have a `NodeID`. The
-full NodeID is in the replicated configuration (change context, log
-records, snapshot refs); the raft id is its first 64 bits, mapped back only
-through the configuration, never by searching the Network. A configuration
-naming two Nodes with the same raft id, or the zero id, is refused.
-Messages are taken only on connections whose peer the roster admits as
-that Node, checked at each batch. Revoking a member's device does not
-change the configuration: a revoked voter counts as down until a change
-removes it.
+**Identity.** A `NodeID` identifies an owner. `Member.ID` identifies one
+membership of that Node in the group. Form assigns each initial member a
+random nonzero 64-bit raft id. Every new join, including a rejoin after
+removal, requires a fresh raft id never used in that group. Resuming the
+same join after a restart preserves its id. The replicated configuration
+maps each raft id to a full NodeID and back. Reject zero ids, duplicate
+raft ids and duplicate Nodes.
+
+The joiner generates its id from a fresh join nonce and announces its
+NodeID, epoch and raft id through the application's discovery mechanism.
+`Join` requires that id and the leader's applied membership. For an add,
+`ChangeMembers` requires the same id in `Change.Member.ID`. The leader
+needs the announcement before it can propose the add. The application
+can present Nodes to users and resolve the ids itself. Role changes and
+removals must match the existing Node and raft id.
+
+Once removed, the old id never votes again. A stale peer still counts only
+the old id for that Node, so losing a data directory and rejoining cannot
+produce two votes in one term under one id. A Node still listed in the
+configuration that has lost its local state must stay silent until an
+operator removes the old membership and arranges a fresh join. The new
+membership starts with its own HardState. No tombstone migration is needed.
+
+Resolve outbound `To` through the applied configuration. On every incoming
+batch, check the Noise peer against the roster. Drop a raft message unless
+`From` maps to that authenticated Node in the current configuration and
+`To` equals the local raft id. Keep outgoing voters' bindings through the
+joint phase. A revoked voter counts as down until a change removes it.
 
 **Wire** (`spec/consensus.md`, written with the code): one extension stream
 per peer and group, opened by the sender, carrying length-framed batches of
 kernel messages (raft, status, stamp ask, stamp) in protobuf, the group name
 in the stream's first message; raft messages are etcd's `raftpb.Message`
-encoding, behind the epoch; roles in `ConfChangeV2.Context` as one byte per
+encoding, behind the epoch. `ConfChangeV2.Context` carries each change's
+raft id, full NodeID and role. Check the id against the corresponding raft
 change. A snapshot body is fetched on a stream of its own by digest,
 bounded by `MaxSnapshot`. Everything is checked strictly: unknown kinds,
 oversized batches, non-canonical frames close the stream. A write blocked
@@ -234,24 +258,29 @@ until the last.
 
 1. **Spec and storage.** `spec/consensus.md`; the module; the write-ahead
    log, checkpoints and `fsys`, with their crash, torn-tail, hole and
-   corruption tests ported first. Record formats final: full NodeIDs and
-   a version in every record.
+   corruption tests ported first. Version every record. Test that WAL
+   metadata, change replay and `SnapshotRef.Members` preserve the same
+   raft id to NodeID mapping across compaction and restart.
 2. **Raft node.** The etcd wrapper: admission rules, configuration changes
    and roles, the joint invariants of section 1, read-index bound, quiet
    ticks, snapshot-ref matching. Its unit tests (vote, demote, rejoin
-   vote, compact delivered, install crash, timing) ported.
+   vote, compact delivered, install crash, timing) ported. Test a stale
+   voter across removal, data loss and rejoin in the same term.
 3. **Kernel.** `Group` against `StateMachine`: apply loop cut at hash
    points, proposal envelope and waiters, `ErrApplied`, snapshots, Form,
    Join, Network binding, changes, the witness checks, hand-over, stamps,
-   hashes, fail-stop. A key-value test machine; the downstream harness and
-   drill scenarios rewritten against it, plus a `StateMachine` conformance
-   suite (as `state/storetest`) so applications can check their machine.
+   hashes, fail-stop. Test missing and mismatched ids, a resumed join and
+   refusal to vote after state loss. Rewrite the downstream harness and
+   drill scenarios against a key-value test machine. Add a `StateMachine`
+   conformance suite (as `state/storetest`) so applications can check
+   their machine.
 4. **Transport.** The extension service, per-peer queues, write timeout,
    snapshot stream, roster checks. A core change first: an extension may
    reserve part of `Limits.ExtensionStreams` (today one budget shared by
    every extension on a connection), so application streams cannot starve
    the group. Multi-Node tests over real in-process Networks, direct,
    relayed and forwarded, and a revocation in the middle of a stream.
+   Test delayed messages bearing the old id in either `From` or `To`.
 5. **Release** keywire 0.10.0 (by the maintainer).
 6. **Downstream switch,** one PR: the registrar machine implements
    `StateMachine` and its rules become `ValidateMembers`; the in-tree
@@ -325,9 +354,9 @@ step 6 directly. The plan is the same.
   returns; the per-batch roster check stays as a second guard, and a
   revoked voter only counts as down. Tested mid-stream, so a change in
   core revocation cannot open the gap.
-- **64-bit raft ids** from 128-bit NodeIDs can collide; a colliding
-  configuration is refused, and ids map back only through the
-  configuration, so a non-member Node cannot shadow a member.
+- **Raft id reuse.** Configuration checks catch live collisions. Fresh
+  random 64-bit ids make collisions with retired ids unlikely. The spec
+  must distinguish that probability from a guarantee of lifetime uniqueness.
 - **Inherited limits** stay documented: WAL damage confined to the tail is
   taken as a torn write; a Node asleep while every voter is replaced needs
   recovery that does not exist yet.
