@@ -20,6 +20,7 @@ const (
 	deliverWait          = 10 * time.Second
 	fetchWait            = 2 * time.Minute
 	batchSlots           = 16
+	snapshotSlots        = 16
 )
 
 var (
@@ -49,6 +50,7 @@ type Transport struct {
 	node      atomic.Pointer[group.Node]
 	slots     chan struct{}
 	queued    chan struct{}
+	snapshots chan struct{}
 }
 
 // New starts a transport whose lifetime is controlled by ctx.
@@ -61,8 +63,9 @@ func New(ctx context.Context, cfg Config) (*Transport, error) {
 	}
 	transport := &Transport{
 		ctx: ctx, cfg: cfg, namespace: sha256.Sum256([]byte(cfg.Namespace)),
-		slots:  make(chan struct{}, batchSlots),
-		queued: make(chan struct{}, 4*batchSlots),
+		slots:     make(chan struct{}, batchSlots),
+		queued:    make(chan struct{}, 4*batchSlots),
+		snapshots: make(chan struct{}, snapshotSlots),
 	}
 	transport.sender = newSender(ctx, transport.deliver, cfg.Go)
 	return transport, nil
@@ -309,6 +312,13 @@ func (t *Transport) serve(conn *keywire.Conn, stream *keywire.Stream) {
 		}
 		from, ok := t.authenticated(conn)
 		if !ok {
+			return
+		}
+		// Hold the slot through the write, while the response is in memory.
+		select {
+		case t.snapshots <- struct{}{}:
+			defer func() { <-t.snapshots }()
+		default:
 			return
 		}
 		body, ok := node.ServeSnapshot(from, digest)
