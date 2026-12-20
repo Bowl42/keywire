@@ -22,12 +22,19 @@ type memFS struct {
 	createDurable  bool
 	syncs, crashAt int
 	crashed        bool
+	// shared refuses, as Windows does, to rename or remove a file still
+	// open.
+	shared bool
 }
 
 type memFile struct {
 	fs              *memFS
 	synced, pending []byte
+	// open counts the handles not closed.
+	open int
 }
+
+var errShared = errors.New("memfs: the file is open")
 
 var errCrash = errors.New("memfs: crashed")
 
@@ -40,7 +47,7 @@ func (m *memFS) Create(name string) (wfile, error) {
 	if m.files[name] != nil {
 		return nil, errors.New("memfs: exists")
 	}
-	f := &memFile{fs: m}
+	f := &memFile{fs: m, open: 1}
 	m.files[name] = f
 	m.durable[name] = m.createDurable
 	return f, nil
@@ -50,6 +57,7 @@ func (m *memFS) OpenAppend(name string) (wfile, error) {
 	if m.files[name] == nil {
 		return nil, errors.New("memfs: no such file")
 	}
+	m.files[name].open++
 	return m.files[name], nil
 }
 
@@ -60,6 +68,7 @@ func (m *memFS) Resume(name string, size int64) (wfile, error) {
 	}
 	all := append(f.synced, f.pending...)
 	f.synced, f.pending = slices.Clone(all[:size]), nil
+	f.open++
 	return f, nil
 }
 
@@ -82,6 +91,9 @@ func (m *memFS) List(suffix string) ([]string, error) {
 }
 
 func (m *memFS) Remove(name string) error {
+	if f := m.files[name]; m.shared && f != nil && f.open > 0 {
+		return errShared
+	}
 	delete(m.files, name)
 	delete(m.durable, name)
 	return nil
@@ -93,6 +105,9 @@ func (m *memFS) Rename(oldName, newName string) error {
 	f := m.files[oldName]
 	if f == nil {
 		return errors.New("memfs: no such file")
+	}
+	if m.shared && f.open > 0 {
+		return errShared
 	}
 	m.files[newName], m.durable[newName] = f, false
 	delete(m.files, oldName)
@@ -134,7 +149,7 @@ func (m *memFS) crash() {
 		if m.tear {
 			f.synced = append(f.synced, f.pending[:len(f.pending)/2]...)
 		}
-		f.pending = nil
+		f.pending, f.open = nil, 0
 	}
 	m.crashed = true
 }
@@ -175,4 +190,7 @@ func (f *memFile) Sync() error {
 	return nil
 }
 
-func (f *memFile) Close() error { return nil }
+func (f *memFile) Close() error {
+	f.open = max(f.open-1, 0)
+	return nil
+}
