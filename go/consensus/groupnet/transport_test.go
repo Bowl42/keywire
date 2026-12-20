@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/consensus"
@@ -41,6 +42,13 @@ func TestAuthenticatedSender(t *testing.T) {
 		t.Fatal("missing host")
 	}
 	other := keywire.NodeID{2}
+	device, err := nodekit.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := host.Roster.Grant(host.Identity.Signer(), keywire.Grant{Kind: keywire.GrantMember, Noise: device.Keypair.Public, Name: "device", Expires: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 	if err := host.Roster.Grant(host.Identity.Signer(), keywire.Grant{Kind: keywire.GrantOwnerAdd, Signing: remote.Signer().Public(), Noise: remote.Keypair.Public, Node: other, Name: "peer"}); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +99,33 @@ func TestAuthenticatedSender(t *testing.T) {
 	client, outbound := openNetwork(remote, other, self)
 	if err := client.Connect(ctx, "ws"+strings.TrimPrefix(endpoint.URL, "http"), host.Identity.Keypair.Public); err != nil {
 		t.Fatal(err)
+	}
+	member, _ := openNetwork(device, keywire.NodeID{3}, self)
+	if err := member.Connect(ctx, "ws"+strings.TrimPrefix(endpoint.URL, "http"), host.Identity.Keypair.Public); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the write sides open. The server must reject each header without
+	// waiting for a body, leaving every slot available to the owner.
+	var held []*keywire.Stream
+	for range batchSlots {
+		stream, err := member.OpenExtensionStream(ctx, host.Identity.Keypair.Public, receiver.cfg.Service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		if _, err := stream.Write(append(receiver.namespace[:], batchRequest)); err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, stream)
+	}
+	for _, stream := range held {
+		if err := stream.SetDeadline(time.Now().Add(deliverWait / 2)); err != nil {
+			t.Fatal(err)
+		}
+		var ack [1]byte
+		if n, err := stream.Read(ack[:]); n != 0 || err == nil || len(receiver.slots) != 0 {
+			t.Fatalf("member batch occupied a slot or received a reply: %d, %v", n, err)
+		}
 	}
 	if err := outbound.deliver(ctx, 1, [][]byte{{1, 99}}); err != nil {
 		t.Fatal(err)

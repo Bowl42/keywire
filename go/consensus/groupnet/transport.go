@@ -244,6 +244,11 @@ func (t *Transport) serve(conn *keywire.Conn, stream *keywire.Stream) {
 	if _, err := io.ReadFull(stream, header[:]); err != nil || [32]byte(header[:32]) != t.namespace {
 		return
 	}
+	// Reject unauthorized streams before admission. Check again after the
+	// read because the roster or group peers may change while it blocks.
+	if _, ok := t.authenticated(conn); !ok {
+		return
+	}
 	switch header[32] {
 	case batchRequest:
 		select {
