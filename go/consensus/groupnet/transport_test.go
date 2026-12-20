@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,10 +23,16 @@ func (emptyStore) Load(context.Context) (group.Machine, error) { return nil, nil
 
 type recorder struct {
 	consensus.Plugin
-	received chan uint64
+	received         chan uint64
+	membershipChecks atomic.Int32
 }
 
-func (r recorder) Recv(from uint64, _ []byte) { r.received <- from }
+func (r *recorder) Members() []consensus.Member {
+	r.membershipChecks.Add(1)
+	return nil
+}
+
+func (r *recorder) Recv(from uint64, _ []byte) { r.received <- from }
 
 func TestAuthenticatedSender(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), deliverWait)
@@ -86,12 +94,9 @@ func TestAuthenticatedSender(t *testing.T) {
 		return network, transport
 	}
 	server, receiver := openNetwork(host.Identity, self, other)
-	received := make(chan uint64, 1)
-	node, err := group.New(ctx, group.Config{Self: 1, Dir: t.TempDir(), Store: emptyStore{}, Transport: receiver, Clock: group.SystemClock(), Plugin: func(consensus.Host) consensus.Plugin { return recorder{received: received} }})
+	plugin := &recorder{received: make(chan uint64, 1)}
+	node, err := group.New(ctx, group.Config{Self: 1, Dir: t.TempDir(), Store: emptyStore{}, Transport: receiver, Clock: group.SystemClock(), Plugin: func(consensus.Host) consensus.Plugin { return plugin }})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := receiver.Bind(node); err != nil {
 		t.Fatal(err)
 	}
 	endpoint := httptest.NewServer(server)
@@ -100,7 +105,23 @@ func TestAuthenticatedSender(t *testing.T) {
 	if err := client.Connect(ctx, "ws"+strings.TrimPrefix(endpoint.URL, "http"), host.Identity.Keypair.Public); err != nil {
 		t.Fatal(err)
 	}
-	member, _ := openNetwork(device, keywire.NodeID{3}, self)
+	batch := [][]byte{{1, 99}}
+	if err := outbound.deliver(ctx, 1, batch); err == nil {
+		t.Fatal("accepted a batch before Bind")
+	}
+	if err := receiver.Bind(node); err != nil {
+		t.Fatal(err)
+	}
+	wrong := outbound.cfg
+	wrong.Namespace = "another-group"
+	otherGroup, err := New(ctx, wrong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := otherGroup.deliver(ctx, 1, batch); err == nil || len(plugin.received) != 0 {
+		t.Fatal("accepted a batch for another namespace")
+	}
+	member, memberTransport := openNetwork(device, keywire.NodeID{3}, self)
 	if err := member.Connect(ctx, "ws"+strings.TrimPrefix(endpoint.URL, "http"), host.Identity.Keypair.Public); err != nil {
 		t.Fatal(err)
 	}
@@ -127,16 +148,39 @@ func TestAuthenticatedSender(t *testing.T) {
 			t.Fatalf("member batch occupied a slot or received a reply: %d, %v", n, err)
 		}
 	}
-	if err := outbound.deliver(ctx, 1, [][]byte{{1, 99}}); err != nil {
+	if err := outbound.deliver(ctx, 1, batch); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case from := <-received:
+	case from := <-plugin.received:
 		if from != 2 {
 			t.Fatalf("sender %d", from)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	// Only an owner may reach ServeSnapshot's membership check, even
+	// for a digest the server does not have.
+	digest := [32]byte{1}
+	before := plugin.membershipChecks.Load()
+	if _, err := memberTransport.Fetch(ctx, 1, digest); err == nil || plugin.membershipChecks.Load() != before {
+		t.Fatal("member reached snapshot serving")
+	}
+	if _, err := outbound.Fetch(ctx, 1, digest); err == nil || plugin.membershipChecks.Load() != before+1 {
+		t.Fatal("owner did not reach snapshot serving for missing digest")
+	}
+	// A dialer returning a member stream for an owner must also fail
+	// on the fetching side, before sending the request.
+	misdirected := receiver.cfg
+	misdirected.Open = func(ctx context.Context, _ keywire.NodeID, service byte) (*keywire.Stream, error) {
+		return server.OpenExtensionStream(ctx, device.Keypair.Public, service)
+	}
+	fetcher, err := New(ctx, misdirected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetcher.Fetch(ctx, 2, digest); !errors.Is(err, errPeer) {
+		t.Fatalf("fetch from a member: %v", err)
 	}
 	collision := keywire.NodeID{2, 1}
 	for _, peer := range []keywire.Peer{{Role: keywire.RoleOwner, Node: collision}, {Role: keywire.RoleOwner, Node: self}, {Role: keywire.RoleMember, Node: other}, {Role: keywire.RoleOwner}} {
