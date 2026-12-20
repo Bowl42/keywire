@@ -55,9 +55,6 @@ func (n *Node) Submit(p []byte) (*Pending, error) {
 	if err := n.writable(); err != nil {
 		return nil, err
 	}
-	if len(p) > consensus.MaxEntrySize {
-		return nil, ErrFull
-	}
 	op, previous, err := n.m.Prepare(p)
 	if err != nil {
 		return nil, err
@@ -66,6 +63,9 @@ func (n *Node) Submit(p []byte) (*Pending, error) {
 	if previous != nil {
 		w.finish(*previous, nil)
 		return w, nil
+	}
+	if len(p) > consensus.MaxEntrySize {
+		return nil, ErrFull
 	}
 	if n.waiting() >= maxPending {
 		return nil, fmt.Errorf("%w: too many writes waiting", ErrUnavailable)
