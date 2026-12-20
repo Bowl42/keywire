@@ -66,6 +66,7 @@ func TestAuthenticatedSender(t *testing.T) {
 		}
 		return uint64(node[0])
 	}
+	var memberStreams atomic.Int32
 	openNetwork := func(identity nodekit.Identity, local, peer keywire.NodeID) (*keywire.Network, *Transport) {
 		t.Helper()
 		var network *keywire.Network
@@ -85,7 +86,17 @@ func TestAuthenticatedSender(t *testing.T) {
 		cfg := host.Config()
 		cfg.App, cfg.Passive = "group-test", true
 		cfg.Keypair, cfg.Signer = identity.Keypair, identity.Signer()
-		cfg.Extensions = []keywire.Extension{transport.Extension()}
+		ext := transport.Extension()
+		if local == self {
+			serve := ext.Serve
+			ext.Serve = func(conn *keywire.Conn, stream *keywire.Stream) {
+				if conn.Peer().Role == keywire.RoleMember {
+					memberStreams.Add(1)
+				}
+				serve(conn, stream)
+			}
+		}
+		cfg.Extensions = []keywire.Extension{ext}
 		network, err = keywire.New(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -147,6 +158,9 @@ func TestAuthenticatedSender(t *testing.T) {
 		if n, err := stream.Read(ack[:]); n != 0 || err == nil || len(receiver.slots) != 0 {
 			t.Fatalf("member batch occupied a slot or received a reply: %d, %v", n, err)
 		}
+	}
+	if got := memberStreams.Load(); got != batchSlots {
+		t.Fatalf("handler received %d member streams, want %d", got, batchSlots)
 	}
 	if err := outbound.deliver(ctx, 1, batch); err != nil {
 		t.Fatal(err)
