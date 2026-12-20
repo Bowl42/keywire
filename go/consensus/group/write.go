@@ -28,12 +28,12 @@ type Pending struct {
 // Done is closed once the write is answered.
 func (p *Pending) Done() <-chan struct{} { return p.done }
 
-// Result is what applying the write produced, or why there is no answer.
+// Result returns a caller-owned copy of the response, or why there is no answer.
 func (p *Pending) Result() ([]byte, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
-	return p.res.Data, p.res.Err
+	return slices.Clone(p.res.Data), p.res.Err
 }
 
 func (p *Pending) finish(res Result, err error) {

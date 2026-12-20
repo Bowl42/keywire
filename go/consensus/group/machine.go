@@ -36,18 +36,21 @@ type Machine interface {
 	Encode() []byte
 	Query(key string) ([]byte, error)
 	// Prepare validates a proposal and returns its operation and any cached
-	// response, including an operation conflict for mismatched retries.
+	// response. For an existing key with a different digest, return
+	// the operation, &Result{Err: ErrOpConflict}, and a nil error.
 	Prepare(proposal []byte) (Operation, *Result, error)
 	// Apply advances the index even for empty or invalid entries. Return
 	// false for a skipped entry, true for an operation with a result.
 	Apply(index uint64, entry []byte) (Operation, Result, bool)
 }
 
-// Store owns one group's machine. Load returns nil when absent. Decode
-// validates a snapshot without installing it. Each mutation is atomic and
+// Store owns one group's machine. Decode validates a snapshot without
+// installing it. Each mutation is atomic and
 // durable on success, including the applied index and operation ledger.
 type Store interface {
 	New(consensus.Epoch) Machine
+	// When state is absent, return nil, nil. Use an untyped nil for the
+	// machine so the interface itself is nil.
 	Load(context.Context) (Machine, error)
 	Decode(snapshot []byte) (Machine, error)
 	Drop(context.Context) error
