@@ -16,7 +16,9 @@ import (
 // and Node travel in the context so every member knows which voter is
 // the witness, and which Node each raft id is. A member keeps its raft
 // id; a Node joining is added under the one its join drew, which the
-// change names: ErrNoRaftID if it does not. Raft enters a joint
+// change names: ErrNoRaftID if it does not, ErrRaftIDBound if another
+// member holds it. A member that votes for nothing may be staged again
+// under a new one in a change that also removes it. Raft enters a joint
 // configuration when more than one voter changes, and leaves it by
 // itself.
 func (p *Plugin) Change(cs []consensus.Change) error {
@@ -39,9 +41,23 @@ func (p *Plugin) Change(cs []consensus.Change) error {
 			typ = pb.ConfChangeAddLearnerNode
 		}
 		id, ok := p.raftID(c.Node)
-		if !ok {
-			if c.Raft == 0 {
+		switch {
+		case ok && !c.Remove && c.Raft != 0 && c.Raft != id:
+			// A Node staged again under the raft id its new join drew:
+			// its old one, voting for nothing, leaves in this change.
+			again := slices.ContainsFunc(cs, func(x consensus.Change) bool { return x.Node == c.Node && x.Remove })
+			if _, bound := p.st.nodes[c.Raft]; bound || !again || p.st.roles[id].Votes() || !consensus.ValidRaftID(c.Raft) {
+				return consensus.ErrRaftIDBound
+			}
+			id = c.Raft
+		case !ok:
+			if !consensus.ValidRaftID(c.Raft) {
 				return consensus.ErrNoRaftID
+			}
+			// Raft would take the change as one to that member, and the
+			// context would bind its raft id to this Node.
+			if _, bound := p.st.nodes[c.Raft]; bound {
+				return consensus.ErrRaftIDBound
 			}
 			id = c.Raft
 		}
@@ -86,16 +102,34 @@ func (p *Plugin) joint() bool {
 	return len(p.st.conf.GetVotersOutgoing()) > 0
 }
 
+// errChangeContext is a configuration change that does not name the role
+// and Node of each member it adds.
+var errChangeContext = errors.New("raft: a configuration change without its members' roles and Nodes")
+
+// named reports whether cc's context names the role and Node of each
+// member it adds, as Change writes it.
+func named(cc *pb.ConfChangeV2) bool {
+	ctx := cc.GetContext()
+	if len(ctx) != 9*len(cc.GetChanges()) {
+		return false
+	}
+	for i, c := range cc.GetChanges() {
+		role := consensus.Role(ctx[9*i])
+		if c.GetType() != pb.ConfChangeRemoveNode && (role < consensus.Voter || role > consensus.StagedWitness ||
+			binary.BigEndian.Uint64(ctx[9*i+1:]) == 0 || !consensus.ValidRaftID(c.GetNodeId())) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *Plugin) applyRoles(cc *pb.ConfChangeV2) {
 	ctx := cc.GetContext()
 	for i, c := range cc.GetChanges() {
 		if c.GetType() == pb.ConfChangeRemoveNode {
 			continue
 		}
-		role, node := consensus.Voter, c.GetNodeId()
-		if len(ctx) == 9*len(cc.GetChanges()) {
-			role, node = consensus.Role(ctx[9*i]), binary.BigEndian.Uint64(ctx[9*i+1:])
-		}
+		role, node := consensus.Role(ctx[9*i]), binary.BigEndian.Uint64(ctx[9*i+1:])
 		p.st.nodes[c.GetNodeId()] = node
 		// A voter demoted in a joint change votes until raft leaves it:
 		// its role changes then.

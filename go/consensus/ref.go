@@ -1,27 +1,28 @@
 package consensus
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 )
 
-// refFormat leads a ref: one written before members carried their raft
-// ids starts with the high byte of its epoch, zero.
-const refFormat = 1
+// refMagic leads a ref: one written before members carried their raft
+// ids starts with its epoch, a count that never reaches it.
+const refMagic = "RAFTREF1"
 
 var (
 	errShortRef = errors.New("consensus: malformed snapshot ref")
 	// ErrRefFormat is a ref of another format, such as one written before
 	// members carried their raft ids: none is read.
 	ErrRefFormat = errors.New("consensus: snapshot ref of another format, without raft ids")
-	// ErrNoRaftID is a member named without its raft id.
-	ErrNoRaftID = errors.New("consensus: a member without its raft id")
+	// ErrNoRaftID is a member named without a valid raft id.
+	ErrNoRaftID = errors.New("consensus: a member without a valid raft id")
 )
 
 // MarshalRef encodes a snapshot ref for a consensus message.
 func MarshalRef(r SnapshotRef) []byte {
-	b := make([]byte, 0, 1+32+len(r.Digest)+4+17*len(r.Members))
-	b = append(b, refFormat)
+	b := make([]byte, 0, len(refMagic)+32+len(r.Digest)+4+17*len(r.Members))
+	b = append(b, refMagic...)
 	b = binary.BigEndian.AppendUint64(b, r.Epoch.N)
 	b = binary.BigEndian.AppendUint64(b, r.Epoch.Node)
 	b = binary.BigEndian.AppendUint64(b, r.Index)
@@ -39,13 +40,13 @@ func MarshalRef(r SnapshotRef) []byte {
 // UnmarshalRef decodes what MarshalRef wrote.
 func UnmarshalRef(b []byte) (SnapshotRef, error) {
 	var r SnapshotRef
-	if len(b) > 0 && b[0] != refFormat {
+	if !bytes.HasPrefix(b, []byte(refMagic)) {
 		return r, ErrRefFormat
 	}
-	if len(b) < 1+32+len(r.Digest)+4 {
+	if len(b) < len(refMagic)+32+len(r.Digest)+4 {
 		return r, errShortRef
 	}
-	b = b[1:]
+	b = b[len(refMagic):]
 	r.Epoch.N = binary.BigEndian.Uint64(b)
 	r.Epoch.Node = binary.BigEndian.Uint64(b[8:])
 	r.Index = binary.BigEndian.Uint64(b[16:])
@@ -59,7 +60,7 @@ func UnmarshalRef(b []byte) (SnapshotRef, error) {
 	}
 	for i := uint32(0); i < n; i++ {
 		m := Member{ID: binary.BigEndian.Uint64(b), Raft: binary.BigEndian.Uint64(b[8:]), Role: Role(b[16])}
-		if m.Raft == 0 {
+		if !ValidRaftID(m.Raft) {
 			return r, ErrNoRaftID
 		}
 		r.Members = append(r.Members, m)

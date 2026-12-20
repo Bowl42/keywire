@@ -41,12 +41,9 @@ func (r Role) Votes() bool { return r == Voter || r == Witness }
 // Member is one Node of the group.
 type Member struct {
 	ID uint64
-	// Raft is the member's id in the consensus log, its own for this
-	// membership: a Node admitted by Form takes its ID, one admitted
-	// after a join the id its join drew, so a Node that left and joins
-	// again is a member raft never knew, and nothing it said under its
-	// old id counts for it. Never zero: every list of members names each
-	// one's.
+	// Raft identifies this membership in the log. Each formation or join
+	// draws a fresh ID so earlier votes and messages cannot count toward
+	// a later membership of the same Node.
 	Raft uint64
 	Role Role
 }
@@ -115,8 +112,9 @@ type Start struct {
 	Snapshot SnapshotRef
 	Force    bool
 	// Join, when not zero, names the join the log is for: Force formats
-	// the log for it, and a log formatted for another join, or none, is
-	// formatted again.
+	// the log for it, and a log formatted for another join is formatted
+	// again. None is ErrLostState, as for any member: the join's raft id
+	// may have voted with the log lost.
 	Join uint64
 }
 
@@ -131,7 +129,8 @@ type Proposed struct {
 type Change struct {
 	Node uint64
 	// Raft is, for a Node joining, the id its join drew, which the
-	// change records; a member keeps its own.
+	// change records; a member keeps its own, but one that votes for
+	// nothing may be given the id a later join of its Node drew.
 	Raft uint64
 	Role Role
 	// Remove takes Node out of the group; Role is ignored.
@@ -144,6 +143,10 @@ var (
 	ErrNoQuorum  = errors.New("no_quorum")
 	ErrStopped   = errors.New("consensus stopped")
 	ErrBusy      = errors.New("membership change in progress")
+	// ErrRaftIDBound is a change giving a Node a raft id the
+	// configuration binds to another, or a voter a raft id other than
+	// its own.
+	ErrRaftIDBound = errors.New("consensus: the raft id is another Node's, or the Node votes under another")
 	// ErrLostState is a member that lost the log it voted with: it votes
 	// no more, and is to be removed by a person.
 	ErrLostState = errors.New("member_lost_its_state")

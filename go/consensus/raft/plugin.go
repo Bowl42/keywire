@@ -43,10 +43,11 @@ type Plugin struct {
 	rn *etcdraft.RawNode
 	// st is the log; it stays readable (Tail) after Stop.
 	st *store
-	// self is this member's raft id: its Node's for a configuration it
-	// formed, the one its join drew otherwise.
-	self  uint64
-	group string
+	// self is the raft ID drawn for this formation or join.
+	self uint64
+	// selfNode is this member's Node.
+	selfNode uint64
+	group    string
 	// lead binds a leader this member heard only on a voter's word,
 	// outside its configuration, to its Node, to answer it.
 	lead struct{ raft, node uint64 }
@@ -94,8 +95,9 @@ func (p *Plugin) Start(s consensus.Start) error {
 	p.st = st
 	// A member asked to resume a log it does not hold lost the term and
 	// vote it had: formatting one would let it vote again in a term it
-	// voted in.
-	if !ok && !s.Force && s.Join == 0 {
+	// voted in. So did one resuming a join, under the raft id the join
+	// drew.
+	if !ok && !s.Force {
 		st.wal.close()
 		return consensus.ErrLostState
 	}
@@ -134,7 +136,7 @@ func (p *Plugin) Start(s consensus.Start) error {
 		st.wal.close()
 		return err
 	}
-	p.rn, p.self, p.group, p.delivered = rn, self, s.Group, applied
+	p.rn, p.self, p.selfNode, p.group, p.delivered = rn, self, s.Self, s.Group, applied
 	p.lead.raft, p.lead.node = 0, 0
 	p.publish()
 	return nil
@@ -152,11 +154,11 @@ func (p *Plugin) format(s consensus.Start) error {
 			ref.Members[i].Raft = self
 		case m.ID == s.Self:
 			self = m.Raft
-		case m.Raft == 0:
+		case !consensus.ValidRaftID(m.Raft):
 			return consensus.ErrNoRaftID
 		}
 	}
-	if self == 0 {
+	if !consensus.ValidRaftID(self) {
 		return consensus.ErrNoRaftID
 	}
 	ref.Epoch = s.Epoch
@@ -257,7 +259,7 @@ func (p *Plugin) Recv(from uint64, msg []byte) {
 	}
 	if m.GetType() == pb.MsgSnap {
 		ref, err := consensus.UnmarshalRef(m.GetSnapshot().GetData())
-		if err != nil || ref.Epoch != p.st.epoch || !matches(ref, m.GetSnapshot().GetMetadata()) {
+		if err != nil || ref.Epoch != p.st.epoch || !matches(ref, m.GetSnapshot().GetMetadata()) || !p.keepsSelf(ref) {
 			return
 		}
 		if p.host.Fetch(from, ref) != nil {
@@ -664,7 +666,10 @@ func (p *Plugin) commit(ents []*pb.Entry) bool {
 			data = e.GetData()
 		case pb.EntryConfChangeV2, pb.EntryConfChange:
 			if e.GetIndex() > p.st.confIndex {
-				p.applyConfChange(e)
+				if err := p.applyConfChange(e); err != nil {
+					p.fail(err)
+					return false
+				}
 				p.st.confIndex, changed = e.GetIndex(), true
 			}
 		}
@@ -681,17 +686,15 @@ func (p *Plugin) commit(ents []*pb.Entry) bool {
 	return p.running()
 }
 
-func (p *Plugin) applyConfChange(e *pb.Entry) {
-	if e.GetType() == pb.EntryConfChange {
-		cc := &pb.ConfChange{}
-		if proto.Unmarshal(e.GetData(), cc) == nil {
-			p.st.conf = p.rn.ApplyConfChange(cc)
-		}
-		return
-	}
+// applyConfChange applies a committed configuration change, which names
+// the role and Node of each member it adds: one that does not, written
+// by no leader of this plugin, stops it rather than be guessed at.
+func (p *Plugin) applyConfChange(e *pb.Entry) error {
 	cc := &pb.ConfChangeV2{}
-	if proto.Unmarshal(e.GetData(), cc) == nil {
-		p.st.conf = p.rn.ApplyConfChange(cc)
-		p.applyRoles(cc)
+	if e.GetType() != pb.EntryConfChangeV2 || proto.Unmarshal(e.GetData(), cc) != nil || !named(cc) {
+		return errChangeContext
 	}
+	p.st.conf = p.rn.ApplyConfChange(cc)
+	p.applyRoles(cc)
+	return nil
 }
