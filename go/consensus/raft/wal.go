@@ -246,12 +246,20 @@ func (w *wal) checkpoint(ms *etcdraft.MemoryStorage, m meta) error {
 		_ = w.fs.Remove(tmp)
 		return err
 	}
+	// Windows cannot rename the temporary file while its writer is open.
+	// Keep the previous checkpoint until the new one is durable and open.
+	if err := f.Close(); err != nil {
+		_ = w.fs.Remove(tmp)
+		return err
+	}
 	if err := w.fs.Rename(tmp, walName(seq)); err != nil {
-		_ = f.Close()
 		return err
 	}
 	if err := w.fs.SyncDir(); err != nil {
-		_ = f.Close()
+		return err
+	}
+	f, err = w.fs.OpenAppend(walName(seq))
+	if err != nil {
 		return err
 	}
 	w.close()
@@ -308,7 +316,7 @@ func openWAL(fs fsys) (w *wal, ms *etcdraft.MemoryStorage, m meta, ok bool, err 
 		if err != nil {
 			return nil, nil, meta{}, false, fmt.Errorf("%s: %w", names[i], err)
 		}
-		f, err := fs.Append(names[i], int64(end))
+		f, err := fs.Resume(names[i], int64(end))
 		if err != nil {
 			return nil, nil, meta{}, false, err
 		}

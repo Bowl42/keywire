@@ -46,7 +46,14 @@ func (m *memFS) Create(name string) (wfile, error) {
 	return f, nil
 }
 
-func (m *memFS) Append(name string, size int64) (wfile, error) {
+func (m *memFS) OpenAppend(name string) (wfile, error) {
+	if m.files[name] == nil {
+		return nil, errors.New("memfs: no such file")
+	}
+	return m.files[name], nil
+}
+
+func (m *memFS) Resume(name string, size int64) (wfile, error) {
 	f := m.files[name]
 	if f == nil {
 		return nil, errors.New("memfs: no such file")

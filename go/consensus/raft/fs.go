@@ -12,9 +12,11 @@ import (
 type fsys interface {
 	// Create makes a new, empty file for appending.
 	Create(name string) (wfile, error)
-	// Append opens an existing file for appending after truncating it to
+	// OpenAppend opens an existing file without changing its contents.
+	OpenAppend(name string) (wfile, error)
+	// Resume opens an existing file for appending after truncating it to
 	// size, and syncs the truncation.
-	Append(name string, size int64) (wfile, error)
+	Resume(name string, size int64) (wfile, error)
 	ReadFile(name string) ([]byte, error)
 	// List names the files whose name has suffix.
 	List(suffix string) ([]string, error)
@@ -43,13 +45,17 @@ func (d osFS) Create(name string) (wfile, error) {
 	return os.OpenFile(d.path(name), os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
 }
 
-func (d osFS) Append(name string, size int64) (wfile, error) {
-	f, err := os.OpenFile(d.path(name), os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
+func (d osFS) OpenAppend(name string) (wfile, error) {
+	return os.OpenFile(d.path(name), os.O_WRONLY|os.O_APPEND, 0o600)
+}
+
+func (d osFS) Resume(name string, size int64) (wfile, error) {
+	// Windows append-only handles lack the write access needed to truncate.
+	if err := os.Truncate(d.path(name), size); err != nil {
 		return nil, err
 	}
-	if err := f.Truncate(size); err != nil {
-		_ = f.Close()
+	f, err := d.OpenAppend(name)
+	if err != nil {
 		return nil, err
 	}
 	if err := f.Sync(); err != nil {
