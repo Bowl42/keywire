@@ -29,6 +29,7 @@ func TestAMemberWithoutItsLogDoesNotStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	if err := node.Start(); !errors.Is(err, consensus.ErrLostState) {
 		t.Fatalf("started without its log: %v", err)
 	}

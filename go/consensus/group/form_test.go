@@ -36,6 +36,7 @@ func TestAFormationCutShortFormsAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	members := []consensus.Member{voter(nodeA)}
 	if node.Form(context.Background(), consensus.Epoch{N: 1, Node: nodeA}, members) == nil {
 		t.Fatal("formed though its log failed")
@@ -44,6 +45,7 @@ func TestAFormationCutShortFormsAgain(t *testing.T) {
 	if node, err = New(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	if node.Member() {
 		t.Fatalf("restarted as a member with %v", node.Members())
 	}
@@ -72,6 +74,7 @@ func TestAFormationOverAnotherNetworksGroupCutShort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	if node.Form(context.Background(), consensus.Epoch{N: 1, Node: nodeA}, []consensus.Member{voter(nodeA)}) == nil {
 		t.Fatal("formed though its log failed")
 	}
@@ -79,6 +82,7 @@ func TestAFormationOverAnotherNetworksGroupCutShort(t *testing.T) {
 	if node, err = New(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	if node.Member() {
 		t.Fatalf("restarted as a member of the new Network with the other one's state: %v", node.Members())
 	}

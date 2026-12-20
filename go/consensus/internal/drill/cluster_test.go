@@ -46,6 +46,7 @@ func newCluster(t *testing.T, members ...consensus.Member) *cluster {
 	}
 	for _, m := range members {
 		c.nodes[m.ID] = NewNode(m.ID, c, t.TempDir())
+		t.Cleanup(c.nodes[m.ID].Crash)
 		c.ids = append(c.ids, m.ID)
 	}
 	slices.Sort(c.ids)

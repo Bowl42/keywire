@@ -22,6 +22,7 @@ func TestAFailedLogStopsTheKernel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	n.ids, n.nodes[nodeA], n.cfgs[nodeA] = []uint64{nodeA}, node, cfg
 	n.form(voter(nodeA))
 	n.until(time.Minute, "it leads", func() bool { return node.Ready() })

@@ -19,6 +19,7 @@ func TestAGroupOfAnotherNetworkIsNone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	if err := node.Start(); !errors.Is(err, ErrNotMember) {
 		t.Fatalf("started the other Network's group: %v", err)
 	}

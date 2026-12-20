@@ -95,6 +95,7 @@ func (n *net) add(id uint64) *Node {
 	if err != nil {
 		n.t.Fatal(err)
 	}
+	n.t.Cleanup(node.Stop)
 	n.ids, n.nodes[id], n.cfgs[id] = append(n.ids, id), node, cfg
 	slices.Sort(n.ids)
 	return node
@@ -243,6 +244,7 @@ func (n *net) restart(id uint64) {
 	if err != nil {
 		n.t.Fatal(err)
 	}
+	n.t.Cleanup(node.Stop)
 	n.nodes[id] = node
 	if err := node.Start(); err != nil {
 		n.t.Fatal(err)

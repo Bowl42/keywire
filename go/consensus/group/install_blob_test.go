@@ -22,10 +22,10 @@ func TestASnapshotWhoseBlobCannotBeWrittenStopsTheNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(n.cfgs[nodeB].Dir, "snapshots")
-	if err := os.Chmod(dir, 0o500); err != nil {
+	// Remove the empty directory to fail the write on every platform.
+	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	n.changed(consensus.Change{Node: nodeB, Role: consensus.Learner})
 	n.until(time.Minute, "the snapshot reaches the learner", func() bool { return b.Stopped() || b.Applied() > 0 })
 	if !b.Stopped() || b.Applied() > 0 {

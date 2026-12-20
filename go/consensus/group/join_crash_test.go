@@ -48,6 +48,7 @@ func TestAJoinCutShortAtAnyStep(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(node.Stop)
 		n.nodes[nodeA] = node
 		n.form(voter(nodeA))
 		n.until(time.Minute, "it leads", func() bool { return n.ready() != nil })
@@ -67,6 +68,7 @@ func TestAJoinCutShortAtAnyStep(t *testing.T) {
 		if node, err = New(context.Background(), cfg); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(node.Stop)
 		err = node.Start()
 		switch got := node.Status().Epoch; {
 		case c.step == "before the join is recorded":
@@ -92,6 +94,7 @@ func TestARejoinOfTheSameEpochCutShortIsNotTheOldLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	n.nodes[nodeA] = node
 	n.form(voter(nodeA))
 	n.until(time.Minute, "it leads", func() bool { return n.ready() != nil })
@@ -106,6 +109,7 @@ func TestARejoinOfTheSameEpochCutShortIsNotTheOldLog(t *testing.T) {
 	if node, err = New(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	if err := node.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +132,7 @@ func TestAResumedJoinChecksTheWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	if err := node.Start(); err == nil {
 		t.Fatal("a witness resumed a join as a learner")
 	}

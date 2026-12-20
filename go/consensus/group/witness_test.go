@@ -27,6 +27,7 @@ func TestAWitnessNodeIsOnlyAWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(w.Stop)
 	n.ids, n.nodes[witness], n.cfgs[witness] = append(n.ids, witness), w, cfg
 	slices.Sort(n.ids)
 
@@ -77,6 +78,7 @@ func TestAWitnessNeverResumesAnotherRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	if err := node.Start(); !errors.Is(err, ErrWitnessRole) {
 		t.Fatalf("a voter's log resumed under --witness: %v", err)
 	}
@@ -123,6 +125,7 @@ func TestAWitnessAddedPastASnapshotCatchesUp(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(w.Stop)
 			n.ids, n.nodes[witness], n.cfgs[witness] = append(n.ids, witness), w, cfg
 			slices.Sort(n.ids)
 			joining := []uint64{witness}
@@ -157,6 +160,7 @@ func TestAStagedWitnessIsKnownAfterARestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(w.Stop)
 	n.ids, n.nodes[witness], n.cfgs[witness] = append(n.ids, witness), w, cfg
 	slices.Sort(n.ids)
 	if err := w.Join(n.nodes[nodeA].Status().Epoch, []consensus.Member{voter(nodeA), member(witness, consensus.Witness)}); err != nil {
@@ -203,6 +207,7 @@ func (n *net) addWitness(id, snapEvery uint64) *Node {
 	if err != nil {
 		n.t.Fatal(err)
 	}
+	n.t.Cleanup(w.Stop)
 	n.ids, n.nodes[id], n.cfgs[id] = append(n.ids, id), w, cfg
 	slices.Sort(n.ids)
 	return w

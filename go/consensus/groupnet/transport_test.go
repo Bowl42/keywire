@@ -33,6 +33,7 @@ func (r *recorder) Members() []consensus.Member {
 }
 
 func (r *recorder) Recv(from uint64, _ []byte) { r.received <- from }
+func (r *recorder) Stop()                      {}
 
 func TestAuthenticatedSender(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), deliverWait)
@@ -110,6 +111,7 @@ func TestAuthenticatedSender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(node.Stop)
 	endpoint := httptest.NewServer(server)
 	defer endpoint.Close()
 	client, outbound := openNetwork(remote, other, self)
