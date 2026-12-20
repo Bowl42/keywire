@@ -48,6 +48,7 @@ type Transport struct {
 	sender    *sender
 	node      atomic.Pointer[group.Node]
 	slots     chan struct{}
+	queued    chan struct{}
 }
 
 // New starts a transport whose lifetime is controlled by ctx.
@@ -58,7 +59,11 @@ func New(ctx context.Context, cfg Config) (*Transport, error) {
 	if cfg.Go == nil {
 		cfg.Go = func(work func()) { go work() }
 	}
-	transport := &Transport{ctx: ctx, cfg: cfg, namespace: sha256.Sum256([]byte(cfg.Namespace)), slots: make(chan struct{}, batchSlots)}
+	transport := &Transport{
+		ctx: ctx, cfg: cfg, namespace: sha256.Sum256([]byte(cfg.Namespace)),
+		slots:  make(chan struct{}, batchSlots),
+		queued: make(chan struct{}, 4*batchSlots),
+	}
 	transport.sender = newSender(ctx, transport.deliver, cfg.Go)
 	return transport, nil
 }
@@ -229,6 +234,32 @@ func atEnd(reader io.Reader) bool {
 	return err == io.EOF
 }
 
+// admitBatch waits only within the original delivery deadline. Queued
+// requests hold a stream but allocate no batch buffers.
+func (t *Transport) admitBatch(deadline time.Time) bool {
+	select {
+	case t.slots <- struct{}{}:
+		return true
+	default:
+	}
+	select {
+	case t.queued <- struct{}{}:
+		defer func() { <-t.queued }()
+	default:
+		return false
+	}
+	wait := time.NewTimer(time.Until(deadline))
+	defer wait.Stop()
+	select {
+	case t.slots <- struct{}{}:
+		return true
+	case <-t.ctx.Done():
+		return false
+	case <-wait.C:
+		return false
+	}
+}
+
 func (t *Transport) serve(conn *keywire.Conn, stream *keywire.Stream) {
 	defer func() { _ = stream.Close() }()
 	node := t.node.Load()
@@ -237,7 +268,8 @@ func (t *Transport) serve(conn *keywire.Conn, stream *keywire.Stream) {
 	}
 	stop := context.AfterFunc(t.ctx, func() { stream.Reset(1) })
 	defer stop()
-	if err := stream.SetDeadline(time.Now().Add(deliverWait)); err != nil {
+	deadline := time.Now().Add(deliverWait)
+	if err := stream.SetDeadline(deadline); err != nil {
 		return
 	}
 	var header [33]byte
@@ -251,12 +283,10 @@ func (t *Transport) serve(conn *keywire.Conn, stream *keywire.Stream) {
 	}
 	switch header[32] {
 	case batchRequest:
-		select {
-		case t.slots <- struct{}{}:
-			defer func() { <-t.slots }()
-		default:
+		if !t.admitBatch(deadline) {
 			return
 		}
+		defer func() { <-t.slots }()
 		batch, err := readBatch(stream)
 		if err != nil {
 			return
