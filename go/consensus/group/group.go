@@ -75,7 +75,8 @@ type Node struct {
 	cons consensus.Plugin
 	m    Machine
 	// join is a join whose snapshot has not arrived.
-	join *joinState
+	join        *joinState
+	syncJoinDir func(string) error
 
 	status    consensus.Status
 	readyTerm uint64
@@ -134,7 +135,7 @@ func New(ctx context.Context, cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: cfg, snaps: snaps, hashes: map[uint64][32]byte{}}
+	n := &Node{cfg: cfg, syncJoinDir: syncDir, snaps: snaps, hashes: map[uint64][32]byte{}}
 	n.volatile()
 	m, err := cfg.Store.Load(ctx)
 	if err != nil {
@@ -211,14 +212,18 @@ func (n *Node) Form(ctx context.Context, epoch consensus.Epoch, members []consen
 		return err
 	}
 	// Each step leaves a Node that is no member and forms again: the
-	// machine it held is dropped first, the log formatted before the new
-	// machine is stored, and the Network recorded last, so a machine of
-	// another Network, or one whose log names no members, is never taken
-	// for this one's.
+	// machine it held is dropped first, any pending join retired before
+	// the log is formatted, the new machine stored after it, and the
+	// Network recorded last, so a machine of another Network, one whose
+	// log names no members, or a join whose log was replaced is never
+	// resumed.
 	n.cons.Stop()
 	n.volatile()
 	n.m = nil
 	if err := n.cfg.Store.Drop(ctx); err != nil {
+		return err
+	}
+	if err := n.joined(); err != nil {
 		return err
 	}
 	if err := n.forgetHashes(); err != nil {

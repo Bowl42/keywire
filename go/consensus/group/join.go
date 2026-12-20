@@ -149,12 +149,18 @@ func (n *Node) loadJoin() error {
 	return nil
 }
 
-// joined ends a join once its machine is stored.
+// joined ends a join once its machine is stored, or before a formation
+// replaces its log: the removal is synced so a restart does not resume
+// a join whose log is gone.
 func (n *Node) joined() error {
-	n.join = nil
 	err := os.Remove(filepath.Join(n.cfg.Dir, joinFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return err
+	was := n.join != nil
+	n.join = nil
+	if err == nil || was {
+		return n.syncJoinDir(n.cfg.Dir)
+	}
+	return nil
 }

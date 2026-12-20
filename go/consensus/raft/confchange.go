@@ -7,7 +7,9 @@ import (
 	"slices"
 
 	etcdraft "go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/confchange"
 	pb "go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 
 	"github.com/Bowl42/keywire/go/consensus"
 )
@@ -106,21 +108,88 @@ func (p *Plugin) joint() bool {
 // and Node of each member it adds.
 var errChangeContext = errors.New("raft: a configuration change without its members' roles and Nodes")
 
-// named reports whether cc's context names the role and Node of each
-// member it adds, as Change writes it.
-func named(cc *pb.ConfChangeV2) bool {
+// validateConfChange checks cc before raft applies it: every added
+// member's role and Node must be named in the context matching its
+// change type, existing raft id bindings stay immutable, this member's
+// own (raft id, Node) pair is preserved, and no Node takes a second
+// raft id while its current one stays or votes.
+func (p *Plugin) validateConfChange(cc *pb.ConfChangeV2) error {
 	ctx := cc.GetContext()
 	if len(ctx) != 9*len(cc.GetChanges()) {
-		return false
+		return errChangeContext
 	}
-	for i, c := range cc.GetChanges() {
-		role := consensus.Role(ctx[9*i])
-		if c.GetType() != pb.ConfChangeRemoveNode && (role < consensus.Voter || role > consensus.StagedWitness ||
-			binary.BigEndian.Uint64(ctx[9*i+1:]) == 0 || !consensus.ValidRaftID(c.GetNodeId())) {
-			return false
+	removed := map[uint64]bool{}
+	for _, c := range cc.GetChanges() {
+		if c.GetType() == pb.ConfChangeRemoveNode {
+			removed[c.GetNodeId()] = true
 		}
 	}
-	return true
+	byRaft, byNode := map[uint64]uint64{}, map[uint64]uint64{}
+	for i, c := range cc.GetChanges() {
+		if c.GetType() == pb.ConfChangeRemoveNode {
+			continue
+		}
+		id := c.GetNodeId()
+		role, node := consensus.Role(ctx[9*i]), binary.BigEndian.Uint64(ctx[9*i+1:])
+		if role < consensus.Voter || role > consensus.StagedWitness || node == 0 || !consensus.ValidRaftID(id) {
+			return errChangeContext
+		}
+		switch c.GetType() {
+		case pb.ConfChangeAddNode:
+			if !role.Votes() {
+				return errChangeContext
+			}
+		case pb.ConfChangeAddLearnerNode:
+			if role.Votes() {
+				return errChangeContext
+			}
+		default:
+			return errChangeContext
+		}
+		if (id == p.self) != (node == p.selfNode) {
+			return consensus.ErrRaftIDBound
+		}
+		if bound, ok := p.st.nodes[id]; ok && bound != node {
+			return consensus.ErrRaftIDBound
+		}
+		if prev, ok := byRaft[id]; ok && prev != node {
+			return consensus.ErrRaftIDBound
+		}
+		if prev, ok := byNode[node]; ok && prev != id {
+			return consensus.ErrRaftIDBound
+		}
+		if cur, ok := p.raftID(node); ok && cur != id && (!removed[cur] || p.st.roles[cur].Votes()) {
+			return consensus.ErrRaftIDBound
+		}
+		byRaft[id], byNode[node] = node, id
+	}
+	return validateTransition(p.st.conf, cc)
+}
+
+// ApplyConfChange panics on an invalid transition. Run the same changer
+// against a private copy of the committed configuration first. Progress
+// indices affect replication only, so the dry run needs no log entries.
+func validateTransition(current *pb.ConfState, cc *pb.ConfChangeV2) error {
+	// EnterJoint panics on an unknown transition even before the changer runs.
+	switch cc.GetTransition() {
+	case pb.ConfChangeTransitionAuto, pb.ConfChangeTransitionJointImplicit, pb.ConfChangeTransitionJointExplicit:
+	default:
+		return errChangeContext
+	}
+	changer := confchange.Changer{Tracker: tracker.MakeProgressTracker(1, 0)}
+	cfg, progress, err := confchange.Restore(changer, current)
+	if err != nil {
+		return err
+	}
+	changer.Tracker.Config, changer.Tracker.Progress = cfg, progress
+	if cc.LeaveJoint() {
+		_, _, err = changer.LeaveJoint()
+	} else if autoLeave, joint := cc.EnterJoint(); joint {
+		_, _, err = changer.EnterJoint(autoLeave, cc.GetChanges()...)
+	} else {
+		_, _, err = changer.Simple(cc.GetChanges()...)
+	}
+	return err
 }
 
 func (p *Plugin) applyRoles(cc *pb.ConfChangeV2) {

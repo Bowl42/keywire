@@ -3,15 +3,25 @@ package group
 import "github.com/Bowl42/keywire/go/consensus"
 
 // asWitness refuses a configuration giving this Node, run as a witness,
-// any role but Witness. One the log or a leader made may also hold it as
-// a StagedWitness, catching up before it votes. Form and Join, what a
-// person asks, take only Witness.
+// any role but Witness, or binding its raft id to another Node. One the
+// log or a leader made may also hold it as a StagedWitness, catching up
+// before it votes. Form and Join, what a person asks, take only Witness.
 func (n *Node) asWitness(members []consensus.Member, staged bool) error {
 	if !n.cfg.Witness {
 		return nil
 	}
+	self := n.cons.Status().Raft
 	for _, m := range members {
-		if m.ID == n.cfg.Self && m.Role != consensus.Witness && (!staged || m.Role != consensus.StagedWitness) {
+		if m.ID == n.cfg.Self {
+			if m.Role != consensus.Witness && (!staged || m.Role != consensus.StagedWitness) {
+				return ErrWitnessRole
+			}
+			if staged && self != 0 && m.Raft != self {
+				return ErrWitnessRole
+			}
+			continue
+		}
+		if staged && self != 0 && m.Raft == self {
 			return ErrWitnessRole
 		}
 	}
