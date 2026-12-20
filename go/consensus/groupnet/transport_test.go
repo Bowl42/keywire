@@ -1,0 +1,132 @@
+package groupnet
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	keywire "github.com/Bowl42/keywire/go"
+	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/Bowl42/keywire/go/consensus/group"
+	"github.com/Bowl42/keywire/go/nodekit"
+)
+
+type emptyStore struct{ group.Store }
+
+func (emptyStore) Load(context.Context) (group.Machine, error) { return nil, nil }
+
+type recorder struct {
+	consensus.Plugin
+	received chan uint64
+}
+
+func (r recorder) Recv(from uint64, _ []byte) { r.received <- from }
+
+func TestAuthenticatedSender(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), deliverWait)
+	defer cancel()
+	host, err := nodekit.Open(nodekit.MemoryIdentity(), keywire.MemoryRosterStore(), nodekit.Self{Name: "host"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := nodekit.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, ok := host.Roster.NodeOf(host.Identity.Keypair.Public)
+	if !ok {
+		t.Fatal("missing host")
+	}
+	other := keywire.NodeID{2}
+	if err := host.Roster.Grant(host.Identity.Signer(), keywire.Grant{Kind: keywire.GrantOwnerAdd, Signing: remote.Signer().Public(), Noise: remote.Keypair.Public, Node: other, Name: "peer"}); err != nil {
+		t.Fatal(err)
+	}
+	id := func(node keywire.NodeID) uint64 {
+		if node == self {
+			return 1
+		}
+		return uint64(node[0])
+	}
+	openNetwork := func(identity nodekit.Identity, local, peer keywire.NodeID) (*keywire.Network, *Transport) {
+		t.Helper()
+		var network *keywire.Network
+		transport, err := New(ctx, Config{Service: keywire.FirstExtensionService, Namespace: "group-test", Self: local, ID: id,
+			Others: func() []keywire.NodeID { return []keywire.NodeID{peer} },
+			Open: func(ctx context.Context, node keywire.NodeID, service byte) (*keywire.Stream, error) {
+				owner, ok := host.Roster.Owner(node)
+				if !ok {
+					return nil, errPeer
+				}
+				return network.OpenExtensionStream(ctx, owner.NoiseKey, service)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := host.Config()
+		cfg.App, cfg.Passive = "group-test", true
+		cfg.Keypair, cfg.Signer = identity.Keypair, identity.Signer()
+		cfg.Extensions = []keywire.Extension{transport.Extension()}
+		network, err = keywire.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = network.Close() })
+		return network, transport
+	}
+	server, receiver := openNetwork(host.Identity, self, other)
+	received := make(chan uint64, 1)
+	node, err := group.New(ctx, group.Config{Self: 1, Dir: t.TempDir(), Store: emptyStore{}, Transport: receiver, Clock: group.SystemClock(), Plugin: func(consensus.Host) consensus.Plugin { return recorder{received: received} }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Bind(node); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := httptest.NewServer(server)
+	defer endpoint.Close()
+	client, outbound := openNetwork(remote, other, self)
+	if err := client.Connect(ctx, "ws"+strings.TrimPrefix(endpoint.URL, "http"), host.Identity.Keypair.Public); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbound.deliver(ctx, 1, [][]byte{{1, 99}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case from := <-received:
+		if from != 2 {
+			t.Fatalf("sender %d", from)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	collision := keywire.NodeID{2, 1}
+	for _, peer := range []keywire.Peer{{Role: keywire.RoleOwner, Node: collision}, {Role: keywire.RoleOwner, Node: self}, {Role: keywire.RoleMember, Node: other}, {Role: keywire.RoleOwner}} {
+		if _, ok := receiver.source(peer); ok {
+			t.Fatalf("accepted %v", peer)
+		}
+	}
+	ambiguous := Transport{cfg: Config{Self: self, ID: id, Others: func() []keywire.NodeID { return []keywire.NodeID{other, collision} }}}
+	if _, ok := ambiguous.source(keywire.Peer{Role: keywire.RoleOwner, Node: other}); ok {
+		t.Fatal("accepted ambiguous id")
+	}
+}
+
+func TestMalformedBatch(t *testing.T) {
+	header := func(count uint16, size uint32) []byte {
+		return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint16(nil, count), size)
+	}
+	overflow := append(header(2, maxMessage), make([]byte, maxMessage)...)
+	overflow = binary.BigEndian.AppendUint32(overflow, maxBatch-maxMessage+1)
+	for name, data := range map[string][]byte{
+		"empty": nil, "zero count": header(0, 1), "count": header(maxCount+1, 1), "zero length": header(1, 0),
+		"size": header(1, maxMessage+1), "truncated": append(header(2, 1), 1), "trailing": append(header(1, 1), 1, 2), "total": overflow,
+	} {
+		if batch, err := readBatch(bytes.NewReader(data)); err == nil || batch != nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
