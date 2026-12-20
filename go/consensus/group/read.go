@@ -49,6 +49,7 @@ func (r *read) finish(e []byte, err error) {
 // QueryLinear reads key at a point a majority confirmed, never from a
 // lease: a leader that slept cannot answer from a state others moved
 // past. It waits until this Node has applied up to that point.
+// The caller owns the returned bytes.
 func (n *Node) QueryLinear(ctx context.Context, key string) ([]byte, error) {
 	r, err := n.startRead(key)
 	if err != nil {

@@ -49,6 +49,10 @@ func (p *Pending) finish(res Result, err error) {
 // answered when an entry of that op applies, from the ledger: its result
 // for the same command, op_conflict for another, even one whose own
 // proposal was lost.
+//
+// Callers must bound the size of p. Submit runs Machine.Prepare under the
+// group lock even for proposals larger than consensus.MaxEntrySize so it
+// can answer retries from the ledger.
 func (n *Node) Submit(p []byte) (*Pending, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -137,7 +141,8 @@ func answer(res Result, won, digest string) Result {
 	return res
 }
 
-// Write submits p and waits for its answer.
+// Write submits p and waits for its answer. As with Submit, callers must
+// bound the size of p.
 func (n *Node) Write(ctx context.Context, p []byte) ([]byte, error) {
 	w, err := n.Submit(p)
 	if err != nil {
@@ -152,6 +157,7 @@ func (n *Node) Write(ctx context.Context, p []byte) ([]byte, error) {
 }
 
 // Query reads locally applied state. It returns nil before a machine is installed.
+// The caller owns the returned bytes.
 func (n *Node) Query(key string) ([]byte, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

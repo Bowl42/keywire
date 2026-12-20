@@ -34,10 +34,15 @@ type Machine interface {
 	Applied() uint64
 	Hash() [32]byte
 	Encode() []byte
+	// Query returns caller-owned bytes. The caller may modify them after
+	// the group releases its lock, so they must be independent of machine
+	// state and other query results.
 	Query(key string) ([]byte, error)
 	// Prepare validates a proposal and returns its operation and any cached
 	// response. For an existing key with a different digest, return
 	// the operation, &Result{Err: ErrOpConflict}, and a nil error.
+	// Submit calls Prepare under the group lock before checking MaxEntrySize.
+	// The caller of Submit must bound the proposal size.
 	Prepare(proposal []byte) (Operation, *Result, error)
 	// Apply advances the index even for empty or invalid entries. Return
 	// false for a skipped entry, true for an operation with a result.
