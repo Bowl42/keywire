@@ -2,8 +2,6 @@ package group
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,8 +16,9 @@ import (
 // before it resumes the join.
 const joinFile = "join.json"
 
-// ErrNotInConfiguration is a join whose members do not include this Node.
-var ErrNotInConfiguration = errors.New("group: the configuration to join does not include this Node")
+// ErrNotInConfiguration is a join or a formation whose members do not
+// include this Node.
+var ErrNotInConfiguration = errors.New("group: the configuration does not include this Node")
 
 type joinState struct {
 	Epoch   consensus.Epoch    `json:"epoch"`
@@ -41,11 +40,10 @@ func (n *Node) Join(epoch consensus.Epoch, members []consensus.Member) error {
 	}
 	// This Node joins under a raft id never used: the one its join draws,
 	// whatever the list says. Every other member is named by its own.
-	var nonce [8]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
+	raft, err := consensus.NewRaftID()
+	if err != nil {
 		return err
 	}
-	raft := binary.BigEndian.Uint64(nonce[:]) | 1
 	members = slices.Clone(members)
 	for i := range members {
 		if members[i].ID == n.cfg.Self {
@@ -65,7 +63,7 @@ func (n *Node) Join(epoch consensus.Epoch, members []consensus.Member) error {
 	n.volatile()
 	// Dropped before the join is recorded: a Node that stops between the
 	// two holds neither and joins again.
-	err := n.cfg.Store.Drop(context.Background())
+	err = n.cfg.Store.Drop(context.Background())
 	if err != nil {
 		return err
 	}
@@ -76,7 +74,46 @@ func (n *Node) Join(epoch consensus.Epoch, members []consensus.Member) error {
 	if err := n.forgetHashes(); err != nil {
 		return err
 	}
-	js := joinState{Epoch: epoch, Members: members, Nonce: raft}
+	if err := n.recordJoin(joinState{Epoch: epoch, Members: members, Nonce: raft}); err != nil {
+		return err
+	}
+	return n.cons.Start(consensus.Start{Dir: n.cfg.Dir, Epoch: epoch, Self: n.cfg.Self, Members: members, Force: true, Join: raft})
+}
+
+// resumeJoin starts the plugin on the join's log. A crash after the join
+// was recorded and before the log was formatted for it leaves the log of
+// the group this Node left, even of the same epoch: the plugin formats a
+// log not formatted for this join again. With no log at all, the one
+// formatted for the join may be lost, and with it a vote given under
+// the join's raft id: the join goes on under a new one, recorded before
+// a log is formatted for it. A leader that staged the old one stages
+// the Node again when it is added again.
+func (n *Node) resumeJoin() error {
+	if err := n.asWitness(n.join.Members, false); err != nil {
+		return err
+	}
+	err := n.cons.Start(consensus.Start{Dir: n.cfg.Dir, Epoch: n.join.Epoch, Self: n.cfg.Self, Members: n.join.Members, Join: n.join.Nonce})
+	if !errors.Is(err, consensus.ErrLostState) {
+		return err
+	}
+	raft, err := consensus.NewRaftID()
+	if err != nil {
+		return err
+	}
+	js := joinState{Epoch: n.join.Epoch, Members: slices.Clone(n.join.Members), Nonce: raft}
+	for i := range js.Members {
+		if js.Members[i].ID == n.cfg.Self {
+			js.Members[i].Raft = raft
+		}
+	}
+	if err := n.recordJoin(js); err != nil {
+		return err
+	}
+	return n.cons.Start(consensus.Start{Dir: n.cfg.Dir, Epoch: js.Epoch, Self: n.cfg.Self, Members: js.Members, Force: true, Join: raft})
+}
+
+// recordJoin writes the join a restart resumes, whole or not at all.
+func (n *Node) recordJoin(js joinState) error {
 	b, err := json.Marshal(js)
 	if err != nil {
 		return err
@@ -85,18 +122,7 @@ func (n *Node) Join(epoch consensus.Epoch, members []consensus.Member) error {
 		return err
 	}
 	n.join = &js
-	return n.cons.Start(consensus.Start{Dir: n.cfg.Dir, Epoch: epoch, Self: n.cfg.Self, Members: members, Force: true, Join: js.Nonce})
-}
-
-// resumeJoin starts the plugin on the join's log. A crash after the join
-// was recorded and before the log was formatted for it leaves the log of
-// the group this Node left, even of the same epoch: the plugin formats a
-// log not formatted for this join again.
-func (n *Node) resumeJoin() error {
-	if err := n.asWitness(n.join.Members, false); err != nil {
-		return err
-	}
-	return n.cons.Start(consensus.Start{Dir: n.cfg.Dir, Epoch: n.join.Epoch, Self: n.cfg.Self, Members: n.join.Members, Join: n.join.Nonce})
+	return nil
 }
 
 // loadJoin reads a join a restart is to resume; one whose machine was

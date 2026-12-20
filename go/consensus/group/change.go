@@ -63,7 +63,19 @@ func (n *Node) ChangeMembers(cs ...consensus.Change) (*Changing, error) {
 		if !c.Remove && c.Role != consensus.Witness && (witness || n.witnessNode(c.Node)) {
 			return nil, ErrWitnessRole
 		}
-		// A Node joining is added under the raft id its join drew.
+		// A Node joining is added under the raft id its join drew, never
+		// one bound to another Node, even one this change removes: raft
+		// would take the change for that member's.
+		if !c.Remove && slices.ContainsFunc(cur, func(m consensus.Member) bool { return m.Raft == c.Raft && m.ID != c.Node }) {
+			return nil, ErrRaftIDBound
+		}
+		// A Node staged that joined again is staged again under the raft
+		// id its new join drew; a voter keeps its own.
+		if !c.Remove && c.Raft != 0 && slices.ContainsFunc(cur, func(m consensus.Member) bool {
+			return m.ID == c.Node && m.Raft != c.Raft && m.Role.Votes()
+		}) {
+			return nil, ErrVoterRaftID
+		}
 		unnamed = unnamed || !c.Remove && c.Raft == 0 && !slices.ContainsFunc(next, func(m consensus.Member) bool { return m.ID == c.Node })
 		next = applyChange(next, c)
 	}
@@ -138,6 +150,17 @@ func (n *Node) changeStep(cur, target []consensus.Member) error {
 	for _, m := range target {
 		i := slices.IndexFunc(cur, func(x consensus.Member) bool { return x.ID == m.ID })
 		switch {
+		case i >= 0 && cur[i].Raft != m.Raft && cur[i].Role.Votes():
+			return ErrVoterRaftID
+		case i >= 0 && cur[i].Raft != m.Raft:
+			// Its Node joined again and holds the new raft id only: the old
+			// one, voting for nothing, leaves as the new one is staged.
+			role := consensus.Learner
+			if m.Role == consensus.Witness || m.Role == consensus.StagedWitness {
+				role = consensus.StagedWitness
+			}
+			learners = append(learners, consensus.Change{Node: m.ID, Remove: true}, consensus.Change{Node: m.ID, Raft: m.Raft, Role: role})
+			continue
 		case i >= 0 && cur[i].Role == m.Role:
 			continue
 		case i < 0 && m.Role.Votes():

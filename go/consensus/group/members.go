@@ -13,7 +13,12 @@ var (
 	ErrTooManyVotes = errors.New("at most 5 voters, at most one of them a witness")
 	ErrNoVoter      = errors.New("a group needs a voter")
 	ErrNoMajority   = errors.New("the reachable voters would not be a majority of the new configuration")
-	ErrBadMember    = errors.New("a member is listed twice, has no known role, or has no raft id")
+	ErrBadMember    = errors.New("a member is listed twice, has no known role, or has no valid raft id")
+	// ErrRaftIDBound gives a Node a raft id the configuration binds to
+	// another Node.
+	ErrRaftIDBound = errors.New("the configuration binds that raft id to another Node: a Node is added under the raft id its own join drew")
+	// ErrVoterRaftID gives a voter or a witness another raft id.
+	ErrVoterRaftID = errors.New("a voter keeps its raft id: remove it, and add its Node again under the raft id its new join drew")
 	// ErrWitnessRole gives a Node run as a witness, or a witness being
 	// staged, a role but Witness.
 	ErrWitnessRole = errors.New("a Node run as a witness may only be a witness member")
@@ -26,7 +31,7 @@ func Validate(ms []consensus.Member) error {
 	voters, witnesses, staged := 0, 0, 0
 	seen, rafts := map[uint64]bool{}, map[uint64]bool{}
 	for _, m := range ms {
-		if seen[m.ID] || rafts[m.Raft] || m.ID == 0 || m.Raft == 0 {
+		if seen[m.ID] || rafts[m.Raft] || m.ID == 0 || !consensus.ValidRaftID(m.Raft) {
 			return ErrBadMember
 		}
 		seen[m.ID], rafts[m.Raft] = true, true
@@ -53,11 +58,11 @@ func Validate(ms []consensus.Member) error {
 	return nil
 }
 
-// applyChange gives c's Node its role: a member keeps its raft id, a
-// Node joining takes the one the change records.
+// applyChange gives c's Node its role and the raft id the change
+// records; a member the change names none for keeps its own.
 func applyChange(ms []consensus.Member, c consensus.Change) []consensus.Member {
 	raft := c.Raft
-	if i := slices.IndexFunc(ms, func(m consensus.Member) bool { return m.ID == c.Node }); i >= 0 {
+	if i := slices.IndexFunc(ms, func(m consensus.Member) bool { return m.ID == c.Node }); i >= 0 && raft == 0 {
 		raft = ms[i].Raft
 	}
 	out := slices.DeleteFunc(slices.Clone(ms), func(m consensus.Member) bool { return m.ID == c.Node })

@@ -72,16 +72,22 @@ provide the same launcher to both configurations through `Go`.
 
 `Start` resumes the saved machine and log or an unfinished join. An empty
 member returns `group.ErrNotMember` and waits for an explicit `Form` or `Join`.
-Both operations replace local state. Treat `consensus.ErrLostState` as a
-recovery condition. A member that lost its voting history must stop.
+Both operations replace local state. A member that loses its voting history
+must stop on `consensus.ErrLostState`. An unfinished join that loses its log
+resumes with a fresh raft ID. Send the updated ID to the leader for admission.
 
-For initial formation give each member a stable `ID`, a nonzero `Raft` equal
-to its ID, and a role. For admission, call `Join` with the current epoch and
+For initial formation call `FormRaftID()` on each participating node and put
+its result in `Member.Raft` alongside the stable `Member.ID` and role. Pass
+the same list and epoch to each node's `Form`. Each node consumes its saved
+ID before formatting the log. Collect the IDs again after a failed formation.
+
+For admission, call `Join` with the current epoch and
 a list including the joining node. Preserve the other members' raft IDs.
 The join persists a fresh local raft ID. Send `node.Status().Raft` through
 the application's admission flow to the leader, which supplies it in
 `consensus.Change.Raft` to `ChangeMembers`. Wait for `Changing.Done()`
-before reading `Changing.Err()`. A rejoining node uses its new ID throughout.
+before reading `Changing.Err()`. A learner can be staged again under a fresh
+ID. Remove a voting member before admitting it under a different raft ID.
 
 ## Application state
 

@@ -101,14 +101,28 @@ func (n *net) add(id uint64) *Node {
 	return node
 }
 
-// form starts a group of members, the first one's epoch.
+// form starts a group of members, the first one's epoch. Each Node is
+// given the raft id the list names as the one it drew to form under,
+// so the tests know them.
 func (n *net) form(members ...consensus.Member) {
 	n.t.Helper()
 	for _, m := range members {
+		if err := n.nodes[m.ID].keepFormRaftID(m.Raft); err != nil {
+			n.t.Fatal(err)
+		}
 		if err := n.nodes[m.ID].Form(context.Background(), consensus.Epoch{N: 1, Node: members[0].ID}, members); err != nil {
 			n.t.Fatal(err)
 		}
 	}
+}
+
+// formAlone forms a group of node alone, under the raft id it draws.
+func formAlone(node *Node, epoch consensus.Epoch) error {
+	id, err := node.FormRaftID()
+	if err != nil {
+		return err
+	}
+	return node.Form(context.Background(), epoch, []consensus.Member{{ID: node.ID(), Raft: id, Role: consensus.Voter}})
 }
 
 func voter(id uint64) consensus.Member {

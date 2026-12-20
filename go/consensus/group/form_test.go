@@ -37,8 +37,7 @@ func TestAFormationCutShortFormsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(node.Stop)
-	members := []consensus.Member{voter(nodeA)}
-	if node.Form(context.Background(), consensus.Epoch{N: 1, Node: nodeA}, members) == nil {
+	if formAlone(node, consensus.Epoch{N: 1, Node: nodeA}) == nil {
 		t.Fatal("formed though its log failed")
 	}
 	node.Stop()
@@ -50,7 +49,7 @@ func TestAFormationCutShortFormsAgain(t *testing.T) {
 		t.Fatalf("restarted as a member with %v", node.Members())
 	}
 	n.nodes[nodeA] = node
-	if err := node.Form(context.Background(), consensus.Epoch{N: 1, Node: nodeA}, members); err != nil {
+	if err := formAlone(node, consensus.Epoch{N: 1, Node: nodeA}); err != nil {
 		t.Fatal(err)
 	}
 	n.until(time.Minute, "it leads", func() bool { return n.ready() != nil })
@@ -75,7 +74,7 @@ func TestAFormationOverAnotherNetworksGroupCutShort(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(node.Stop)
-	if node.Form(context.Background(), consensus.Epoch{N: 1, Node: nodeA}, []consensus.Member{voter(nodeA)}) == nil {
+	if formAlone(node, consensus.Epoch{N: 1, Node: nodeA}) == nil {
 		t.Fatal("formed though its log failed")
 	}
 	node.Stop()

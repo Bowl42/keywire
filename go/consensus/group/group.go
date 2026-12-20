@@ -4,6 +4,7 @@ package group
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -188,6 +189,8 @@ func (n *Node) volatile() {
 }
 
 // Form replaces local state with the first configuration of a group.
+// Each member must supply the ID returned by FormRaftID. Form consumes
+// this node's ID before formatting its log, even if a later step fails.
 func (n *Node) Form(ctx context.Context, epoch consensus.Epoch, members []consensus.Member) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -198,6 +201,13 @@ func (n *Node) Form(ctx context.Context, epoch consensus.Epoch, members []consen
 		return err
 	}
 	if err := n.asWitness(members, false); err != nil {
+		return err
+	}
+	i := slices.IndexFunc(members, func(m consensus.Member) bool { return m.ID == n.cfg.Self })
+	if i < 0 {
+		return ErrNotInConfiguration
+	}
+	if err := n.takeFormRaftID(members[i]); err != nil {
 		return err
 	}
 	// Each step leaves a Node that is no member and forms again: the

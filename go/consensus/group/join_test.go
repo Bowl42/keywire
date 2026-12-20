@@ -15,7 +15,7 @@ import (
 func TestJoinDropsTheOldMachineAndSurvivesARestart(t *testing.T) {
 	n := newNet(t, nodeA, nodeB)
 	a := n.nodes[nodeA]
-	if err := a.Form(context.Background(), consensus.Epoch{N: 1, Node: nodeA}, []consensus.Member{voter(nodeA)}); err != nil {
+	if err := formAlone(a, consensus.Epoch{N: 1, Node: nodeA}); err != nil {
 		t.Fatal(err)
 	}
 	n.until(time.Minute, "it leads", func() bool { return a.Ready() })
@@ -28,7 +28,11 @@ func TestJoinDropsTheOldMachineAndSurvivesARestart(t *testing.T) {
 
 	a.Stop()
 	ep := consensus.Epoch{N: 2, Node: nodeB}
-	members := []consensus.Member{voter(nodeB), member(nodeA, consensus.Learner)}
+	bRaft, err := n.nodes[nodeB].FormRaftID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	members := []consensus.Member{{ID: nodeB, Raft: bRaft, Role: consensus.Voter}, member(nodeA, consensus.Learner)}
 	if err := a.Join(ep, members); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +63,7 @@ func TestJoinDropsTheOldMachineAndSurvivesARestart(t *testing.T) {
 func TestAJoinListWithoutARaftIDIsRefused(t *testing.T) {
 	n := newNet(t, nodeA, nodeB)
 	a := n.nodes[nodeA]
-	if err := a.Form(context.Background(), consensus.Epoch{N: 1, Node: nodeA}, []consensus.Member{voter(nodeA)}); err != nil {
+	if err := formAlone(a, consensus.Epoch{N: 1, Node: nodeA}); err != nil {
 		t.Fatal(err)
 	}
 	n.until(time.Minute, "it leads", func() bool { return a.Ready() })
