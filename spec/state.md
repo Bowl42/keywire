@@ -2871,7 +2871,11 @@ under 2^31-1 (at every limit's most, 67691538), and the check stays as a
 guard. The values are pinned by
 `testdata/vectors/state/frames.json`, at the defaults, at every limit's
 maximum, and at each varint length transition. A client refuses a Node
-whose `Info.frame_bound` exceeds its own.
+whose `Info.frame_bound` is below 65536 or exceeds its own. A Remote
+uses the accepted bound for subsequent streams on that link. For example,
+setting `MaxQueryArgs` and `maxQueryArgs` to 512 KiB leaves the default
+frame bound unchanged. Larger requests require matching limits on both
+ends or the blob transfer protocol for chunked data.
 
 ### 5.5 Compression
 

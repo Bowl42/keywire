@@ -8,7 +8,7 @@ import { dial } from "../conn.ts";
 import { dialVia, dialViaRelay } from "../forward.ts";
 import { generateKeypair, type Keypair, pair, Roster } from "../index.ts";
 import { fromHex } from "../noise/testutil.ts";
-import { Stopped } from "./errors.ts";
+import { InvalidExchange, Stopped } from "./errors.ts";
 import { MAX_TRAILER, stateLimits } from "./limits.ts";
 import {
   type BlobRead,
@@ -461,6 +461,24 @@ describe("a TypeScript State with a Go Node", () => {
     );
     const names = await Promise.all(blobs.map((b) => node.writeBlob("kept/", new Blob([b]))));
     expect(new Set(names).size).toBe(blobs.length);
+  });
+
+  test("a smaller client reports the Go Node's incompatible frame bound", async () => {
+    const { node } = await device(0, { limits: { maxValue: 1 << 16 } });
+    await until(() => node.state === "closed", "incompatible Info");
+    expect(node.error).toBeInstanceOf(InvalidExchange);
+    expect(String(node.error)).toContain("564579");
+  });
+
+  test("a full sized query fits the default frame and one extra byte is refused", async () => {
+    const maxQueryArgs = 512 << 10;
+    const { node } = await device(0, { limits: { maxQueryArgs } });
+    await connected(node);
+    expect(node.info()?.frameBound).toBe(564579);
+    const answer = await node.query("upper", new Uint8Array(maxQueryArgs).fill(97));
+    expect(answer.length).toBe(maxQueryArgs);
+    expect(answer.every((byte) => byte === 65)).toBe(true);
+    await expect(node.query("upper", new Uint8Array(maxQueryArgs + 1))).rejects.toThrow(RangeError);
   });
 
   test("asks a query, or learns why not", async () => {

@@ -174,6 +174,15 @@ func TestMessageOutOfStateResets(t *testing.T) {
 	}
 }
 
+func TestInfoRejectsImpossibleFrameBound(t *testing.T) {
+	node := openState(t, Options{})
+	node.frame = 65535
+	pair := newPair(t, node)
+	if _, err := pair.cl.Info(testCtx(t)); !errors.Is(err, ErrInvalidExchange) {
+		t.Fatalf("impossible frame bound: %v", err)
+	}
+}
+
 func TestInfoTellsTheLimits(t *testing.T) {
 	node := openState(t, Options{Collections: []Collection{owned}, Limits: Limits{PageEntries: 100, OutcomeAge: 2 * time.Hour}})
 	p := newPair(t, node)

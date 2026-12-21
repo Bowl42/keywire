@@ -980,6 +980,17 @@ describe("Remotes", () => {
     await expect.poll(() => replacement.state).toBe("connected");
   });
 
+  test("a query obeys the current link's smaller frame bound", async () => {
+    const node = new TestNode();
+    node.frameBound = 65536;
+    const d = await client();
+    const remote = d.state.node(node.key);
+    node.link(d.ext);
+    await expect.poll(() => remote.state).toBe("connected");
+    await expect(remote.query("upper", new Uint8Array(65536))).rejects.toThrow(InvalidExchange);
+    expect(remote.state).toBe("connected");
+  });
+
   test("a guest reports the incompatible frame bound once and closes", async () => {
     const node = new TestNode();
     node.frameBound = 1_131_867;

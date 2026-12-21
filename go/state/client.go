@@ -206,7 +206,7 @@ func (cl *Client) observedInfo(ctx context.Context) (Info, error) {
 		return Info{}, err
 	}
 	m := env.GetInfoResult()
-	if m == nil || len(m.GetOutcomeEpoch()) != 16 || len(m.GetVersions()) == 0 {
+	if m == nil || len(m.GetOutcomeEpoch()) != 16 || len(m.GetVersions()) == 0 || m.GetFrameBound() < 65536 {
 		return Info{}, errUnexpected
 	}
 	if m.GetFrameBound() > uint64(cl.frame) {

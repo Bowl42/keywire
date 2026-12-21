@@ -324,6 +324,7 @@ export interface Channel {
 // Link is one connection to the Node a Remote speaks over.
 interface Link {
   peer: Uint8Array;
+  frameBound?: number;
   open(options?: StreamOptions): Stream;
   // gate schedules the streams opened on the link (StreamGate).
   gate: StreamGate;
@@ -414,7 +415,7 @@ async function request(
     hold.bind(stream);
     opened?.(stream);
     try {
-      return await exchange(stream, s, body);
+      return await exchange(stream, s, body, link.frameBound);
     } catch (e) {
       // Refused for a place on the connection: it waits for one again.
       if (refusedOpen(e) && hold.refused()) continue;
@@ -427,8 +428,9 @@ async function exchange(
   stream: Stream,
   s: Settings,
   body: Body,
+  bound = s.frameBound,
 ): Promise<{ conv: Conv; first: Envelope }> {
-  const conv = new Conv(stream, s.frameBound, s.closed);
+  const conv = new Conv(stream, bound, s.closed);
   try {
     await conv.send(body);
     let first: Envelope | null;
@@ -474,7 +476,7 @@ async function askInfo(link: Link, s: Settings): Promise<NodeInfo> {
   const env = await once(link, s, { case: "info", value: {} });
   if (env.body.case !== "infoResult") throw new InvalidExchange("not an info answer");
   const m = env.body.value;
-  if (m.outcomeEpoch.length !== 16 || m.versions.length === 0)
+  if (m.outcomeEpoch.length !== 16 || m.versions.length === 0 || m.frameBound < 65536n)
     throw new InvalidExchange("a malformed info answer");
   if (m.frameBound > BigInt(s.frameBound))
     throw new InvalidExchange(
@@ -711,6 +713,7 @@ export class Remote {
           const info = await askInfo(link, this.#s);
           if (this.#closed || this.#pending !== link) return;
           this.#pending = undefined;
+          link.frameBound = info.frameBound;
           this.#link = link;
           this.#info = info;
           if (this.versionFailure()) this.#error = undefined;
@@ -1387,7 +1390,7 @@ export abstract class Subscription {
   }
 
   async #pump(link: Link, st: Stream, hold: Hold): Promise<void> {
-    const conv = new Conv(st, this.s.frameBound, this.s.closed);
+    const conv = new Conv(st, link.frameBound ?? this.s.frameBound, this.s.closed);
     let heard = false;
     let refused = false;
     try {
