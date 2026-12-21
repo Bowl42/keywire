@@ -212,6 +212,31 @@ func TestInfoBoundsOnlyItsConnection(t *testing.T) {
 	checkBound()
 }
 
+func TestRememberFrameOnlyCountsLiveLinks(t *testing.T) {
+	cl := &Client{frames: make(map[<-chan struct{}]int)}
+	closed := make(chan struct{})
+	close(closed)
+	must(cl.rememberFrame(closed, 65536))
+	if len(cl.frames) != 0 {
+		t.Fatal("closed link took a slot")
+	}
+	first := make(chan struct{})
+	must(cl.rememberFrame(first, 65536))
+	for range 63 {
+		must(cl.rememberFrame(make(chan struct{}), 65536))
+	}
+	must(cl.rememberFrame(closed, 65536))
+	next := make(chan struct{})
+	if err := cl.rememberFrame(next, 65536); !errors.Is(err, ErrFull) {
+		t.Fatalf("65th live link: got %v, want ErrFull", err)
+	}
+	close(first)
+	must(cl.rememberFrame(next, 65536))
+	if cl.frames[first] != 0 || cl.frames[next] != 65536 || len(cl.frames) != 64 {
+		t.Fatal("new link did not replace the closed link")
+	}
+}
+
 func TestInfoTellsTheLimits(t *testing.T) {
 	node := openState(t, Options{Collections: []Collection{owned}, Limits: Limits{PageEntries: 100, OutcomeAge: 2 * time.Hour}})
 	p := newPair(t, node)

@@ -1053,6 +1053,35 @@ describe("Remotes", () => {
     expect(remote.state).toBe("connected");
   });
 
+  test("a queued query keeps its link's bound during fallback until Info succeeds", async () => {
+    const first = new TestNode();
+    first.frameBound = 65536;
+    first.queries.set("echo", async () => text.encode("ok"));
+    const d = await client();
+    const r = d.state.node(first.key);
+    first.link(d.ext);
+    const { link, info } = (await r.nextLink())!;
+    expect(info.frameBound).toBe(65536);
+
+    // Hold the only slot after the gate learns a second stream is refused.
+    const hold = await link.gate.wait(false);
+    (await link.gate.wait(false)).refused();
+    const args = new Uint8Array(65536);
+    const queued = expect(r.query("echo", args)).rejects.toThrow(InvalidExchange);
+    await expect.poll(() => link.gate.waiting).toBe(1);
+    const second = new TestNode();
+    const drop = second.link(d.ext);
+    await expect.poll(() => r.info()?.frameBound).toBe(second.frameBound);
+    first.frameBound = 131072;
+    drop();
+    await expect.poll(() => link.gate.waiting).toBe(2);
+    hold.release();
+    await queued;
+    await expect.poll(() => r.info()?.frameBound).toBe(first.frameBound);
+    expect(first.served.map((s) => s.request)).toEqual(["info", "info"]);
+    expect(await r.query("echo", args)).toEqual(text.encode("ok"));
+  });
+
   test("a guest reports the incompatible frame bound once and closes", async () => {
     const node = new TestNode();
     node.frameBound = 1_131_867;

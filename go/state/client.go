@@ -215,6 +215,11 @@ func (cl *Client) rememberFrame(done <-chan struct{}, bound int) error {
 	const maxLinks = 64
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	default:
+	}
 	for link := range cl.frames {
 		select {
 		case <-link:

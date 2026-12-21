@@ -324,7 +324,7 @@ export interface Channel {
 // Link is one connection to the Node a Remote speaks over.
 interface Link {
   peer: Uint8Array;
-  frameBound?: number | undefined;
+  frameBound?: number;
   open(options?: StreamOptions): Stream;
   // gate schedules the streams opened on the link (StreamGate).
   gate: StreamGate;
@@ -415,7 +415,9 @@ async function request(
     hold.bind(stream);
     opened?.(stream);
     try {
-      return await exchange(stream, s, body, link.frameBound);
+      // During fallback, queued requests still need this link's last accepted bound.
+      const bound = body?.case === "info" ? s.frameBound : link.frameBound;
+      return await exchange(stream, s, body, bound);
     } catch (e) {
       // Refused for a place on the connection: it waits for one again.
       if (refusedOpen(e) && hold.refused()) continue;
@@ -708,7 +710,6 @@ export class Remote {
   // #adopt asks the Node of itself on link, then makes it the current one.
   #adopt(link: Link): void {
     this.#wake?.();
-    link.frameBound = undefined;
     // A superseded link can be selected again before its old Info settles.
     const adoption = { link };
     this.#pending = adoption;
