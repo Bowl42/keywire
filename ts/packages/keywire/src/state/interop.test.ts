@@ -464,7 +464,7 @@ describe("a TypeScript State with a Go Node", () => {
   });
 
   test("a smaller client reports the Go Node's incompatible frame bound", async () => {
-    const { node } = await device(0, { limits: { maxValue: 1 << 16 } });
+    const { node } = await device(0, { limits: { maxValue: 256 << 10 } });
     await until(() => node.state === "closed", "incompatible Info");
     expect(node.error).toBeInstanceOf(InvalidExchange);
     expect(String(node.error)).toContain("564579");
