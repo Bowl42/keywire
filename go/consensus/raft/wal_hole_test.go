@@ -11,7 +11,7 @@ import (
 )
 
 var holeMeta = meta{epoch: consensus.Epoch{N: 1, Node: 1}, self: 1, conf: &pb.ConfState{Voters: []uint64{1}},
-	roles: map[uint64]consensus.Role{1: consensus.Voter}}
+	roles: map[uint64]consensus.Role{1: consensus.Voter}, nodes: map[uint64]uint64{1: 1}}
 
 // checkpointed is a log whose checkpoint holds a hard state of term.
 func checkpointed(t *testing.T, w *wal, term uint64) {

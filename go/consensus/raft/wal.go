@@ -82,8 +82,8 @@ func encodeMeta(m meta) []byte {
 	return b
 }
 
-// metaMagic leads the metadata: one written before members carried
-// their raft ids starts with its epoch, a count that never reaches it.
+// An old epoch can match metaMagic, so replay also checks the bindings
+// against the configuration once both records have been decoded.
 const metaMagic = "RAFTMT01"
 
 // errMetaFormat is metadata of another format, such as one written
@@ -104,14 +104,48 @@ func decodeMeta(b []byte, m *meta) error {
 		return consensus.ErrNoRaftID
 	}
 	m.roles, m.nodes = map[uint64]consensus.Role{}, map[uint64]uint64{}
+	seen := map[uint64]bool{}
 	for b = b[32:]; len(b) > 0; b = b[17:] {
 		id := binary.BigEndian.Uint64(b)
 		if !consensus.ValidRaftID(id) {
 			return consensus.ErrNoRaftID
 		}
-		m.roles[id], m.nodes[id] = consensus.Role(b[16]), binary.BigEndian.Uint64(b[8:])
+		role, node := consensus.Role(b[16]), binary.BigEndian.Uint64(b[8:])
+		if _, duplicate := m.nodes[id]; duplicate || node == 0 || seen[node] || role < consensus.Voter || role > consensus.StagedWitness {
+			return errCorrupt
+		}
+		m.roles[id], m.nodes[id], seen[node] = role, node, true
 	}
 	return nil
+}
+
+// Outgoing voters, including learners-next, still vote until leave-joint.
+func (m meta) matchesConf() bool {
+	seen := map[uint64]bool{}
+	for _, id := range m.conf.GetVotersOutgoing() {
+		if !m.roles[id].Votes() {
+			return false
+		}
+		seen[id] = true
+	}
+	for _, id := range m.conf.GetLearnersNext() {
+		if !seen[id] {
+			return false
+		}
+	}
+	for _, id := range m.conf.GetVoters() {
+		if !m.roles[id].Votes() {
+			return false
+		}
+		seen[id] = true
+	}
+	for _, id := range m.conf.GetLearners() {
+		if role, ok := m.roles[id]; !ok || role.Votes() || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return len(seen) == len(m.roles)
 }
 
 func encodeConf(m meta) []byte {
@@ -388,10 +422,15 @@ func replay(b []byte) (ms *etcdraft.MemoryStorage, m meta, end int, salt []byte,
 			group = append(group, r)
 			continue
 		}
+		changed := false
 		for _, r := range group {
+			changed = changed || r.t == recMeta || r.t == recConf
 			if err := apply(ms, &m, r.t, r.p); err != nil {
 				return nil, m, end, nil, 0, err
 			}
+		}
+		if changed && !m.matchesConf() {
+			return nil, m, end, nil, 0, errCorrupt
 		}
 		group, start, end, last, whole = nil, off, off, cur, true
 	}

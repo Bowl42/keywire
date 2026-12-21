@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	pb "go.etcd.io/raft/v3/raftpb"
+
 	"github.com/Bowl42/keywire/go/consensus"
 )
 
@@ -24,5 +26,28 @@ func TestMetadataOfTheOldFormatIsRefused(t *testing.T) {
 	var got meta
 	if err := decodeMeta(encodeMeta(m), &got); err != nil || got.self != 9 || got.nodes[9] != 7 || got.epoch != m.epoch {
 		t.Fatalf("metadata read back as %+v: %v", got, err)
+	}
+}
+
+// Fifteen old members occupy exactly the space of seven new ones.
+// Choose ids whose bytes also decode as plausible roles and bindings.
+func TestMetadataMagicCollision(t *testing.T) {
+	old := binary.BigEndian.AppendUint64([]byte(metaMagic), 1)
+	old = binary.BigEndian.AppendUint64(old, 0)
+	cs := &pb.ConfState{}
+	for i := range uint64(15) {
+		id := 0x0101010101010101 + i
+		cs.Voters = append(cs.Voters, id)
+		old = append(binary.BigEndian.AppendUint64(old, id), byte(consensus.Voter))
+	}
+	fs := newMemFS()
+	w := &wal{fs: fs}
+	checkpointed(t, w, 1)
+	if err := w.write([]rec{{recConf, encodeConf(meta{conf: cs})}, {recMeta, old}}); err != nil {
+		t.Fatal(err)
+	}
+	w.close()
+	if _, _, err := openStore(fs); !errors.Is(err, errCorrupt) {
+		t.Fatalf("old metadata with matching prefix and length: %v", err)
 	}
 }
