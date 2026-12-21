@@ -2,11 +2,32 @@ package group
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
 	"github.com/Bowl42/keywire/go/consensus"
 )
+
+func TestFormRaftIDRetriesDirectorySyncAfterRename(t *testing.T) {
+	node := newNet(t, nodeA).nodes[nodeA]
+	failure := errors.New("directory sync failed")
+	node.syncMembershipDir = func(string) error { return failure }
+	if id, err := node.FormRaftID(); id != 0 || !errors.Is(err, failure) {
+		t.Fatalf("first draw: id=%d err=%v", id, err)
+	}
+	visible, ok, err := node.formRaftID()
+	if err != nil || !ok {
+		t.Fatalf("rename not visible: %v", err)
+	}
+	if id, err := node.FormRaftID(); id != 0 || !errors.Is(err, failure) {
+		t.Fatalf("retry before sync: id=%d err=%v", id, err)
+	}
+	node.syncMembershipDir = syncDir
+	if id, err := node.FormRaftID(); err != nil || id != visible {
+		t.Fatalf("retry after recovery: id=%d err=%v, want %d", id, err, visible)
+	}
+}
 
 // A Node that voted in a term of an epoch, moved to another group, and
 // is asked to form the first one again from the list it was formed with

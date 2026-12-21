@@ -30,14 +30,23 @@ type formState struct {
 func (n *Node) FormRaftID() (uint64, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if id, ok, err := n.formRaftID(); err != nil || ok {
-		return id, err
+	if id, ok, err := n.formRaftID(); err != nil {
+		return 0, err
+	} else if ok {
+		// A previous rename may be visible even if its directory sync failed.
+		if err := n.syncMembershipDir(n.cfg.Dir); err != nil {
+			return 0, err
+		}
+		return id, nil
 	}
 	id, err := consensus.NewRaftID()
 	if err != nil {
 		return 0, err
 	}
-	return id, n.keepFormRaftID(id)
+	if err := n.keepFormRaftID(id); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (n *Node) keepFormRaftID(id uint64) error {
@@ -45,7 +54,10 @@ func (n *Node) keepFormRaftID(id uint64) error {
 	if err != nil {
 		return err
 	}
-	return writeSynced(filepath.Join(n.cfg.Dir, formFile), b)
+	if err := writeRenamed(filepath.Join(n.cfg.Dir, formFile), b); err != nil {
+		return err
+	}
+	return n.syncMembershipDir(n.cfg.Dir)
 }
 
 // formRaftID reads the raft id drawn to form under; ok is false if none

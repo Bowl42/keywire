@@ -75,8 +75,8 @@ type Node struct {
 	cons consensus.Plugin
 	m    Machine
 	// join is a join whose snapshot has not arrived.
-	join        *joinState
-	syncJoinDir func(string) error
+	join              *joinState
+	syncMembershipDir func(string) error
 
 	status    consensus.Status
 	readyTerm uint64
@@ -135,7 +135,7 @@ func New(ctx context.Context, cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: cfg, syncJoinDir: syncDir, snaps: snaps, hashes: map[uint64][32]byte{}}
+	n := &Node{cfg: cfg, syncMembershipDir: syncDir, snaps: snaps, hashes: map[uint64][32]byte{}}
 	n.volatile()
 	m, err := cfg.Store.Load(ctx)
 	if err != nil {

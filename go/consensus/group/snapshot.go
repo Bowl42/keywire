@@ -267,6 +267,14 @@ func (n *Node) maybeSnapshot() {
 }
 
 func writeSynced(path string, b []byte) error {
+	if err := writeRenamed(path, b); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// writeRenamed syncs the file. The caller syncs its parent directory.
+func writeRenamed(path string, b []byte) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -283,10 +291,7 @@ func writeSynced(path string, b []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(path))
+	return os.Rename(tmp, path)
 }
 
 // syncDir makes creations, renames and removals in dir durable; Windows

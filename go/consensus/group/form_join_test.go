@@ -245,7 +245,7 @@ func TestFormingAbortsBeforeOverwritingWALWhenRetiringJoinFails(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.failSync {
-				node.syncJoinDir = func(dir string) error {
+				node.syncMembershipDir = func(dir string) error {
 					if _, err := os.Stat(filepath.Join(dir, joinFile)); !errors.Is(err, os.ErrNotExist) {
 						t.Fatalf("join still present at directory sync: %v", err)
 					}
@@ -254,6 +254,7 @@ func TestFormingAbortsBeforeOverwritingWALWhenRetiringJoinFails(t *testing.T) {
 			}
 			armed = true
 			err = node.Form(context.Background(), epF, []consensus.Member{{ID: nodeB, Raft: formY, Role: consensus.Voter}})
+			node.syncMembershipDir = syncDir
 			armed = false
 			if err == nil {
 				t.Fatal("Form succeeded though retiring join.json failed")

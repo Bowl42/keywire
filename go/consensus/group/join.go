@@ -160,7 +160,7 @@ func (n *Node) joined() error {
 	was := n.join != nil
 	n.join = nil
 	if err == nil || was {
-		return n.syncJoinDir(n.cfg.Dir)
+		return n.syncMembershipDir(n.cfg.Dir)
 	}
 	return nil
 }
