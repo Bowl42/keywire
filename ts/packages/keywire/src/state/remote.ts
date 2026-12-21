@@ -26,7 +26,15 @@ import {
 import { type Hold, StreamGate } from "./gate.ts";
 import { compareBytes, utf8Len, validName } from "./shared.ts";
 import type { Row, RowChanges, Settings } from "./state.ts";
-import { CODE_INVALID, CODE_SLOW, Conv, MAX_VARIANT, rejection, VersionError } from "./wire.ts";
+import {
+  CODE_INVALID,
+  CODE_SLOW,
+  Conv,
+  IncompleteExchange,
+  MAX_VARIANT,
+  rejection,
+  VersionError,
+} from "./wire.ts";
 
 // RETRY_MS is how long a request that failed waits to start again on the
 // same link.
@@ -103,11 +111,8 @@ export interface Backoff {
 // GuestOptions tune a guest Remote (State.guest).
 export interface GuestOptions {
   backoff?: Backoff;
-  // onError is told of each attempt to connect that failed, with what
-  // connect threw, before the Remote waits to try again or, if it was the
-  // end of the share (KeywireError "share-ended"), closes. What to do
-  // about any other failure, as giving up after so many, is the
-  // application's: it closes the Remote itself. Nothing by default.
+  // onError receives dial and handshake failures. An ended share or an
+  // incompatible Info answer closes the Remote.
   onError?: (error: unknown) => void;
 }
 
@@ -439,7 +444,7 @@ async function exchange(
       }
       throw e;
     }
-    if (first === null) throw new InvalidExchange("no answer");
+    if (first === null) throw new IncompleteExchange("no answer");
     const f = failureOf(first);
     if (f) throw f;
     return { conv, first };
@@ -711,9 +716,13 @@ export class Remote {
           if (this.versionFailure()) this.#error = undefined;
           break;
         } catch (e) {
-          if (e instanceof InvalidExchange && /frame bound/.test(e.message)) {
-            // A Node this device cannot follow: it stays waiting.
-            if (this.#pending === link) this.#pending = undefined;
+          if (this.#closed || this.#pending !== link) return;
+          if (e instanceof InvalidExchange && !(e instanceof IncompleteExchange)) {
+            this.#pending = undefined;
+            if (this.#current()) return;
+            this.#error = e;
+            this.#report(e);
+            this.close();
             return;
           }
           if (e instanceof Failure && e.code === "version") {
@@ -723,11 +732,7 @@ export class Remote {
             this.#changed(true);
             for (const w of [...this.#waiters]) w(undefined);
             if (this.#connect) {
-              try {
-                this.#onError?.(e);
-              } catch {
-                // The hook's failure is its own.
-              }
+              this.#report(e);
               // A guest dials again, on its backoff.
               if (this.#pending === link) this.#pending = undefined;
               this.#guest?.close();
@@ -749,6 +754,14 @@ export class Remote {
     })();
   }
 
+  #report(error: unknown): void {
+    try {
+      this.#onError?.(error);
+    } catch {
+      // The hook's failure is its own.
+    }
+  }
+
   async #dial(): Promise<void> {
     this.#delay = this.#backoff.minMs;
     while (!this.#closed) {
@@ -757,11 +770,7 @@ export class Remote {
         conn = await this.#connect!();
       } catch (e) {
         if (this.#closed) return;
-        try {
-          this.#onError?.(e);
-        } catch {
-          // The hook's failure is its own.
-        }
+        this.#report(e);
         if (this.#closed) return;
         if (e instanceof KeywireError && e.code === "share-ended") {
           // No attempt can mend it: the share is gone.

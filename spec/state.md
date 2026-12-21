@@ -1711,8 +1711,12 @@ Reconnection is the core's: a `Remote` from `node()` uses whatever link
 the Client holds to that Node and restarts its subscriptions and outbox on
 each new one. Only `guest()` dials and backs off itself (250 ms doubling to
 30 s, jittered), as a guest has no Client. Each failed attempt goes to
-`onError` first. One failure ends it: `KeywireError` "share-ended", which no
-attempt can mend, closes the Remote and sets `error`. Any other failure
+`onError` first. `KeywireError` "share-ended" closes the Remote and sets
+`error`. An invalid `Info` exchange, including a frame bound above the
+local limit, closes a member or guest Remote with `error` set to
+`InvalidExchange` unless another usable link already serves it. A guest
+also receives this error through `onError`. An interrupted stream before
+a complete answer is retried. Any other failure
 is retried, and giving up on it (after so many, or on a code of its own
 choosing) is the application's: it closes the Remote, as from `onError`.
 `wake()` cuts a backoff short, for a user's "retry now".

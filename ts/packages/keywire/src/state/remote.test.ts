@@ -961,14 +961,36 @@ describe("Remotes", () => {
     d.state.node(new Uint8Array(32).fill(2));
   });
 
-  test("a Node whose frame bound exceeds this device's is not followed", async () => {
+  test("an incompatible Info closes the Remote and releases queued work", async () => {
     const node = new TestNode();
-    node.frameBound = 1 << 30;
     const d = await client();
+    node.frameBound = d.state.settings.frameBound + 1;
     const r = d.state.node(node.key);
+    const pending = expect(r.command("put")).rejects.toBeInstanceOf(Stopped);
+    const seen: unknown[] = [];
+    r.watch((state) => {
+      if (state === "closed") seen.push(r.error);
+    });
     node.link(d.ext);
-    await new Promise((res) => setTimeout(res, 50));
-    expect(r.state).toBe("waiting");
+    await pending;
+    expect(r.error).toBeInstanceOf(InvalidExchange);
+    expect(seen).toEqual([r.error]);
+    node.frameBound--;
+    const replacement = d.state.node(node.key);
+    await expect.poll(() => replacement.state).toBe("connected");
+  });
+
+  test("a guest reports the incompatible frame bound once and closes", async () => {
+    const node = new TestNode();
+    node.frameBound = 1_131_867;
+    const d = await client();
+    const errors: unknown[] = [];
+    const remote = d.state.guest(async () => node.guestConn(), {
+      onError: (error) => errors.push(error),
+    });
+    await expect.poll(() => remote.state).toBe("closed");
+    expect(remote.error).toBeInstanceOf(InvalidExchange);
+    expect(errors).toEqual([remote.error]);
   });
 
   test("closing the State closes its Remotes", async () => {
