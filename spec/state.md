@@ -1711,8 +1711,12 @@ Reconnection is the core's: a `Remote` from `node()` uses whatever link
 the Client holds to that Node and restarts its subscriptions and outbox on
 each new one. Only `guest()` dials and backs off itself (250 ms doubling to
 30 s, jittered), as a guest has no Client. Each failed attempt goes to
-`onError` first. One failure ends it: `KeywireError` "share-ended", which no
-attempt can mend, closes the Remote and sets `error`. Any other failure
+`onError` first. `KeywireError` "share-ended" closes the Remote and sets
+`error`. An invalid `Info` exchange, including a frame bound above the
+local limit, closes a member or guest Remote with `error` set to
+`InvalidExchange` unless another usable link already serves it. A guest
+also receives this error through `onError`. An interrupted stream before
+a complete answer is retried. Any other failure
 is retried, and giving up on it (after so many, or on a code of its own
 choosing) is the application's: it closes the Remote, as from `onError`.
 `wake()` cuts a backoff short, for a user's "retry now".
@@ -2867,7 +2871,11 @@ under 2^31-1 (at every limit's most, 67691538), and the check stays as a
 guard. The values are pinned by
 `testdata/vectors/state/frames.json`, at the defaults, at every limit's
 maximum, and at each varint length transition. A client refuses a Node
-whose `Info.frame_bound` exceeds its own.
+whose `Info.frame_bound` is below 65536 or exceeds its own. A Remote
+uses the accepted bound for subsequent streams on that link. For example,
+setting `MaxQueryArgs` and `maxQueryArgs` to 512 KiB leaves the default
+frame bound unchanged. Larger requests require matching limits on both
+ends or the blob transfer protocol for chunked data.
 
 ### 5.5 Compression
 

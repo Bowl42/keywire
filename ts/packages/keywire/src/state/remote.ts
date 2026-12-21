@@ -26,7 +26,15 @@ import {
 import { type Hold, StreamGate } from "./gate.ts";
 import { compareBytes, utf8Len, validName } from "./shared.ts";
 import type { Row, RowChanges, Settings } from "./state.ts";
-import { CODE_INVALID, CODE_SLOW, Conv, MAX_VARIANT, rejection, VersionError } from "./wire.ts";
+import {
+  CODE_INVALID,
+  CODE_SLOW,
+  Conv,
+  IncompleteExchange,
+  MAX_VARIANT,
+  rejection,
+  VersionError,
+} from "./wire.ts";
 
 // RETRY_MS is how long a request that failed waits to start again on the
 // same link.
@@ -103,11 +111,8 @@ export interface Backoff {
 // GuestOptions tune a guest Remote (State.guest).
 export interface GuestOptions {
   backoff?: Backoff;
-  // onError is told of each attempt to connect that failed, with what
-  // connect threw, before the Remote waits to try again or, if it was the
-  // end of the share (KeywireError "share-ended"), closes. What to do
-  // about any other failure, as giving up after so many, is the
-  // application's: it closes the Remote itself. Nothing by default.
+  // onError receives dial and handshake failures. An ended share or an
+  // incompatible Info answer closes the Remote.
   onError?: (error: unknown) => void;
 }
 
@@ -319,6 +324,7 @@ export interface Channel {
 // Link is one connection to the Node a Remote speaks over.
 interface Link {
   peer: Uint8Array;
+  frameBound?: number;
   open(options?: StreamOptions): Stream;
   // gate schedules the streams opened on the link (StreamGate).
   gate: StreamGate;
@@ -409,7 +415,9 @@ async function request(
     hold.bind(stream);
     opened?.(stream);
     try {
-      return await exchange(stream, s, body);
+      // During fallback, queued requests still need this link's last accepted bound.
+      const bound = body?.case === "info" ? s.frameBound : link.frameBound;
+      return await exchange(stream, s, body, bound);
     } catch (e) {
       // Refused for a place on the connection: it waits for one again.
       if (refusedOpen(e) && hold.refused()) continue;
@@ -422,8 +430,9 @@ async function exchange(
   stream: Stream,
   s: Settings,
   body: Body,
+  bound = s.frameBound,
 ): Promise<{ conv: Conv; first: Envelope }> {
-  const conv = new Conv(stream, s.frameBound, s.closed);
+  const conv = new Conv(stream, bound, s.closed);
   try {
     await conv.send(body);
     let first: Envelope | null;
@@ -439,7 +448,7 @@ async function exchange(
       }
       throw e;
     }
-    if (first === null) throw new InvalidExchange("no answer");
+    if (first === null) throw new IncompleteExchange("no answer");
     const f = failureOf(first);
     if (f) throw f;
     return { conv, first };
@@ -469,7 +478,7 @@ async function askInfo(link: Link, s: Settings): Promise<NodeInfo> {
   const env = await once(link, s, { case: "info", value: {} });
   if (env.body.case !== "infoResult") throw new InvalidExchange("not an info answer");
   const m = env.body.value;
-  if (m.outcomeEpoch.length !== 16 || m.versions.length === 0)
+  if (m.outcomeEpoch.length !== 16 || m.versions.length === 0 || m.frameBound < 65536n)
     throw new InvalidExchange("a malformed info answer");
   if (m.frameBound > BigInt(s.frameBound))
     throw new InvalidExchange(
@@ -509,7 +518,7 @@ export class Remote {
   #error: unknown;
   #closed = false;
   #link: Link | undefined;
-  #pending: Link | undefined;
+  #pending: { link: Link } | undefined;
   #info: NodeInfo | undefined;
   #ext = new Map<ExtensionLink, Link>();
   #guest: GuestConn | undefined;
@@ -687,7 +696,10 @@ export class Remote {
 
   #drop(link: Link): void {
     link.gate.close();
-    if (this.#pending === link) this.#pending = undefined;
+    if (this.#pending?.link === link) {
+      this.#pending = undefined;
+      this.#wake?.();
+    }
     if (this.#link === link) {
       this.#link = undefined;
       this.#info = undefined;
@@ -697,23 +709,31 @@ export class Remote {
 
   // #adopt asks the Node of itself on link, then makes it the current one.
   #adopt(link: Link): void {
-    this.#pending = link;
+    this.#wake?.();
+    // A superseded link can be selected again before its old Info settles.
+    const adoption = { link };
+    this.#pending = adoption;
     void (async () => {
       let delay = this.#backoff.minMs;
       for (;;) {
-        if (this.#closed || this.#pending !== link) return;
+        if (this.#closed || this.#pending !== adoption) return;
         try {
           const info = await askInfo(link, this.#s);
-          if (this.#closed || this.#pending !== link) return;
+          if (this.#closed || this.#pending !== adoption) return;
           this.#pending = undefined;
+          link.frameBound = info.frameBound;
           this.#link = link;
           this.#info = info;
           if (this.versionFailure()) this.#error = undefined;
           break;
         } catch (e) {
-          if (e instanceof InvalidExchange && /frame bound/.test(e.message)) {
-            // A Node this device cannot follow: it stays waiting.
-            if (this.#pending === link) this.#pending = undefined;
+          if (this.#closed || this.#pending !== adoption) return;
+          if (e instanceof InvalidExchange && !(e instanceof IncompleteExchange)) {
+            this.#pending = undefined;
+            if (this.#current()) return;
+            this.#error = e;
+            this.#report(e);
+            this.close();
             return;
           }
           if (e instanceof Failure && e.code === "version") {
@@ -722,14 +742,11 @@ export class Remote {
             this.#error = e;
             this.#changed(true);
             for (const w of [...this.#waiters]) w(undefined);
+            if (this.#pending !== adoption) return;
             if (this.#connect) {
-              try {
-                this.#onError?.(e);
-              } catch {
-                // The hook's failure is its own.
-              }
+              this.#report(e);
               // A guest dials again, on its backoff.
-              if (this.#pending === link) this.#pending = undefined;
+              if (this.#pending === adoption) this.#pending = undefined;
               this.#guest?.close();
               return;
             }
@@ -749,6 +766,14 @@ export class Remote {
     })();
   }
 
+  #report(error: unknown): void {
+    try {
+      this.#onError?.(error);
+    } catch {
+      // The hook's failure is its own.
+    }
+  }
+
   async #dial(): Promise<void> {
     this.#delay = this.#backoff.minMs;
     while (!this.#closed) {
@@ -757,11 +782,7 @@ export class Remote {
         conn = await this.#connect!();
       } catch (e) {
         if (this.#closed) return;
-        try {
-          this.#onError?.(e);
-        } catch {
-          // The hook's failure is its own.
-        }
+        this.#report(e);
         if (this.#closed) return;
         if (e instanceof KeywireError && e.code === "share-ended") {
           // No attempt can mend it: the share is gone.
@@ -1245,8 +1266,9 @@ export class Remote {
     this.#usableTimer = undefined;
     for (const s of [...this.#subs]) s.close();
     for (const link of this.#ext.values()) link.gate.close();
+    this.#ext.clear();
     this.#link?.gate.close();
-    this.#pending?.gate.close();
+    this.#pending?.link.gate.close();
     const stopped = new Stopped("the Remote is closed");
     for (const b of [...this.#blobs]) b.stop(stopped);
     this.#blobs.clear();
@@ -1378,7 +1400,7 @@ export abstract class Subscription {
   }
 
   async #pump(link: Link, st: Stream, hold: Hold): Promise<void> {
-    const conv = new Conv(st, this.s.frameBound, this.s.closed);
+    const conv = new Conv(st, link.frameBound ?? this.s.frameBound, this.s.closed);
     let heard = false;
     let refused = false;
     try {

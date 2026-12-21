@@ -60,7 +60,7 @@ func newState(tracing bool) *state.State {
 			sharedCollection,
 		},
 		Feeds:    []state.Feed{peerFeeds},
-		Limits:   state.Limits{ChunkSize: blobChunk, MaxBlob: maxPeerBlob},
+		Limits:   state.Limits{ChunkSize: blobChunk, MaxBlob: maxPeerBlob, MaxQueryArgs: 512 << 10},
 		Debounce: 10 * time.Millisecond,
 		// A feed subscriber TypeScript tests stall is cut off soon.
 		FeedStall: 2 * time.Second,

@@ -400,7 +400,7 @@ export class Conv {
         const chunk = await this.stream.read();
         if (!chunk) {
           if (atBoundary && off === 0) return false;
-          throw new InvalidExchange("a state message cut short");
+          throw new IncompleteExchange("a state message cut short");
         }
         this.#chunk = chunk;
         this.#offset = 0;
@@ -413,6 +413,8 @@ export class Conv {
     return true;
   }
 }
+
+export class IncompleteExchange extends InvalidExchange {}
 
 // VersionError is a message of a version the other side does not speak.
 export class VersionError extends InvalidExchange {

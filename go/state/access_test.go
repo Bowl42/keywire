@@ -10,6 +10,7 @@ import (
 
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/statepb"
+	"github.com/Bowl42/keywire/go/internal/statewire"
 )
 
 type peerQuery func(keywire.Peer, []byte) ([]byte, error)
@@ -171,6 +172,68 @@ func TestMessageOutOfStateResets(t *testing.T) {
 	x = raw(t, p.member, p.node, &statepb.Envelope{Version: 1, Body: &statepb.Envelope_Subscribe{Subscribe: &statepb.Subscribe{Collection: "s", Cursor: &statepb.Cursor{Epoch: []byte{1}}}}})
 	if code := resetCode(t, x); code != codeInvalid {
 		t.Fatalf("a short epoch: reset %d", code)
+	}
+}
+
+func TestInfoRejectsImpossibleFrameBound(t *testing.T) {
+	node := openState(t, Options{})
+	node.frame = 65535
+	pair := newPair(t, node)
+	if _, err := pair.cl.Info(testCtx(t)); !errors.Is(err, ErrInvalidExchange) {
+		t.Fatalf("impossible frame bound: %v", err)
+	}
+}
+
+func TestInfoBoundsOnlyItsConnection(t *testing.T) {
+	node := openState(t, Options{})
+	node.frame = 65536
+	must(node.HandleQuery("echo", echo{}, Guests))
+	guest := newGuestWorld(t, node)
+	ctx := testCtx(t)
+	info, err := guest.cl.Info(ctx)
+	if err != nil || info.FrameBound != 65536 {
+		t.Fatalf("Info: bound %d, error %v", info.FrameBound, err)
+	}
+	args := make([]byte, 65536)
+	checkBound := func() {
+		t.Helper()
+		if _, err := guest.cl.Query(ctx, "echo", args); !errors.Is(err, statewire.ErrFrame) {
+			t.Fatalf("expected local frame rejection, got %v", err)
+		}
+	}
+	checkBound()
+	// Simulate an Opener selecting another path and then returning.
+	p := newPair(t, queryNode(t, echo{}))
+	guest.cl.c = p.cl.c
+	if _, err := guest.cl.Query(ctx, "echo", args); err != nil {
+		t.Fatal(err)
+	}
+	guest.cl.c = guest.guest
+	checkBound()
+}
+
+func TestRememberFrameOnlyCountsLiveLinks(t *testing.T) {
+	cl := &Client{frames: make(map[<-chan struct{}]int)}
+	closed := make(chan struct{})
+	close(closed)
+	must(cl.rememberFrame(closed, 65536))
+	if len(cl.frames) != 0 {
+		t.Fatal("closed link took a slot")
+	}
+	first := make(chan struct{})
+	must(cl.rememberFrame(first, 65536))
+	for range 63 {
+		must(cl.rememberFrame(make(chan struct{}), 65536))
+	}
+	must(cl.rememberFrame(closed, 65536))
+	next := make(chan struct{})
+	if err := cl.rememberFrame(next, 65536); !errors.Is(err, ErrFull) {
+		t.Fatalf("65th live link: got %v, want ErrFull", err)
+	}
+	close(first)
+	must(cl.rememberFrame(next, 65536))
+	if cl.frames[first] != 0 || cl.frames[next] != 65536 || len(cl.frames) != 64 {
+		t.Fatal("new link did not replace the closed link")
 	}
 }
 

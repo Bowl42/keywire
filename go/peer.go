@@ -36,6 +36,10 @@ type Stream struct {
 // Peer is the device at the other end.
 func (s *Stream) Peer() Peer { return s.peer }
 
+// ConnDone is shared by streams on the same connection and closes when
+// that connection ends, even if this stream has already ended.
+func (s *Stream) ConnDone() <-chan struct{} { return s.conn.Done() }
+
 // Read reads data from the peer. It returns io.EOF once the peer has
 // closed its side, a *ResetError once either side reset the stream,
 // ErrStreamClosed after Close, and os.ErrDeadlineExceeded past the read

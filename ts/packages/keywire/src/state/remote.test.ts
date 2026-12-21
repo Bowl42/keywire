@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { KeywireError } from "../errors.ts";
 import type { ExtensionLink } from "../extension.ts";
 import {
@@ -961,14 +961,145 @@ describe("Remotes", () => {
     d.state.node(new Uint8Array(32).fill(2));
   });
 
-  test("a Node whose frame bound exceeds this device's is not followed", async () => {
+  test("an incompatible Info closes the Remote and releases queued work", async () => {
     const node = new TestNode();
-    node.frameBound = 1 << 30;
+    const d = await client();
+    node.frameBound = d.state.settings.frameBound + 1;
+    const r = d.state.node(node.key);
+    const pending = expect(r.command("put")).rejects.toBeInstanceOf(Stopped);
+    const seen: unknown[] = [];
+    r.watch((state) => {
+      if (state === "closed") seen.push(r.error);
+    });
+    node.link(d.ext);
+    await pending;
+    expect(r.error).toBeInstanceOf(InvalidExchange);
+    expect(seen).toEqual([r.error]);
+    node.frameBound--;
+    const replacement = d.state.node(node.key);
+    await expect.poll(() => replacement.state).toBe("connected");
+  });
+
+  test("a truncated Info retries on the same link", async () => {
+    const node = new TestNode();
+    const d = await client();
+    const r = d.state.node(node.key);
+    const serve = vi.spyOn(node, "serve").mockImplementationOnce(async (stream) => {
+      await stream.read();
+      await stream.write(new Uint8Array([0x80]));
+      await stream.closeWrite();
+    });
+    node.link(d.ext);
+    await expect.poll(() => r.state, { timeout: 5000 }).toBe("connected");
+    expect(serve).toHaveBeenCalledTimes(2);
+  });
+
+  test("a frame bound below the minimum closes the Remote", async () => {
+    const node = new TestNode();
+    node.frameBound = 65535;
     const d = await client();
     const r = d.state.node(node.key);
     node.link(d.ext);
-    await new Promise((res) => setTimeout(res, 50));
-    expect(r.state).toBe("waiting");
+    await expect.poll(() => r.state).toBe("closed");
+    expect(r.error).toBeInstanceOf(InvalidExchange);
+  });
+
+  test("invalid Info on a second link leaves the current link usable", async () => {
+    const { node, d, r } = await setup();
+    const other = new TestNode();
+    other.frameBound = 65535;
+    other.link(d.ext);
+    await expect.poll(() => other.served.length).toBe(1);
+    expect(await r.query("upper", text.encode("x"))).toEqual(text.encode("X"));
+    expect(node.served.at(-1)?.request).toBe("query");
+    expect(r.error).toBeUndefined();
+  });
+
+  test("a new adoption cancels the superseded version retry", async () => {
+    const d = await client();
+    const first = new TestNode();
+    first.refuseVersion = true;
+    const r = d.state.node(first.key);
+    const refused = Promise.withResolvers<void>();
+    const connected = Promise.withResolvers<void>();
+    const stop = r.watch((state) => {
+      if (r.versionFailure()) refused.resolve();
+      if (state === "connected") connected.resolve();
+    });
+    vi.useFakeTimers();
+    try {
+      first.link(d.ext);
+      await refused.promise;
+      expect(r.error).toMatchObject({ code: "version" });
+      const second = new TestNode();
+      second.link({
+        connected(link) {
+          // Count only the handoff, between the two transports' own timers.
+          const before = vi.getTimerCount();
+          r.linked(link);
+          expect(vi.getTimerCount()).toBe(before - 1);
+        },
+      });
+      await connected.promise;
+      expect(r.state).toBe("connected");
+      expect(r.error).toBeUndefined();
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
+  test("a query obeys the current link's smaller frame bound", async () => {
+    const node = new TestNode();
+    node.frameBound = 65536;
+    const d = await client();
+    const remote = d.state.node(node.key);
+    node.link(d.ext);
+    await expect.poll(() => remote.state).toBe("connected");
+    await expect(remote.query("upper", new Uint8Array(65536))).rejects.toThrow(InvalidExchange);
+    expect(remote.state).toBe("connected");
+  });
+
+  test("a queued query keeps its link's bound during fallback until Info succeeds", async () => {
+    const first = new TestNode();
+    first.frameBound = 65536;
+    first.queries.set("echo", async () => text.encode("ok"));
+    const d = await client();
+    const r = d.state.node(first.key);
+    first.link(d.ext);
+    const { link, info } = (await r.nextLink())!;
+    expect(info.frameBound).toBe(65536);
+
+    // Hold the only slot after the gate learns a second stream is refused.
+    const hold = await link.gate.wait(false);
+    (await link.gate.wait(false)).refused();
+    const args = new Uint8Array(65536);
+    const queued = expect(r.query("echo", args)).rejects.toThrow(InvalidExchange);
+    await expect.poll(() => link.gate.waiting).toBe(1);
+    const second = new TestNode();
+    const drop = second.link(d.ext);
+    await expect.poll(() => r.info()?.frameBound).toBe(second.frameBound);
+    first.frameBound = 131072;
+    drop();
+    await expect.poll(() => link.gate.waiting).toBe(2);
+    hold.release();
+    await queued;
+    await expect.poll(() => r.info()?.frameBound).toBe(first.frameBound);
+    expect(first.served.map((s) => s.request)).toEqual(["info", "info"]);
+    expect(await r.query("echo", args)).toEqual(text.encode("ok"));
+  });
+
+  test("a guest reports the incompatible frame bound once and closes", async () => {
+    const node = new TestNode();
+    node.frameBound = 1_131_867;
+    const d = await client();
+    const errors: unknown[] = [];
+    const remote = d.state.guest(async () => node.guestConn(), {
+      onError: (error) => errors.push(error),
+    });
+    await expect.poll(() => remote.state).toBe("closed");
+    expect(remote.error).toBeInstanceOf(InvalidExchange);
+    expect(errors).toEqual([remote.error]);
   });
 
   test("closing the State closes its Remotes", async () => {
