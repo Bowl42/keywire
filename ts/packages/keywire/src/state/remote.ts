@@ -324,7 +324,7 @@ export interface Channel {
 // Link is one connection to the Node a Remote speaks over.
 interface Link {
   peer: Uint8Array;
-  frameBound?: number;
+  frameBound?: number | undefined;
   open(options?: StreamOptions): Stream;
   // gate schedules the streams opened on the link (StreamGate).
   gate: StreamGate;
@@ -516,7 +516,7 @@ export class Remote {
   #error: unknown;
   #closed = false;
   #link: Link | undefined;
-  #pending: Link | undefined;
+  #pending: { link: Link } | undefined;
   #info: NodeInfo | undefined;
   #ext = new Map<ExtensionLink, Link>();
   #guest: GuestConn | undefined;
@@ -694,7 +694,10 @@ export class Remote {
 
   #drop(link: Link): void {
     link.gate.close();
-    if (this.#pending === link) this.#pending = undefined;
+    if (this.#pending?.link === link) {
+      this.#pending = undefined;
+      this.#wake?.();
+    }
     if (this.#link === link) {
       this.#link = undefined;
       this.#info = undefined;
@@ -704,14 +707,18 @@ export class Remote {
 
   // #adopt asks the Node of itself on link, then makes it the current one.
   #adopt(link: Link): void {
-    this.#pending = link;
+    this.#wake?.();
+    link.frameBound = undefined;
+    // A superseded link can be selected again before its old Info settles.
+    const adoption = { link };
+    this.#pending = adoption;
     void (async () => {
       let delay = this.#backoff.minMs;
       for (;;) {
-        if (this.#closed || this.#pending !== link) return;
+        if (this.#closed || this.#pending !== adoption) return;
         try {
           const info = await askInfo(link, this.#s);
-          if (this.#closed || this.#pending !== link) return;
+          if (this.#closed || this.#pending !== adoption) return;
           this.#pending = undefined;
           link.frameBound = info.frameBound;
           this.#link = link;
@@ -719,7 +726,7 @@ export class Remote {
           if (this.versionFailure()) this.#error = undefined;
           break;
         } catch (e) {
-          if (this.#closed || this.#pending !== link) return;
+          if (this.#closed || this.#pending !== adoption) return;
           if (e instanceof InvalidExchange && !(e instanceof IncompleteExchange)) {
             this.#pending = undefined;
             if (this.#current()) return;
@@ -734,10 +741,11 @@ export class Remote {
             this.#error = e;
             this.#changed(true);
             for (const w of [...this.#waiters]) w(undefined);
+            if (this.#pending !== adoption) return;
             if (this.#connect) {
               this.#report(e);
               // A guest dials again, on its backoff.
-              if (this.#pending === link) this.#pending = undefined;
+              if (this.#pending === adoption) this.#pending = undefined;
               this.#guest?.close();
               return;
             }
@@ -1257,8 +1265,9 @@ export class Remote {
     this.#usableTimer = undefined;
     for (const s of [...this.#subs]) s.close();
     for (const link of this.#ext.values()) link.gate.close();
+    this.#ext.clear();
     this.#link?.gate.close();
-    this.#pending?.gate.close();
+    this.#pending?.link.gate.close();
     const stopped = new Stopped("the Remote is closed");
     for (const b of [...this.#blobs]) b.stop(stopped);
     this.#blobs.clear();

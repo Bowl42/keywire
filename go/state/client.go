@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	keywire "github.com/Bowl42/keywire/go"
@@ -62,6 +63,9 @@ type Client struct {
 	frame    int
 	dec      *statewire.Decoder
 	timeout  time.Duration
+
+	mu     sync.Mutex
+	frames map[<-chan struct{}]int
 }
 
 // NewClient is a Client opening its streams with c: ForPeer for a device of
@@ -88,7 +92,8 @@ func NewClient(c Opener, o ClientOptions) (*Client, error) {
 		return nil, err
 	}
 	return &Client{observer: o.Observer, batch: observe.Wants(o.Observer, "state.batch"), c: c, service: o.Service, limits: l, frame: frame, timeout: o.RequestTimeout,
-		dec: statewire.NewDecoder(statewire.Counts{PageEntries: l.PageEntries, MaxCollections: l.MaxCollections})}, nil
+		frames: make(map[<-chan struct{}]int),
+		dec:    statewire.NewDecoder(statewire.Counts{PageEntries: l.PageEntries, MaxCollections: l.MaxCollections})}, nil
 }
 
 // open opens a stream and sends req on it.
@@ -110,7 +115,13 @@ func (cl *Client) open(ctx context.Context, req *statepb.Envelope) (*conv, error
 		return nil, err
 	}
 	st.SetWriteCompression(false)
-	x := newConv(st, cl.frame, cl.dec)
+	cl.mu.Lock()
+	bound := cl.frames[st.ConnDone()]
+	cl.mu.Unlock()
+	if bound == 0 {
+		bound = cl.frame
+	}
+	x := newConv(st, bound, cl.dec)
 	if cl.observer != nil {
 		if report, ok := ctx.Value(requestObservationKey{}).(*requestObservation); ok {
 			report.stream(st)
@@ -184,10 +195,10 @@ func checkAnswer(code, message string) error {
 }
 
 // ask sends req on a stream of its own and returns the answer.
-func (cl *Client) ask(ctx context.Context, req *statepb.Envelope) (*statepb.Envelope, error) {
+func (cl *Client) ask(ctx context.Context, req *statepb.Envelope) (*statepb.Envelope, <-chan struct{}, error) {
 	x, err := cl.open(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer x.st.Reset(keywire.CodeCancel)
 	defer context.AfterFunc(ctx, func() { x.st.Reset(keywire.CodeCancel) })()
@@ -195,13 +206,33 @@ func (cl *Client) ask(ctx context.Context, req *statepb.Envelope) (*statepb.Enve
 	if err != nil && ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	return env, err
+	return env, x.st.ConnDone(), err
+}
+
+// A custom Opener can rotate through arbitrarily many live connections.
+// Never evict a limit while its connection could be selected again.
+func (cl *Client) rememberFrame(done <-chan struct{}, bound int) error {
+	const maxLinks = 64
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	for link := range cl.frames {
+		select {
+		case <-link:
+			delete(cl.frames, link)
+		default:
+		}
+	}
+	if len(cl.frames) == maxLinks && cl.frames[done] == 0 {
+		return ErrFull
+	}
+	cl.frames[done] = bound
+	return nil
 }
 
 var errUnexpected = fmt.Errorf("%w: an unexpected answer", ErrInvalidExchange)
 
 func (cl *Client) observedInfo(ctx context.Context) (Info, error) {
-	env, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_Info{Info: &statepb.InfoRequest{}}})
+	env, done, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_Info{Info: &statepb.InfoRequest{}}})
 	if err != nil {
 		return Info{}, err
 	}
@@ -211,6 +242,9 @@ func (cl *Client) observedInfo(ctx context.Context) (Info, error) {
 	}
 	if m.GetFrameBound() > uint64(cl.frame) {
 		return Info{}, fmt.Errorf("%w: the Node's frame bound %d exceeds this client's %d", ErrInvalidExchange, m.GetFrameBound(), cl.frame)
+	}
+	if err := cl.rememberFrame(done, int(m.GetFrameBound())); err != nil {
+		return Info{}, err
 	}
 	return Info{
 		Version: m.GetVersions()[0], FrameBound: int(m.GetFrameBound()), OutcomeEpoch: [16]byte(m.GetOutcomeEpoch()),
@@ -269,7 +303,7 @@ func (cl *Client) observedCommand(ctx context.Context, id [16]byte, name string,
 }
 
 func (cl *Client) observedOutcome(ctx context.Context, id [16]byte) (OutcomeStatus, []byte, error) {
-	env, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_ReadOutcome{ReadOutcome: &statepb.ReadOutcome{Id: id[:]}}})
+	env, _, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_ReadOutcome{ReadOutcome: &statepb.ReadOutcome{Id: id[:]}}})
 	if err != nil {
 		return OutcomeStatus{}, nil, err
 	}
@@ -316,7 +350,7 @@ func (cl *Client) observedOutcome(ctx context.Context, id [16]byte) (OutcomeStat
 }
 
 func (cl *Client) observedQuery(ctx context.Context, name string, args []byte) ([]byte, error) {
-	env, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_Query{Query: &statepb.Query{Name: name, Args: args}}})
+	env, _, err := cl.ask(ctx, &statepb.Envelope{Body: &statepb.Envelope_Query{Query: &statepb.Query{Name: name, Args: args}}})
 	if err != nil {
 		return nil, err
 	}

@@ -10,6 +10,7 @@ import (
 
 	keywire "github.com/Bowl42/keywire/go"
 	"github.com/Bowl42/keywire/go/internal/statepb"
+	"github.com/Bowl42/keywire/go/internal/statewire"
 )
 
 type peerQuery func(keywire.Peer, []byte) ([]byte, error)
@@ -181,6 +182,34 @@ func TestInfoRejectsImpossibleFrameBound(t *testing.T) {
 	if _, err := pair.cl.Info(testCtx(t)); !errors.Is(err, ErrInvalidExchange) {
 		t.Fatalf("impossible frame bound: %v", err)
 	}
+}
+
+func TestInfoBoundsOnlyItsConnection(t *testing.T) {
+	node := openState(t, Options{})
+	node.frame = 65536
+	must(node.HandleQuery("echo", echo{}, Guests))
+	guest := newGuestWorld(t, node)
+	ctx := testCtx(t)
+	info, err := guest.cl.Info(ctx)
+	if err != nil || info.FrameBound != 65536 {
+		t.Fatalf("Info: bound %d, error %v", info.FrameBound, err)
+	}
+	args := make([]byte, 65536)
+	checkBound := func() {
+		t.Helper()
+		if _, err := guest.cl.Query(ctx, "echo", args); !errors.Is(err, statewire.ErrFrame) {
+			t.Fatalf("expected local frame rejection, got %v", err)
+		}
+	}
+	checkBound()
+	// Simulate an Opener selecting another path and then returning.
+	p := newPair(t, queryNode(t, echo{}))
+	guest.cl.c = p.cl.c
+	if _, err := guest.cl.Query(ctx, "echo", args); err != nil {
+		t.Fatal(err)
+	}
+	guest.cl.c = guest.guest
+	checkBound()
 }
 
 func TestInfoTellsTheLimits(t *testing.T) {

@@ -6,7 +6,8 @@ import (
 )
 
 // Info asks the Node of itself. It fails if the Node's frame bound
-// exceeds the Client's.
+// exceeds the Client's. Subsequent requests on the same connection use
+// the advertised bound. Info returns ErrFull past 64 live connections.
 func (cl *Client) Info(ctx context.Context) (result Info, err error) {
 	completed := false
 	if cl.observer != nil {

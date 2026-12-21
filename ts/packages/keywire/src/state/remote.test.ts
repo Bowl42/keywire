@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { KeywireError } from "../errors.ts";
 import type { ExtensionLink } from "../extension.ts";
 import {
@@ -978,6 +978,68 @@ describe("Remotes", () => {
     node.frameBound--;
     const replacement = d.state.node(node.key);
     await expect.poll(() => replacement.state).toBe("connected");
+  });
+
+  test("a truncated Info retries on the same link", async () => {
+    const node = new TestNode();
+    const d = await client();
+    const r = d.state.node(node.key);
+    const serve = vi.spyOn(node, "serve").mockImplementationOnce(async (stream) => {
+      await stream.read();
+      await stream.write(new Uint8Array([0x80]));
+      await stream.closeWrite();
+    });
+    node.link(d.ext);
+    await expect.poll(() => r.state, { timeout: 5000 }).toBe("connected");
+    expect(serve).toHaveBeenCalledTimes(2);
+  });
+
+  test("a frame bound below the minimum closes the Remote", async () => {
+    const node = new TestNode();
+    node.frameBound = 65535;
+    const d = await client();
+    const r = d.state.node(node.key);
+    node.link(d.ext);
+    await expect.poll(() => r.state).toBe("closed");
+    expect(r.error).toBeInstanceOf(InvalidExchange);
+  });
+
+  test("invalid Info on a second link leaves the current link usable", async () => {
+    const { node, d, r } = await setup();
+    const other = new TestNode();
+    other.frameBound = 65535;
+    other.link(d.ext);
+    await expect.poll(() => other.served.length).toBe(1);
+    expect(await r.query("upper", text.encode("x"))).toEqual(text.encode("X"));
+    expect(node.served.at(-1)?.request).toBe("query");
+    expect(r.error).toBeUndefined();
+  });
+
+  test("a new adoption cancels the superseded version retry", async () => {
+    const d = await client();
+    const first = new TestNode();
+    first.refuseVersion = true;
+    const r = d.state.node(first.key);
+    vi.useFakeTimers();
+    try {
+      first.link(d.ext);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(r.error).toMatchObject({ code: "version" });
+      const second = new TestNode();
+      second.link({
+        connected(link) {
+          // Count only the handoff, between the two transports' own timers.
+          const before = vi.getTimerCount();
+          r.linked(link);
+          expect(vi.getTimerCount()).toBe(before - 1);
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(r.state).toBe("connected");
+      expect(r.error).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("a query obeys the current link's smaller frame bound", async () => {
