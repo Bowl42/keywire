@@ -1020,10 +1020,16 @@ describe("Remotes", () => {
     const first = new TestNode();
     first.refuseVersion = true;
     const r = d.state.node(first.key);
+    const refused = Promise.withResolvers<void>();
+    const connected = Promise.withResolvers<void>();
+    const stop = r.watch((state) => {
+      if (r.versionFailure()) refused.resolve();
+      if (state === "connected") connected.resolve();
+    });
     vi.useFakeTimers();
     try {
       first.link(d.ext);
-      await vi.advanceTimersByTimeAsync(0);
+      await refused.promise;
       expect(r.error).toMatchObject({ code: "version" });
       const second = new TestNode();
       second.link({
@@ -1034,10 +1040,11 @@ describe("Remotes", () => {
           expect(vi.getTimerCount()).toBe(before - 1);
         },
       });
-      await vi.advanceTimersByTimeAsync(0);
+      await connected.promise;
       expect(r.state).toBe("connected");
       expect(r.error).toBeUndefined();
     } finally {
+      stop();
       vi.useRealTimers();
     }
   });
