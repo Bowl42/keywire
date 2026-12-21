@@ -686,10 +686,9 @@ func (p *Plugin) commit(ents []*pb.Entry) bool {
 	return p.running()
 }
 
-// applyConfChange applies a committed configuration change, which names
-// the role and Node of each member it adds and preserves existing raft
-// id bindings and this member's own pair: one that does not, written by
-// no leader of this plugin, stops it before raft applies or persists it.
+// applyConfChange validates a committed change before raft applies it
+// or the plugin persists configuration metadata. The log entry and hard
+// state are already durable, so replay rejects an invalid change again.
 func (p *Plugin) applyConfChange(e *pb.Entry) error {
 	cc := &pb.ConfChangeV2{}
 	if e.GetType() != pb.EntryConfChangeV2 || proto.Unmarshal(e.GetData(), cc) != nil {

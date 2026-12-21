@@ -25,6 +25,38 @@ func raftFrom(t *testing.T, b *Node, m *pb.Message) []byte {
 	return envelope(kindRaft, append(env, body...))
 }
 
+// Demoting and then removing each peer in one joint change would leave
+// both voting in the outgoing quorum but recorded as learners.
+func TestDuplicateRaftIDsCannotGrantFreshness(t *testing.T) {
+	n := newNet(t, nodeA, nodeB, laptop)
+	n.form(voter(nodeA), voter(nodeB), voter(laptop))
+	b := n.nodes[nodeB]
+	if b.Fresh() {
+		t.Fatal("fresh before receiving a stamp")
+	}
+	cc := &pb.ConfChangeV2{}
+	for _, id := range []uint64{nodeA, laptop} {
+		cc.Changes = append(cc.Changes,
+			&pb.ConfChangeSingle{Type: pb.ConfChangeAddLearnerNode.Enum(), NodeId: new(id)},
+			&pb.ConfChangeSingle{Type: pb.ConfChangeRemoveNode.Enum(), NodeId: new(id)})
+		cc.Context = binary.BigEndian.AppendUint64(append(cc.Context, byte(consensus.Learner)), id)
+		cc.Context = binary.BigEndian.AppendUint64(append(cc.Context, 0), id)
+	}
+	data, err := proto.Marshal(cc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	term, index := b.Status().Term+1, b.Applied()+1
+	b.Recv(nodeA, raftFrom(t, b, &pb.Message{
+		Type: pb.MsgApp.Enum(), From: new(nodeA), To: new(nodeB), Term: new(term), Commit: new(index),
+		Entries: []*pb.Entry{{Index: new(index), Term: new(term), Type: pb.EntryConfChangeV2.Enum(), Data: data}},
+	}))
+	age, ok := b.StampAge()
+	if fresh := b.Fresh(); fresh || ok || !b.Stopped() {
+		t.Fatalf("fresh=%v stamp=(%v,%v) stopped=%v members=%v", fresh, age, ok, b.Stopped(), b.Members())
+	}
+}
+
 func heartbeat(from, to, term uint64) *pb.Message {
 	return &pb.Message{Type: pb.MsgHeartbeat.Enum(), From: new(from), To: new(to), Term: new(term)}
 }

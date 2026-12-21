@@ -279,6 +279,9 @@ func TestCommittedConfChangeAcceptsLegitimateChanges(t *testing.T) {
 	if !k.p.joint() || !k.p.st.conf.GetAutoLeave() {
 		t.Fatal("restaging did not enter an auto-leave configuration")
 	}
+	if _, bound := k.p.st.nodes[40]; bound || k.p.st.nodes[41] != 4 || k.p.st.roles[41] != consensus.Learner {
+		t.Fatalf("wrong learner bindings during joint restaging: %v", k.p.Members())
+	}
 	step("leave joint after restage", &pb.ConfChangeV2{})
 	if k.p.joint() || k.p.st.conf.GetAutoLeave() || k.p.st.confIndex != idx {
 		t.Fatalf("auto-leave did not complete at %d: %v", idx, k.p.st.conf)

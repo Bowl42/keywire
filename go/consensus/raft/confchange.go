@@ -66,6 +66,11 @@ func (p *Plugin) Change(cs []consensus.Change) error {
 		cc.Changes = append(cc.Changes, &pb.ConfChangeSingle{Type: typ.Enum(), NodeId: new(id)})
 		cc.Context = binary.BigEndian.AppendUint64(append(cc.Context, byte(c.Role)), c.Node)
 	}
+	// A sole voter can commit this entry before Change returns. Reject
+	// invalid batches before they can reach the log.
+	if err := p.validateConfChange(cc); err != nil {
+		return err
+	}
 	if err := p.rn.ProposeConfChange(cc); err != nil {
 		return p.dropped(err)
 	}
@@ -118,13 +123,18 @@ func (p *Plugin) validateConfChange(cc *pb.ConfChangeV2) error {
 	if len(ctx) != 9*len(cc.GetChanges()) {
 		return errChangeContext
 	}
+	// Raft applies operations in order, but applyRoles reads the final
+	// configuration. A demotion followed by removal would mislabel an
+	// outgoing voter as a learner. Restaging uses two distinct raft ids.
 	removed := map[uint64]bool{}
 	for _, c := range cc.GetChanges() {
-		if c.GetType() == pb.ConfChangeRemoveNode {
-			removed[c.GetNodeId()] = true
+		id := c.GetNodeId()
+		if _, seen := removed[id]; seen {
+			return consensus.ErrRaftIDBound
 		}
+		removed[id] = c.GetType() == pb.ConfChangeRemoveNode
 	}
-	byRaft, byNode := map[uint64]uint64{}, map[uint64]uint64{}
+	byNode := map[uint64]bool{}
 	for i, c := range cc.GetChanges() {
 		if c.GetType() == pb.ConfChangeRemoveNode {
 			continue
@@ -152,16 +162,13 @@ func (p *Plugin) validateConfChange(cc *pb.ConfChangeV2) error {
 		if bound, ok := p.st.nodes[id]; ok && bound != node {
 			return consensus.ErrRaftIDBound
 		}
-		if prev, ok := byRaft[id]; ok && prev != node {
-			return consensus.ErrRaftIDBound
-		}
-		if prev, ok := byNode[node]; ok && prev != id {
+		if byNode[node] {
 			return consensus.ErrRaftIDBound
 		}
 		if cur, ok := p.raftID(node); ok && cur != id && (!removed[cur] || p.st.roles[cur].Votes()) {
 			return consensus.ErrRaftIDBound
 		}
-		byRaft[id], byNode[node] = node, id
+		byNode[node] = true
 	}
 	return validateTransition(p.st.conf, cc)
 }

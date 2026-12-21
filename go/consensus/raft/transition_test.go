@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"encoding/binary"
 	"maps"
 	"slices"
 	"testing"
@@ -66,6 +67,15 @@ func TestCommittedConfChangeRefusesInvalidTransitions(t *testing.T) {
 		),
 	}
 
+	duplicate := &pb.ConfChangeV2{}
+	for _, m := range []consensus.Member{threeVoters[0], threeVoters[2]} {
+		duplicate.Changes = append(duplicate.Changes,
+			&pb.ConfChangeSingle{Type: pb.ConfChangeAddLearnerNode.Enum(), NodeId: new(m.Raft)},
+			&pb.ConfChangeSingle{Type: pb.ConfChangeRemoveNode.Enum(), NodeId: new(m.Raft)})
+		duplicate.Context = binary.BigEndian.AppendUint64(append(duplicate.Context, byte(consensus.Learner)), m.ID)
+		duplicate.Context = binary.BigEndian.AppendUint64(append(duplicate.Context, 0), m.ID)
+	}
+
 	for _, tc := range []struct {
 		name      string
 		members   []consensus.Member
@@ -74,6 +84,12 @@ func TestCommittedConfChangeRefusesInvalidTransitions(t *testing.T) {
 		forgedCC  *pb.ConfChangeV2
 		wantJoint bool
 	}{
+		{
+			name:     "demote and remove the same outgoing voters",
+			members:  threeVoters,
+			self:     2,
+			forgedCC: duplicate,
+		},
 		{
 			name:     "empty LeaveJoint outside joint",
 			members:  threeVoters,
