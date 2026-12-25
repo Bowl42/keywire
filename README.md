@@ -1,7 +1,9 @@
 # keywire
 
-> Earlier Git tags and Go module versions are obsolete. Use v0.8.0 or later.
-> The npm packages remain at 0.7.11 pending a separate release.
+> These names start with 0.10.0. Up to 0.9.2 the Go modules are
+> `github.com/Bowl42/keywire/...` and the npm packages `@bowl42/keywire` and
+> `@bowl42/keywire-relay-cloudflare`. The [changelog](CHANGELOG.md) says what
+> to change.
 
 End-to-end encrypted transport between your own devices. Keys are identity:
 no accounts, no required server; direct paths first, relay as fallback.
@@ -77,8 +79,8 @@ and keywire has not had an independent security audit (see
 Go (1.27 or later):
 
 ```sh
-go get github.com/openvandra/keywire/go@v0.3.1
-go get github.com/openvandra/keywire/go/state/sqlitestore@v0.3.1   # optional SQLite store
+go get github.com/openvandra/keywire/go@latest
+go get github.com/openvandra/keywire/go/state/sqlitestore@latest   # optional SQLite store
 ```
 
 TypeScript, from npm:

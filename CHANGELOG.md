@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.10.0
+
+- keywire is now at `github.com/openvandra/keywire`, and its packages have
+  new names:
+
+  | Up to 0.9.2 | From 0.10.0 |
+  | --- | --- |
+  | `github.com/Bowl42/keywire/go` | `github.com/openvandra/keywire/go` |
+  | `github.com/Bowl42/keywire/go/state/sqlitestore` | `github.com/openvandra/keywire/go/state/sqlitestore` |
+  | `github.com/Bowl42/keywire/go/otel` | `github.com/openvandra/keywire/go/otel` |
+  | `@bowl42/keywire` | `@openvandra/keywire` |
+  | `@bowl42/keywire-relay-cloudflare` | `@openvandra/keywire-relay-cloudflare` |
+
+  Devices on 0.10.0 and 0.9.2 talk to each other, and stored data stays as
+  it is.
+  - Go: change every module, and every dependency that uses keywire, at
+    once. A program with both names in it panics as it starts, as both
+    register the same protobuf files; `go mod graph` shows whether the old
+    name is still there.
+  - npm: change both packages at once and remove the old ones. With two
+    copies installed, `instanceof` on keywire's errors and classes, and
+    `isKeywireError`, fail across them.
+  - OpenTelemetry: the instrumentation scope is now
+    `github.com/openvandra/keywire/go/otel`. Update what filters on it.
+- New Go packages under `go/consensus` keep a replicated state machine
+  among a network's owner devices: `consensus/raft` orders entries with etcd
+  raft and a local write-ahead log, `consensus/group` applies them to the
+  application's machine, and `consensus/groupnet` carries them over a keywire
+  extension. Nothing uses them unless the application does. See
+  [go/consensus](go/consensus/README.md). The Go module now requires
+  `go.etcd.io/raft/v3`.
+- A Remote (TypeScript) whose Node answers with a frame bound this device
+  cannot take now closes, with `error` set to `InvalidExchange`, unless
+  another link already serves it; it waited without saying why before. A
+  guest's `onError` is told too. An answer cut short is still retried.
+- State clients in Go and TypeScript hold each request to the frame bound of
+  the link it goes out on, so one too large for that Node fails on its own
+  and leaves the connection up. A bound below 65536 is refused.
+
 ## 0.9.2
 
 - Same contents as 0.9.1, published again under a new number: the
