@@ -21,12 +21,17 @@
   change any more, a revoke included. A roster stored with more still opens,
   and takes revokes and removals.
 - `Roster.RemoveOwner` copies only what the removed owner signed itself, and
-  what an owner it added signed stays as it is. An owner that signed as much
-  as a roster holds can be removed, and a removal, a retirement or a sync of
-  more than 512 records is merged as one.
+  what an owner it added signed stays as it is. A removal, a retirement or a
+  sync of more than 512 records is merged as one, so an owner that signed
+  all 256 members and 256 services can be removed. A roster filled to its
+  2048 records may still refuse the removal of the owner whose key filled
+  it. If an owner it added signed most of them, remove that one first. If
+  they are owner-removes, some 2000 of made-up keys, nothing makes room
+  again: the Network is lost.
 - In a roster sync that passes a limit, owner-adds, removals and revokes are
-  merged before the rest, so that a flood of members or services no longer
-  holds a revoke off.
+  merged before the rest, so that members or services past the limit of 256
+  no longer hold a revoke off. A roster already filled to its 2048 records,
+  with expired member records for one, still takes no revoke.
 
 ## 0.10.0
 

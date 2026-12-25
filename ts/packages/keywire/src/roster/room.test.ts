@@ -49,9 +49,10 @@ const id = (kind: number, i: number, length = 32) => {
   b.set([kind, i >> 8, i & 255]);
   return b;
 };
-const owner = (n: Name) =>
-  record(network, seeds.a, {
+const owner = (n: Name, signer: Name = "a", seq = now - 1000) =>
+  record(network, seeds[signer], {
     kind: RecordKind.OWNER_ADD,
+    seq: BigInt(seq),
     subjectSigningKey: ed25519.getPublicKey(seeds[n]),
     subjectNoiseKey: ed25519.getPublicKey(seeds[n]),
     nodeId: nodeIds[n],
@@ -75,14 +76,16 @@ const service = (signer: Name, kind: number, i: number, f: Fields = {}) =>
     name: "Files",
     app: "example.files",
   });
-const member = (signer: Name, kind: number, i: number) =>
+const member = (signer: Name, kind: number, i: number, f: Fields = {}) =>
   record(network, seeds[signer], {
     kind: RecordKind.MEMBER,
-    seq: BigInt(now),
+    seq: BigInt(f.seq ?? now),
     subjectNoiseKey: id(kind, i),
-    expiresMs: BigInt(now + 10 * day),
+    expiresMs: BigInt(f.expires ?? now + 10 * day),
     name: "Phone",
   });
+const revoke = (noise: Uint8Array) =>
+  record(network, seeds.a, { kind: RecordKind.REVOKE, subjectNoiseKey: noise });
 
 // lapsed is a service record that expired long ago and that retention drops
 // after dropped.
@@ -133,16 +136,12 @@ describe.each<[string, "member" | "service", (i: number) => Uint8Array[]]>([
     const envs = [...owners, ...grants.slice(0, limit).flat()];
     const { records } = merge([], network, envs, now).next!;
     for (const at of [dropped - 1, dropped, dropped + 1]) {
-      const revoke = record(network, seeds.a, {
-        kind: RecordKind.REVOKE,
-        subjectNoiseKey: bytes(70),
-      });
       const check = ({ result, next }: { result: { error?: string }; next?: State }) => {
         expect(result.error).toBeUndefined();
         expect(admitted(next!.projection, role, at)).toBeLessThanOrEqual(limit);
         return next!;
       };
-      check(merge(records, network, [revoke], at));
+      check(merge(records, network, [revoke(bytes(70))], at));
       // Removed without copies, b leaves the records of c it hid.
       const left = check(merge(records, network, [removal], at));
       expect(left.projection.owners).toHaveLength(2);
@@ -156,21 +155,85 @@ describe.each<[string, "member" | "service", (i: number) => Uint8Array[]]>([
   });
 });
 
-test("a roster stored with more members than a merge takes stays open", { timeout: 60_000 }, () => {
-  const members = Array.from({ length: maxMembers + 2 }, (_, i) => member("b", 80, i));
-  const s = Roster.open(network, [...owners, ...members], now);
-  expect(s.members(now)).toHaveLength(maxMembers + 2);
-  expect(s.apply([member("a", 81, 0)], now).error).toBe("limit");
-  // A member granted anew takes no more room, nor does a service any of it.
-  expect(s.apply([member("a", 80, 0), service("a", 50, 0)], now).error).toBeUndefined();
-  const revoke = record(network, seeds.a, {
-    kind: RecordKind.REVOKE,
-    subjectNoiseKey: id(80, 0),
+describe.each([
+  {
+    role: "members",
+    limit: maxMembers,
+    grant: (signer: Name, i: number, f?: Fields) => member(signer, 80, i, f),
+    other: service("a", 50, 0),
+    noise: (i: number) => id(80, i),
+    count: (s: Roster, at: number) => s.members(at).length,
+  },
+  {
+    role: "services",
+    limit: maxServices,
+    grant: (signer: Name, i: number, f?: Fields) => service(signer, 50, i, f),
+    other: member("a", 80, 0),
+    noise: (i: number) => id(51, i),
+    count: (s: Roster, at: number) => s.services(at).length,
+  },
+])("more $role than a merge takes", ({ limit, grant, other, noise, count }) => {
+  // What a roster that lists n at now, more than a merge takes, still
+  // merges: what takes a key away and what adds none, but not one more.
+  const staysOpen = (s: Roster, n: number) => {
+    expect(count(s, now)).toBe(n);
+    expect(s.apply([grant("a", n)], now).error).toBe("limit");
+    // One granted anew takes no more room, nor does the other role any of it.
+    expect(s.apply([grant("a", 0), other], now).error).toBeUndefined();
+    expect(count(s, now)).toBe(n);
+    expect(s.apply([revoke(noise(0))], now).error).toBeUndefined();
+    expect(count(s, now)).toBe(n - 1);
+    expect(s.apply([grant("a", n)], now).error).toBe("limit");
+    expect(count(Roster.open(network, s.records(), now), now)).toBe(n - 1);
+    // Without copies, what b signed goes with it.
+    expect(s.apply([removal], now).error).toBeUndefined();
+    expect(s.owners()).toHaveLength(2);
+    expect(count(s, now)).toBe(0);
+  };
+
+  test("stay open where they were stored", { timeout: 60_000 }, () => {
+    const grants = Array.from({ length: limit + 2 }, (_, i) => grant("b", i));
+    staysOpen(Roster.open(network, [...owners, ...grants], now), limit + 2);
   });
-  expect(s.apply([revoke], now).error).toBeUndefined();
-  expect(s.members(now)).toHaveLength(maxMembers + 1);
-  expect(s.apply([removal], now).error).toBeUndefined();
-  expect(s.members(now)).toEqual([]);
+
+  // As many as a merge takes expire, and as many more are granted; then the
+  // clock is set back to before the first expired, and all count again.
+  test("stay open after the clock is set back", { timeout: 60_000 }, () => {
+    const s = Roster.open(network, owners, now);
+    for (const [half, at] of [now, now + 2 * hour].entries()) {
+      const grants = Array.from({ length: limit }, (_, i) =>
+        grant("b", half * limit + i, { expires: at + hour }),
+      );
+      expect(s.apply(grants, at).error).toBeUndefined();
+      expect(count(s, at)).toBe(limit);
+    }
+    const reopened = Roster.open(network, s.records(), now);
+    staysOpen(s, 2 * limit);
+    staysOpen(reopened, 2 * limit);
+  });
+
+  // An owner that lost its standing with the one that added it, and was not
+  // removed itself, brings back what it signed as it is added again: past
+  // the limit, its owner-add is what is refused.
+  test("refuse the owner that brings them back", { timeout: 60_000 }, () => {
+    const s = Roster.open(network, [owner("a"), owner("b"), owner("c", "b")], now);
+    const apply = (...envs: Uint8Array[]) => s.apply(envs, now).error;
+    expect(apply(grant("c", limit), grant("c", limit + 1))).toBeUndefined();
+    expect(count(s, now)).toBe(2);
+    expect(apply(removal)).toBeUndefined();
+    expect(s.owners()).toHaveLength(1);
+    expect(count(s, now)).toBe(0);
+    const grants = Array.from({ length: limit - 1 }, (_, i) => grant("a", i));
+    expect(apply(...grants)).toBeUndefined();
+    const back = owner("c", "a", now);
+    expect(apply(back)).toBe("limit");
+    expect(s.owners()).toHaveLength(1);
+    expect(count(s, now)).toBe(limit - 1);
+    expect(apply(revoke(noise(limit)))).toBeUndefined();
+    expect(apply(back)).toBeUndefined();
+    expect(s.owners()).toHaveLength(2);
+    expect(count(s, now)).toBe(limit);
+  });
 });
 
 test("together within together tells the watchers once, after the outer one", () => {

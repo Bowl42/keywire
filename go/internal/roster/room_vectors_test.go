@@ -100,7 +100,7 @@ func roomVectors(t *testing.T) roomFile {
 	free(serviceKind, "service-with-the-key-of-an-owner", grant(b, serviceKind, c, noise(files)))
 	free(serviceKind, "service-with-the-key-of-a-removed-owner", grant(b, serviceKind, removed, noise(files)))
 	free(serviceKind, "service-signed-without-standing", grant(inactive, serviceKind, files, nil))
-	free(serviceKind, "member", grant(b, memberKind, phone, nil))
+	free(serviceKind, "member-beside-services", grant(b, memberKind, phone, nil))
 
 	takes(memberKind, "member", grant(b, memberKind, phone, nil))
 	takes(memberKind, "member-of-two-owners", grant(b, memberKind, phone, nil), grant(c, memberKind, phone, nil))
@@ -136,7 +136,12 @@ func testRoomVectors(t *testing.T) {
 	if len(base.Services(now)) != MaxServices-1 || len(base.Members(now)) != MaxMembers-1 {
 		t.Fatalf("%d services and %d members", len(base.Services(now)), len(base.Members(now)))
 	}
+	names := make(map[string]bool, len(f.Cases))
 	for _, c := range f.Cases {
+		if names[c.Name] {
+			t.Errorf("two cases are named %q", c.Name)
+		}
+		names[c.Name] = true
 		t.Run(c.Name, func(t *testing.T) {
 			s := base.Clone()
 			result, err := s.Apply(envelopes(c.Apply), now)

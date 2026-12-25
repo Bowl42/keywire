@@ -133,10 +133,11 @@ func TestRemoveOwnerOfFullGrants(t *testing.T) {
 
 // TestRemoveOwnerKeepsRecordsOfOwnersItAdded removes an owner that added
 // another, which signed many records: that one is added again, and its
-// records stay as they are, with no copies beside them.
+// records stay as they are, with no copies beside them. Its service that has
+// not expired is still admitted, by the record it signed.
 func TestRemoveOwnerKeepsRecordsOfOwnersItAdded(t *testing.T) {
 	const members = 200
-	for _, services := range []int{0, 600, roster.MaxServiceRecords - 1} {
+	for _, services := range []int{0, 600, roster.MaxServiceRecords - 2} {
 		t.Run(fmt.Sprint(services), func(t *testing.T) {
 			r, a, _ := genesisTestRoster(t)
 			b, c := NewSigner([32]byte{2}), NewSigner([32]byte{3})
@@ -168,6 +169,18 @@ func TestRemoveOwnerKeepsRecordsOfOwnersItAdded(t *testing.T) {
 				service(c, i, id(3, 0), 1)
 			}
 			service(b, services, id(3, 1), 0)
+			live := id(3, 2)
+			service(c, services+1, live, 0)
+			liveIsAdmitted := func(when string) {
+				t.Helper()
+				i := slices.IndexFunc(r.Services(), func(v Service) bool { return v.NoiseKey == Key(live) })
+				if i < 0 || r.Services()[i].Signer != c.Public() {
+					t.Fatalf("%s: the services are %+v", when, r.Services())
+				}
+				if role, _, ok := r.Admit(Key(live)); !ok || role != RoleService {
+					t.Fatalf("%s: the service is admitted as %v, %v", when, role, ok)
+				}
+			}
 			for i := range members {
 				noise := id(6, i)
 				add(c, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_MEMBER, SubjectNoiseKey: noise[:]})
@@ -181,6 +194,7 @@ func TestRemoveOwnerKeepsRecordsOfOwnersItAdded(t *testing.T) {
 			if len(before) != 3+len(envs) {
 				t.Fatalf("%d records, want %d", len(before), 3+len(envs))
 			}
+			liveIsAdmitted("before the removal")
 			remote := openTestRoster(t, r.id, MemoryRosterStore())
 			if err := remote.applySyncRecords(before); err != nil {
 				t.Fatal(err)
@@ -188,6 +202,7 @@ func TestRemoveOwnerKeepsRecordsOfOwnersItAdded(t *testing.T) {
 			if err := r.RemoveOwner(a, b.Public()); err != nil {
 				t.Fatal(err)
 			}
+			liveIsAdmitted("after the removal")
 			// The owner-remove and the new owner-add; the copies of what the
 			// removed owner signed itself take the place of the originals.
 			after := r.Records()

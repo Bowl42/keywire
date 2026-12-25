@@ -128,30 +128,140 @@ func TestHiddenGrantsTakeRoom(t *testing.T) {
 	}
 }
 
-// TestCrowdedRosterStaysOpen: a roster stored with more members than a merge
-// takes, by a clock ahead of this one or an earlier version, opens, and takes
-// what takes a key away and what adds no member, but no member more.
-func TestCrowdedRosterStaysOpen(t *testing.T) {
-	_, a, network, genesis := newGenesis(t)
-	b := device("node-b")
-	envs := [][]byte{genesis, signed(t, a, network, payload(addKind, 2, b))}
-	for i := range MaxMembers + 2 {
-		envs = append(envs, signed(t, b, network, payload(memberKind, 3, device(fmt.Sprintf("phone-%d", i)))))
+// roomKind is one of the two kinds of grant whose count is limited.
+type roomKind struct {
+	kind, other wirepb.RecordKind
+	limit       int
+	// admitted is how many of the kind s lists at now.
+	admitted func(s *State, now time.Time) int
+}
+
+var roomKinds = map[string]roomKind{
+	"members":  {memberKind, serviceKind, MaxMembers, func(s *State, now time.Time) int { return len(s.Members(now)) }},
+	"services": {serviceKind, memberKind, MaxServices, func(s *State, now time.Time) int { return len(s.Services(now)) }},
+}
+
+// crowdedStaysOpen checks what s, which lists n of kind at testNow, more than
+// a merge takes, still merges: what takes a key away and what adds none of
+// the kind, but not one more. The keys are named key-0 and on, by b.
+func crowdedStaysOpen(t *testing.T, s *State, k roomKind, a, b identity, n int) {
+	t.Helper()
+	count := func(when string, want int) {
+		t.Helper()
+		if got := k.admitted(s, testNow); got != want {
+			t.Fatalf("%s: %d are admitted, want %d", when, got, want)
+		}
 	}
-	s, _, err := Restore(network, envs, testNow)
-	if err != nil {
-		t.Fatalf("the roster does not open: %v", err)
-	}
-	expectLimit(t, s, signed(t, a, network, payload(memberKind, 4, device("one-more"))))
-	applyOK(t, s, testNow, signed(t, a, network, payload(memberKind, 4, device("phone-0"))), signed(t, a, network, payload(serviceKind, 5, device("files-1"))))
-	applyOK(t, s, testNow, signed(t, a, network, payload(revokeKind, 6, device("phone-0"))))
-	if n := len(s.Members(testNow)); n != MaxMembers+1 {
-		t.Fatalf("%d members", n)
-	}
+	count("opened", n)
+	expectLimit(t, s, signed(t, a, s.network, payload(k.kind, 4, device("one-more"))))
+	applyOK(t, s, testNow, signed(t, a, s.network, payload(k.kind, 4, device("key-0"))), signed(t, a, s.network, payload(k.other, 5, device("other"))))
+	count("granted again", n)
+	applyOK(t, s, testNow, signed(t, a, s.network, payload(revokeKind, 6, device("key-0"))))
+	count("revoked", n-1)
+	expectLimit(t, s, signed(t, a, s.network, payload(k.kind, 7, device("one-more"))))
 	removal, _ := carryOver(t, s, a, b, testNow)
 	applyWhole(t, s, removal)
-	if n := len(s.Members(testNow)); s.graph.active[b.pub] || n != MaxMembers+1 {
-		t.Fatalf("%d members after the removal", n)
+	if s.graph.active[b.pub] {
+		t.Fatal("the owner stayed")
+	}
+	count("its owner removed", n-1)
+	restored, _, err := Restore(s.network, s.Records(), testNow)
+	if err != nil {
+		t.Fatalf("the roster does not open again: %v", err)
+	}
+	s = restored
+	count("opened again", n-1)
+}
+
+// TestCrowdedRosterStaysOpen: a roster stored with more members or services
+// than a merge takes, by an earlier version for one, opens and stays usable.
+func TestCrowdedRosterStaysOpen(t *testing.T) {
+	for name, k := range roomKinds {
+		t.Run(name, func(t *testing.T) {
+			_, a, network, genesis := newGenesis(t)
+			b := device("node-b")
+			envs := [][]byte{genesis, signed(t, a, network, payload(addKind, 2, b))}
+			for i := range k.limit + 2 {
+				envs = append(envs, signed(t, b, network, payload(k.kind, 3, device(fmt.Sprintf("key-%d", i)))))
+			}
+			s, _, err := Restore(network, envs, testNow)
+			if err != nil {
+				t.Fatalf("the roster does not open: %v", err)
+			}
+			crowdedStaysOpen(t, s, k, a, b, k.limit+2)
+		})
+	}
+}
+
+// TestClockSetBackStaysOpen: as many as a merge takes expire, and as many
+// more are granted; then the clock is set back to before the first expired.
+// All count again, twice the limit, and the roster stays usable, whether it
+// was open meanwhile or is opened then.
+func TestClockSetBackStaysOpen(t *testing.T) {
+	for name, k := range roomKinds {
+		for _, opened := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/opened=%v", name, opened), func(t *testing.T) {
+				s, a, network, _ := newGenesis(t)
+				b := device("node-b")
+				applyOK(t, s, testNow, signed(t, a, network, payload(addKind, 2, b)))
+				// The first expire an hour after testNow (payload).
+				later := testNow.Add(2 * time.Hour)
+				for half, now := range []time.Time{testNow, later} {
+					var envs [][]byte
+					for i := range k.limit {
+						p := payload(k.kind, 3, device(fmt.Sprintf("key-%d", half*k.limit+i)))
+						p.ExpiresMs = uint64(now.Add(time.Hour).UnixMilli())
+						envs = append(envs, signed(t, b, network, p))
+					}
+					applyOK(t, s, now, envs...)
+					if n := k.admitted(s, now); n != k.limit {
+						t.Fatalf("%d are admitted", n)
+					}
+				}
+				if opened {
+					restored, _, err := Restore(network, s.Records(), testNow)
+					if err != nil {
+						t.Fatalf("the roster does not open: %v", err)
+					}
+					s = restored
+				}
+				crowdedStaysOpen(t, s, k, a, b, 2*k.limit)
+			})
+		}
+	}
+}
+
+// TestOwnerAddedBackTakesRoom: an owner that lost its standing with the one
+// that added it, and was not removed itself, brings back what it signed as it
+// is added again. Where that passes the limit, its owner-add is what is
+// refused, and the roster goes on as before; with room for it, it is taken.
+func TestOwnerAddedBackTakesRoom(t *testing.T) {
+	for name, k := range roomKinds {
+		t.Run(name, func(t *testing.T) {
+			s, a, network, _ := newGenesis(t)
+			b, c := device("node-b"), device("node-c")
+			applyOK(t, s, testNow, signed(t, a, network, payload(addKind, 2, b)), signed(t, b, network, payload(addKind, 3, c)),
+				signed(t, c, network, payload(k.kind, 4, device("back-0"))), signed(t, c, network, payload(k.kind, 4, device("back-1"))))
+			applyOK(t, s, testNow, signed(t, a, network, payload(removeKind, 5, b)))
+			if s.graph.active[c.pub] || k.admitted(s, testNow) != 0 {
+				t.Fatal("the owner added by the removed one kept its standing")
+			}
+			var envs [][]byte
+			for i := range k.limit - 1 {
+				envs = append(envs, signed(t, a, network, payload(k.kind, 6, device(fmt.Sprintf("key-%d", i)))))
+			}
+			applyOK(t, s, testNow, envs...)
+			back := signed(t, a, network, payload(addKind, 7, c))
+			expectLimit(t, s, back)
+			if s.graph.active[c.pub] || k.admitted(s, testNow) != k.limit-1 {
+				t.Fatal("the refused owner-add took effect")
+			}
+			applyOK(t, s, testNow, signed(t, a, network, payload(revokeKind, 8, device("back-0"))))
+			applyOK(t, s, testNow, back)
+			if !s.graph.active[c.pub] || k.admitted(s, testNow) != k.limit {
+				t.Fatalf("with room for it, %d are admitted", k.admitted(s, testNow))
+			}
+		})
 	}
 }
 
