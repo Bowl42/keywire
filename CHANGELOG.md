@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- keywire is now at `github.com/openvandra/keywire`, and its packages have
+  new names:
+
+  | Up to 0.9.2 | From here on |
+  | --- | --- |
+  | `github.com/Bowl42/keywire/go` | `github.com/openvandra/keywire/go` |
+  | `github.com/Bowl42/keywire/go/state/sqlitestore` | `github.com/openvandra/keywire/go/state/sqlitestore` |
+  | `github.com/Bowl42/keywire/go/otel` | `github.com/openvandra/keywire/go/otel` |
+  | `@bowl42/keywire` | `@openvandra/keywire` |
+  | `@bowl42/keywire-relay-cloudflare` | `@openvandra/keywire-relay-cloudflare` |
+
+  Only the names change: devices on either name talk to each other, and
+  stored data stays as it is.
+  - Go: change every module, and every dependency that uses keywire, at
+    once. A program with both names in it panics as it starts, as both
+    register the same protobuf files; `go mod graph` shows whether the old
+    name is still there.
+  - npm: change both packages at once and remove the old ones. With two
+    copies installed, `instanceof` on keywire's errors and classes fails
+    across them.
+  - OpenTelemetry: the instrumentation scope is now
+    `github.com/openvandra/keywire/go/otel`. Update what filters on it.
+
 ## 0.9.2
 
 - Same contents as 0.9.1, published again under a new number: the
