@@ -6,7 +6,7 @@ import (
 	"crypto/sha256"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/domain"
+	"github.com/openvandra/keywire/go/internal/domain"
 )
 
 // Statement bounds (spec/roster.md, Statements).

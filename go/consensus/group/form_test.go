@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // failFormat fails the plugin's first forced start, as a crash while it

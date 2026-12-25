@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package keywire.v1;
 
-option go_package = "github.com/Bowl42/keywire/go/internal/wirepb";
+option go_package = "github.com/openvandra/keywire/go/internal/wirepb";
 
 // A guest is a member device of another Network, or an anonymous browser
 // known only by its Noise key, let into this one for what a Node of this

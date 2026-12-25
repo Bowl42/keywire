@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 const testApp = "nodekit.test"

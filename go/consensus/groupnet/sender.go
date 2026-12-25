@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 const (

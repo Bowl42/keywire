@@ -4,10 +4,10 @@ import (
 	"errors"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/domain"
-	"github.com/Bowl42/keywire/go/internal/roster"
-	"github.com/Bowl42/keywire/go/internal/strictpb"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/domain"
+	"github.com/openvandra/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/strictpb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 	"google.golang.org/protobuf/proto"
 )
 

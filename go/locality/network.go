@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 	"golang.org/x/net/ipv4"
 )
 

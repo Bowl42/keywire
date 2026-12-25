@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/state"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/state"
 )
 
 // feedState is a State over a SQLite store with one feed and one

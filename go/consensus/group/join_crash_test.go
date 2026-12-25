@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // joinCrash fails the plugin's first forced start when fail is set, as a

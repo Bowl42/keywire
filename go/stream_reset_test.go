@@ -12,8 +12,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // gatedConn is a net.Conn whose reads wait while it is held: a path that

@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/noise"
-	"github.com/Bowl42/keywire/go/internal/roster"
-	"github.com/Bowl42/keywire/go/internal/strictpb"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/strictpb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/observe"
 	"google.golang.org/protobuf/proto"
 )
 

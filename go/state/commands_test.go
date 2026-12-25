@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/statepb"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/statepb"
 )
 
 // counterCommands registers incr, refuse and flaky, counting calls.

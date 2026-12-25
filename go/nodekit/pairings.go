@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // DefaultMaxPairings is Pairings.Max's default.

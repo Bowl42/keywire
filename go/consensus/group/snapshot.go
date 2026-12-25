@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // errNotYet refuses a snapshot whose blob is still on its way.

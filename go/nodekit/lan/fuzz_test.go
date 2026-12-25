@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	keywire "github.com/Bowl42/keywire/go"
 	"github.com/hashicorp/mdns"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // Whatever TXT a host on the LAN sends, discovery finds a Node only with a

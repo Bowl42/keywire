@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/statepb"
-	"github.com/Bowl42/keywire/go/internal/statewire"
-	"github.com/Bowl42/keywire/go/observe"
-	"github.com/Bowl42/keywire/go/observe/observetest"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/internal/statewire"
+	"github.com/openvandra/keywire/go/observe"
+	"github.com/openvandra/keywire/go/observe/observetest"
 )
 
 const traceParent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"

@@ -23,9 +23,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/observe"
-	"github.com/Bowl42/keywire/go/state"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/observe"
+	"github.com/openvandra/keywire/go/state"
 )
 
 // schemaVersion is the version of the tables Open writes; a database

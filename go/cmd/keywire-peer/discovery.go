@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/dialpolicy"
-	"github.com/Bowl42/keywire/go/discovery"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/discovery"
 )
 
 // listedAt starts a Node of a Network of its own, which names itself,

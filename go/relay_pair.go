@@ -3,7 +3,7 @@ package keywire
 import (
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // relayPairer admits a device outside the Network only to pair with the one

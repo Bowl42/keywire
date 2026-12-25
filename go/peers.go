@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/peers"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/internal/peers"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 type peerOptions struct {

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"sync"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // Identity is a device's keys and the Network they belong to.

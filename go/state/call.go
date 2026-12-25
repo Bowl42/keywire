@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // Call makes a command or query of the State from its own process, for

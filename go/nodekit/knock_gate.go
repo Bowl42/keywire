@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // DefaultKnockCooldown is KnockGate.Cooldown's default.

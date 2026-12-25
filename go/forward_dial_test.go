@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func TestForwardOverOutgoingCarrier(t *testing.T) {

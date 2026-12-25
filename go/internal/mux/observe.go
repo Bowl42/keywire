@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 type streamObservation struct {

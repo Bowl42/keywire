@@ -3,9 +3,9 @@ package keywire
 import (
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/domain"
-	"github.com/Bowl42/keywire/go/internal/roster"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/domain"
+	"github.com/openvandra/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func relayGuest(hello *wirepb.RelayHello, network NetworkID, key Key, binding []byte, now time.Time, ds ...Domain) (Peer, error) {

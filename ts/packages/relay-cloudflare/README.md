@@ -27,7 +27,7 @@ pnpm exec wrangler deploy
 Or with the button, which forks the repository into your account and
 deploys this directory:
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Bowl42/keywire/tree/main/ts/packages/relay-cloudflare)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/openvandra/keywire/tree/main/ts/packages/relay-cloudflare)
 
 Variables, in `wrangler.jsonc` or the dashboard:
 
@@ -51,21 +51,21 @@ a relay; they add their Network's id to the URL themselves.
 
 ## In your own Worker
 
-The package, `@bowl42/keywire-relay-cloudflare` on npm, exports the Worker, its two
-Durable Object classes and the `Env` they take. `@bowl42/keywire` is a peer
+The package, `@openvandra/keywire-relay-cloudflare` on npm, exports the Worker, its two
+Durable Object classes and the `Env` they take. `@openvandra/keywire` is a peer
 dependency: the Worker uses the application's own copy.
 
 ```sh
-npm install @bowl42/keywire @bowl42/keywire-relay-cloudflare
+npm install @openvandra/keywire @openvandra/keywire-relay-cloudflare
 ```
 
 A Worker of its own serves the relay by re-exporting them, and binds the
 classes in its `wrangler.jsonc` as this directory's does:
 
 ```ts
-import relay, { type Env } from "@bowl42/keywire-relay-cloudflare";
+import relay, { type Env } from "@openvandra/keywire-relay-cloudflare";
 
-export { DiscoveryDirectoryObject, RelayNetwork } from "@bowl42/keywire-relay-cloudflare";
+export { DiscoveryDirectoryObject, RelayNetwork } from "@openvandra/keywire-relay-cloudflare";
 
 export default {
   fetch(req: Request, env: Env): Promise<Response> {

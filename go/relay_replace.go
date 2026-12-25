@@ -3,7 +3,7 @@ package keywire
 import (
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 // replaceGrace bounds how long a replaced session lingers while its Node is

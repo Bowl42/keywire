@@ -5,7 +5,7 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // Candidate is a Node a person may make a member.

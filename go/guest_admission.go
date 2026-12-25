@@ -3,7 +3,7 @@ package keywire
 import (
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func admitGuest(cfg Config, hello *wirepb.GuestHello, key Key, now time.Time) (Peer, error) {

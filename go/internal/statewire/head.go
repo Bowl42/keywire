@@ -8,7 +8,7 @@ import (
 	"slices"
 	"unicode/utf8"
 
-	"github.com/Bowl42/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/internal/statepb"
 )
 
 // Body field numbers of the requests a responder reads up to their payload

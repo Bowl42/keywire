@@ -8,11 +8,11 @@ import (
 	"io"
 	"time"
 
-	"github.com/Bowl42/keywire/go/dialpolicy"
-	"github.com/Bowl42/keywire/go/internal/domain"
-	"github.com/Bowl42/keywire/go/internal/strictpb"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
-	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/internal/domain"
+	"github.com/openvandra/keywire/go/internal/strictpb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 // DialGuestRelay is DialGuest through the relay at url, for a guest that

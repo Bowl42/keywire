@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/state"
+	"github.com/openvandra/keywire/go/state"
 )
 
 // RunFeeds checks the feeds of the stores open makes, which must be

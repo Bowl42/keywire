@@ -1,7 +1,7 @@
 import {
   type DiscoveryEntry,
   MemoryDiscoveryDirectory,
-} from "@bowl42/keywire/relay-server/discovery";
+} from "@openvandra/keywire/relay-server/discovery";
 import { expect, test } from "vitest";
 import { type Kept, LEASE_MS, LeasedDirectory } from "../src/leased-directory.ts";
 

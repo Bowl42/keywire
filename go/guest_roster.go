@@ -3,7 +3,7 @@ package keywire
 import (
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/roster"
 )
 
 func freshRoster(network NetworkID, records [][]byte, now time.Time, ds ...Domain) (*roster.State, error) {

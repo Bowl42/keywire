@@ -3,8 +3,8 @@ package keywire
 import (
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/noise"
 )
 
 func (n *Network) acceptedConn(path msgPath, hs *noise.Handshake, peer Peer) *Conn {

@@ -6,7 +6,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/Bowl42/keywire/go"
+	"github.com/openvandra/keywire/go"
 )
 
 // forwardNode configures a second owner Node, reachable by clients only

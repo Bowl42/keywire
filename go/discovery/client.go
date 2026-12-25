@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Bowl42/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/dialpolicy"
 	"io"
 	"net/http"
 	"net/url"
@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // ErrAnswer reports a relay answer that is not one a relay writes: too

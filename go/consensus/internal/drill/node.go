@@ -7,8 +7,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
-	"github.com/Bowl42/keywire/go/consensus/raft"
+	"github.com/openvandra/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus/raft"
 )
 
 // Net is what a Node reaches its peers through: consensus messages,

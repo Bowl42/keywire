@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/dialpolicy"
 )
 
 func TestNetworkDialPolicy(t *testing.T) {

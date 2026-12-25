@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/consensus"
-	"github.com/Bowl42/keywire/go/consensus/group"
-	"github.com/Bowl42/keywire/go/nodekit"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus/group"
+	"github.com/openvandra/keywire/go/nodekit"
 )
 
 type emptyStore struct{ group.Store }

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/internal/wspath"
 	"github.com/coder/websocket"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 // A dial, a pairing and a relay registration that the server answers by

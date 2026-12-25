@@ -32,7 +32,7 @@ importers:
 
   examples/chat:
     dependencies:
-      '@bowl42/keywire':
+      '@openvandra/keywire':
         specifier: workspace:*
         version: link:../../packages/keywire
     devDependencies:
@@ -82,7 +82,7 @@ importers:
 
   packages/relay-cloudflare:
     devDependencies:
-      '@bowl42/keywire':
+      '@openvandra/keywire':
         specifier: workspace:*
         version: link:../keywire
       '@types/node':

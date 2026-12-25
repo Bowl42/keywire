@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package keywire.v1;
 
-option go_package = "github.com/Bowl42/keywire/go/internal/wirepb";
+option go_package = "github.com/openvandra/keywire/go/internal/wirepb";
 
 enum PairKind {
   PAIR_KIND_UNSPECIFIED = 0;

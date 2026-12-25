@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/internal/statepb"
 	"google.golang.org/protobuf/proto"
 )
 

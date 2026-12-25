@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // JoinOptions name the Node to join and how this device appears in its

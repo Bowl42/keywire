@@ -11,8 +11,8 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/Bowl42/keywire/go/dialpolicy"
 	"github.com/coder/websocket"
+	"github.com/openvandra/keywire/go/dialpolicy"
 )
 
 // Subprotocol names the transport version on the wire.

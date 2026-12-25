@@ -236,7 +236,7 @@ const file_keywire_discovery_v1_discovery_proto_rawDesc = "" +
 	"\x13DISCOVERY_STATUS_OK\x10\x01\x12\x1e\n" +
 	"\x1aDISCOVERY_STATUS_COLLISION\x10\x02\x12\x19\n" +
 	"\x15DISCOVERY_STATUS_BUSY\x10\x03\x12\x1c\n" +
-	"\x18DISCOVERY_STATUS_INVALID\x10\x04B3Z1github.com/Bowl42/keywire/go/internal/discoverypbb\x06proto3"
+	"\x18DISCOVERY_STATUS_INVALID\x10\x04B7Z5github.com/openvandra/keywire/go/internal/discoverypbb\x06proto3"
 
 var (
 	file_keywire_discovery_v1_discovery_proto_rawDescOnce sync.Once

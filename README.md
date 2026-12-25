@@ -1,7 +1,9 @@
 # keywire
 
-> Earlier Git tags and Go module versions are obsolete. Use v0.8.0 or later.
-> The npm packages remain at 0.7.11 pending a separate release.
+> These names start with the first release after 0.9.2. Up to 0.9.2 the Go
+> modules are `github.com/Bowl42/keywire/...` and the npm packages
+> `@bowl42/keywire` and `@bowl42/keywire-relay-cloudflare`; until then, use
+> 0.9.2 under those. The [changelog](CHANGELOG.md) says what to change.
 
 End-to-end encrypted transport between your own devices. Keys are identity:
 no accounts, no required server; direct paths first, relay as fallback.
@@ -77,15 +79,15 @@ and keywire has not had an independent security audit (see
 Go (1.27 or later):
 
 ```sh
-go get github.com/Bowl42/keywire/go@v0.3.1
-go get github.com/Bowl42/keywire/go/state/sqlitestore@v0.3.1   # optional SQLite store
+go get github.com/openvandra/keywire/go@latest
+go get github.com/openvandra/keywire/go/state/sqlitestore@latest   # optional SQLite store
 ```
 
 TypeScript, from npm:
 
 ```sh
-npm install @bowl42/keywire
-npm install @bowl42/keywire-relay-cloudflare   # optional: the relay as a Cloudflare Worker
+npm install @openvandra/keywire
+npm install @openvandra/keywire-relay-cloudflare   # optional: the relay as a Cloudflare Worker
 ```
 
 ## Try it
@@ -118,7 +120,7 @@ carry no application identifier, so one relay serves every application.
 | `spec/` | Protocol specification, for writing another implementation |
 | `proto/` | Wire messages, shared by every implementation |
 | `testdata/vectors/` | Test vectors every implementation must pass |
-| `go/` | Go implementation, `github.com/Bowl42/keywire/go`, package `keywire` |
+| `go/` | Go implementation, `github.com/openvandra/keywire/go`, package `keywire` |
 | `go/nodekit/` | Node kit: storage, joining as a Node or member, standing, pairings, renewal, `lan/`, `netwatch/` |
 | `go/state/`, `go/state/sqlitestore/` | State (optional) and its SQLite store, a module of its own |
 | `go/discovery/` | Discovery client (optional) |
@@ -130,18 +132,18 @@ carry no application identifier, so one relay serves every application.
 | `go/examples/chat/`, `ts/examples/chat/` | Chat between paired devices |
 
 ```go
-import "github.com/Bowl42/keywire/go" // package keywire
+import "github.com/openvandra/keywire/go" // package keywire
 ```
 
 ```ts
-import { Client, pair } from "@bowl42/keywire";
+import { Client, pair } from "@openvandra/keywire";
 ```
 
 ## Running a relay
 
 Devices fall back to a relay when no direct path works. Run one of:
 
-- `go install github.com/Bowl42/keywire/go/cmd/keywire-relay@latest`
+- `go install github.com/openvandra/keywire/go/cmd/keywire-relay@latest`
 - [`deploy/relay/`](deploy/relay/): Docker Compose with Caddy for TLS
 - [`ts/packages/relay-cloudflare/`](ts/packages/relay-cloudflare/): a
   Cloudflare Worker, on the free plan
@@ -200,7 +202,7 @@ Needs Go 1.27, Node 24 with pnpm, rustup, buf and golangci-lint. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for the rules a change follows.
 
 ```sh
-cd ts && pnpm install && pnpm --filter @bowl42/keywire exec playwright install
+cd ts && pnpm install && pnpm --filter @openvandra/keywire exec playwright install
 make check   # names, generated code, lint, tests
 make build   # the zlib WebAssembly module, then the TypeScript packages
 make gen     # regenerate Go and TypeScript code from proto/
@@ -234,7 +236,7 @@ ctx = dialpolicy.WithPolicy(ctx, dialpolicy.Public(func(at netip.AddrPort) bool 
 }))
 ```
 
-Import `github.com/Bowl42/keywire/go/dialpolicy` and `net/netip`; `trustedLAN`
+Import `github.com/openvandra/keywire/go/dialpolicy` and `net/netip`; `trustedLAN`
 is a caller-chosen `netip.Prefix`. Pass this context to direct, guest, relay,
 pairing and discovery operations. Without a policy, local destinations remain
 allowed. Go WebSocket redirects are always refused. See

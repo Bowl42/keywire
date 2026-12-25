@@ -437,7 +437,7 @@ const file_keywire_v1_roster_proto_rawDesc = "" +
 	"\x18RECORD_KIND_OWNER_REMOVE\x10\x04\x12\x14\n" +
 	"\x10RECORD_KIND_NODE\x10\x05\x12\x17\n" +
 	"\x13RECORD_KIND_NETWORK\x10\x06\x12\x1e\n" +
-	"\x1aRECORD_KIND_GENESIS_RETIRE\x10\aB.Z,github.com/Bowl42/keywire/go/internal/wirepbb\x06proto3"
+	"\x1aRECORD_KIND_GENESIS_RETIRE\x10\aB2Z0github.com/openvandra/keywire/go/internal/wirepbb\x06proto3"
 
 var (
 	file_keywire_v1_roster_proto_rawDescOnce sync.Once

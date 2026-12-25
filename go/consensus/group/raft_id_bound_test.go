@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // Replacing a voter, the new Node is never given the raft id of the one

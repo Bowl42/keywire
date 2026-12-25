@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/Bowl42/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/noise"
 )
 
 // MaxInvites bounds the invites a Node holds open at once.

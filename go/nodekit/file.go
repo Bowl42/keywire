@@ -1,6 +1,6 @@
 package nodekit
 
-import "github.com/Bowl42/keywire/go/internal/jsonfile"
+import "github.com/openvandra/keywire/go/internal/jsonfile"
 
 // writeFile replaces path atomically with data readable only by its owner.
 func writeFile(path string, data []byte) error { return jsonfile.Write(path, data) }

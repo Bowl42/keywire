@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/roster"
 )
 
 // MaxGuestNetworks bounds Limits.MaxGuestNetworks.

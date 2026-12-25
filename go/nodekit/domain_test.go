@@ -1,7 +1,7 @@
 package nodekit
 
 import (
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 	"testing"
 	"time"
 )

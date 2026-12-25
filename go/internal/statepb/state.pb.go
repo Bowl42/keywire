@@ -3197,7 +3197,7 @@ const file_keywire_state_v1_state_proto_rawDesc = "" +
 	"\n" +
 	"collection\x18\x01 \x01(\tR\n" +
 	"collection\x127\n" +
-	"\aentries\x18\x02 \x03(\v2\x1d.keywire.state.v1.SharedEntryR\aentriesB/Z-github.com/Bowl42/keywire/go/internal/statepbb\x06proto3"
+	"\aentries\x18\x02 \x03(\v2\x1d.keywire.state.v1.SharedEntryR\aentriesB3Z1github.com/openvandra/keywire/go/internal/statepbb\x06proto3"
 
 var (
 	file_keywire_state_v1_state_proto_rawDescOnce sync.Once

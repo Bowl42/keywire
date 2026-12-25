@@ -6,7 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/Bowl42/keywire/go/internal/urls"
+	"github.com/openvandra/keywire/go/internal/urls"
 )
 
 // relayNetworkURL is the URL at which a device of network dials the Relay

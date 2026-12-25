@@ -195,7 +195,7 @@ const file_keywire_v1_sync_proto_rawDesc = "" +
 	"\asigners\x18\x01 \x03(\v2\x18.keywire.v1.SignerDigestR\asigners\"=\n" +
 	"\rRosterRecords\x12\x18\n" +
 	"\arecords\x18\x01 \x03(\fR\arecords\x12\x12\n" +
-	"\x04more\x18\x02 \x01(\bR\x04moreB.Z,github.com/Bowl42/keywire/go/internal/wirepbb\x06proto3"
+	"\x04more\x18\x02 \x01(\bR\x04moreB2Z0github.com/openvandra/keywire/go/internal/wirepbb\x06proto3"
 
 var (
 	file_keywire_v1_sync_proto_rawDescOnce sync.Once

@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/mux"
 )
 
 var serviceTimeout = 5 * time.Second

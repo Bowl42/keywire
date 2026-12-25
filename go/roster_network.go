@@ -1,6 +1,6 @@
 package keywire
 
-import "github.com/Bowl42/keywire/go/internal/roster"
+import "github.com/openvandra/keywire/go/internal/roster"
 
 // NetworkName is the name chosen by the highest-sequence current owner record.
 func (r *Roster) NetworkName() (string, bool) {

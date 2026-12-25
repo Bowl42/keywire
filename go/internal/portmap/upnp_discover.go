@@ -14,7 +14,7 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/Bowl42/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/dialpolicy"
 )
 
 // UPnP IGD services that can map ports, most capable first.

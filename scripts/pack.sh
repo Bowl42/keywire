@@ -4,8 +4,8 @@
 #   scripts/pack.sh OUT
 #
 # It builds the zlib WebAssembly module (checked against its committed
-# digest) and the TypeScript packages, and packs @bowl42/keywire and
-# @bowl42/keywire-relay-cloudflare into OUT. It fails if a package still
+# digest) and the TypeScript packages, and packs @openvandra/keywire and
+# @openvandra/keywire-relay-cloudflare into OUT. It fails if a package still
 # names a workspace: dependency or the bare name keywire. scripts/release.sh
 # runs it in a worktree of the release tag, the release workflow in a
 # checkout of it.
@@ -30,8 +30,8 @@ for tgz in "$out"/*.tgz; do
     echo "pack: $tgz still names a workspace: dependency" >&2
     exit 1
   fi
-  # The packages are published as @bowl42/keywire and
-  # @bowl42/keywire-relay-cloudflare; the bare name is not ours on npm.
+  # The packages are published as @openvandra/keywire and
+  # @openvandra/keywire-relay-cloudflare; the bare name is not ours on npm.
   if tar -xOf "$tgz" package/package.json | grep -q '"keywire"'; then
     echo "pack: $tgz names the bare package keywire" >&2
     exit 1

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // A voter demoted in a joint change still votes until raft leaves the

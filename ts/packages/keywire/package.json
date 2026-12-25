@@ -1,15 +1,15 @@
 {
-  "name": "@bowl42/keywire",
+  "name": "@openvandra/keywire",
   "version": "0.9.2",
   "description": "End-to-end encrypted transport between your own devices: pairing, Noise channels, direct paths and relays.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Bowl42/keywire.git",
+    "url": "git+https://github.com/openvandra/keywire.git",
     "directory": "ts/packages/keywire"
   },
-  "homepage": "https://github.com/Bowl42/keywire#readme",
-  "bugs": "https://github.com/Bowl42/keywire/issues",
+  "homepage": "https://github.com/openvandra/keywire#readme",
+  "bugs": "https://github.com/openvandra/keywire/issues",
   "type": "module",
   "sideEffects": false,
   "exports": {

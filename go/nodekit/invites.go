@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // Invite TTL bounds: Invites.Open takes MinInviteTTL to Invites.MaxTTL,

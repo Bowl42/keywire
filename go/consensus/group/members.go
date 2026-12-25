@@ -4,7 +4,7 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // Configuration errors.

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // Stamp is proof that a majority confirmed a leader at Index in Epoch.

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
-	"github.com/Bowl42/keywire/go/consensus/raft"
+	"github.com/openvandra/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus/raft"
 )
 
 // A sole voter whose plugin's log fails stops with it: it is not fresh

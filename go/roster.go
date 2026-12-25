@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/domain"
-	"github.com/Bowl42/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/domain"
+	"github.com/openvandra/keywire/go/internal/roster"
 )
 
 // Role is what a device is in a Network.

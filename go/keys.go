@@ -5,7 +5,7 @@ import (
 	"crypto/ecdh"
 	"encoding/hex"
 
-	"github.com/Bowl42/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/noise"
 )
 
 // Key is an X25519 public key; a device is identified by its static Key.

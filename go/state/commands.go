@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/observe"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // CommandHandler executes a command inside call.Tx. Returning a

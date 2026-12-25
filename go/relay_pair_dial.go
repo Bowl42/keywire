@@ -5,9 +5,9 @@ import (
 	"errors"
 	"io"
 
-	"github.com/Bowl42/keywire/go/dialpolicy"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
-	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 // PairRelay is Pair through the relay at url, to the Node node with static
