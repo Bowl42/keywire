@@ -154,5 +154,17 @@ func serviceMergeVectors(t *testing.T) mergeFile {
 	}
 	start("member-of-an-application")
 	step(testNow, genesis, changed(a, memberKind, 10, phone, func(p *wirepb.RecordPayload) { p.App = "example.chat" }))
+	start("older-revoke-of-a-service")
+	// The service's record comes after both revokes of its key, as from a
+	// device that was away, and lives as long as one may.
+	revoke := env(a, revokeKind, 13, files)
+	step(testNow, genesis, ab, revoke)
+	step(testNow, olderRevoke(t, b, network, files, revoke, true))
+	for _, at := range []time.Time{testNow, serviceEnd(10).Add(-MemberRetention - time.Millisecond), serviceEnd(10), serviceEnd(10).Add(time.Millisecond)} {
+		step(at, long, filesNode)
+		if admits(s, files, at) != 0 {
+			t.Fatalf("%s: the revoked key is admitted at %v", scenario.Name, at)
+		}
+	}
 	return f
 }

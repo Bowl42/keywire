@@ -1,7 +1,36 @@
 # Changelog
 
-## Unreleased
+## 0.10.1
 
+- Of several revokes of one key, a roster now keeps the latest: the one with
+  the highest `seq`, and at the same `seq` the one with the greater record
+  id. This holds for a device's own roster, in Go and TypeScript, and for a
+  Node's guest rosters, which only Go has. Stored rosters stay as they are.
+  - Before, a roster kept the one with the lowest record id, which could be an
+    older one. A revocation could then end early, with the older revoke, and
+    the revoked key be admitted again until its member record expired. Now a
+    revoke holds for its full 60 days, whatever other revokes the key has.
+  - Update every device that accepts connections, the owner devices that sync
+    the roster, the Nodes that admit guests of other Networks, and the
+    devices that push their Network's revocations to them. Until all of them
+    are updated, a revoked key may still be admitted again before its member
+    record expires: by a device of an earlier version, or by an updated one,
+    a Node that admits guests among them, that never got the latest revoke
+    because an earlier version dropped it on the way.
+  - Updating does not bring back a revoke already dropped, nor put the latest
+    back where an older one took its place. So for every key that must still
+    be kept out, an owner of its Network revokes it again at once, from an
+    updated device, and once more when all of the above are updated, as one of
+    an earlier version may have dropped the first.
+  - A device of an earlier version may keep another revoke of a key than one
+    of this version. Every sync between the two then sends the records of
+    those revokes' signers again, which changes neither roster.
+  - In a Network whose genesis owner is retired, with devices of 0.8.0 or
+    earlier and of 0.9.0 to 0.10.0 online together, those of 0.9.0 to 0.10.0
+    may take and drop a revoke over and over, syncing and storing the roster
+    each time, until 38 days after the `seq` of the last member record of the
+    key that the genesis owner signed. Update the earlier devices soon: it
+    ends once either of the two groups is updated (roster.md).
 - A roster can hold services: Nodes that serve one application and sign no
   membership. An owner grants one with Go `GrantService` (roster kind 8, for
   45 days at most), and names its application (`Grant.App`). A service is

@@ -28,8 +28,8 @@ func TestRetentionPerSubjectAndSigner(t *testing.T) {
 		}
 		return b
 	}
-	// Removing b drops b's member but keeps a revocation even if b signed it.
-	expected := [][]byte{genesis, abNew, memberA, nodeNew, lowest(revokeA, revokeB), lowest(removeA, removeB)}
+	// Removing b drops b's member but keeps b's revoke, the latest.
+	expected := [][]byte{genesis, abNew, memberA, nodeNew, revokeB, lowest(removeA, removeB)}
 	ids := make(map[[32]byte]bool)
 	for _, env := range expected {
 		ids[sha256.Sum256(env)] = true

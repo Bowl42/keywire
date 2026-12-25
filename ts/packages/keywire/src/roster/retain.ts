@@ -53,7 +53,9 @@ export function retain(records: Record[], graph: Ownership, nowMs: number): Reco
     }
     const key = `${kind}:${subject}:${signer}`;
     const old = best.get(key);
-    const lowest = kind === RecordKind.REVOKE || kind === RecordKind.OWNER_REMOVE;
+    // Any owner-remove of a key does, as none is ever dropped by age. A
+    // revoke is, counted from its seq: the latest is kept.
+    const lowest = kind === RecordKind.OWNER_REMOVE;
     if (!old || (lowest ? r.id < old.id : higher(r, old, kind === RecordKind.MEMBER))) {
       best.set(key, r);
     }

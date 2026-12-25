@@ -297,6 +297,8 @@ func TestObserveForward(t *testing.T) {
 	if err := target.Connect(testCtx(t), endpoint, node.cfg.Keypair.Public); err != nil {
 		t.Fatal(err)
 	}
+	// Connect may return before the Node has the connection to forward on.
+	waitFor(t, "the target is not connected", func() bool { return node.primary(kp.Public) != nil })
 	if err := a.Connect(testCtx(t), endpoint, node.cfg.Keypair.Public); err != nil {
 		t.Fatal(err)
 	}
