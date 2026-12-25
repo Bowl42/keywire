@@ -97,7 +97,8 @@ func TestGuestRevocationPushHoldsItsOwn(t *testing.T) {
 	defer swapPushing(false)()
 	f.mustDial(a)
 	cb := f.mustDial(b)
-	waitFor(t, "not tracked", func() bool { return len(f.node.GuestNetworks()) == 1 })
+	// A dial may return before the Node has its connection.
+	waitFor(t, "not connected", func() bool { return len(liveConns(f.node)) == 2 })
 	revoke := g.revoke(t, guestKey(50).Public)
 	go func() { _ = rawPush(t, cb, revocationFrame(t, g.base.revocations(true)...)) }()
 	<-received
