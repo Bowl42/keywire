@@ -234,14 +234,14 @@ func (n *Network) acquireRelay(ctx context.Context, url string) (*Conn, func(), 
 
 // dialRelayed connects to the owner Node node through the relay at url.
 func (n *Network) dialRelayed(ctx context.Context, url string, node NodeID) (result *Conn, resultErr error) {
-	owner, ok := n.cfg.Roster.Owner(node)
-	if !ok {
+	target, ok := n.cfg.Roster.dialed(func(_ Key, id NodeID) bool { return id == node })
+	if !ok || target.conflict {
 		return nil, fmt.Errorf("%w: Node %s", ErrNotAdmitted, node)
 	}
 	var observation *dialObservation
 	if n.cfg.Observer != nil {
 		var end observe.EndFunc
-		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.dial", Attrs: []observe.Attr{observe.S("peer", owner.NoiseKey.String()), observe.MS("route", "relayed"), observe.MS("transport", "stream"), observe.S("via", observedEndpoint(url))}})
+		ctx, end = n.startObserved(ctx, observe.Op{Name: "keywire.dial", Attrs: []observe.Attr{observe.S("peer", target.key.String()), observe.MS("route", "relayed"), observe.MS("transport", "stream"), observe.S("via", observedEndpoint(url))}})
 		observation = &dialObservation{stage: "transport"}
 		defer func() { end(n.finishDialObserved(ctx, resultErr, observation)) }()
 	}
@@ -249,7 +249,7 @@ func (n *Network) dialRelayed(ctx context.Context, url string, node NodeID) (res
 	if err != nil {
 		return nil, err
 	}
-	c, err := n.dialViaPath(ctx, via, owner.NoiseKey, observation)
+	c, err := n.dialViaPath(ctx, via, target.key, observation)
 	if err != nil {
 		release()
 		return nil, err

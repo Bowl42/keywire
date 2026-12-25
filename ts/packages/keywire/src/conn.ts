@@ -57,6 +57,12 @@ export const FEATURE_STREAM_ENCODINGS = 1n;
 // It is internal: not exported from the package.
 export const FEATURE_GENESIS_RETIRE = 4n;
 
+// FEATURE_NAMED_SERVICES is feature bit 3: application streams name their
+// application, and roster summaries may carry the digests of the records
+// services sign (spec/drafts/network-services.md). Internal, and stated by
+// no device yet: one that does refuses streams that name none.
+export const FEATURE_NAMED_SERVICES = 8n;
+
 // localFeatures are the features a side states in its handshakes:
 // genesis-retire records always, and the stream encodings feature only
 // with a codec registered.

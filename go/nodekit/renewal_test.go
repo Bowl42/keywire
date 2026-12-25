@@ -35,7 +35,7 @@ func TestRenewalRenewsMembersDueOncePerInterval(t *testing.T) {
 	clock.set(time.UnixMilli(1_800_000_000_000))
 	n, r := renewalNode(t, clock.get)
 	key := keywire.Key{1}
-	grant := keywire.Grant{Kind: keywire.GrantMember, Noise: key, Name: "Synthetic phone", Meta: []byte{4}, Expires: clock.get().Add(20 * 24 * time.Hour)}
+	grant := keywire.Grant{Kind: keywire.GrantMember, Noise: key, Name: "Synthetic phone", Meta: []byte{4}, App: "example.chat", Expires: clock.get().Add(20 * 24 * time.Hour)}
 	if err := n.Roster.Grant(n.Identity.Signer(), grant); err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestRenewalRenewsMembersDueOncePerInterval(t *testing.T) {
 		t.Fatalf("did not renew a member due: %v", err)
 	}
 	m := member(t, n, key)
-	if m.ExpiresMs != uint64(clock.get().Add(DefaultMemberLifetime).UnixMilli()) || m.Name != "Synthetic phone" || !bytes.Equal(m.Meta, []byte{4}) || m.Temporary {
+	if m.ExpiresMs != uint64(clock.get().Add(DefaultMemberLifetime).UnixMilli()) || m.Name != "Synthetic phone" || !bytes.Equal(m.Meta, []byte{4}) || m.Temporary || m.App != "example.chat" {
 		t.Fatalf("renewed %+v", m)
 	}
 	r.RenewBefore = 31 * 24 * time.Hour

@@ -8,10 +8,12 @@ import { ForwardStatus } from "../gen/keywire/v1/forward_pb.ts";
 import { RelayHelloSchema } from "../gen/keywire/v1/relay_pb.ts";
 import { RecordKind } from "../gen/keywire/v1/roster_pb.ts";
 import { record } from "../guest/test-fixture.ts";
-import { concat, generateKeypair } from "../noise/crypto.ts";
+import type { Stream } from "../mux/stream.ts";
+import { concat, generateKeypair, type Keypair } from "../noise/crypto.ts";
 import { Handshake } from "../noise/handshake.ts";
 import { dialRelay, dialRelayPath } from "../relay.ts";
 import { TEST_APP } from "../test-app.ts";
+import { DISCOVERY_SERVICE } from "./service.ts";
 import {
   bytes,
   type Cleanup,
@@ -21,6 +23,7 @@ import {
   nodeAt,
   now,
   openAt,
+  serviceAt,
   session,
   testRelay,
   world,
@@ -255,6 +258,67 @@ test("only the Node's own key, or the key a later owner-add of its owner gave it
   );
   expect(stale.admitted).toBe(false);
   expect(registered()).toEqual(rotated.publicKey);
+});
+
+test("a service registers as one: never in an owner's place, giving way to one, and without the relay's services", async () => {
+  const w = await world();
+  const registered = vi.fn();
+  const services = new Map([
+    [
+      DISCOVERY_SERVICE,
+      { registered, ended: vi.fn(), serve: (_: unknown, st: Stream) => st.reset(0) },
+    ],
+  ]);
+  const { relay } = testRelay(cleanup, { keypair: await generateKeypair(), services });
+  const holder = () => relay.node(bytesToHex(w.network), bytesToHex(w.secondNode))?.peer;
+  const seed = bytes(31);
+  const files = await generateKeypair();
+  const credentials = serviceAt(w, seed, files, w.secondNode);
+  const node = await nodeAt(relay, w.network, files, credentials, cleanup);
+  expect(holder()).toMatchObject({ role: "service", key: files.publicKey });
+  expect(registered).not.toHaveBeenCalled();
+  const member = await session(
+    relay,
+    w.network,
+    () => helloOf(w.memberCredentials),
+    cleanup,
+    w.client,
+  );
+  expect((await forward(member.conn, w.secondNode)).status).toBe(ForwardStatus.OK);
+  await vi.waitFor(() => expect(node.opened).toEqual([3]));
+
+  const enter = async (keypair: Keypair, records: Uint8Array[]) =>
+    (await session(relay, w.network, () => helloOf(records), cleanup, keypair)).admitted;
+  // Another service claiming the same Node is refused.
+  const other = await generateKeypair();
+  expect(await enter(other, serviceAt(w, bytes(32), other, w.secondNode))).toBe(false);
+  // The service's own later key takes over, and the replaced one is refused.
+  const rotated = await generateKeypair();
+  const later = serviceAt(w, seed, rotated, w.secondNode, { seq: BigInt(now) });
+  expect(await enter(rotated, later)).toBe(true);
+  expect(await enter(files, credentials)).toBe(false);
+  expect(holder()?.key).toEqual(rotated.publicKey);
+  // The owner whose Node it is takes it, and no service takes it back.
+  expect(await enter(w.second, w.secondCredentials)).toBe(true);
+  expect(holder()).toMatchObject({ role: "owner", key: w.second.publicKey });
+  expect(registered).toHaveBeenCalledOnce();
+  expect(await enter(rotated, later)).toBe(false);
+  expect(holder()?.role).toBe("owner");
+});
+
+test("a service is let in until its record expires, without grace", async () => {
+  const w = await world();
+  const { relay } = testRelay(cleanup, { keypair: await generateKeypair() });
+  const files = await generateKeypair();
+  const at = (expiresMs: number) =>
+    serviceAt(w, bytes(31), files, w.secondNode, { expiresMs: BigInt(expiresMs) });
+  const lapsed = await session(relay, w.network, () => helloOf(at(now)), cleanup, files);
+  expect(lapsed.admitted).toBe(false);
+  // The clock stands still, so the session's end comes 50 ms from now.
+  const brief = await session(relay, w.network, () => helloOf(at(now + 50)), cleanup, files);
+  await brief.served;
+  await brief.conn.closed;
+  expect(relay.sessions).toBe(0);
 });
 
 test("bounds sessions, pending handshakes and their time, and ends sessions at their lifetime", async () => {

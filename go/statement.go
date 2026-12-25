@@ -104,11 +104,7 @@ func (st Statement) ID() ([32]byte, error) {
 }
 
 func signatoryPeer(s roster.Signatory) Peer {
-	p := Peer{Key: Key(s.Noise), Role: Role(s.Role), Name: s.Name}
-	if s.Role == roster.RoleOwner {
-		p.Node = NodeID(s.Node)
-	}
-	return p
+	return Peer{Key: Key(s.Noise), Role: Role(s.Role), Name: s.Name, Node: NodeID(s.Node), App: s.App}
 }
 
 // VerifyStatement verifies st as a statement of purpose, and returns the

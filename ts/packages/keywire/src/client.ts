@@ -333,12 +333,17 @@ export class Client {
   }
 
   // #admissions is a digest of whom the roster admits now, and in what role
-  // and standing: owners by key and conflict, members by key and expiry.
+  // and standing: owners by key and conflict, members by key, expiry and
+  // application, services by key, expiry, conflict and application.
   #admissions(): string {
     const r = this.#opts.roster;
+    const now = Date.now();
     let d = "";
     for (const o of r.owners()) d += `o${bytesToHex(o.noiseKey)}${o.conflict ? 1 : 0}`;
-    for (const m of r.members(Date.now())) d += `m${bytesToHex(m.noiseKey)}.${m.expiresMs}`;
+    for (const m of r.members(now))
+      d += `m${bytesToHex(m.noiseKey)}.${m.expiresMs}.${m.app ?? ""};`;
+    for (const s of r.services(now))
+      d += `s${bytesToHex(s.noiseKey)}.${s.expiresMs}.${s.conflict ? 1 : 0}.${s.app};`;
     return d;
   }
 
@@ -576,13 +581,15 @@ export class Client {
   #target(key: Bytes): NodeTarget {
     const { roster } = this.#opts;
     const owner = roster.owners().find((o) => equal(o.noiseKey, key));
-    if (owner?.conflict) throw new KeywireError("conflicted-node", hex(key));
-    if (owner)
+    // A service is reached as an owner is, though not one for #offers.
+    const node = owner ?? roster.services(Date.now()).find((s) => equal(s.noiseKey, key));
+    if (node?.conflict) throw new KeywireError("conflicted-node", hex(key));
+    if (node)
       return {
-        endpoints: owner.endpoints,
-        relays: this.#relayHints.urls(key, owner.relays),
-        node: new Uint8Array(owner.nodeId),
-        offer: this.#offers(key, true),
+        endpoints: node.endpoints,
+        relays: this.#relayHints.urls(key, node.relays),
+        node: new Uint8Array(node.nodeId),
+        offer: this.#offers(key, node === owner),
       };
     // As Go, which may hold a guest by a key its roster lacks: a device
     // not connected that the roster does not admit is unreachable for now.

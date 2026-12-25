@@ -26,10 +26,13 @@ func (n *Network) registerRelayIncoming(c *Conn) {
 
 // relayIncoming accepts a connection the relay forwards; on service 4,
 // from a device the relay let in only to pair, nothing but an invite
-// pairing; on 5, from one it let in to knock, nothing but a knock.
+// pairing; on 5, from one it let in to knock, nothing but a knock. A
+// service takes connections alone: only an owner admits devices.
 func (n *Network) relayIncoming(c *Conn, slots chan struct{}, kind relayIncomingKind) func(*mux.Stream) {
 	return func(st *mux.Stream) {
-		if !n.isOwner() || kind == relayPair && !n.relayPairs(patternPair) || kind == relayKnock && !n.relayPairs(patternKnock) {
+		role := n.selfRole()
+		takes := role == RoleOwner || role == RoleService && kind == relayForwarded
+		if !takes || kind == relayPair && !n.relayPairs(patternPair) || kind == relayKnock && !n.relayPairs(patternKnock) {
 			st.Reset(CodeCancel)
 			return
 		}

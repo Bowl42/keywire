@@ -54,6 +54,28 @@ export async function world() {
   };
 }
 
+// serviceAt are the credentials of a service, w's owner admitting keypair as
+// the Node node of the service whose signing key is of seed.
+export function serviceAt(
+  w: Awaited<ReturnType<typeof world>>,
+  seed: Uint8Array,
+  keypair: Keypair,
+  node: Uint8Array,
+  fields: { seq?: bigint; expiresMs?: bigint } = {},
+) {
+  const add = record(w.network, w.signer, {
+    kind: RecordKind.SERVICE,
+    subjectSigningKey: ed25519.getPublicKey(seed),
+    subjectNoiseKey: keypair.publicKey,
+    nodeId: node,
+    expiresMs: BigInt(now + 60_000),
+    name: "Synthetic service",
+    app: "example.files",
+    ...fields,
+  });
+  return [w.genesis, add];
+}
+
 export function testRelay(cleanup: Cleanup, cfg: Partial<RelayConfig> & { keypair: Keypair }) {
   const relay = new Relay(cfg);
   cleanup.push(relay);

@@ -20,6 +20,10 @@ const (
 	RoleMember Role = 1
 	// RoleOwner is a Node: it signs records and serves the Network.
 	RoleOwner Role = 2
+	// RoleService is a Node that serves one application, until its record
+	// expires or is revoked. It is dialed and registers at relays as an
+	// owner is, but lets no one in and removes no one. (3 is RoleGuest.)
+	RoleService Role = 4
 )
 
 // TemporaryMember is how long a temporary member, as nodekit renews them,
@@ -52,6 +56,38 @@ type Member struct {
 	// record names it; zero for none. A renewal must carry it forward
 	// (Grant.Signing), or the member's statements stop verifying.
 	SigningKey [32]byte
+	// App is the application the device belongs to, as the owner that
+	// signed the record decided; empty for none. A renewal must carry it
+	// forward (Grant.App), or the device belongs to none.
+	App string
+}
+
+// Service is a Node that serves one application, as Roster.Services gives
+// it.
+type Service struct {
+	// SigningKey is the key it signs its node record with.
+	SigningKey [32]byte
+	// NoiseKey is its static key.
+	NoiseKey Key
+	// Node is its id.
+	Node NodeID
+	// App is the application it serves, as the owner that signed its
+	// record decided.
+	App string
+	// Name is its name, and Meta what is said of it for the application,
+	// from its own node record if it published one.
+	Name string
+	Meta []byte
+	// Endpoints and Relays are as an Owner's.
+	Endpoints []string
+	Relays    []string
+	// ExpiresMs is when it stops being one, in Unix milliseconds.
+	ExpiresMs uint64
+	// Signer is the signing key of the owner whose record admits it.
+	Signer [32]byte
+	// Conflict means an owner or another service has the same Node: this
+	// one is not admitted.
+	Conflict bool
 }
 
 // Owner is an owner Node, as Roster.Owners gives it.
@@ -192,7 +228,7 @@ func (r *Roster) Members() []Member {
 	members := r.state.Members(r.now())
 	out := make([]Member, len(members))
 	for i, m := range members {
-		out[i] = Member{Key(m.NoiseKey), m.Name, slices.Clone(m.Meta), m.ExpiresMs, m.Seq, m.Temporary, m.Signer, m.SigningKey}
+		out[i] = Member{Key(m.NoiseKey), m.Name, slices.Clone(m.Meta), m.ExpiresMs, m.Seq, m.Temporary, m.Signer, m.SigningKey, m.App}
 	}
 	return out
 }
@@ -209,6 +245,60 @@ func (r *Roster) Owners() []Owner {
 	return out
 }
 
+// Services returns the current services, at most 1024, those in conflict
+// among them.
+func (r *Roster) Services() []Service {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	services := r.state.Services(r.now())
+	out := make([]Service, len(services))
+	for i, v := range services {
+		out[i] = Service{v.SigningKey, Key(v.NoiseKey), NodeID(v.NodeID), v.App, v.Name, v.Meta, v.Endpoints, v.Relays, v.ExpiresMs, v.Signer, v.Conflict}
+	}
+	return out
+}
+
+// App returns the application the record that admits k now names: empty
+// for none, for an owner, which serves the Network, and for a key the
+// roster does not admit.
+func (r *Roster) App(k Key) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state.App([32]byte(k), r.now())
+}
+
+// nodeID returns the Node k is admitted as now, owner or service.
+func (r *Roster) nodeID(k Key) (NodeID, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	node, ok := r.state.Node([32]byte(k), r.now())
+	return NodeID(node.NodeID), ok
+}
+
+// dialedNode is a Node to dial, owner or service.
+type dialedNode struct {
+	key               Key
+	node              NodeID
+	endpoints, relays []string
+	conflict          bool
+}
+
+// dialed returns the first Node match takes, those in conflict among them:
+// an owner before a service, as an owner keeps its NodeID against one.
+func (r *Roster) dialed(match func(Key, NodeID) bool) (dialedNode, bool) {
+	for _, o := range r.Owners() {
+		if match(o.NoiseKey, o.Node) {
+			return dialedNode{o.NoiseKey, o.Node, o.Endpoints, o.Relays, o.Conflict}, true
+		}
+	}
+	for _, v := range r.Services() {
+		if match(v.NoiseKey, v.Node) {
+			return dialedNode{v.NoiseKey, v.Node, v.Endpoints, v.Relays, v.Conflict}, true
+		}
+	}
+	return dialedNode{}, false
+}
+
 // Owner returns the owner that is node, unless none is or it is in
 // conflict.
 func (r *Roster) Owner(node NodeID) (Owner, bool) {
@@ -223,10 +313,8 @@ func (r *Roster) Owner(node NodeID) (Owner, bool) {
 // peer is the Peer the roster makes of k.
 func (r *Roster) peer(k Key) Peer {
 	role, name, _ := r.Admit(k)
-	p := Peer{Key: k, Role: role, Name: name}
-	if role == RoleOwner {
-		p.Node, _ = r.NodeOf(k)
-	}
+	p := Peer{Key: k, Role: role, Name: name, App: r.App(k)}
+	p.Node, _ = r.nodeID(k)
 	return p
 }
 

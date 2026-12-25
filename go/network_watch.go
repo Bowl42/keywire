@@ -10,7 +10,7 @@ const (
 )
 
 func keepAliveFor(peer Peer, keepAlive time.Duration) time.Duration {
-	if peer.Role == RoleOwner {
+	if peer.isNode() {
 		return min(keepAlive, nodeKeepAlive)
 	}
 	return keepAlive
@@ -22,7 +22,7 @@ func keepAliveFor(peer Peer, keepAlive time.Duration) time.Duration {
 // used while silent; once a new path is made, the probe of older ones
 // closes it if it is really gone and carries nothing that matters.
 func silent(c *Conn) bool {
-	return c.Peer().Role == RoleOwner && c.sess.Silence() > suspectAfter || c.sess.Overdue()
+	return c.peer.isNode() && c.sess.Silence() > suspectAfter || c.sess.Overdue()
 }
 
 // watchPaths has the peer loop dial again as soon as a path goes silent,

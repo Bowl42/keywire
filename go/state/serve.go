@@ -315,6 +315,8 @@ func (s *State) serveObserved(c *keywire.Conn, st *keywire.Stream, report *serve
 			role = "owner"
 		case keywire.RoleMember:
 			role = "member"
+		case keywire.RoleService:
+			role = "service"
 		case keywire.RoleGuest:
 			role = "guest"
 		}

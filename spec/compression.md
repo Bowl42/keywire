@@ -21,7 +21,8 @@ section.
 | 0 | 1 | stream encodings, with encoding 1 (deflate), this document |
 | 1 | 2 | measured paths: between two owner Nodes, a Node-forwarded connection below the best is retired only by its dialer (paths.md, Measured paths) |
 | 2 | 4 | genesis-retire records: the side reads them (roster.md, Retirement), so a Network guest may push them to it (guest.md, Revocation push) |
-| 3-63 | | reserved; a side ignores bits it does not know |
+| 3 | 8 | named services: roster sync carries the records services sign (roster.md, Roster sync), and every application stream names its application. No device states it before it does both, so none states it yet |
+| 4-63 | | reserved; a side ignores bits it does not know |
 
 Where the features travel, by handshake (handshake.md, guest.md):
 

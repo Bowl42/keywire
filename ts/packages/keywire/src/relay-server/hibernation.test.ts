@@ -8,7 +8,16 @@ import { TEST_APP } from "../test-app.ts";
 import { Relay } from "./relay.ts";
 import { DISCOVERY_SERVICE, type RelayService, type RelaySession } from "./service.ts";
 import type { RelayPath, SavedRelaySession } from "./session.ts";
-import { type Cleanup, forward, nodeAt, now, openAt, world } from "./test-relay.ts";
+import {
+  bytes,
+  type Cleanup,
+  forward,
+  nodeAt,
+  now,
+  openAt,
+  serviceAt,
+  world,
+} from "./test-relay.ts";
 
 const cleanup: Cleanup = [];
 beforeEach(() => vi.spyOn(Date, "now").mockReturnValue(now));
@@ -210,6 +219,24 @@ test("a sweep ends a session silent past its timeout and forgets its Node", asyn
   relay.sweep();
   expect(relay.node(bytesToHex(w.network), bytesToHex(w.nodeId))).toBeUndefined();
   await expect(conn.closed).resolves.toBeInstanceOf(Error);
+});
+
+test("a service's session is restored as one, and swept once its record expires", async () => {
+  const w = await world();
+  const h = host(await generateKeypair());
+  const files = await generateKeypair();
+  const credentials = serviceAt(w, bytes(31), files, w.secondNode, {
+    expiresMs: BigInt(now + 10_000),
+  });
+  await nodeAt(h.relay(), w.network, files, credentials, cleanup, undefined, h.wrap);
+  await vi.waitFor(() => expect(h.sockets[0]!.saved).toBeDefined());
+  const relay = await h.wake();
+  const holder = () => relay.node(bytesToHex(w.network), bytesToHex(w.secondNode));
+  expect(holder()?.peer).toMatchObject({ role: "service", key: files.publicKey });
+  relay.sweep(now + 9_999);
+  expect(holder()).toBeDefined();
+  relay.sweep(now + 10_000);
+  expect(holder()).toBeUndefined();
 });
 
 // told records what a Relay's services hear.

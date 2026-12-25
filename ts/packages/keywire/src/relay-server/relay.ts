@@ -3,7 +3,7 @@ import { Conn, type Limits as ConnLimits, defaultLimits, registerService } from 
 import { resolveDomain } from "../domain.ts";
 import { CODE_CANCEL } from "../mux/frame.ts";
 import type { Handshake } from "../noise/handshake.ts";
-import { admit, displaces, type RelayGuest, type RelayPeer } from "./admission.ts";
+import { admit, displaces, type RelayGuest, type RelayPeer, registers } from "./admission.ts";
 import { type Limits, RELAY_IDLE_TIMEOUT_MS, type RelayConfig, relayLimits } from "./config.ts";
 import { forwardService } from "./forward.ts";
 import { relayHandshake } from "./handshake.ts";
@@ -182,8 +182,7 @@ export class Relay implements RelayCore {
         if (s.network === network) count++;
       }
     }
-    const registers = peer.role === "owner" && peer.node !== "";
-    const old = registers ? this.node(network, peer.node) : undefined;
+    const old = registers(peer) ? this.node(network, peer.node) : undefined;
     if (old && !displaces(peer, old.peer)) {
       this.log("node registered by another key", network);
       return undefined;
@@ -224,7 +223,8 @@ export class Relay implements RelayCore {
       pairs: 0,
       pairsSince: 0,
     };
-    if (registers && this.#services.size && peer.claim)
+    // The Relay's services are for owners: a service Node only registers.
+    if (registers(peer) && peer.role === "owner" && this.#services.size && peer.claim)
       session.registration = new Registration(
         {
           network: hexToBytes(network),
@@ -255,8 +255,7 @@ export class Relay implements RelayCore {
           else svc.serve(r, st);
         });
     this.#sessions.add(s);
-    if (s.peer.role === "owner" && s.peer.node !== "")
-      this.#nodes.set(`${s.network}/${s.peer.node}`, s);
+    if (registers(s.peer)) this.#nodes.set(`${s.network}/${s.peer.node}`, s);
     const h = this.#cfg.hibernation;
     if (h) s.conn.onSettle = () => h.save(s.path, saved(s));
   }
@@ -265,7 +264,7 @@ export class Relay implements RelayCore {
   // over path. It tells whether the session is back; if not, path is closed.
   async restore(path: RelayPath, s: SavedRelaySession): Promise<boolean> {
     const own = this.#networks.length === 0 || this.#networks.includes(s.network);
-    const taken = s.peer.role === "owner" && !!this.node(s.network, s.peer.node);
+    const taken = registers(s.peer) && !!this.node(s.network, s.peer.node);
     let conn: Conn | undefined;
     if (this.#cfg.hibernation && !this.#closed && own && !taken)
       conn = await Conn.restore(
@@ -326,11 +325,11 @@ export class Relay implements RelayCore {
       }
   }
 
-  // deadline is when s ends at the latest: at its lifetime or its guest's
-  // expiry.
+  // deadline is when s ends at the latest: at its lifetime, or its guest's
+  // or service's expiry.
   #deadline(s: SessionState): number {
     const end = s.since + this.limits.maxLifetimeMs;
-    const expires = s.peer.guest?.expiresMs ?? 0;
+    const expires = s.peer.guest?.expiresMs ?? s.peer.claim?.expiresMs ?? 0;
     return expires !== 0 ? Math.min(end, expires) : end;
   }
 
@@ -411,7 +410,7 @@ function connLimits(peer: RelayPeer, passive: boolean, keptIdleTimeoutMs: number
     ...defaultLimits,
     maxStreams: 256,
     acceptBacklog: 32,
-    keepAliveMs: passive ? 0 : peer.role === "owner" ? 2_000 : 15_000,
+    keepAliveMs: passive ? 0 : peer.role === "owner" || peer.role === "service" ? 2_000 : 15_000,
     idleTimeoutMs: RELAY_IDLE_TIMEOUT_MS,
     keptIdleTimeoutMs,
     stallTimeoutMs: 30_000,

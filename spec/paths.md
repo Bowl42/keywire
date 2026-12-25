@@ -46,8 +46,8 @@ A receiver ends a path whose message exceeds its maximum.
 
 ### URLs
 
-- **Direct endpoints** are the `ws://` or `wss://` URLs in an owner's node
-  record (`endpoints`, at most 6, 6 to 128 printable ASCII bytes). Their path
+- **Direct endpoints** are the `ws://` or `wss://` URLs in an owner's or a
+  service's node record (`endpoints`, at most 6, 6 to 128 printable ASCII bytes). Their path
   is the application's choice; keywire serves devices on whatever URL the
   application mounts it. An application that takes knocks on a direct path
   does so at a separate URL of its choosing.

@@ -5,8 +5,8 @@ import (
 	"fmt"
 )
 
-// dialPeer connects to the device with key. An owner Node is dialed at
-// its endpoints, through other owners this device is connected to, and
+// dialPeer connects to the device with key. A Node, owner or service, is
+// dialed at its endpoints, through other owners this device is connected to, and
 // through its relays; a member, which has no address, through the owners
 // alone. It runs to its own bounds, ending early only if the Network
 // closes.
@@ -24,14 +24,7 @@ func (n *Network) dialPeerContext(base context.Context, key Key) (*Conn, error) 
 		case <-ctx.Done():
 		}
 	}()
-	owners := n.cfg.Roster.Owners()
-	var target Owner
-	found := false
-	for _, owner := range owners {
-		if owner.NoiseKey == key {
-			target, found = owner, true
-		}
-	}
+	target, found := n.cfg.Roster.dialed(func(k Key, _ NodeID) bool { return k == key })
 	if !found {
 		if _, _, ok := n.cfg.Roster.Admit(key); !ok {
 			// Guests are reached over the connections they make.
@@ -47,12 +40,12 @@ func (n *Network) dialPeerContext(base context.Context, key Key) (*Conn, error) 
 		}
 		return c, err
 	}
-	if target.Conflict {
+	if target.conflict {
 		return nil, ErrConflictedNode
 	}
-	node := target.Node
+	node := target.node
 	var candidates []candidate
-	for _, endpoint := range target.Endpoints {
+	for _, endpoint := range target.endpoints {
 		candidates = append(candidates, candidate{dial: func(ctx context.Context) (*Conn, error) {
 			return n.dialEndpoint(ctx, endpoint, key)
 		}})
@@ -62,7 +55,7 @@ func (n *Network) dialPeerContext(base context.Context, key Key) (*Conn, error) 
 			return n.dialVia(ctx, via, key)
 		}})
 	}
-	for _, url := range n.ownerRelays(target) {
+	for _, url := range n.ownerRelays(Owner{NoiseKey: key, Relays: target.relays}) {
 		candidates = append(candidates, candidate{indirect: true, relay: true, dial: func(ctx context.Context) (*Conn, error) {
 			return n.dialRelayed(ctx, url, node)
 		}})

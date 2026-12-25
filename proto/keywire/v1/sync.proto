@@ -20,6 +20,11 @@ message SignerDigest {
 // At most 32 signers.
 message RosterSummary {
   repeated SignerDigest signers = 1;
+  // The digests of the records services sign, absent if there are none:
+  // 2048 bytes, a digest as SignerDigest's for each of 64 buckets, zero for
+  // an empty one, a record's bucket being its signer's first byte modulo
+  // 64. Only on a connection both of whose sides stated feature bit 3.
+  bytes service_digests = 2;
 }
 
 // A batch of envelopes; more is set on every batch but the last.

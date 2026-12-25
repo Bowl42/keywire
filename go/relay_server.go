@@ -167,7 +167,8 @@ func (r *Relay) attachFrom(path msgPath, hs *noise.Handshake, network NetworkID,
 		}
 	}
 	var old *relaySession
-	if peer.Role == RoleOwner && peer.Node != (NodeID{}) {
+	registers := peer.isNode() && peer.Node != (NodeID{})
+	if registers {
 		old = r.nodes[relayNode{network, peer.Node}]
 		if old != nil && !displaces(peer, old.conn.Peer()) {
 			r.mu.Unlock()
@@ -197,8 +198,8 @@ func (r *Relay) attachFrom(path msgPath, hs *noise.Handshake, network NetworkID,
 		delete(r.sessions, old)
 	}
 	session := &relaySession{path: path, network: network, told: make(chan struct{})}
-	registers := peer.Role == RoleOwner && peer.Node != (NodeID{})
-	if registers && len(r.cfg.Services) != 0 && peer.claim != nil {
+	// The relay's services are for owners: a service Node only registers.
+	if registers && peer.Role == RoleOwner && len(r.cfg.Services) != 0 && peer.claim != nil {
 		session.registered = &RelaySession{Network: network, Node: peer.Node, Key: peer.Key, Name: peer.Name, From: from, Since: time.Now(), credentials: peer.claim.records}
 	}
 	limits := DefaultLimits()
@@ -243,25 +244,31 @@ func relayGrantee(p Peer) Grantee {
 	return p.Grantee()
 }
 
-// nodeClaim is the owner-add an owner's records admitted it by at a relay:
-// its signing key and the rank of that owner-add.
+// nodeClaim is the owner-add or service record a Node's records admitted it
+// by at a relay: its signing key and that record's rank.
 type nodeClaim struct {
 	signing [32]byte
 	rank    roster.Rank
+	// expires ends a service's session, zero for an owner.
+	expires time.Time
 	// records are the credentials it proved itself with.
 	records [][]byte
 }
 
-// displaces reports whether peer, an owner registering its Node, takes the
-// registration over from old, the owner holding it. The same key does: a
+// displaces reports whether peer, a Node registering, takes the
+// registration over from old, the Node holding it. The same key does: a
 // Node restarting, or a second process of it, which it tells it was
-// replaced. So does the same owner by a later owner-add, its Noise key
-// rotated: old's key is no longer the Node's. Any other key is refused,
-// the registration staying with old: another owner claiming the same Node
-// conflicts with it in any roster holding both, which admits neither.
+// replaced. So does the same Node by a later record, its Noise key
+// rotated: old's key is no longer the Node's. An owner displaces a service
+// and never the reverse, as in any roster holding both. Any other key is
+// refused, the registration staying with old: two owners, or two services,
+// claiming the same Node conflict in a roster, which admits neither.
 func displaces(peer, old Peer) bool {
 	if peer.Key == old.Key {
 		return true
+	}
+	if peer.Role != old.Role {
+		return peer.Role == RoleOwner
 	}
 	return peer.claim != nil && old.claim != nil && peer.claim.signing == old.claim.signing && peer.claim.rank.Above(old.claim.rank)
 }
@@ -312,7 +319,11 @@ func (r *Relay) log(event string, network NetworkID) {
 }
 
 func (r *Relay) wait(session *relaySession, ctx context.Context) {
-	timer := time.NewTimer(r.cfg.MaxLifetime)
+	lifetime := r.cfg.MaxLifetime
+	if claim := session.conn.peer.claim; claim != nil && !claim.expires.IsZero() {
+		lifetime = min(lifetime, time.Until(claim.expires))
+	}
+	timer := time.NewTimer(lifetime)
 	defer timer.Stop()
 	select {
 	case <-session.conn.Done():

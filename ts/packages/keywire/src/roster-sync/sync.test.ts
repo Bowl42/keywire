@@ -2,7 +2,8 @@ import { hexToBytes as h } from "@noble/hashes/utils.js";
 import { afterEach, expect, test, vi } from "vitest";
 import vectors from "../../../../../testdata/vectors/roster/envelopes.json";
 import mergeVectors from "../../../../../testdata/vectors/roster/merge.json";
-import { type Conn, openServiceStream, registerService } from "../conn.ts";
+import serviceVectors from "../../../../../testdata/vectors/roster/services.json";
+import { type Conn, FEATURE_NAMED_SERVICES, openServiceStream, registerService } from "../conn.ts";
 import { RosterRecordsSchema, RosterSummarySchema } from "../gen/keywire/v1/sync_pb.ts";
 import type { Stream } from "../mux/stream.ts";
 import { maxBatch } from "../roster/limits.ts";
@@ -50,6 +51,38 @@ test("exchanges between TS rosters, coalesces calls, and persists only changes",
   await expect(sa.sync()).rejects.toThrow(/closed/);
 });
 
+test("syncs what services sign only where both sides name services, and refuses their digests elsewhere", async () => {
+  const id = h(serviceVectors.network_id);
+  const { steps } = serviceVectors.scenarios.find(
+    (s) => s.name === "service-with-its-node-record",
+  )!;
+  const at = steps[0]!.now;
+  const base = steps[0]!.apply.map(h);
+  const all = [...base, ...steps[1]!.apply.map(h)];
+  // exchanged syncs a roster that holds the service's own record with one
+  // that does not, on a connection whose ends have the feature or not.
+  const exchanged = async (holder: boolean, other: boolean) => {
+    const ends = await pair();
+    for (const [i, named] of [holder, other].entries())
+      if (named) Object.defineProperty(ends[i]!, "features", { value: FEATURE_NAMED_SERVICES });
+    const a = Roster.open(id, all, at);
+    const b = Roster.open(id, base, at);
+    const opts = { now: () => at, initiate: false };
+    const sa = syncRoster(ends[0], a, () => {}, opts);
+    const sb = syncRoster(ends[1], b, () => {}, opts);
+    try {
+      await sa.sync();
+      return b.records().length;
+    } finally {
+      sa.close();
+      sb.close();
+    }
+  };
+  expect(await exchanged(true, true)).toBe(3);
+  expect(await exchanged(false, false)).toBe(2);
+  await expect(exchanged(true, false)).rejects.toThrow();
+});
+
 test("retries members whose signer arrives in a later chunk and persists once", async () => {
   const [a, b] = await pair();
   const scenario = mergeVectors.scenarios.find((s) => s.name === "record-before-signer-owner-add")!;
@@ -78,6 +111,7 @@ test("retries members whose signer arrives in a later chunk and persists once", 
       await frames.write(RosterSummarySchema, {
         $typeName: "keywire.v1.RosterSummary",
         signers: [],
+        serviceDigests: new Uint8Array(),
       });
       await frames.read(RosterRecordsSchema);
       await stream.closeWrite();

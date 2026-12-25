@@ -67,6 +67,11 @@ func readRosterSummary(r io.Reader) (*wirepb.RosterSummary, error) {
 			return nil, errRosterSync
 		}
 	}
+	// The digests of the records services sign are whole, and left out
+	// when there are none.
+	if d := summary.ServiceDigests; len(d) != 0 && (len(d) != serviceDigestsSize || bytes.Count(d, []byte{0}) == len(d)) {
+		return nil, errRosterSync
+	}
 	return summary, nil
 }
 

@@ -11,6 +11,10 @@ export async function exchange(
   opener: boolean,
   onChange: (records: Uint8Array[]) => void,
   now: () => number,
+  // services says the connection has FEATURE_NAMED_SERVICES: summaries carry
+  // the digests of the records services sign. Without it neither side sends
+  // those records or takes the digests.
+  services = false,
 ): Promise<void> {
   const frames = new RosterFrames(stream);
   const receive = async () => {
@@ -18,13 +22,15 @@ export async function exchange(
     if (applyRecords(roster, records, now())) onChange(roster.records());
   };
   if (opener) {
-    await frames.write(RosterSummarySchema, summary(roster));
+    await frames.write(RosterSummarySchema, summary(roster, services));
     await receive();
   }
   const remote = await readSummary(frames);
-  await writeRecords(frames, differingRecords(roster, remote));
+  if (remote.serviceDigests.length !== 0 && !services)
+    throw new Error("keywire: service digests on a connection without named services");
+  await writeRecords(frames, differingRecords(roster, remote, services));
   if (!opener) {
-    await frames.write(RosterSummarySchema, summary(roster));
+    await frames.write(RosterSummarySchema, summary(roster, services));
     await receive();
   }
   await stream.closeWrite();

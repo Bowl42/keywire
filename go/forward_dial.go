@@ -58,7 +58,7 @@ func (n *Network) forwardTo(ctx context.Context, via *Conn, target Key) (*mux.St
 	request := target[:]
 	var name fmt.Stringer = target
 	if via.relay {
-		node, ok := n.cfg.Roster.NodeOf(target)
+		node, ok := n.cfg.Roster.nodeID(target)
 		if !ok {
 			return nil, fmt.Errorf("%w: %s is no Node a relay forwards to", ErrNotAdmitted, target)
 		}

@@ -168,6 +168,8 @@ func (c *Conn) attrsObserved() []observe.Attr {
 		role = "owner"
 	case c.peer.Role == RoleMember:
 		role = "member"
+	case c.peer.Role == RoleService:
+		role = "service"
 	case c.peer.Role == RoleGuest:
 		role = "guest"
 	}
