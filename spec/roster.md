@@ -357,14 +357,65 @@ sync's records, or an owner's removal: 2048):
    arrive before the owner-add of their signer.
 3. Retention and admission are recomputed over the result.
 4. If the result has more than **32** ever-owners, **2048** records,
-   **256** admitted members, **256** admitted services, **1024** service
-   records and node records of signers that are not ever-owners together, or
-   **512** revokes, the whole merge is undone and each newly accepted input
-   reports `limit`. The bound on what services take leaves room for revokes
-   and owner-removes, however many services one owner's key signs.
+   **1024** service records and node records of signers that are not
+   ever-owners together, or **512** revokes, or more than **256** members or
+   **256** services by the count below, the whole merge is undone and each
+   newly accepted input reports `limit`. The bound on what services take
+   leaves room for revokes and owner-removes, however many services one
+   owner's key signs.
 
 A merge reports, per input, whether it was accepted, its code, and whether
 it added a retained record; and whether the retained set changed.
+
+### Counting members and services
+
+<!-- Source: go/internal/roster/state.go (taken, crowds) -->
+
+What is counted is every member and service that is admitted or may come to
+be, not those admitted now. A record **counts** when an active owner signed
+it, `expires_ms > now - 300000`, and no revoke of an ever-owner names its
+Noise key. Then:
+
+- **Members** are the different `subject_noise_key`s of the member records
+  that count.
+- **Services** are the different `subject_signing_key`s of the service
+  records that count, but for those of ever-owners.
+
+So one that admission passes over takes room all the same: below a higher
+record that has expired, in conflict over a NodeID, or with a Noise key that
+a service, an owner or a removed owner has.
+
+A merge over either limit is refused only if it also makes that count
+greater than it was before, both taken at `now`. A stored roster is opened
+whatever the counts are: every other bound holds, its records at most 2048.
+
+*Why not those admitted:* one passed over may be admitted later with nobody
+signing it anew. Services in conflict with one that lapsed all come out as
+its record is dropped; those with the NodeID of an owner, as that owner is
+removed; those below an owner's expired records, as it is removed where they
+lead the clock too far for a copy to pass them; members with the Noise key
+of a lapsed service, as that is dropped. Had they not been counted when they
+were signed, the roster would pass the limit on its own, and from then on
+undo every merge, a revoke and a removal included. One owner's key could so
+make it unusable for good.
+
+*Why this count only shrinks:* no fewer are counted than admission admits,
+and, of what a roster goes through, time, revokes, owner-removes,
+genesis-retires and an owner's removal with the copies it signs never make
+the count greater. Records only expire. A revoke is kept as long as a record
+it bars is. An owner once is an ever-owner for good. Active owners grow in
+number by an owner-add alone; a removal signs those only for owners active
+before it, and its copies name the keys their originals named and expire no
+later. The keys of removed owners are counted although no member or service
+is admitted by one, since an owner added again with another Noise key frees
+the first. An owner-add that gives an owner its standing back, and with it
+what that owner signed, may pass the limit: then it is the owner-add that is
+refused.
+
+*Why the greater count too, and why a stored roster opens:* a roster may
+hold too many already, stored by a version that counted only those admitted,
+or by a clock ahead of this one. It still takes what takes a key away, and
+no member or service more, until it is within the limits again.
 
 ### Limits
 
@@ -374,8 +425,8 @@ it added a retained record; and whether the retained set changed.
 | Records per merge | 512 (2048 when restoring storage, syncing or removing an owner) |
 | Owners (ever) | 32 |
 | Retained records | 2048 |
-| Admitted members | 256 |
-| Admitted services | 256 |
+| Members, admitted or not yet (Counting members and services) | 256 |
+| Services, admitted or not yet | 256 |
 | Service records and the node records services sign | 1024 |
 | Lead of a seq over the clock, to outrank another owner's record | 8 days |
 | Retained revokes | 512 |
@@ -589,7 +640,7 @@ and its signer **stands** in that roster at `now`:
 A signing key stands for no one as a statement signer when it is the
 signing key of two or more admitted members or services (different Noise
 keys), or of one of those and also of any ever-owner, removed or not: a
-**conflict**, found over at most 256 members, 256 services and 32 owners. A conflict
+**conflict**, found over the roster's records, at most 2048. A conflict
 touches nothing else: each Noise key is still admitted, and connects.
 Since pairing proves possession of a stated key (handshake.md), a conflict
 means two devices hold one key, or an application granted one out of band
@@ -824,10 +875,15 @@ The records received are merged together: an owner's removal comes with a
 copy of each grant carried over, and they may fit only as the removal drops
 the grants themselves. If that passes a limit, they are merged in batches of
 512, each of one part only: the owner-adds first, then the owner-removes and
-genesis-retires, then the revokes, and last the rest, so that no other record
-past a limit holds off one that takes a key away. The inputs rejected in the
-first pass are merged once more in the same order (their signer's owner-add
-may have come in a later batch, or an owner-remove made room). The
+genesis-retires, then the revokes, and last the rest, so that members,
+services, node records and names past a limit hold off no record that takes
+a key away. The inputs rejected in the first pass are merged once more in the
+same order (their signer's owner-add may have come in a later batch, or an
+owner-remove made room). Each batch is still taken whole or not at all, so
+these may be held off: revokes, where with those held they are more than
+512; and what an owner signed whose owner-add comes in one batch with more
+owner-adds than the 32 owners allow, or that gives standing back to more
+members or services than there is room for. The
 application is told of the roster once, after all of them. The exchange is
 bounded by **10 s**; on any error or timeout a side resets the stream with
 code 0. A device runs at most **2** exchanges per connection; it resets
@@ -838,6 +894,11 @@ does not, the digests of the genesis signer and of each genesis-retire's
 signer never match, as each keeps records the other drops or refuses;
 every exchange sends those signers' records again, a bounded amount that
 changes nothing and so triggers no further exchange.
+
+*Informative:* a refused batch is not split to take what of it fits. Which of
+its records did would hang on their order, and the one that matters could
+still be left out: only room for it helps. It would also let a peer make a
+device merge, and verify, the same records thousands of times.
 
 When a device opens an exchange (informative but expected by peers):
 

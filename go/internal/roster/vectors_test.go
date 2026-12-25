@@ -66,6 +66,7 @@ func TestVectors(t *testing.T) {
 		writeVector(t, "envelopes", envelopeVectors(t))
 		writeVector(t, "merge", mergeVectors(t))
 		writeVector(t, "services", serviceMergeVectors(t))
+		writeVector(t, "room", roomVectors(t))
 		writeVector(t, "credentials", credentialVectors(t))
 		writeFuzzSeeds(t)
 	}
@@ -73,6 +74,7 @@ func TestVectors(t *testing.T) {
 	t.Run("envelopes", testEnvelopeVectors)
 	t.Run("merge", func(t *testing.T) { testMergeVectors(t, "merge", 20) })
 	t.Run("services", func(t *testing.T) { testMergeVectors(t, "services", 14) })
+	t.Run("room", testRoomVectors)
 	t.Run("credentials", testCredentialVectors)
 }
 

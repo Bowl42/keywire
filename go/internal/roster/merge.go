@@ -11,19 +11,22 @@ import (
 )
 
 func (s *State) Apply(envs [][]byte, now time.Time) (Result, error) {
-	return s.apply(envs, now, MaxBatch, nil)
+	return s.apply(envs, now, MaxBatch, nil, false)
 }
 
 // ApplyWhole is Apply for as many envelopes as a roster holds: those of an
 // owner's removal, or of one roster sync, which may fit only all together.
 func (s *State) ApplyWhole(envs [][]byte, now time.Time) (Result, error) {
-	return s.apply(envs, now, MaxRecords, nil)
+	return s.apply(envs, now, MaxRecords, nil, false)
 }
 
 // MergeOrder parts envs, which do not fit together, into those to merge one
 // after the other: owner-adds, then owner-removes and genesis-retires, then
-// revokes, and last the rest, what cannot be read included. So nothing else
-// that passes a limit holds off a record that takes a key away.
+// revokes, and last the rest, what cannot be read included. So members,
+// services, Node records and names past a limit hold off no record that takes
+// a key away. Others still may: revokes that together are more than
+// MaxRevokes, as each part is merged whole, a batch at a time, and an
+// owner-add that itself passes a limit holds off those it came with.
 func MergeOrder(envs [][]byte) [4][][]byte {
 	var parts [4][][]byte
 	for _, env := range envs {
@@ -48,7 +51,7 @@ func MergeOrder(envs [][]byte) [4][][]byte {
 // ApplyRevocations is Apply for a guest roster: a record of any kind but
 // revoke, owner-add, owner-remove and genesis-retire is rejected CodeKind.
 func (s *State) ApplyRevocations(envs [][]byte, now time.Time) (Result, error) {
-	return s.apply(envs, now, MaxBatch, revocationKind)
+	return s.apply(envs, now, MaxBatch, revocationKind, false)
 }
 
 // Clone returns a State that Apply changes apart from s.
@@ -66,7 +69,10 @@ func revocationKind(k wirepb.RecordKind) bool {
 // Restore verifies a complete stored roster, including grants before their parents.
 // Restore replays stored envelopes at now in one merge bounded by storage
 // limits. Members and services past their retention are dropped; any other refusal
-// fails the whole restore, as storage holds only what was accepted.
+// fails the whole restore, as storage holds only what was accepted. More members
+// or services than a merge takes are no refusal: a clock set back since they
+// were stored, or a version that counted them otherwise, would leave the
+// device without its roster.
 func Restore(network [32]byte, envs [][]byte, now time.Time, ds ...domain.Domain) (*State, Result, error) {
 	return restore(network, envs, now, nil, ds...)
 }
@@ -86,7 +92,7 @@ func restore(network [32]byte, envs [][]byte, now time.Time, only func(wirepb.Re
 		}
 	}
 	s := New(network, ds...)
-	result, err := s.apply(envs, now, MaxRecords, only)
+	result, err := s.apply(envs, now, MaxRecords, only, true)
 	if err != nil {
 		return nil, result, err
 	}
@@ -98,7 +104,10 @@ func restore(network [32]byte, envs [][]byte, now time.Time, only func(wirepb.Re
 	return s, result, nil
 }
 
-func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.RecordKind) bool) (Result, error) {
+// apply merges envs. With only, a record of a kind it does not report is
+// rejected; stored envs may hold more members and services than a roster
+// takes (Restore).
+func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.RecordKind) bool, stored bool) (Result, error) {
 	if len(envs) > limit {
 		return Result{}, fail(CodeLimit)
 	}
@@ -175,7 +184,7 @@ func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.
 	next := New(s.network, s.domain)
 	next.records = retained
 	next.rebuild()
-	if len(next.graph.ever) > MaxOwners || len(retained) > MaxRecords || next.count(RoleMember, now) > MaxMembers || next.count(RoleService, now) > MaxServices || next.serviceRecords() > MaxServiceRecords || countRevokes(retained) > MaxRevokes {
+	if len(next.graph.ever) > MaxOwners || len(retained) > MaxRecords || next.serviceRecords() > MaxServiceRecords || countRevokes(retained) > MaxRevokes || !stored && next.crowds(s, now) {
 		for i, r := range inputs {
 			if r == nil || !result.Results[i].Accepted {
 				continue

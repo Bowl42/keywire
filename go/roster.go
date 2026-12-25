@@ -221,7 +221,8 @@ func (r *Roster) Admit(k Key) (Role, string, bool) {
 	return Role(role), name, ok
 }
 
-// Members returns the current members, at most 256.
+// Members returns the current members: at most 256, unless the roster was
+// stored with more.
 func (r *Roster) Members() []Member {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -245,8 +246,8 @@ func (r *Roster) Owners() []Owner {
 	return out
 }
 
-// Services returns the current services, at most 256, those in conflict
-// among them.
+// Services returns the current services, at most 256 unless the roster was
+// stored with more, those in conflict among them.
 func (r *Roster) Services() []Service {
 	r.mu.Lock()
 	defer r.mu.Unlock()

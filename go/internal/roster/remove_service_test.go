@@ -10,20 +10,20 @@ import (
 
 // carryOver signs what removes target, or retires it as the genesis owner,
 // as Roster.RemoveOwner does, and returns the highest seq that took.
-func carryOver(t *testing.T, s *State, signer, target identity) ([][]byte, uint64) {
+func carryOver(t *testing.T, s *State, signer, target identity, now time.Time) ([][]byte, uint64) {
 	t.Helper()
 	var grants []*wirepb.RecordPayload
 	var err error
 	if s.IsGenesis(target.pub) {
-		grants, err = s.RetireGrants(signer.pub, testNow)
+		grants, err = s.RetireGrants(signer.pub, now)
 	} else {
-		grants, err = s.RemovalGrants(signer.pub, target.pub, testNow)
+		grants, err = s.RemovalGrants(signer.pub, target.pub, now)
 		grants = append(grants, &wirepb.RecordPayload{Kind: removeKind, SubjectSigningKey: target.pub[:]})
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	envs, last, err := SignGrants(signer.priv, s.network, grants, s.SignerSeq(signer.pub), testNow)
+	envs, last, err := SignGrants(signer.priv, s.network, grants, s.SignerSeq(signer.pub), now)
 	if err != nil {
 		t.Fatalf("the removal cannot be signed: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestRemovalOverHostileSeq(t *testing.T) {
 					at(c, files, hostile), at(target, files, hostile+1),
 					at(c, chat, testSeq(day)), at(target, chat, testSeq(2*day)),
 					at(target, far, testSeq(5)))
-				envs, last := carryOver(t, s, d, target)
+				envs, last := carryOver(t, s, d, target, testNow)
 				if limit := testSeq(uint64(MaxSeqLead.Milliseconds())); last > limit {
 					t.Fatalf("the removal used seqs up to %d, past %d", last, limit)
 				}
@@ -139,7 +139,7 @@ func TestServicesLeaveRoomForRevokes(t *testing.T) {
 		rest = append(rest, signed(t, a, network, payload(revokeKind, 50, device(fmt.Sprintf("lost-%d", i)))))
 	}
 	applyWhole(t, s, rest)
-	envs, _ := carryOver(t, s, a, b)
+	envs, _ := carryOver(t, s, a, b, testNow)
 	applyWhole(t, s, envs)
 	if s.graph.active[b.pub] || len(s.Services(testNow)) != MaxServices || len(s.Members(testNow)) != MaxMembers {
 		t.Fatalf("%d services and %d members are left", len(s.Services(testNow)), len(s.Members(testNow)))
@@ -148,7 +148,8 @@ func TestServicesLeaveRoomForRevokes(t *testing.T) {
 
 // TestRemovalOfAnOwnerThatFilledServices removes an owner that took all the
 // room services have with records that admit nothing: each gives the Noise
-// key of a service another owner granted to one more signing key.
+// key of a service another owner granted to one more signing key, and has
+// expired, so that it counts toward no service.
 func TestRemovalOfAnOwnerThatFilledServices(t *testing.T) {
 	s, a, network, _ := newGenesis(t)
 	b, c, files := device("node-b"), device("node-c"), device("files-1")
@@ -157,13 +158,13 @@ func TestRemovalOfAnOwnerThatFilledServices(t *testing.T) {
 	var envs [][]byte
 	for i := range MaxServiceRecords - 1 {
 		p := payload(serviceKind, 10, device(fmt.Sprintf("junk-%d", i)))
-		p.SubjectNoiseKey = files.noise[:]
+		p.SubjectNoiseKey, p.ExpiresMs = files.noise[:], 1
 		envs = append(envs, signed(t, b, network, p))
 	}
 	applyWhole(t, s, envs)
 	expectLimit(t, s, signed(t, a, network, payload(serviceKind, 30, device("one-more"))))
 	applyOK(t, s, testNow, signed(t, a, network, payload(revokeKind, 31, device("lost"))))
-	removal, _ := carryOver(t, s, a, b)
+	removal, _ := carryOver(t, s, a, b, testNow)
 	applyWhole(t, s, removal)
 	if v := s.Services(testNow); s.graph.active[b.pub] || len(v) != 1 || v[0].NoiseKey != files.noise || v[0].Signer != c.pub {
 		t.Fatalf("the services are %+v", v)

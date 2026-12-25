@@ -73,10 +73,10 @@ const service = (i: number) =>
   record(network, seeds[1], {
     kind: RecordKind.SERVICE,
     subjectSigningKey: ed25519.getPublicKey(id(44, i)),
-    // One Noise key for them all: none but the highest is admitted.
     subjectNoiseKey: bytes(45),
     nodeId: id(43, i, 16),
-    expiresMs: BigInt(now + 60_000),
+    // Expired, they take records but no room of admitted services.
+    expiresMs: 1n,
     name: "Files",
     app: "example.files",
   });

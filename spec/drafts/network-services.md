@@ -196,6 +196,18 @@ always fit either:
   of some 2000 made-up signing keys, and from then on no revoke, removal or
   retirement fits. There is no way round it: the Network is lost.
 
+A third way is closed. Members and services that are not admitted, kept out
+by a NodeID, a Noise key or a higher record of another, come out as that
+record is dropped or its owner removed. Were only those admitted counted, a
+key could sign more than 256 so hidden, and the roster would pass the limit
+on its own: from then on no merge fits, and in the case of an owner's own
+NodeID, or of expired records over another owner's, its removal is what does
+it. So they are counted as they are signed (roster.md, Counting members and
+services). Raising the bounds keeps that count, and a test for each of these
+ways: at the limit and one past it, just before, as and just after the record
+in the way is dropped, it revokes a key, removes the owner, retires the
+genesis owner where it is that one, and opens the stored roster.
+
 Bounding members apart could refuse a roster stored today, so it comes with
 the raised bounds. So do a bound on owner-removes that name a key never an
 owner, and room kept for revokes and for removals of owners. They cannot

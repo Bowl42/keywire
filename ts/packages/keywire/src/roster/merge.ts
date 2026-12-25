@@ -17,15 +17,18 @@ import {
   minEnvelopeSize,
 } from "./limits.ts";
 import { dropped, fresh } from "./order.ts";
-import { discover } from "./ownership.ts";
+import { discover, type Ownership } from "./ownership.ts";
 import { retain } from "./retain.ts";
 import { scan } from "./scan.ts";
 import type { ApplyResult } from "./types.ts";
 
 // mergeOrder parts envs, which do not fit together, into those to merge one
 // after the other: owner-adds, then owner-removes and genesis-retires, then
-// revokes, and last the rest, what cannot be read included. So nothing else
-// that passes a limit holds off a record that takes a key away (Go:
+// revokes, and last the rest, what cannot be read included. So members,
+// services, Node records and names past a limit hold off no record that takes
+// a key away. Others still may: revokes that together are more than
+// maxRevokes, as each part is merged whole, a batch at a time, and an
+// owner-add that itself passes a limit holds off those it came with (Go:
 // MergeOrder).
 export function mergeOrder(envs: Uint8Array[]): Uint8Array[][] {
   const parts: Uint8Array[][] = [[], [], [], []];
@@ -51,12 +54,61 @@ function mergePart(env: Uint8Array): number {
   return 3;
 }
 
+// taken is how much of maxMembers and maxServices records take at nowMs: the
+// Noise keys and the signing keys that a record of an active owner makes a
+// member or a service until it expires, whether it is admitted yet or not.
+// One kept out now, by a NodeID or a Noise key another record holds or by a
+// higher record, may be admitted later with nobody signing anything more.
+// What is left out never is: a revoked Noise key, and an owner's signing
+// key, removed or not. So the count only shrinks as time passes, and as keys
+// are revoked and owners removed (Go: State.taken).
+function taken(
+  records: Record[],
+  graph: Ownership,
+  nowMs: number,
+): { members: number; services: number } {
+  const revoked = new Set<string>();
+  for (const r of records) {
+    if (r.p.kind === RecordKind.REVOKE && graph.ever.has(r.signer)) revoked.add(r.noise);
+  }
+  const members = new Set<string>();
+  const services = new Set<string>();
+  for (const r of records) {
+    if (r.p.kind !== RecordKind.MEMBER && r.p.kind !== RecordKind.SERVICE) continue;
+    if (
+      !graph.active.has(r.signer) ||
+      !fresh(r.p.expiresMs, nowMs, memberGrace) ||
+      revoked.has(r.noise)
+    )
+      continue;
+    if (r.p.kind === RecordKind.MEMBER) members.add(r.noise);
+    else if (!graph.ever.has(r.signing)) services.add(r.signing);
+  }
+  return { members: members.size, services: services.size };
+}
+
+// crowds reports whether records, of graph, hold more members or services
+// than a roster takes, and more than old did. Where old held too many
+// already, as a stored roster may, what takes a key away is still merged.
+function crowds(records: Record[], graph: Ownership, old: Record[], nowMs: number): boolean {
+  const n = taken(records, graph, nowMs);
+  if (n.members <= maxMembers && n.services <= maxServices) return false;
+  const before = taken(old, discover(old), nowMs);
+  return (
+    n.members > Math.max(maxMembers, before.members) ||
+    n.services > Math.max(maxServices, before.services)
+  );
+}
+
+// merge merges envs into records. Stored envs may hold more members and
+// services than a roster takes (Roster.open).
 export function merge(
   records: Record[],
   network: Uint8Array,
   envs: Uint8Array[],
   nowMs: number,
   domain?: string,
+  stored = false,
 ): { result: ApplyResult; next?: { records: Record[]; projection: Projection } } {
   const result: ApplyResult = {
     results: envs.map(() => ({ accepted: false, code: "", changed: false })),
@@ -112,13 +164,6 @@ export function merge(
   }
   const retained = retain([...accepted.values()], graph, nowMs);
   const projection = rebuild(retained);
-  let members = 0;
-  let services = 0;
-  for (const a of projection.admitted.values()) {
-    if (a.role === "owner" || !fresh(a.expires, nowMs, memberGrace)) continue;
-    if (a.role === "member") members++;
-    else services++;
-  }
   const revokes = retained.filter((r) => r.p.kind === RecordKind.REVOKE).length;
   const serviceRecords = retained.filter(
     (r) =>
@@ -128,10 +173,9 @@ export function merge(
   if (
     projection.graph.ever.size > maxOwners ||
     retained.length > maxRecords ||
-    members > maxMembers ||
-    services > maxServices ||
     serviceRecords > maxServiceRecords ||
-    revokes > maxRevokes
+    revokes > maxRevokes ||
+    (!stored && crowds(retained, projection.graph, records, nowMs))
   ) {
     for (const [i, r] of inputs.entries()) {
       if (r && result.results[i]!.accepted && !existing.has(r.id)) {

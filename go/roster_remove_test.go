@@ -146,7 +146,10 @@ func TestRemoveOwnerKeepsRecordsOfOwnersItAdded(t *testing.T) {
 			now := uint64(rosterNow.UnixMilli())
 			var envs, kept [][]byte
 			add := func(s Signer, p *wirepb.RecordPayload) {
-				p.Seq, p.Name, p.ExpiresMs = now, "Device", now+uint64(time.Hour.Milliseconds())
+				p.Seq, p.Name = now, "Device"
+				if p.ExpiresMs == 0 {
+					p.ExpiresMs = now + uint64(time.Hour.Milliseconds())
+				}
 				env, err := roster.Sign(s.private, [32]byte(r.id), p, r.domain)
 				if err != nil {
 					t.Fatal(err)
@@ -156,15 +159,15 @@ func TestRemoveOwnerKeepsRecordsOfOwnersItAdded(t *testing.T) {
 					kept = append(kept, env)
 				}
 			}
-			service := func(s Signer, i int, noise [32]byte) {
+			service := func(s Signer, i int, noise [32]byte, expires uint64) {
 				signing, node := NewSigner(id(4, i)).Public(), id(5, i)
-				add(s, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_SERVICE, SubjectNoiseKey: noise[:], SubjectSigningKey: signing[:], NodeId: node[:16], App: "example.files"})
+				add(s, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_SERVICE, SubjectNoiseKey: noise[:], SubjectSigningKey: signing[:], NodeId: node[:16], App: "example.files", ExpiresMs: expires})
 			}
 			for i := range services {
-				// One Noise key for them all: none but one is admitted.
-				service(c, i, id(3, 0))
+				// Expired, they take records but no room of admitted services.
+				service(c, i, id(3, 0), 1)
 			}
-			service(b, services, id(3, 1))
+			service(b, services, id(3, 1), 0)
 			for i := range members {
 				noise := id(6, i)
 				add(c, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_MEMBER, SubjectNoiseKey: noise[:]})

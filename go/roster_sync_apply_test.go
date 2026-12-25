@@ -153,7 +153,7 @@ func TestRosterSyncRevokesPastLimits(t *testing.T) {
 	id := func(kind byte, i int) [32]byte { return [32]byte{kind, byte(i >> 8), byte(i), 1} }
 	service := func(i int) *wirepb.RecordPayload {
 		noise, signing, node := id(3, 0), NewSigner(id(4, i)).Public(), id(5, i)
-		return &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_SERVICE, SubjectNoiseKey: noise[:], SubjectSigningKey: signing[:], NodeId: node[:16], Name: "Files", App: "example.files", ExpiresMs: seq + 1000}
+		return &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_SERVICE, SubjectNoiseKey: noise[:], SubjectSigningKey: signing[:], NodeId: node[:16], Name: "Files", App: "example.files", ExpiresMs: 1}
 	}
 	owner := func(i int) *wirepb.RecordPayload {
 		noise, signing, node := id(6, i), NewSigner(id(7, i)).Public(), id(8, i)

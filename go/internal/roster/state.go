@@ -222,15 +222,49 @@ func (s *State) App(noiseKey [32]byte, now time.Time) string {
 	return s.admitted[noiseKey].record.p.App
 }
 
-// count is how many keys are admitted as role at now.
-func (s *State) count(role Role, now time.Time) int {
-	n := 0
-	for _, a := range s.admitted {
-		if a.role == role && fresh(a.expires, now, MemberGrace) {
-			n++
+// taken is how much of MaxMembers and MaxServices the records of s take at
+// now: the Noise keys and the signing keys that a record of an active owner
+// makes a member or a service until it expires, whether it is admitted yet
+// or not. One kept out now, by a NodeID or a Noise key another record holds
+// or by a higher record, may be admitted later with nobody signing anything
+// more. What is left out never is: a revoked Noise key, and an owner's
+// signing key, removed or not. So the count only shrinks as time passes, and
+// as keys are revoked and owners removed.
+func (s *State) taken(now time.Time) (members, services int) {
+	revoked := make(map[[32]byte]bool)
+	for _, r := range s.records {
+		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_REVOKE && s.graph.ever[r.signer] {
+			revoked[[32]byte(r.p.SubjectNoiseKey)] = true
 		}
 	}
-	return n
+	noise, signing := make(map[[32]byte]bool), make(map[[32]byte]bool)
+	for _, r := range s.records {
+		member := r.p.Kind == wirepb.RecordKind_RECORD_KIND_MEMBER
+		if !member && r.p.Kind != wirepb.RecordKind_RECORD_KIND_SERVICE {
+			continue
+		}
+		if !s.graph.active[r.signer] || !fresh(r.p.ExpiresMs, now, MemberGrace) || revoked[[32]byte(r.p.SubjectNoiseKey)] {
+			continue
+		}
+		if member {
+			noise[[32]byte(r.p.SubjectNoiseKey)] = true
+		} else if key := [32]byte(r.p.SubjectSigningKey); !s.graph.ever[key] {
+			signing[key] = true
+		}
+	}
+	return len(noise), len(signing)
+}
+
+// crowds reports whether s holds more members or services than a roster
+// takes, and more than it did as old. Where old held too many already, as a
+// stored roster may, what takes a key away is still merged.
+func (s *State) crowds(old *State, now time.Time) bool {
+	members, services := s.taken(now)
+	if members <= MaxMembers && services <= MaxServices {
+		return false
+	}
+	oldMembers, oldServices := old.taken(now)
+	return members > max(MaxMembers, oldMembers) || services > max(MaxServices, oldServices)
 }
 
 func (s *State) Members(now time.Time) []Member {

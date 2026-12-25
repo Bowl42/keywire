@@ -39,7 +39,9 @@ export class Roster {
 
   // Replays stored envelopes at nowMs in one merge bounded by storage limits.
   // Members and services past their retention are dropped; any other rejection
-  // throws.
+  // throws. More members or services than apply takes are none: a clock set
+  // back since they were stored, or a version that counted them otherwise,
+  // would leave the device without its roster.
   static open(
     networkId: Uint8Array,
     envelopes: Uint8Array[],
@@ -54,7 +56,7 @@ export class Roster {
       if (size > maxRosterSize) fail("limit");
     }
     const roster = new Roster(networkId.slice(), resolveDomain(domain));
-    const { result, next } = merge([], roster.network, envelopes, nowMs, roster.domain);
+    const { result, next } = merge([], roster.network, envelopes, nowMs, roster.domain, true);
     if (result.error) fail(result.error);
     for (const input of result.results) {
       if (input.code && input.code !== "expired") fail(input.code);
@@ -101,14 +103,16 @@ export class Roster {
 
   // together runs f, which applies several times, and tells the watchers
   // once after it if any changed the records, which it reports: none sees a
-  // roster with an owner removed and its grants not carried over yet.
+  // roster with an owner removed and its grants not carried over yet. Within
+  // another together they are told after the outer one.
   together(f: () => void): boolean {
+    const outer = this.#untold;
     const untold = { changed: false };
     this.#untold = untold;
     try {
       f();
     } finally {
-      this.#untold = undefined;
+      this.#untold = outer;
       if (untold.changed) this.#changed();
     }
     return untold.changed;
