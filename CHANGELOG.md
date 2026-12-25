@@ -13,15 +13,15 @@
   | `@bowl42/keywire` | `@openvandra/keywire` |
   | `@bowl42/keywire-relay-cloudflare` | `@openvandra/keywire-relay-cloudflare` |
 
-  Only the names change: devices on either name talk to each other, and
-  stored data stays as it is.
+  Only the names change: devices talk to each other as those on 0.9.2 do,
+  and stored data stays as it is.
   - Go: change every module, and every dependency that uses keywire, at
     once. A program with both names in it panics as it starts, as both
     register the same protobuf files; `go mod graph` shows whether the old
     name is still there.
   - npm: change both packages at once and remove the old ones. With two
-    copies installed, `instanceof` on keywire's errors and classes fails
-    across them.
+    copies installed, `instanceof` on keywire's errors and classes, and
+    `isKeywireError`, fail across them.
   - OpenTelemetry: the instrumentation scope is now
     `github.com/openvandra/keywire/go/otel`. Update what filters on it.
 
