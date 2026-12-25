@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- A roster can hold services: Nodes that serve one application and sign no
+  membership. An owner grants one with Go `GrantService` (roster kind 8, for
+  45 days at most), and names its application (`Grant.App`). A service is
+  dialed and registers at relays as an owner is, with the new role
+  `RoleService` (`"service"`), but its key lets no one in and removes no
+  one. Go `Roster.Services`, TypeScript `services()`, lists them. A member
+  can name its application too, `Member.App` and `Peer.App`, as the owner
+  that signed it decided. Do not grant a service, or a member with an
+  application, until every device of the Network reads these records: an
+  earlier version refuses them, and does not open a stored roster that
+  holds one.
+- The limit of 256 members counts every one whose record is signed by an
+  owner that stands, unexpired and not revoked, whether it is admitted yet
+  or not; services are counted the same way. Before, records kept out for
+  the moment were not counted, and an owner's stolen key could sign enough
+  of them that the roster later passed the limit on its own and took no
+  change any more, a revoke included. A roster stored with more still opens,
+  and takes revokes and removals.
+- `Roster.RemoveOwner` copies only what the removed owner signed itself, and
+  what an owner it added signed stays as it is. An owner that signed as much
+  as a roster holds can be removed, and a removal, a retirement or a sync of
+  more than 512 records is merged as one.
+- In a roster sync that passes a limit, owner-adds, removals and revokes are
+  merged before the rest, so that a flood of members or services no longer
+  holds a revoke off.
+
 ## 0.10.0
 
 - keywire is now at `github.com/openvandra/keywire`, and its packages have
