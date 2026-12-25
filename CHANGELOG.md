@@ -1,11 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 - keywire is now at `github.com/openvandra/keywire`, and its packages have
   new names:
 
-  | Up to 0.9.2 | From here on |
+  | Up to 0.9.2 | From 0.10.0 |
   | --- | --- |
   | `github.com/Bowl42/keywire/go` | `github.com/openvandra/keywire/go` |
   | `github.com/Bowl42/keywire/go/state/sqlitestore` | `github.com/openvandra/keywire/go/state/sqlitestore` |

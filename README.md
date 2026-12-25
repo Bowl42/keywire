@@ -1,9 +1,9 @@
 # keywire
 
-> These names start with the first release after 0.9.2. Up to 0.9.2 the Go
-> modules are `github.com/Bowl42/keywire/...` and the npm packages
-> `@bowl42/keywire` and `@bowl42/keywire-relay-cloudflare`; until then, use
-> 0.9.2 under those. The [changelog](CHANGELOG.md) says what to change.
+> These names start with 0.10.0. Up to 0.9.2 the Go modules are
+> `github.com/Bowl42/keywire/...` and the npm packages `@bowl42/keywire` and
+> `@bowl42/keywire-relay-cloudflare`. The [changelog](CHANGELOG.md) says what
+> to change.
 
 End-to-end encrypted transport between your own devices. Keys are identity:
 no accounts, no required server; direct paths first, relay as fallback.
