@@ -1,6 +1,29 @@
 import type { RosterCode } from "./errors.ts";
 
-export type Role = "member" | "owner";
+// A service is a Node that serves one application; it is never an owner.
+export type Role = "member" | "owner" | "service";
+
+// Service is a Node that serves one application: it signs only a node
+// record of itself, tokens and statements.
+export interface Service {
+  signingKey: Uint8Array;
+  noiseKey: Uint8Array;
+  nodeId: Uint8Array;
+  // app is the application it serves, as the owner that signed it decided.
+  app: string;
+  name: string;
+  // meta is its node record's, or its service record's without one.
+  meta: Uint8Array;
+  endpoints: string[];
+  relays: string[];
+  // relayIds are the relay ids of relays, in its order, or none.
+  relayIds: Uint8Array[];
+  expiresMs: number;
+  signer: Uint8Array;
+  // conflict means an owner or another service has the same nodeId: this
+  // one is not admitted.
+  conflict: boolean;
+}
 
 export interface Owner {
   signingKey: Uint8Array;
@@ -29,6 +52,9 @@ export interface Member {
   // signingKey is the key the member signs statements with, as its record
   // names it; absent for none.
   signingKey?: Uint8Array;
+  // app is the application the device belongs to, as the owner that signed
+  // it decided; absent for none.
+  app?: string;
 }
 
 export interface InputResult {

@@ -15,6 +15,8 @@ type Role uint8
 const (
 	RoleMember Role = 1
 	RoleOwner  Role = 2
+	// RoleService is 4: 3 is the public RoleGuest, which no roster admits.
+	RoleService Role = 4
 )
 
 type Owner struct {
@@ -26,8 +28,32 @@ type Owner struct {
 	Meta      []byte
 	Endpoints []string
 	Relays    []string
+	// RelayIDs are the relay ids of Relays, in its order, or none.
+	RelayIDs [][RelayIDSize]byte
 	// Conflict means another owner has the same NodeID: neither is
 	// admitted until one is removed.
+	Conflict bool
+}
+
+// Service is a Node that serves one application. It is never an owner: it
+// signs only a node record of itself, tokens and statements.
+type Service struct {
+	SigningKey [32]byte
+	NoiseKey   [32]byte
+	NodeID     [NodeIDSize]byte
+	// App is the application it serves, as the owner that signed it decided.
+	App  string
+	Name string
+	// Meta is its node record's, or its service record's without one.
+	Meta      []byte
+	Endpoints []string
+	Relays    []string
+	RelayIDs  [][RelayIDSize]byte
+	ExpiresMs uint64
+	Seq       uint64
+	Signer    [32]byte
+	// Conflict means an owner or another service has the same NodeID: this
+	// one is not admitted.
 	Conflict bool
 }
 
@@ -42,6 +68,9 @@ type Member struct {
 	// SigningKey is the key the member signs statements with, zero for
 	// none.
 	SigningKey [32]byte
+	// App is the application the device belongs to, as the owner that
+	// signed it decided, or empty for none.
+	App string
 }
 
 type InputResult struct {
@@ -73,6 +102,7 @@ type State struct {
 	graph    ownership
 	admitted map[[32]byte]admission
 	owners   []Owner
+	services []Service
 }
 
 func New(network [32]byte, ds ...domain.Domain) *State {
@@ -89,7 +119,7 @@ func (s *State) Records() [][]byte {
 
 func (s *State) Admit(noiseKey [32]byte, now time.Time) (Role, string, bool) {
 	a, ok := s.admitted[noiseKey]
-	if !ok || a.role == RoleMember && !fresh(a.expires, now, MemberGrace) {
+	if !ok || a.role != RoleOwner && !fresh(a.expires, now, MemberGrace) {
 		return 0, "", false
 	}
 	return a.role, a.name, true
@@ -120,19 +150,83 @@ func (s *State) OwnerRank(noiseKey [32]byte) (signing [32]byte, rank Rank, ok bo
 	return [32]byte(a.record.p.SubjectSigningKey), Rank{Seq: a.record.p.Seq, ID: a.record.id}, true
 }
 
+// Node is an owner or a service as the record that admits it makes it.
+type Node struct {
+	SigningKey [32]byte
+	NodeID     [NodeIDSize]byte
+	// Rank is the record's among those of one signing key and role.
+	Rank Rank
+	// ExpiresMs ends a service, zero for an owner.
+	ExpiresMs uint64
+}
+
+// Node is the Node noiseKey is admitted as at now, owner or service.
+func (s *State) Node(noiseKey [32]byte, now time.Time) (Node, bool) {
+	role, _, ok := s.Admit(noiseKey, now)
+	if !ok || role == RoleMember {
+		return Node{}, false
+	}
+	a := s.admitted[noiseKey]
+	p := a.record.p
+	return Node{SigningKey: [32]byte(p.SubjectSigningKey), NodeID: [NodeIDSize]byte(p.NodeId), Rank: Rank{Seq: p.Seq, ID: a.record.id}, ExpiresMs: a.expires}, true
+}
+
+// ServiceSeq is the highest seq of the held service records of signing, 0
+// for none: a new one counts only above it, whoever signed the others.
+func (s *State) ServiceSeq(signing [32]byte) uint64 {
+	var seq uint64
+	for _, r := range s.records {
+		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_SERVICE && [32]byte(r.p.SubjectSigningKey) == signing {
+			seq = max(seq, r.p.Seq)
+		}
+	}
+	return seq
+}
+
+// Owners are the active owners, and never a service: who calls it takes
+// them for Nodes that may sign membership.
 func (s *State) Owners() []Owner {
 	owners := slices.Clone(s.owners)
 	for i := range owners {
 		owners[i].Endpoints = slices.Clone(owners[i].Endpoints)
 		owners[i].Relays = slices.Clone(owners[i].Relays)
+		owners[i].RelayIDs = slices.Clone(owners[i].RelayIDs)
 	}
 	return owners
 }
 
-func (s *State) memberCount(now time.Time) int {
+// Services are the services that count at now, by signing key, those in
+// conflict included.
+func (s *State) Services(now time.Time) []Service {
+	services := make([]Service, 0, len(s.services))
+	for _, v := range s.services {
+		if !fresh(v.ExpiresMs, now, MemberGrace) {
+			continue
+		}
+		v.Meta = bytes.Clone(v.Meta)
+		v.Endpoints = slices.Clone(v.Endpoints)
+		v.Relays = slices.Clone(v.Relays)
+		v.RelayIDs = slices.Clone(v.RelayIDs)
+		services = append(services, v)
+	}
+	return services
+}
+
+// App is the application the record admitting noiseKey at now names, empty
+// for none, for an owner and for a key not admitted.
+func (s *State) App(noiseKey [32]byte, now time.Time) string {
+	role, _, ok := s.Admit(noiseKey, now)
+	if !ok || role == RoleOwner {
+		return ""
+	}
+	return s.admitted[noiseKey].record.p.App
+}
+
+// count is how many keys are admitted as role at now.
+func (s *State) count(role Role, now time.Time) int {
 	n := 0
 	for _, a := range s.admitted {
-		if a.role == RoleMember && fresh(a.expires, now, MemberGrace) {
+		if a.role == role && fresh(a.expires, now, MemberGrace) {
 			n++
 		}
 	}
@@ -145,7 +239,7 @@ func (s *State) Members(now time.Time) []Member {
 		if a.role != RoleMember || !fresh(a.expires, now, MemberGrace) {
 			continue
 		}
-		m := Member{NoiseKey: noise, Name: a.name, Meta: a.record.p.Meta, ExpiresMs: a.expires, Signer: a.record.signer, Seq: a.record.p.Seq, Temporary: a.record.p.Temporary}
+		m := Member{NoiseKey: noise, Name: a.name, Meta: a.record.p.Meta, ExpiresMs: a.expires, Signer: a.record.signer, Seq: a.record.p.Seq, Temporary: a.record.p.Temporary, App: a.record.p.App}
 		if len(a.record.p.SubjectSigningKey) == 32 {
 			m.SigningKey = [32]byte(a.record.p.SubjectSigningKey)
 		}

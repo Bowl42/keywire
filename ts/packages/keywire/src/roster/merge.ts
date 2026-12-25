@@ -10,12 +10,14 @@ import {
   maxOwners,
   maxRecords,
   maxRevokes,
+  maxServices,
   memberGrace,
   minEnvelopeSize,
 } from "./limits.ts";
 import { fresh, tooOld } from "./order.ts";
 import { discover } from "./ownership.ts";
 import { retain } from "./retain.ts";
+import { lifetime } from "./scan.ts";
 import type { ApplyResult } from "./types.ts";
 
 export function merge(
@@ -34,6 +36,10 @@ export function merge(
   const candidates = records.slice();
   const inputs: (Record | undefined)[] = new Array(envs.length);
   const duplicates = new Set<number>();
+  // lapsed are the service records refused as expired: a node record they
+  // came with is dropped with them, not refused, so that a stored roster
+  // still loads.
+  const lapsed: Record[] = [];
   for (const [i, env] of envs.entries()) {
     if (env.length >= minEnvelopeSize && env.length <= maxEnvelopeSize) {
       const r = held.get(bytesToHex(sha256(env)));
@@ -43,8 +49,9 @@ export function merge(
         continue;
       }
     }
+    let r: Record | undefined;
     try {
-      const r = parse(env, network, domain);
+      r = parse(env, network, domain);
       semantic(r, network, nowMs, domain);
       inputs[i] = r;
       held.set(r.id, r);
@@ -52,30 +59,41 @@ export function merge(
     } catch (err) {
       if (!(err instanceof RosterError)) throw err;
       result.results[i]!.code = err.code;
+      if (err.code === "expired" && r?.p.kind === RecordKind.SERVICE) lapsed.push(r);
     }
   }
   const graph = discover(candidates);
+  const serving = new Set<string>();
+  for (const r of [...candidates, ...lapsed]) {
+    if (r.p.kind === RecordKind.SERVICE && graph.ever.has(r.signer)) serving.add(r.signing);
+  }
   const accepted = new Map(existing);
   for (const [i, r] of inputs.entries()) {
     if (!r) continue;
-    if (!graph.ever.has(r.signer) && !existing.has(r.id)) {
+    // All a service may sign in a roster is its own node record.
+    const own = r.p.kind === RecordKind.NODE && serving.has(r.signer);
+    if (!graph.ever.has(r.signer) && !own && !existing.has(r.id)) {
       result.results[i]!.code = "not_owner";
       continue;
     }
     result.results[i]!.accepted = true;
     accepted.set(r.id, r);
   }
-  const retained = retain([...accepted.values()], graph.removed, nowMs);
+  const retained = retain([...accepted.values()], graph, nowMs);
   const projection = rebuild(retained);
   let members = 0;
+  let services = 0;
   for (const a of projection.admitted.values()) {
-    if (a.role === "member" && fresh(a.expires, nowMs, memberGrace)) members++;
+    if (a.role === "owner" || !fresh(a.expires, nowMs, memberGrace)) continue;
+    if (a.role === "member") members++;
+    else services++;
   }
   const revokes = retained.filter((r) => r.p.kind === RecordKind.REVOKE).length;
   if (
     projection.graph.ever.size > maxOwners ||
     retained.length > maxRecords ||
     members > maxMembers ||
+    services > maxServices ||
     revokes > maxRevokes
   ) {
     for (const [i, r] of inputs.entries()) {
@@ -119,5 +137,5 @@ function semantic(r: Record, network: Uint8Array, nowMs: number, domain?: string
         fail("genesis");
       break;
   }
-  if (r.p.kind === RecordKind.MEMBER && tooOld(r.p.expiresMs, nowMs)) fail("expired");
+  if (lifetime(r.p.kind) !== 0 && tooOld(r.p.expiresMs, nowMs)) fail("expired");
 }

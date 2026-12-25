@@ -34,7 +34,7 @@ func revocationKind(k wirepb.RecordKind) bool {
 
 // Restore verifies a complete stored roster, including grants before their parents.
 // Restore replays stored envelopes at now in one merge bounded by storage
-// limits. Members that expired while stored are dropped; any other refusal
+// limits. Members and services that expired while stored are dropped; any other refusal
 // fails the whole restore, as storage holds only what was accepted.
 func Restore(network [32]byte, envs [][]byte, now time.Time, ds ...domain.Domain) (*State, Result, error) {
 	return restore(network, envs, now, nil, ds...)
@@ -78,6 +78,10 @@ func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.
 	}
 	candidates := slices.Clone(s.records)
 	inputs := make([]*record, len(envs))
+	// lapsed are the service records refused as expired: a node record they
+	// came with is dropped with them, not refused, so that a stored roster
+	// still loads.
+	var lapsed []*record
 	duplicates := make([]bool, len(envs))
 	for i, env := range envs {
 		if len(env) >= MinEnvelopeSize && len(env) <= MaxEnvelopeSize {
@@ -96,6 +100,9 @@ func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.
 		}
 		if err != nil {
 			result.Results[i].Code = err.(*Error).Code
+			if result.Results[i].Code == CodeExpired && r.p.Kind == wirepb.RecordKind_RECORD_KIND_SERVICE {
+				lapsed = append(lapsed, r)
+			}
 			continue
 		}
 		inputs[i] = r
@@ -103,6 +110,14 @@ func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.
 		candidates = append(candidates, r)
 	}
 	g := discover(candidates)
+	serving := make(map[[32]byte]bool)
+	for _, records := range [][]*record{candidates, lapsed} {
+		for _, r := range records {
+			if r.p.Kind == wirepb.RecordKind_RECORD_KIND_SERVICE && g.ever[r.signer] {
+				serving[[32]byte(r.p.SubjectSigningKey)] = true
+			}
+		}
+	}
 	accepted := make(map[[32]byte]*record, len(candidates))
 	for _, r := range s.records {
 		accepted[r.id] = r
@@ -112,7 +127,9 @@ func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.
 			continue
 		}
 		_, existing := findRecord(s.records, r.id)
-		if !g.ever[r.signer] && !existing {
+		// All a service may sign in a roster is its own node record.
+		own := r.p.Kind == wirepb.RecordKind_RECORD_KIND_NODE && serving[r.signer]
+		if !g.ever[r.signer] && !own && !existing {
 			result.Results[i].Code = CodeNotOwner
 			continue
 		}
@@ -123,11 +140,11 @@ func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.
 	for _, r := range accepted {
 		merged = append(merged, r)
 	}
-	retained := retain(merged, g.removed, now)
+	retained := retain(merged, g, now)
 	next := New(s.network, s.domain)
 	next.records = retained
 	next.rebuild()
-	if len(next.graph.ever) > MaxOwners || len(retained) > MaxRecords || next.memberCount(now) > MaxMembers || countRevokes(retained) > MaxRevokes {
+	if len(next.graph.ever) > MaxOwners || len(retained) > MaxRecords || next.count(RoleMember, now) > MaxMembers || next.count(RoleService, now) > MaxServices || countRevokes(retained) > MaxRevokes {
 		for i, r := range inputs {
 			if r == nil || !result.Results[i].Accepted {
 				continue
@@ -163,7 +180,7 @@ func (s *State) semantic(r *record, now time.Time) error {
 			return fail(CodeGenesis)
 		}
 	}
-	if r.p.Kind == wirepb.RecordKind_RECORD_KIND_MEMBER && tooOld(r.p.ExpiresMs, now) {
+	if lifetime(r.p.Kind) != 0 && tooOld(r.p.ExpiresMs, now) {
 		return fail(CodeExpired)
 	}
 	return nil

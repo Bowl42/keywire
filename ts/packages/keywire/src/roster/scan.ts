@@ -3,6 +3,7 @@ import { decode } from "../strict-proto.ts";
 import { validEndpoint } from "../urls.ts";
 import { fail } from "./errors.ts";
 import {
+  maxApp,
   maxEndpointSize,
   maxEndpoints,
   maxInteger,
@@ -11,8 +12,10 @@ import {
   maxNameSize,
   maxPins,
   maxRelays,
+  maxServiceLifetime,
   minEndpointSize,
   nodeIdSize,
+  relayIdSize,
 } from "./limits.ts";
 import { validSigningKey } from "./verify.ts";
 
@@ -29,6 +32,8 @@ export interface Payload {
   nodeId: Uint8Array;
   temporary: boolean;
   pinnedOwnerAdds: Uint8Array[];
+  app: string;
+  relayIds: Uint8Array[];
 }
 
 // Distinguish truncated fields from non-canonical integers before protobuf decoding.
@@ -48,7 +53,7 @@ function readVarint(b: Uint8Array, offset: number): [bigint, number] {
 }
 
 // lastField is the payload's highest field number.
-const lastField = 12;
+const lastField = 14;
 
 export function scan(b: Uint8Array): Payload {
   let seen = 0;
@@ -61,6 +66,7 @@ export function scan(b: Uint8Array): Payload {
   const endpoints: string[] = [];
   const relays: string[] = [];
   const pins: Uint8Array[] = [];
+  let relayIds = 0;
   let offset = 0;
   while (offset < b.length) {
     const [tag, next] = readVarint(b, offset);
@@ -71,7 +77,8 @@ export function scan(b: Uint8Array): Payload {
     const field = Number(fieldBig);
     const want = field === 1 || field === 2 || field === 5 || field === 11 ? 0 : 2;
     if (wire !== want) fail("wire_type");
-    if (field === previous && field !== 7 && field !== 9 && field !== 12) fail("field_duplicate");
+    if (field === previous && field !== 7 && field !== 9 && field !== 12 && field !== 14)
+      fail("field_duplicate");
     if (field < previous) fail("field_order");
     previous = field;
     seen |= 1 << field;
@@ -80,7 +87,7 @@ export function scan(b: Uint8Array): Payload {
     if (want === 0) {
       if (v === 0n) fail("default_encoded");
       if (field === 1) {
-        if (v > 7n) fail("kind");
+        if (v > BigInt(RecordKind.SERVICE)) fail("kind");
         kind = Number(v);
       } else if (field === 11) {
         if (v !== 1n) fail("range");
@@ -129,6 +136,13 @@ export function scan(b: Uint8Array): Payload {
           fail("pin");
         pins.push(value);
         break;
+      case 13:
+        if (!validAppBytes(value)) fail("app");
+        break;
+      case 14:
+        if (value.length !== relayIdSize || relayIds === maxRelays) fail("relay_id");
+        relayIds++;
+        break;
     }
   }
   const [required, allowed] = presence(kind);
@@ -140,9 +154,32 @@ export function scan(b: Uint8Array): Payload {
   }
   if (noise.length !== 0 && noise.every((c) => c === 0)) fail("key");
   if (signing.length !== 0 && !validSigningKey(signing)) fail("key");
-  if (kind === RecordKind.MEMBER && expiresMs > seq + maxMemberLifetime) fail("range");
+  const life = lifetime(kind);
+  if (life !== 0 && expiresMs > seq + life) fail("range");
+  if (relayIds !== 0 && relayIds !== relays.length) fail("relay_id");
   const p = decode(RecordPayloadSchema, b);
   return { ...p, seq: Number(p.seq), expiresMs: Number(p.expiresMs) };
+}
+
+// lifetime is how long a record of kind may admit its key, in
+// milliseconds, 0 for a kind that does not expire.
+export function lifetime(kind: RecordKind): number {
+  if (kind === RecordKind.MEMBER) return maxMemberLifetime;
+  return kind === RecordKind.SERVICE ? maxServiceLifetime : 0;
+}
+
+// validAppBytes reports whether b is 1 to maxApp bytes of a-z, 0-9, '.',
+// '-' and '_'.
+function validAppBytes(b: Uint8Array): boolean {
+  if (b.length === 0 || b.length > maxApp) return false;
+  return b.every(
+    (c) =>
+      (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c === 0x2e ||
+      c === 0x2d ||
+      c === 0x5f,
+  );
 }
 
 function presence(kind: RecordKind): [number, number] {
@@ -151,7 +188,10 @@ function presence(kind: RecordKind): [number, number] {
   switch (kind) {
     case RecordKind.MEMBER:
       required = common | (1 << 3) | (1 << 5) | (1 << 6);
-      return [required, required | (1 << 4) | (1 << 10) | (1 << 11)];
+      return [required, required | (1 << 4) | (1 << 10) | (1 << 11) | (1 << 13)];
+    case RecordKind.SERVICE:
+      required = common | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 13);
+      return [required, required | (1 << 10)];
     case RecordKind.REVOKE:
       required = common | (1 << 3);
       break;
@@ -162,7 +202,8 @@ function presence(kind: RecordKind): [number, number] {
       required = common | (1 << 4);
       break;
     case RecordKind.NODE:
-      return [common | (1 << 6), common | (1 << 6) | (1 << 7) | (1 << 9) | (1 << 10)];
+      required = common | (1 << 6);
+      return [required, required | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 14)];
     case RecordKind.NETWORK:
       required = common | (1 << 6);
       break;

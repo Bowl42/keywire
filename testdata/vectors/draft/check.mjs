@@ -92,7 +92,7 @@ function readRecord(bytes) {
   if (required.some((n) => !fields.has(n))) return { code: "field_missing" };
   if ([...fields.keys()].some((n) => !required.includes(n) && !allowed.includes(n))) return { code: "field_forbidden" };
   if (fields.has(14) && fields.get(14).length !== (fields.get(9) ?? []).length) return { code: "relay_id" };
-  const life = { 1: 31 * DAY, 8: 90 * DAY }[kind];
+  const life = { 1: 31 * DAY, 8: 45 * DAY }[kind];
   if (life && fields.get(5)[0] > fields.get(2)[0] + life) return { code: "range" };
   // An owner signs any kind; a service its own node record alone.
   if (signer.toString("hex") !== owner && !(kind === 5 && signer.toString("hex") === v.keys.service))

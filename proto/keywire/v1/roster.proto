@@ -35,6 +35,9 @@ enum RecordKind {
   // The genesis owner's grants stop counting: signed by another owner, it
   // names the genesis-signed owner-adds that keep counting.
   RECORD_KIND_GENESIS_RETIRE = 7;
+  // A Node serves one application until expires_ms: it is dialed and
+  // registers at Relays as an owner does, but signs no membership.
+  RECORD_KIND_SERVICE = 8;
 }
 
 // Which fields a kind requires (R), allows (O) or forbids (-):
@@ -47,6 +50,10 @@ enum RecordKind {
 //   node            R    -      -       -     R      O         -       O      O      -        -
 //   network         R    -      -       -     R      -         -       -      -      -        -
 //   genesis-retire  R    -      R       -     -      -         -       -      -      -        R
+//   service         R    R      R       R     R      -         R       -      O      -        -
+//
+// Further, a service requires app and a member allows it; a node allows
+// relay_ids. Every other kind forbids both.
 message RecordPayload {
   RecordKind kind = 1;
   // Orders a signer's records: max(last own seq + 1, unix ms).
@@ -77,6 +84,12 @@ message RecordPayload {
   // The record ids of the genesis-signed owner-adds a genesis-retire keeps
   // counting: 1 to 32 of 32 bytes, in strictly ascending byte order.
   repeated bytes pinned_owner_adds = 12;
+  // The application the key belongs to, as the owner that signed the record
+  // decided: 1 to 64 bytes of a-z, 0-9, '.', '-' and '_'.
+  string app = 13;
+  // The relay ids of the entries of relays, 32 bytes each, in the same order
+  // and number.
+  repeated bytes relay_ids = 14;
 }
 
 // Sent in the first IK handshake message: the dialer's own records and their

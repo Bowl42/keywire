@@ -2,8 +2,10 @@ import { RecordKind } from "../gen/keywire/v1/roster_pb.ts";
 import type { Record } from "./envelope.ts";
 import { revokeRetention } from "./limits.ts";
 import { compare, fresh, higher, tooOld } from "./order.ts";
+import type { Ownership } from "./ownership.ts";
+import { lifetime } from "./scan.ts";
 
-export function retain(records: Record[], removed: Set<string>, nowMs: number): Record[] {
+export function retain(records: Record[], graph: Ownership, nowMs: number): Record[] {
   const best = new Map<string, Record>();
   // Of each signer's genesis-retires the two lowest ids are kept: one
   // stands for the signer's pins, two for its having signed more than
@@ -22,16 +24,20 @@ export function retain(records: Record[], removed: Set<string>, nowMs: number): 
       continue;
     }
     if (
-      removed.has(r.signer) &&
-      (kind === RecordKind.MEMBER || kind === RecordKind.NODE || kind === RecordKind.NETWORK)
+      graph.removed.has(r.signer) &&
+      (kind === RecordKind.MEMBER ||
+        kind === RecordKind.NODE ||
+        kind === RecordKind.NETWORK ||
+        kind === RecordKind.SERVICE)
     )
       continue;
-    if (kind === RecordKind.MEMBER && tooOld(r.p.expiresMs, nowMs)) continue;
+    if (lifetime(kind) !== 0 && tooOld(r.p.expiresMs, nowMs)) continue;
     let subject = "";
     let signer = "";
     switch (kind) {
       case RecordKind.MEMBER:
       case RecordKind.OWNER_ADD:
+      case RecordKind.SERVICE:
         signer = r.signer;
         subject = kind === RecordKind.MEMBER ? r.noise : r.signing;
         break;
@@ -54,8 +60,15 @@ export function retain(records: Record[], removed: Set<string>, nowMs: number): 
     }
   }
   const subjects = new Set<string>();
+  const serving = new Set<string>();
   for (const r of best.values()) {
-    if (r.p.kind === RecordKind.MEMBER || r.p.kind === RecordKind.OWNER_ADD) subjects.add(r.noise);
+    if (r.p.kind === RecordKind.SERVICE) serving.add(r.signing);
+    if (
+      r.p.kind === RecordKind.MEMBER ||
+      r.p.kind === RecordKind.OWNER_ADD ||
+      r.p.kind === RecordKind.SERVICE
+    )
+      subjects.add(r.noise);
   }
   const retained: Record[] = [...retires.values()].flat();
   for (const r of best.values()) {
@@ -66,6 +79,9 @@ export function retain(records: Record[], removed: Set<string>, nowMs: number): 
     ) {
       continue;
     }
+    // A service's node record goes with the last record that names it.
+    if (r.p.kind === RecordKind.NODE && !graph.ever.has(r.signer) && !serving.has(r.signer))
+      continue;
     retained.push(r);
   }
   return retained.sort((a, b) => compare(a.id, b.id));

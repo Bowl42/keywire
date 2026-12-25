@@ -76,8 +76,10 @@ export interface Signatory {
   role: Role;
   noiseKey: Uint8Array;
   name: string;
-  // node is an owner's NodeID; absent for a member.
+  // node is an owner's or a service's NodeID; absent for a member.
   node?: Uint8Array;
+  // app is the application a member's or service's record names, if any.
+  app?: string;
 }
 
 // validPurpose reports whether p is 1 to MAX_PURPOSE bytes of a-z, 0-9,
@@ -181,8 +183,8 @@ export function checkStatement(
 }
 
 // statementSigner is who signing stands for at nowMs: an admitted owner
-// with that key, or the one admitted member, unexpired with no grace, whose
-// highest record names it (Go: State.StatementSigner).
+// with that key, or the one admitted member or service, unexpired with no
+// grace, whose highest record names it (Go: State.StatementSigner).
 export function statementSigner(
   admitted: Map<string, Admission>,
   graph: Ownership,
@@ -190,17 +192,23 @@ export function statementSigner(
   nowMs: number,
 ): Signatory {
   const key = bytesToHex(signing);
-  let members = 0;
-  let member: Signatory | undefined;
-  let memberExpires = 0;
+  let others = 0;
+  let other: Signatory | undefined;
+  let otherExpires = 0;
   let owner: Signatory | undefined;
   for (const [noise, a] of admitted) {
     if (a.record.signing !== key) continue;
-    if (a.role === "member") {
+    if (a.role !== "owner") {
       if (!fresh(a.expires, nowMs, memberGrace)) continue;
-      members++;
-      member = { role: "member", noiseKey: hexToBytes(noise), name: a.name };
-      memberExpires = a.expires;
+      others++;
+      other = {
+        role: a.role,
+        noiseKey: hexToBytes(noise),
+        name: a.name,
+        ...(a.role === "service" && { node: a.record.p.nodeId.slice() }),
+        ...(a.record.p.app && { app: a.record.p.app }),
+      };
+      otherExpires = a.expires;
     } else {
       owner = {
         role: "owner",
@@ -210,9 +218,9 @@ export function statementSigner(
       };
     }
   }
-  if (members > 1 || (members === 1 && graph.ever.has(key))) fail("conflict");
+  if (others > 1 || (others === 1 && graph.ever.has(key))) fail("conflict");
   if (owner) return owner;
-  if (members === 1 && fresh(memberExpires, nowMs, 0)) return member!;
+  if (others === 1 && fresh(otherExpires, nowMs, 0)) return other!;
   fail("not_signer");
 }
 

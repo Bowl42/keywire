@@ -24,6 +24,8 @@ type payloadVector struct {
 	Meta      string   `json:"meta,omitempty"`
 	Temporary bool     `json:"temporary,omitempty"`
 	Pinned    []string `json:"pinned_owner_adds,omitempty"`
+	App       string   `json:"app,omitempty"`
+	RelayIDs  []string `json:"relay_ids,omitempty"`
 }
 
 type envelopeExpect struct {
@@ -48,11 +50,14 @@ type envelopeFile struct {
 }
 
 func decodedVector(p *wirepb.RecordPayload) *payloadVector {
-	var pinned []string
+	var pinned, relayIDs []string
 	for _, pin := range p.PinnedOwnerAdds {
 		pinned = append(pinned, hx(pin))
 	}
-	return &payloadVector{int32(p.Kind), p.Seq, hx(p.SubjectNoiseKey), hx(p.SubjectSigningKey), p.ExpiresMs, p.Name, p.Endpoints, hx(p.NodeId), p.Relays, hx(p.Meta), p.Temporary, pinned}
+	for _, id := range p.RelayIds {
+		relayIDs = append(relayIDs, hx(id))
+	}
+	return &payloadVector{int32(p.Kind), p.Seq, hx(p.SubjectNoiseKey), hx(p.SubjectSigningKey), p.ExpiresMs, p.Name, p.Endpoints, hx(p.NodeId), p.Relays, hx(p.Meta), p.Temporary, pinned, p.App, relayIDs}
 }
 
 func envelopeVectors(t *testing.T) envelopeFile {
@@ -175,7 +180,7 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	add("signature-bit-flipped", altered, CodeSignature)
 	add("wrong-network", signPayload(a.priv, [32]byte{}, base[97:]), CodeSignature)
 	p := encoded(payload(memberKind, 1, phone))
-	raw("unknown-field", append(bytes.Clone(p), 0x68, 1), CodeFieldUnknown)
+	raw("unknown-field", append(bytes.Clone(p), 0x78, 1), CodeFieldUnknown)
 	raw("zero-field", []byte{0, 1}, CodeFieldUnknown)
 	raw("reversed-fields", append([]byte{0x10, 1}, p...), CodeFieldOrder)
 	raw("endpoint-split-around-name", append(append([]byte{8, 5, 16, 1, 58, 6}, []byte("ws://a")...), 50, 1, 'a', 58, 6), CodeFieldOrder)
@@ -192,7 +197,7 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	raw("length-overrun", []byte{8, 1, 16, 1, 26, 32, 1}, CodeTrailing)
 	raw("incomplete-field", append(bytes.Clone(p), 0x80), CodeTrailing)
 	raw("incomplete-value", []byte{8}, CodeTrailing)
-	raw("kind-eight", []byte{8, 8}, CodeKind)
+	raw("kind-nine", []byte{8, 9}, CodeKind)
 	raw("kind-seven-missing-fields", []byte{8, 7}, CodeFieldMissing)
 	raw("network-missing-name", []byte{8, 6, 16, 1}, CodeFieldMissing)
 	pNetwork := payload(networkKind, 1, a)
@@ -286,12 +291,77 @@ func envelopeVectors(t *testing.T) envelopeFile {
 	q.Name = strings.Repeat("m", MaxNameSize)
 	q.Meta = bytes.Repeat([]byte{0x5a}, MaxMeta)
 	q.Temporary = true
+	q.App = strings.Repeat("p", MaxApp)
 	fullestMember := valid(q)
-	if len(fullestMember) != 512 {
+	if len(fullestMember) != 578 {
 		t.Fatalf("the fullest member record is %d bytes", len(fullestMember))
 	}
 	add("valid-member-at-field-limits", fullestMember, "")
+	serviceVectors(t, a, b, phone, network, add, raw)
 	return f
+}
+
+// serviceVectors are the service record, app and relay_ids cases.
+func serviceVectors(t *testing.T, a, b, phone identity, network [32]byte, add func(string, []byte, Code), raw func(string, []byte, Code)) {
+	with := func(kind wirepb.RecordKind, change func(*wirepb.RecordPayload)) *wirepb.RecordPayload {
+		p := payload(kind, 1, phone)
+		change(p)
+		return p
+	}
+	valid := func(name string, p *wirepb.RecordPayload) { add(name, signed(t, a, network, p), "") }
+	valid("valid-service", payload(serviceKind, 1, phone))
+	valid("valid-service-at-field-limits", with(serviceKind, func(p *wirepb.RecordPayload) {
+		p.Seq = MaxInteger - uint64(MaxServiceLifetime.Milliseconds())
+		p.ExpiresMs = MaxInteger
+		p.Name = strings.Repeat("s", MaxNameSize)
+		p.Meta = bytes.Repeat([]byte{0x5a}, MaxMeta)
+		p.App = strings.Repeat("p", MaxApp)
+	}))
+	bad := func(name string, kind wirepb.RecordKind, code Code, change func(*wirepb.RecordPayload)) {
+		raw(name, encoded(with(kind, change)), code)
+	}
+	bad("service-lives-too-long", serviceKind, CodeRange, func(p *wirepb.RecordPayload) {
+		p.ExpiresMs = p.Seq + uint64(MaxServiceLifetime.Milliseconds()) + 1
+	})
+	bad("service-without-app", serviceKind, CodeFieldMissing, func(p *wirepb.RecordPayload) { p.App = "" })
+	bad("service-without-signing-key", serviceKind, CodeFieldMissing, func(p *wirepb.RecordPayload) { p.SubjectSigningKey = nil })
+	bad("service-without-node-id", serviceKind, CodeFieldMissing, func(p *wirepb.RecordPayload) { p.NodeId = nil })
+	bad("service-without-expiry", serviceKind, CodeFieldMissing, func(p *wirepb.RecordPayload) { p.ExpiresMs = 0 })
+	bad("service-with-relays", serviceKind, CodeFieldForbidden, func(p *wirepb.RecordPayload) { p.Relays = []string{"ws://a"} })
+	bad("service-with-endpoints", serviceKind, CodeFieldForbidden, func(p *wirepb.RecordPayload) { p.Endpoints = []string{"ws://a"} })
+	bad("service-temporary", serviceKind, CodeFieldForbidden, func(p *wirepb.RecordPayload) { p.Temporary = true })
+	bad("service-with-relay-id", serviceKind, CodeFieldForbidden, func(p *wirepb.RecordPayload) { p.RelayIds = [][]byte{phone.noise[:]} })
+	bad("app-too-long", serviceKind, CodeApp, func(p *wirepb.RecordPayload) { p.App = strings.Repeat("p", MaxApp+1) })
+	for _, c := range []struct{ name, value string }{{"app-upper-case", "Example"}, {"app-space", "a b"}, {"app-slash", "a/b"}, {"app-NUL", "a\x00"}, {"app-non-ASCII", "\u00e9"}} {
+		bad(c.name, serviceKind, CodeApp, func(p *wirepb.RecordPayload) { p.App = c.value })
+	}
+	// Field 13 is app, and an empty one is not left out but encoded.
+	raw("app-empty", append(encoded(payload(memberKind, 1, phone)), 0x6a, 0), CodeDefaultEncoded)
+	raw("app-twice", append(encoded(payload(serviceKind, 1, b)), 0x6a, 1, 'a'), CodeFieldDuplicate)
+	valid("valid-member-with-app", with(memberKind, func(p *wirepb.RecordPayload) { p.App = "example.chat" }))
+	for _, kind := range []wirepb.RecordKind{revokeKind, addKind, removeKind, nodeKind, networkKind, retireKind} {
+		name := strings.ToLower(strings.TrimPrefix(kind.String(), "RECORD_KIND_"))
+		bad(name+"-with-app", kind, CodeFieldForbidden, func(p *wirepb.RecordPayload) { p.App = "example.chat" })
+	}
+	relayed := func(ids int, size int) func(*wirepb.RecordPayload) {
+		return func(p *wirepb.RecordPayload) {
+			p.Relays = []string{"ws://a", "ws://b"}
+			for i := range ids {
+				p.RelayIds = append(p.RelayIds, bytes.Repeat([]byte{byte(i + 1)}, size))
+			}
+		}
+	}
+	valid("valid-node-with-relay-ids", with(nodeKind, relayed(2, RelayIDSize)))
+	bad("relay-ids-fewer-than-relays", nodeKind, CodeRelayID, relayed(1, RelayIDSize))
+	bad("relay-ids-three", nodeKind, CodeRelayID, relayed(3, RelayIDSize))
+	bad("relay-id-short", nodeKind, CodeRelayID, relayed(2, RelayIDSize-1))
+	bad("relay-id-empty", nodeKind, CodeDefaultEncoded, relayed(2, 0))
+	bad("relay-ids-without-relays", nodeKind, CodeRelayID, func(p *wirepb.RecordPayload) { p.RelayIds = [][]byte{phone.noise[:]} })
+	bad("member-with-relay-id", memberKind, CodeFieldForbidden, func(p *wirepb.RecordPayload) { p.RelayIds = [][]byte{phone.noise[:]} })
+	add("service-by-a-non-owner", signed(t, b, network, payload(serviceKind, 1, b)), CodeNotOwner)
+	add("expired-service", signed(t, a, network, with(serviceKind, func(p *wirepb.RecordPayload) {
+		p.ExpiresMs = uint64(testNow.Add(-MemberRetention - time.Millisecond).UnixMilli())
+	})), CodeExpired)
 }
 
 // retireVectors are the genesis-retire cases: the checks on its pins, in
@@ -374,7 +444,7 @@ func testEnvelopeVectors(t *testing.T) {
 		})
 		seen[c.Expect.Code] = true
 	}
-	for _, code := range []Code{CodeSize, CodeVersion, CodeSignerKey, CodeSignature, CodeFieldUnknown, CodeFieldOrder, CodeFieldDuplicate, CodeWireType, CodeVarint, CodeDefaultEncoded, CodeTrailing, CodeKind, CodeFieldMissing, CodeFieldForbidden, CodeRange, CodeName, CodeMeta, CodeEndpoint, CodeKey, CodePin, CodeGenesis, CodeExpired, CodeNotOwner} {
+	for _, code := range []Code{CodeSize, CodeVersion, CodeSignerKey, CodeSignature, CodeFieldUnknown, CodeFieldOrder, CodeFieldDuplicate, CodeWireType, CodeVarint, CodeDefaultEncoded, CodeTrailing, CodeKind, CodeFieldMissing, CodeFieldForbidden, CodeRange, CodeName, CodeMeta, CodeEndpoint, CodeKey, CodePin, CodeApp, CodeRelayID, CodeGenesis, CodeExpired, CodeNotOwner} {
 		if !seen[code] {
 			t.Errorf("missing code %s", code)
 		}

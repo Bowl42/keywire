@@ -23,5 +23,13 @@ export const memberGrace = 5 * 60 * 1000;
 export const memberRetention = 7 * 24 * 60 * 60 * 1000;
 export const maxMemberLifetime = 31 * 24 * 60 * 60 * 1000;
 export const revokeRetention = 60 * 24 * 60 * 60 * 1000;
+export const maxServices = 1024;
+// maxServiceLifetime and memberRetention together stay below
+// revokeRetention, so that no record outlives the revoke of its key.
+export const maxServiceLifetime = 45 * 24 * 60 * 60 * 1000;
+export const maxApp = 64;
+export const relayIdSize = 32;
+// serviceBuckets is how many digests the records services sign have.
+export const serviceBuckets = 64;
 
 export const maxRelays = 2;

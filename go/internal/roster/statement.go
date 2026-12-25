@@ -36,25 +36,33 @@ type Signatory struct {
 	Role  Role
 	Noise [32]byte
 	Name  string
-	// Node is an owner's NodeID, zero for a member.
+	// Node is an owner's or service's NodeID, zero for a member.
 	Node [NodeIDSize]byte
+	// App is the application a member's or service's record names, if any.
+	App string
 }
 
 // ValidPurpose reports whether p is 1 to MaxPurpose bytes of a-z, 0-9,
 // '.', '-' and '_'.
-func ValidPurpose(p string) bool {
-	if len(p) == 0 || len(p) > MaxPurpose {
+func ValidPurpose(p string) bool { return validLabel(p, MaxPurpose) }
+
+// ValidApp reports whether app is 1 to MaxApp bytes of a-z, 0-9, '.', '-'
+// and '_'.
+func ValidApp(app string) bool { return validLabel(app, MaxApp) }
+
+func validLabel(s string, most int) bool {
+	if len(s) == 0 || len(s) > most {
 		return false
 	}
-	for i := 0; i < len(p); i++ {
-		if !purposeByte(p[i]) {
+	for i := 0; i < len(s); i++ {
+		if !labelByte(s[i]) {
 			return false
 		}
 	}
 	return true
 }
 
-func purposeByte(c byte) bool {
+func labelByte(c byte) bool {
 	return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '.' || c == '-' || c == '_'
 }
 
@@ -150,39 +158,41 @@ func CheckStatement(st Statement, network [32]byte, purpose string, ds ...domain
 }
 
 // StatementSigner is who signing stands for as a statement signer at now:
-// an admitted owner with that signing key, or the one admitted member,
-// unexpired with no grace, whose highest record names it. A key of two
-// admitted members, or of an admitted member and any ever-owner, is in
-// conflict.
+// an admitted owner with that signing key, or the one admitted member or
+// service, unexpired with no grace, whose highest record names it. A key of
+// two of those, or of one and any ever-owner, is in conflict.
 func (s *State) StatementSigner(signing [32]byte, now time.Time) (Signatory, error) {
-	members := 0
-	var member, owner Signatory
-	var memberExpires uint64
+	others := 0
+	var other, owner Signatory
+	var otherExpires uint64
 	ownerFound := false
 	for noise, a := range s.admitted {
 		if len(a.record.p.SubjectSigningKey) != 32 || [32]byte(a.record.p.SubjectSigningKey) != signing {
 			continue
 		}
 		switch a.role {
-		case RoleMember:
+		case RoleMember, RoleService:
 			if !fresh(a.expires, now, MemberGrace) {
 				continue
 			}
-			members++
-			member, memberExpires = Signatory{Role: RoleMember, Noise: noise, Name: a.name}, a.expires
+			others++
+			other, otherExpires = Signatory{Role: a.role, Noise: noise, Name: a.name, App: a.record.p.App}, a.expires
+			if a.role == RoleService {
+				other.Node = [NodeIDSize]byte(a.record.p.NodeId)
+			}
 		case RoleOwner:
 			ownerFound = true
 			owner = Signatory{Role: RoleOwner, Noise: noise, Name: a.name, Node: [NodeIDSize]byte(a.record.p.NodeId)}
 		}
 	}
-	if members > 1 || members == 1 && s.graph.ever[signing] {
+	if others > 1 || others == 1 && s.graph.ever[signing] {
 		return Signatory{}, fail(CodeConflict)
 	}
 	if ownerFound {
 		return owner, nil
 	}
-	if members == 1 && fresh(memberExpires, now, 0) {
-		return member, nil
+	if others == 1 && fresh(otherExpires, now, 0) {
+		return other, nil
 	}
 	return Signatory{}, fail(CodeNotSigner)
 }

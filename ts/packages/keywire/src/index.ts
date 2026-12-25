@@ -91,6 +91,7 @@ export type {
   Member,
   Owner,
   Role,
+  Service,
   SignerDigest,
 } from "./roster/types.ts";
 export { type Token, TokenKind, verifyToken } from "./token.ts";

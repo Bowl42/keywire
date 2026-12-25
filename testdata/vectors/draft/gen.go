@@ -119,9 +119,9 @@ func main() {
 		return f
 	}
 	records := []readCase{
-		{Name: "service", Bytes: envelope(owner, payload(serviceFields("example.files", now+90*day)...)), App: "example.files"},
+		{Name: "service", Bytes: envelope(owner, payload(serviceFields("example.files", now+45*day)...)), App: "example.files"},
 		{Name: "service, application of 64 bytes", Bytes: envelope(owner, payload(serviceFields(strings.Repeat("a", 64), now+day)...)), App: strings.Repeat("a", 64)},
-		{Name: "service past 90 days", Bytes: envelope(owner, payload(serviceFields("example.files", now+90*day+1)...)), Code: "range"},
+		{Name: "service past 45 days", Bytes: envelope(owner, payload(serviceFields("example.files", now+45*day+1)...)), Code: "range"},
 		{Name: "service without an application", Bytes: envelope(owner, payload(serviceFields("", now+day)[:7]...)), Code: "field_missing"},
 		{Name: "service, empty application", Bytes: envelope(owner, payload(serviceFields("", now+day)...)), Code: "default_encoded"},
 		{Name: "service, application of 65 bytes", Bytes: envelope(owner, payload(serviceFields(strings.Repeat("a", 65), now+day)...)), Code: "app"},

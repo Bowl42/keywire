@@ -131,6 +131,7 @@ strings are hex.
 | `roster/network_id.json` | Genesis signing key to NetworkID | identity.md |
 | `roster/envelopes.json` | Parsing and verifying single envelopes: record id, signer, decoded payload, or the rejection code | roster.md |
 | `roster/merge.json` | Multi-step merges: per-input results, `changed`, owners, members, admission, retention, signer digests | roster.md |
+| `roster/services.json` | Merges with service records, in the form of `merge.json`: services, their conflicts, expiry, re-signing and digests | roster.md |
 | `roster/credentials.json` | The credential chain produced for a Noise key from a roster | roster.md |
 | `statement/statements.json` | Statements read, signed and verified against rosters and signer proofs | roster.md |
 | `guest/tokens.json` | Token verification (accept/reject) at a given time and Network | guest.md |

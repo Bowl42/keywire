@@ -1,8 +1,12 @@
 # Draft: network services
 
-Status: **draft for review**. Nothing here is implemented, and the numbers
-marked *proposed* have not been measured. The documents beside this
-directory still describe the protocol in use. Vectors for the encodings
+Status: **draft for review**. Implemented so far: service records and their
+sync (2.1, 2.2, 2.5's `service_digests`), relay registration and dialing
+(2.3), now part of roster.md and relay.md, which rule where they differ. The
+bounds of 2.5 and feature bit 3 are not in use, so services sign nothing
+that reaches a peer by sync yet. The numbers marked *proposed* have not been
+measured, and for the rest the documents beside this directory still
+describe the protocol in use. Vectors for the encodings
 below are in `testdata/vectors/draft/network-services.json`.
 
 ## 1. Why
@@ -70,9 +74,11 @@ is `relay_id`.
 - `app` says which application holds the key, **as the owner that signed it
   decided**. It is not what the device claims. A record without `app`
   names no application, and a device it admits is never treated as one.
-- `expires_ms` is at most `seq` + **90 days** (*proposed*). Any owner may
-  renew it. It outlasts a member's because a service is lost to every
-  device when no owner is there to renew it.
+- `expires_ms` is at most `seq` + **45 days**. Any owner may renew it. It
+  outlasts a member's because a service is lost to every device when no
+  owner is there to renew it. With the 7 days a lapsed record is kept it
+  stays below the 60 days of a revoke: a longer life would let a revoked
+  key back in from a Node that was away.
 - One Noise key holds one role. Where records give several, owner wins over
   service, and service over member.
 
@@ -90,16 +96,28 @@ remove anyone, name the Network, or re-sign itself. A service's node record
 counts only while the service is admitted, and never makes its signer an
 ever-owner.
 
-A signing key that is an ever-owner's and also a service's, or two
-services', stands for no service (as the statement conflict of roster.md).
-A NodeID held by two admitted Nodes, owner or service, is in conflict: an
-owner keeps it against a service, since a service must not be able to
-displace an owner; between two services neither is admitted.
+Of the service records of one signing key that active owners signed, the
+highest counts, by `seq`, then record id, as an owner-add does and not by
+expiry as a member does: a service whose Noise key is replaced keeps its
+signing key and NodeID, and the old Noise key is admitted no more. If the
+record that counts names a revoked key, no lower one takes its place. Of two
+services with one Noise key, the one with the higher record holds it. A
+signing key that is also an ever-owner's stands for no service.
+
+A NodeID held by two Nodes, owner or service, is in conflict: an owner keeps
+it against a service, since a service must not be able to displace an owner;
+between two services neither is admitted. A service whose key is revoked
+holds no NodeID, and one that lapsed holds its own until its record is
+dropped. While a service has a node record, the name and meta there replace
+those of its service record.
 
 A service is admitted while its record is unexpired (with the roster's
 5-minute grace for connections, none for relays, tokens and statements),
 its key is not revoked and its signer is an active owner. Owner removal
-re-signs the services only the removed owner signed, as it does members.
+re-signs the services whose counting record the removed owner signed, as it
+does members, each with a `seq` above those the other owners signed for that
+service. An owner that replaces a Noise key because it was lost revokes the
+old one too.
 
 ### 2.3 Relay registration and dialing
 
@@ -107,12 +125,45 @@ re-signs the services only the removed owner signed, as it does members.
   owner, from credentials that end in its service record. Its session ends
   at that record's `expires_ms`. A newer session replaces an older one if
   it has the same Noise key, or the same signing key by a higher service
-  record.
+  record. An owner's session replaces a service's under the same NodeID, and
+  never the reverse. The relay's own services (discovery) stay with owners.
 - Devices dial services **on demand**, not all of them. A service keeps
   connections to at least two owners where there are two, which is how
   revocations reach it. Owners keep connections to each other as now.
 
-### 2.4 Bounds (*proposed*, to be measured before they are fixed)
+### 2.4 What a service asks of an owner
+
+Only owners sign member and service records, and both lapse. On service
+**13** of its connection to an owner, a service asks one thing a stream:
+
+```
+0x01 | count(1) | key(32 * count)     renew these Noise keys, 1 to 64
+0x02 | ttl_s(4)                       open a pairing invite, 1 to 3600 s
+```
+
+The answer to `0x01` is `count` bytes, 0 for a key that is good for a while
+yet or was renewed, 1 for one refused. The answer to `0x02` is
+`status(1) | invite`, the invite empty unless status is 0.
+
+- The owner takes the application from the asker's **own service record**,
+  never from the request. It resets a stream of anyone but a service.
+- It renews the asker itself, and a member that is admitted, not temporary,
+  and whose record has that same `app`. Any other key is refused, one it
+  does not know like one of another application. A renewal copies the
+  record: name, meta, signing key and `app` are not the service's to change.
+- A device that pairs by the invite is a member with that `app`, written by
+  the owner. The owner lets it in by the policy it has now, a person
+  included; opening the invite admits no one.
+- Both are off until the owner's application allows them, for each
+  application by name. Bounds: one request in progress and **60** a minute
+  for each service, **8** open invites for each application, 5 s to read a
+  request.
+
+A service cannot ask for a removal: it stops serving a device by its own
+table. So one that is taken over can keep its application's own devices in
+the Network, and invite more only as far as the owner's policy lets them in.
+
+### 2.5 Bounds (*proposed*, to be measured before they are fixed)
 
 | Bound | Now | Draft |
 |---|---|---|
@@ -125,9 +176,13 @@ re-signs the services only the removed owner signed, as it does members.
 
 A roster summary lists at most 32 signers, which stays: records signed by
 owners are summarised as now. Node records signed by services are
-summarised apart, in `service_buckets`: 64 SHA-256 digests, bucket `i`
-over the ascending record ids of the records whose signer's first byte is
-`i` modulo 64, empty if it has none. A side sends the buckets that differ.
+summarised apart, in `RosterSummary.service_digests` (2): absent if there are
+none, else 2048 bytes, 64 SHA-256 digests, the `i`th over the ascending
+record ids of the records whose signer's first byte is `i` modulo 64, zero if
+it has none. A side sends the records of the buckets that differ. Readers of
+a summary refuse unknown fields, so the field is sent only on a connection
+that agreed feature bit 3 (section 3), and refused on any other: without it
+the roster, revokes included, goes on being synced as now.
 
 ## 3. Handshakes without an application
 
@@ -474,7 +529,7 @@ lock a device out of every older Node, so what is **written** waits:
 
 ## 10. Open questions
 
-1. The bounds of 2.4 and the 90 days of 2.1, until measured.
+1. The bounds of 2.5, until measured.
 2. Whether a relay keeps state for `yes` peers: it does not dial devices, so
    this draft gives it none.
 3. Whether the byte bound of a link should also apply per origin relay.
@@ -483,8 +538,3 @@ lock a device out of every older Node, so what is **written** waits:
 5. Whether to hide the NetworkID from the relays a tunnel crosses. The device
    knows the target's Noise key from its card, so a handshake inside a tunnel
    could encrypt it, at the cost of one more pattern.
-6. How a service asks an owner to admit and to renew the devices of its
-   application. Only owners sign member records, and those lapse within 31
-   days, so without such a request an application's devices drop out. An
-   owner should answer only for records whose `app` is the service's own.
-   This must be settled before a service is of use.

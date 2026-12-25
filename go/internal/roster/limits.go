@@ -29,4 +29,10 @@ const (
 	MemberRetention    = 7 * 24 * time.Hour
 	MaxMemberLifetime  = 31 * 24 * time.Hour
 	RevokeRetention    = 60 * 24 * time.Hour
+	MaxServices        = 1024
+	// MaxServiceLifetime and MemberRetention together stay below
+	// RevokeRetention, so that no record outlives the revoke of its key.
+	MaxServiceLifetime = 45 * 24 * time.Hour
+	MaxApp             = 64
+	RelayIDSize        = 32
 )

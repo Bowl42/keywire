@@ -14,7 +14,7 @@ type retentionKey struct {
 	signer  [32]byte
 }
 
-func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*record {
+func retain(records []*record, g ownership, now time.Time) []*record {
 	best := make(map[retentionKey]*record, len(records))
 	// Of each signer's genesis-retires the two lowest ids are kept: one
 	// stands for the signer's pins, two for its having signed more than
@@ -29,15 +29,15 @@ func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*reco
 			retires[r.signer] = lowest2(retires[r.signer], r)
 			continue
 		}
-		if removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK) {
+		if g.removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK || kind == wirepb.RecordKind_RECORD_KIND_SERVICE) {
 			continue
 		}
-		if kind == wirepb.RecordKind_RECORD_KIND_MEMBER && tooOld(r.p.ExpiresMs, now) {
+		if lifetime(kind) != 0 && tooOld(r.p.ExpiresMs, now) {
 			continue
 		}
 		k := retentionKey{kind: kind}
 		switch kind {
-		case wirepb.RecordKind_RECORD_KIND_MEMBER, wirepb.RecordKind_RECORD_KIND_OWNER_ADD:
+		case wirepb.RecordKind_RECORD_KIND_MEMBER, wirepb.RecordKind_RECORD_KIND_OWNER_ADD, wirepb.RecordKind_RECORD_KIND_SERVICE:
 			k.signer = r.signer
 			if kind == wirepb.RecordKind_RECORD_KIND_MEMBER {
 				k.subject = [32]byte(r.p.SubjectNoiseKey)
@@ -58,8 +58,13 @@ func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*reco
 		}
 	}
 	subjects := make(map[[32]byte]bool)
+	serving := make(map[[32]byte]bool)
 	for _, r := range best {
-		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_MEMBER || r.p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD {
+		switch r.p.Kind {
+		case wirepb.RecordKind_RECORD_KIND_SERVICE:
+			serving[[32]byte(r.p.SubjectSigningKey)] = true
+			subjects[[32]byte(r.p.SubjectNoiseKey)] = true
+		case wirepb.RecordKind_RECORD_KIND_MEMBER, wirepb.RecordKind_RECORD_KIND_OWNER_ADD:
 			subjects[[32]byte(r.p.SubjectNoiseKey)] = true
 		}
 	}
@@ -73,6 +78,10 @@ func retain(records []*record, removed map[[32]byte]bool, now time.Time) []*reco
 	}
 	for k, r := range best {
 		if k.kind == wirepb.RecordKind_RECORD_KIND_REVOKE && !fresh(r.p.Seq, now, RevokeRetention) && !subjects[k.subject] {
+			continue
+		}
+		// A service's node record goes with the last record that names it.
+		if k.kind == wirepb.RecordKind_RECORD_KIND_NODE && !g.ever[k.signer] && !serving[k.signer] {
 			continue
 		}
 		retained = append(retained, r)
