@@ -1,7 +1,13 @@
 import { maxBatch } from "../roster/limits.ts";
 import type { Roster } from "../roster/state.ts";
 
+// applyRecords merges the records of one transfer, at most as many as a
+// roster holds, together: an owner's removal comes with a copy of each grant
+// it carries over, and the copies may fit only as the removal drops the
+// grants themselves. If they pass a limit so, it takes those chunks that fit.
 export function applyRecords(roster: Roster, records: Uint8Array[], now: number): boolean {
+  const whole = roster.applyWhole(records, now);
+  if (!whole.error) return whole.changed;
   let changed = false;
   const apply = (records: Uint8Array[]) => {
     const rejected: Uint8Array[] = [];

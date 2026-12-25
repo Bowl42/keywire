@@ -245,7 +245,7 @@ func (r *Roster) Owners() []Owner {
 	return out
 }
 
-// Services returns the current services, at most 1024, those in conflict
+// Services returns the current services, at most 256, those in conflict
 // among them.
 func (r *Roster) Services() []Service {
 	r.mu.Lock()
@@ -312,10 +312,19 @@ func (r *Roster) Owner(node NodeID) (Owner, bool) {
 
 // peer is the Peer the roster makes of k.
 func (r *Roster) peer(k Key) Peer {
-	role, name, _ := r.Admit(k)
-	p := Peer{Key: k, Role: role, Name: name, App: r.App(k)}
-	p.Node, _ = r.nodeID(k)
+	p, _ := r.admitted(k)
 	return p
+}
+
+// admitted is the Peer the roster makes of k, and whether it admits k, all
+// as of one moment.
+func (r *Roster) admitted(k Key) (Peer, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	role, name, ok := r.state.Admit([32]byte(k), now)
+	node, _ := r.state.Node([32]byte(k), now)
+	return Peer{Key: k, Role: Role(role), Name: name, Node: NodeID(node.NodeID), App: r.state.App([32]byte(k), now)}, ok
 }
 
 // NodeOf returns the owner Node bound to k, unless it is in conflict.

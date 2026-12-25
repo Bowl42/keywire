@@ -55,16 +55,16 @@ export function registers(peer: RelayPeer): boolean {
 }
 
 // displaces tells whether peer, a Node registering, takes the registration
-// over from old, the Node holding it, as Go's displaces. The same key does:
-// a Node restarting, or a second process of it, which it tells it was
-// replaced. So does the same Node by a later record, its Noise key rotated:
-// old's key is no longer the Node's. An owner displaces a service and never
-// the reverse, as in any roster holding both. Any other key is refused, the
-// registration staying with old: two owners, or two services, claiming the
+// over from old, the Node holding it, as Go's displaces. An owner displaces a
+// service and never the reverse, as in any roster holding both, whatever their
+// keys. The same key does: a Node restarting, or a second process of it, which
+// it tells it was replaced. So does the same Node by a later record, its Noise
+// key rotated: old's key is no longer the Node's. Any other key is refused,
+// the registration staying with old: two owners, or two services, claiming the
 // same Node conflict in a roster, which admits neither.
 export function displaces(peer: RelayPeer, old: RelayPeer): boolean {
-  if (equalBytes(peer.key, old.key)) return true;
   if (peer.role !== old.role) return peer.role === "owner";
+  if (equalBytes(peer.key, old.key)) return true;
   const a = peer.claim;
   const b = old.claim;
   if (!a || !b || a.signing !== b.signing) return false;

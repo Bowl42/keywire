@@ -74,13 +74,15 @@ session's lifetime, which for a service ends at its record's `expires_ms` at
 the latest. A newer registration of the same (NetworkID, NodeID) replaces
 the older session only if it is by:
 
-- the same static key: the Node restarting, or a second process of it;
+- the same static key in the same role: the Node restarting, or a second
+  process of it;
 - the same role and signing key (`subject_signing_key`) by a higher
   owner-add or service record (by `seq`, then record id, as roster.md orders
   them): its Noise key was rotated, and the older session's key is no longer
   the Node's; or
 - an owner, where the older session is a service's: an owner keeps its
-  NodeID against a service. A service never replaces an owner's session.
+  NodeID against a service. A service never replaces an owner's session,
+  whatever its static key.
 
 The relay closes the replaced session with WebSocket close code **4001**
 (`replaced`), waiting at most **1 s** for the close to complete. Any other
@@ -280,6 +282,10 @@ relay:
   address and credentials with the saved session: the relay that restores
   it tells its services of it again, with the same `id`, and tells them of
   its end if it cannot go on with it;
+- drops what it kept of a session as that ends, does not restore one past
+  its lifetime or its peer's expiry, and settles two sessions restored for
+  one (NetworkID, NodeID) as registrations are (above), the later of one
+  key's being the one left: a replaced session does not come back;
 - otherwise behaves identically on the wire.
 
 Every relay closes a session after **24 h** at most, and a guest or pairing

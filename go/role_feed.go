@@ -140,8 +140,8 @@ func (n *Network) selfRole() Role {
 
 // admissions is a digest of whom the roster admits now, and in what role
 // and standing: owners by key and conflict, members by key, expiry,
-// whether temporary and application, services by key, expiry, conflict
-// and application. Names, meta and endpoints are left out, so changes
+// whether temporary and application, services by key, Node, expiry,
+// conflict and application. Names, meta and endpoints are left out, so changes
 // that admit no one anew leave it.
 func (n *Network) admissions() [32]byte {
 	h := sha256.New()
@@ -174,6 +174,7 @@ func (n *Network) admissions() [32]byte {
 	for _, v := range n.cfg.Roster.Services() {
 		h.Write([]byte{'s'})
 		h.Write(v.NoiseKey[:])
+		h.Write(v.Node[:])
 		binary.BigEndian.PutUint64(b[:], v.ExpiresMs)
 		h.Write(b[:])
 		if v.Conflict {

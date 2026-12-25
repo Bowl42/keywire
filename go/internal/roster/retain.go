@@ -32,7 +32,7 @@ func retain(records []*record, g ownership, now time.Time) []*record {
 		if g.removed[r.signer] && (kind == wirepb.RecordKind_RECORD_KIND_MEMBER || kind == wirepb.RecordKind_RECORD_KIND_NODE || kind == wirepb.RecordKind_RECORD_KIND_NETWORK || kind == wirepb.RecordKind_RECORD_KIND_SERVICE) {
 			continue
 		}
-		if lifetime(kind) != 0 && tooOld(r.p.ExpiresMs, now) {
+		if dropped(r, now) {
 			continue
 		}
 		k := retentionKey{kind: kind}

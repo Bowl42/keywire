@@ -1,6 +1,7 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { Conn, type Limits as ConnLimits, defaultLimits, registerService } from "../conn.ts";
 import { resolveDomain } from "../domain.ts";
+import { equalBytes } from "../guest/equal-bytes.ts";
 import { CODE_CANCEL } from "../mux/frame.ts";
 import type { Handshake } from "../noise/handshake.ts";
 import { admit, displaces, type RelayGuest, type RelayPeer, registers } from "./admission.ts";
@@ -238,9 +239,25 @@ export class Relay implements RelayCore {
       );
     this.#install(session);
     this.#registered(session);
-    if (old) replace(old);
+    if (old) this.#replace(old.conn, old.path);
     this.log("connected", network);
     return session;
+  }
+
+  // replace closes a session that a newer registration of its Node took
+  // over, telling a Node that is still running why, so that two processes
+  // sharing one key do not keep displacing each other.
+  #replace(conn: Conn, path: RelayPath): void {
+    this.#forget(path);
+    path.closeReplaced?.();
+    conn.close();
+  }
+
+  // forget has the host drop what it saved of the session over path, whose
+  // socket may outlast it: another Relay must not restore an ended session.
+  // It comes before the path closes, after which a host can save no more.
+  #forget(path: RelayPath): void {
+    this.#cfg.hibernation?.save(path, undefined);
   }
 
   // install serves session's services and, for a Node, lists it as the
@@ -257,16 +274,16 @@ export class Relay implements RelayCore {
     this.#sessions.add(s);
     if (registers(s.peer)) this.#nodes.set(`${s.network}/${s.peer.node}`, s);
     const h = this.#cfg.hibernation;
-    if (h) s.conn.onSettle = () => h.save(s.path, saved(s));
+    // An ended session may still settle, and is not to be saved again.
+    if (h) s.conn.onSettle = () => this.#sessions.has(s) && h.save(s.path, saved(s));
   }
 
   // restore goes on, under hibernation, with a session another Relay saved
   // over path. It tells whether the session is back; if not, path is closed.
   async restore(path: RelayPath, s: SavedRelaySession): Promise<boolean> {
     const own = this.#networks.length === 0 || this.#networks.includes(s.network);
-    const taken = registers(s.peer) && !!this.node(s.network, s.peer.node);
     let conn: Conn | undefined;
-    if (this.#cfg.hibernation && !this.#closed && own && !taken)
+    if (this.#cfg.hibernation && !this.#closed && own && Date.now() < this.#deadline(s))
       conn = await Conn.restore(
         path,
         s.conn,
@@ -292,8 +309,16 @@ export class Relay implements RelayCore {
             s.registration.credentials,
           )
         : undefined;
-    if (!conn || this.#closed) {
-      path.close();
+    // Sessions are restored side by side, so the registration is settled
+    // only here, with nothing awaited until it is taken.
+    const old = registers(s.peer) ? this.node(s.network, s.peer.node) : undefined;
+    const replaced = !!old && !outlives(s, old);
+    if (!conn || this.#closed || replaced) {
+      if (conn && replaced) this.#replace(conn, path);
+      else {
+        this.#forget(path);
+        path.close();
+      }
       if (registration) for (const svc of this.#services.values()) svc.ended(registration);
       return false;
     }
@@ -309,8 +334,10 @@ export class Relay implements RelayCore {
       pairsSince: s.pairsSince,
     };
     if (registration) session.registration = registration;
+    if (old) this.#sessions.delete(old);
     this.#install(session);
     this.#registered(session);
+    if (old) this.#replace(old.conn, old.path);
     void this.#live(session).then(() => this.#remove(session));
     return true;
   }
@@ -327,7 +354,7 @@ export class Relay implements RelayCore {
 
   // deadline is when s ends at the latest: at its lifetime, or its guest's
   // or service's expiry.
-  #deadline(s: SessionState): number {
+  #deadline(s: Pick<SessionState, "since" | "peer">): number {
     const end = s.since + this.limits.maxLifetimeMs;
     const expires = s.peer.guest?.expiresMs ?? s.peer.claim?.expiresMs ?? 0;
     return expires !== 0 ? Math.min(end, expires) : end;
@@ -370,6 +397,7 @@ export class Relay implements RelayCore {
   }
 
   #remove(s: SessionState): void {
+    this.#forget(s.path);
     s.conn.close();
     if (this.#sessions.delete(s) && s.peer.node !== "" && this.node(s.network, s.peer.node) === s)
       this.#nodes.delete(`${s.network}/${s.peer.node}`);
@@ -394,12 +422,13 @@ function relayGrantee(g: RelayGuest): string {
   return g.grantee.startsWith("key:") ? "anonymous" : g.grantee;
 }
 
-// replace closes a session that a newer registration of its Node took over,
-// telling a Node that is still running why, so that two processes sharing
-// one key do not keep displacing each other.
-function replace(s: SessionState): void {
-  s.path.closeReplaced?.();
-  s.conn.close();
+// outlives tells whether s, being restored, holds its Node's registration
+// against old, which is restored already or registered since: they are as
+// displaces has them, and of one key's sessions the later is the one left.
+function outlives(s: SavedRelaySession, old: SessionState): boolean {
+  if (s.peer.role === old.peer.role && equalBytes(s.peer.key, old.peer.key))
+    return s.since > old.since;
+  return displaces(s.peer, old.peer);
 }
 
 // connLimits are a relay session's, as Go's defaults; a Node is pinged more

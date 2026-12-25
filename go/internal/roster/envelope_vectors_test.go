@@ -359,9 +359,13 @@ func serviceVectors(t *testing.T, a, b, phone identity, network [32]byte, add fu
 	bad("relay-ids-without-relays", nodeKind, CodeRelayID, func(p *wirepb.RecordPayload) { p.RelayIds = [][]byte{phone.noise[:]} })
 	bad("member-with-relay-id", memberKind, CodeFieldForbidden, func(p *wirepb.RecordPayload) { p.RelayIds = [][]byte{phone.noise[:]} })
 	add("service-by-a-non-owner", signed(t, b, network, payload(serviceKind, 1, b)), CodeNotOwner)
-	add("expired-service", signed(t, a, network, with(serviceKind, func(p *wirepb.RecordPayload) {
-		p.ExpiresMs = uint64(testNow.Add(-MemberRetention - time.Millisecond).UnixMilli())
-	})), CodeExpired)
+	// A service record is kept for 52 days from its seq, lapsed or not.
+	kept := uint64((MaxServiceLifetime + MemberRetention).Milliseconds())
+	lapsed := func(seq uint64) []byte {
+		return signed(t, a, network, with(serviceKind, func(p *wirepb.RecordPayload) { p.Seq, p.ExpiresMs = seq, seq+1000 }))
+	}
+	add("lapsed-service-still-kept", lapsed(testSeq(0)-kept), "")
+	add("expired-service", lapsed(testSeq(0)-kept-1), CodeExpired)
 }
 
 // retireVectors are the genesis-retire cases: the checks on its pins, in

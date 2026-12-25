@@ -36,7 +36,8 @@ export class Roster {
   ) {}
 
   // Replays stored envelopes at nowMs in one merge bounded by storage limits.
-  // Members that expired while stored are dropped; any other rejection throws.
+  // Members and services past their retention are dropped; any other rejection
+  // throws.
   static open(
     networkId: Uint8Array,
     envelopes: Uint8Array[],
@@ -62,7 +63,17 @@ export class Roster {
   }
 
   apply(envelopes: Uint8Array[], nowMs: number): ApplyResult {
-    if (envelopes.length > maxBatch) return { results: [], changed: false, error: "limit" };
+    return this.#merge(envelopes, nowMs, maxBatch);
+  }
+
+  // applyWhole is apply for as many envelopes as a roster holds: those of
+  // one roster sync, which may fit only all together (Go: State.ApplyWhole).
+  applyWhole(envelopes: Uint8Array[], nowMs: number): ApplyResult {
+    return this.#merge(envelopes, nowMs, maxRecords);
+  }
+
+  #merge(envelopes: Uint8Array[], nowMs: number, limit: number): ApplyResult {
+    if (envelopes.length > limit) return { results: [], changed: false, error: "limit" };
     const { result, next } = merge(this.held, this.network, envelopes, nowMs, this.domain);
     if (next) {
       this.held = next.records;

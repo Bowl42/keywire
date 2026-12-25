@@ -3,8 +3,12 @@ package keywire
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/Bowl42/keywire/go/internal/roster"
+	"github.com/Bowl42/keywire/go/internal/wirepb"
 )
 
 type countingRosterStore struct {
@@ -55,6 +59,74 @@ func TestRemoveOwnerAtomic(t *testing.T) {
 	restored := openTestRoster(t, r.id, store)
 	if len(restored.Owners()) != 2 || len(restored.Members()) != 2 {
 		t.Fatal("removal did not persist")
+	}
+}
+
+// TestRemoveOwnerOfFullGrants removes, and retires, an owner that signed as
+// many services and members as a roster admits, more than one batch holds: in
+// one merge, which a roster that syncs it takes too.
+func TestRemoveOwnerOfFullGrants(t *testing.T) {
+	for name, genesis := range map[string]bool{"removed": false, "genesis": true} {
+		t.Run(name, func(t *testing.T) {
+			r, a, _ := genesisTestRoster(t)
+			b := NewSigner([32]byte{2})
+			grantTest(t, r, a, Grant{Kind: GrantOwnerAdd, Noise: Key{2}, Signing: b.Public(), Name: "Beta"})
+			signer, target := a, b
+			if genesis {
+				signer, target = b, a
+			}
+			id := func(kind byte, i int) [32]byte { return [32]byte{kind, byte(i >> 8), byte(i), 1} }
+			now := uint64(rosterNow.UnixMilli())
+			var envs [][]byte
+			add := func(p *wirepb.RecordPayload) {
+				p.Seq, p.Name, p.ExpiresMs = now, "Device", now+uint64(time.Hour.Milliseconds())
+				env, err := roster.Sign(target.private, [32]byte(r.id), p, r.domain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				envs = append(envs, env)
+			}
+			for i := range roster.MaxServices {
+				noise, signing, node := id(3, i), NewSigner(id(4, i)).Public(), id(5, i)
+				add(&wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_SERVICE, SubjectNoiseKey: noise[:], SubjectSigningKey: signing[:], NodeId: node[:16], App: "example.files"})
+			}
+			for i := range roster.MaxMembers {
+				noise := id(6, i)
+				add(&wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_MEMBER, SubjectNoiseKey: noise[:]})
+			}
+			for batch := range slices.Chunk(envs, roster.MaxBatch) {
+				if _, err := r.Apply(batch); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remote := openTestRoster(t, r.id, MemoryRosterStore())
+			if err := remote.applySyncRecords(r.Records()); err != nil {
+				t.Fatal(err)
+			}
+			store := &countingRosterStore{RosterStore: MemoryRosterStore()}
+			r.store = store
+			notifications := 0
+			unwatch, err := r.Watch(func() { notifications++ })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unwatch()
+			if err := r.RemoveOwner(signer, target.Public()); err != nil {
+				t.Fatal(err)
+			}
+			if store.saves != 1 || notifications != 1 {
+				t.Fatalf("saves %d, notifications %d", store.saves, notifications)
+			}
+			if len(r.Services()) != roster.MaxServices || len(r.Members()) != roster.MaxMembers || len(r.Owners()) != 1 {
+				t.Fatalf("%d services, %d members and %d owners are left", len(r.Services()), len(r.Members()), len(r.Owners()))
+			}
+			if err := remote.applySyncRecords(r.Records()); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(remote.Records(), r.Records()) {
+				t.Fatal("the removal did not sync")
+			}
+		})
 	}
 }
 

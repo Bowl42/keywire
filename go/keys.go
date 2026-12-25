@@ -69,7 +69,8 @@ type Peer struct {
 	Node NodeID
 	// App is the application a member or service peer belongs to, as the
 	// owner that let it in decided; empty for none and for an owner. It is
-	// what the roster said as the peer connected: Roster.App says it now.
+	// what the roster said as the peer connected: Conn.AdmittedPeer says it
+	// as of now.
 	App string
 	// Forwarded says the connection runs through another Node or a relay.
 	Forwarded bool

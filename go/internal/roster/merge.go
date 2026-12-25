@@ -14,6 +14,12 @@ func (s *State) Apply(envs [][]byte, now time.Time) (Result, error) {
 	return s.apply(envs, now, MaxBatch, nil)
 }
 
+// ApplyWhole is Apply for as many envelopes as a roster holds: those of an
+// owner's removal, or of one roster sync, which may fit only all together.
+func (s *State) ApplyWhole(envs [][]byte, now time.Time) (Result, error) {
+	return s.apply(envs, now, MaxRecords, nil)
+}
+
 // ApplyRevocations is Apply for a guest roster: a record of any kind but
 // revoke, owner-add, owner-remove and genesis-retire is rejected CodeKind.
 func (s *State) ApplyRevocations(envs [][]byte, now time.Time) (Result, error) {
@@ -34,7 +40,7 @@ func revocationKind(k wirepb.RecordKind) bool {
 
 // Restore verifies a complete stored roster, including grants before their parents.
 // Restore replays stored envelopes at now in one merge bounded by storage
-// limits. Members and services that expired while stored are dropped; any other refusal
+// limits. Members and services past their retention are dropped; any other refusal
 // fails the whole restore, as storage holds only what was accepted.
 func Restore(network [32]byte, envs [][]byte, now time.Time, ds ...domain.Domain) (*State, Result, error) {
 	return restore(network, envs, now, nil, ds...)
@@ -144,7 +150,7 @@ func (s *State) apply(envs [][]byte, now time.Time, limit int, only func(wirepb.
 	next := New(s.network, s.domain)
 	next.records = retained
 	next.rebuild()
-	if len(next.graph.ever) > MaxOwners || len(retained) > MaxRecords || next.count(RoleMember, now) > MaxMembers || next.count(RoleService, now) > MaxServices || countRevokes(retained) > MaxRevokes {
+	if len(next.graph.ever) > MaxOwners || len(retained) > MaxRecords || next.count(RoleMember, now) > MaxMembers || next.count(RoleService, now) > MaxServices || next.serviceRecords() > MaxServiceRecords || countRevokes(retained) > MaxRevokes {
 		for i, r := range inputs {
 			if r == nil || !result.Results[i].Accepted {
 				continue
@@ -180,7 +186,7 @@ func (s *State) semantic(r *record, now time.Time) error {
 			return fail(CodeGenesis)
 		}
 	}
-	if lifetime(r.p.Kind) != 0 && tooOld(r.p.ExpiresMs, now) {
+	if dropped(r, now) {
 		return fail(CodeExpired)
 	}
 	return nil
@@ -204,6 +210,18 @@ func findRecord(records []*record, id [32]byte) (*record, bool) {
 		return nil, false
 	}
 	return records[i], true
+}
+
+// serviceRecords is how many records are of services: those that make them
+// and the node records they sign.
+func (s *State) serviceRecords() int {
+	n := 0
+	for _, r := range s.records {
+		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_SERVICE || r.p.Kind == wirepb.RecordKind_RECORD_KIND_NODE && !s.graph.ever[r.signer] {
+			n++
+		}
+	}
+	return n
 }
 
 func countRevokes(records []*record) int {

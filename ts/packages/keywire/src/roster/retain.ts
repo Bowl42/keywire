@@ -1,9 +1,8 @@
 import { RecordKind } from "../gen/keywire/v1/roster_pb.ts";
 import type { Record } from "./envelope.ts";
 import { revokeRetention } from "./limits.ts";
-import { compare, fresh, higher, tooOld } from "./order.ts";
+import { compare, dropped, fresh, higher } from "./order.ts";
 import type { Ownership } from "./ownership.ts";
-import { lifetime } from "./scan.ts";
 
 export function retain(records: Record[], graph: Ownership, nowMs: number): Record[] {
   const best = new Map<string, Record>();
@@ -31,7 +30,7 @@ export function retain(records: Record[], graph: Ownership, nowMs: number): Reco
         kind === RecordKind.SERVICE)
     )
       continue;
-    if (lifetime(kind) !== 0 && tooOld(r.p.expiresMs, nowMs)) continue;
+    if (dropped(r, nowMs)) continue;
     let subject = "";
     let signer = "";
     switch (kind) {

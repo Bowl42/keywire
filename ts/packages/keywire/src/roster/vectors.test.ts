@@ -169,7 +169,7 @@ function snapshot(file: MergeFile, s: Roster, r: ApplyResult, now: number, expec
 
 for (const [title, file, least] of [
   ["merge vectors", mergeVectors, 18],
-  ["service vectors", serviceVectors, 14],
+  ["service vectors", serviceVectors, 20],
 ] as const) {
   describe(title, () => {
     test("cover the scenarios", () => expect(file.scenarios.length).toBeGreaterThanOrEqual(least));

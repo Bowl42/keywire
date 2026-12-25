@@ -334,7 +334,7 @@ export class Client {
 
   // #admissions is a digest of whom the roster admits now, and in what role
   // and standing: owners by key and conflict, members by key, expiry and
-  // application, services by key, expiry, conflict and application.
+  // application, services by key, Node, expiry, conflict and application.
   #admissions(): string {
     const r = this.#opts.roster;
     const now = Date.now();
@@ -343,7 +343,7 @@ export class Client {
     for (const m of r.members(now))
       d += `m${bytesToHex(m.noiseKey)}.${m.expiresMs}.${m.app ?? ""};`;
     for (const s of r.services(now))
-      d += `s${bytesToHex(s.noiseKey)}.${s.expiresMs}.${s.conflict ? 1 : 0}.${s.app};`;
+      d += `s${bytesToHex(s.noiseKey)}.${bytesToHex(s.nodeId)}.${s.expiresMs}.${s.conflict ? 1 : 0}.${s.app};`;
     return d;
   }
 

@@ -256,19 +256,20 @@ type nodeClaim struct {
 }
 
 // displaces reports whether peer, a Node registering, takes the
-// registration over from old, the Node holding it. The same key does: a
-// Node restarting, or a second process of it, which it tells it was
-// replaced. So does the same Node by a later record, its Noise key
-// rotated: old's key is no longer the Node's. An owner displaces a service
-// and never the reverse, as in any roster holding both. Any other key is
-// refused, the registration staying with old: two owners, or two services,
-// claiming the same Node conflict in a roster, which admits neither.
+// registration over from old, the Node holding it. An owner displaces a
+// service and never the reverse, as in any roster holding both, whatever
+// their keys. The same key does: a Node restarting, or a second process of
+// it, which it tells it was replaced. So does the same Node by a later
+// record, its Noise key rotated: old's key is no longer the Node's. Any
+// other key is refused, the registration staying with old: two owners, or
+// two services, claiming the same Node conflict in a roster, which admits
+// neither.
 func displaces(peer, old Peer) bool {
-	if peer.Key == old.Key {
-		return true
-	}
 	if peer.Role != old.Role {
 		return peer.Role == RoleOwner
+	}
+	if peer.Key == old.Key {
+		return true
 	}
 	return peer.claim != nil && old.claim != nil && peer.claim.signing == old.claim.signing && peer.claim.rank.Above(old.claim.rank)
 }

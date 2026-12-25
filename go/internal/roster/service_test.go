@@ -61,7 +61,7 @@ func TestRestoreWithLapsedService(t *testing.T) {
 	files := device("files-1")
 	applyOK(t, s, testNow, signed(t, a, network, payload(serviceKind, 2, files)), signed(t, files, network, payload(nodeKind, 3, files)))
 	stored := s.Records()
-	later := testNow.Add(time.Hour + MemberRetention + time.Second)
+	later := serviceEnd(2).Add(time.Millisecond)
 	restored, _, err := Restore(network, stored, later)
 	if err != nil {
 		t.Fatalf("a stored roster with a lapsed service does not load: %v", err)
@@ -74,6 +74,60 @@ func TestRestoreWithLapsedService(t *testing.T) {
 	stored = append(stored, signed(t, device("stranger"), network, payload(nodeKind, 3, device("stranger"))))
 	if _, _, err := Restore(network, stored, testNow); codeOf(err) != CodeNotOwner {
 		t.Fatalf("a stranger's node record: %v", err)
+	}
+}
+
+// TestRemovalKeepsServices removes an owner from random rosters of few keys,
+// so that services share Noise keys and NodeIDs, are rekeyed, revoked and
+// lapse, some signed ahead of the clock: the removal changes no service that
+// is admitted, then or later, whatever records come back.
+func TestRemovalKeepsServices(t *testing.T) {
+	_, a, network, genesis := newGenesis(t)
+	b, c := device("node-b"), device("node-c")
+	signers := []identity{a, b, c}
+	var keys []identity
+	for _, name := range []string{"files-1", "files-2", "files-3", "files-4", "files-5"} {
+		keys = append(keys, device(name))
+	}
+	now := testNow.Add(5 * time.Second)
+	random := rand.New(rand.NewPCG(3, 4))
+	carried := 0
+	for range 400 {
+		// The third owner falls with the removed one, or stays.
+		envs := [][]byte{genesis, signed(t, a, network, payload(addKind, 1, b)), signed(t, signers[random.IntN(2)], network, payload(addKind, 2, c))}
+		for range 2 + random.IntN(8) {
+			p := payload(serviceKind, 100+random.Uint64N(10_000), keys[random.IntN(3)])
+			noise, node := keys[random.IntN(len(keys))], keys[random.IntN(len(keys))]
+			p.SubjectNoiseKey, p.NodeId = noise.noise[:], node.node[:]
+			days := []uint64{0, 1, 7, 45}[random.IntN(4)]
+			p.ExpiresMs = p.Seq + days*uint64((24*time.Hour).Milliseconds())
+			envs = append(envs, signed(t, signers[random.IntN(3)], network, p))
+		}
+		if random.IntN(2) == 0 {
+			envs = append(envs, signed(t, a, network, payload(revokeKind, 50, keys[random.IntN(len(keys))])))
+		}
+		before := New(network)
+		applyOK(t, before, now, envs...)
+		after := before.Clone()
+		records := removal(t, after, a, b, now)
+		carried += len(records) - 2
+		applyOK(t, after, now, records...)
+		for _, days := range []int{0, 1, 2, 7, 8, 14, 15, 44, 45, 46, 51, 52, 53, 60} {
+			at := now.Add(time.Duration(days) * 24 * time.Hour)
+			if _, err := after.Apply(envs, at); err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range keys {
+				was, is := before.admitted[k.noise], after.admitted[k.noise]
+				wasOK, isOK := fresh(was.expires, at, MemberGrace) && was.record != nil, fresh(is.expires, at, MemberGrace) && is.record != nil
+				if wasOK != isOK || wasOK && !bytes.Equal(was.record.p.SubjectSigningKey, is.record.p.SubjectSigningKey) {
+					t.Fatalf("after %d days %s is admitted: %v, before the removal %v", days, k.name, isOK, wasOK)
+				}
+			}
+		}
+	}
+	if carried == 0 {
+		t.Fatal("no service was carried over")
 	}
 }
 
@@ -183,9 +237,7 @@ func TestServiceLimit(t *testing.T) {
 		}
 		return envs
 	}
-	for start := 0; start < MaxServices; start += MaxBatch {
-		applyOK(t, s, testNow, fill(serviceKind, start, start+MaxBatch)...)
-	}
+	applyOK(t, s, testNow, fill(serviceKind, 0, MaxServices)...)
 	if n := len(s.Services(testNow)); n != MaxServices {
 		t.Fatalf("%d services", n)
 	}

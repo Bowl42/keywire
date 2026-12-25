@@ -576,8 +576,8 @@ func (g *guard) passedSince(ctx context.Context, rev uint64) error {
 	}
 }
 
-// peerNow is the peer on c as the roster admits it now, with its role as an
-// Access; false if it is admitted no longer.
+// peerNow is the peer on c as the roster admits it now, its application and
+// Node with it, and its role as an Access; false if it is admitted no longer.
 func (s *State) peerNow(c *keywire.Conn, peer keywire.Peer) (keywire.Peer, Access, bool) {
 	if peer.Role == keywire.RoleGuest {
 		select {
@@ -587,12 +587,11 @@ func (s *State) peerNow(c *keywire.Conn, peer keywire.Peer) (keywire.Peer, Acces
 		}
 		return peer, Guests, true
 	}
-	_, remote, ok := c.Admitted()
+	now, ok := c.AdmittedPeer()
 	if !ok {
 		return peer, 0, false
 	}
-	peer.Role = remote
-	if remote == keywire.RoleOwner {
+	if peer = now; peer.Role == keywire.RoleOwner {
 		return peer, Nodes, true
 	}
 	return peer, Members, true

@@ -7,6 +7,25 @@ import (
 	"github.com/Bowl42/keywire/go/internal/wirepb"
 )
 
+// serviceEnd is the last moment the service record of seq is kept.
+func serviceEnd(seq uint64) time.Time {
+	return time.UnixMilli(int64(testSeq(seq))).Add(MaxServiceLifetime + MemberRetention)
+}
+
+// removal is what signer signs to remove target from s, as Roster.RemoveOwner.
+func removal(t testing.TB, s *State, signer, target identity, now time.Time) [][]byte {
+	t.Helper()
+	grants, err := s.RemovalGrants(signer.pub, target.pub, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envs, _, err := SignGrants(signer.priv, s.network, append(grants, payload(removeKind, 0, target)), s.SignerSeq(signer.pub), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return envs
+}
+
 // serviceMergeVectors are the merges that service records take part in, in
 // the form of the merge vectors.
 func serviceMergeVectors(t *testing.T) mergeFile {
@@ -60,9 +79,38 @@ func serviceMergeVectors(t *testing.T) mergeFile {
 	expires := testNow.Add(time.Hour)
 	step(expires.Add(MemberGrace - time.Millisecond))
 	step(expires.Add(MemberGrace))
-	step(expires.Add(MemberRetention))
 	step(expires.Add(MemberRetention + time.Millisecond))
-	step(expires.Add(MemberRetention+time.Millisecond), filesA, filesNode)
+	end := serviceEnd(10)
+	step(end)
+	step(end.Add(time.Millisecond))
+	step(end.Add(time.Millisecond), filesA, filesNode)
+	// The key a service had is never admitted again, whenever its record
+	// comes back: not as the later one lapses, nor as that is dropped.
+	stays := func(expires time.Time, seq uint64, envs ...[]byte) {
+		for _, at := range []time.Time{expires, expires.Add(MemberGrace), expires.Add(MemberRetention), serviceEnd(seq)} {
+			for _, d := range []time.Duration{-time.Millisecond, 0, time.Millisecond} {
+				step(at.Add(d), envs...)
+				if admits(s, files, at.Add(d)) != 0 {
+					t.Fatalf("%s: the replaced key is admitted at %v", scenario.Name, at.Add(d))
+				}
+			}
+		}
+	}
+	week := testNow.Add(7 * 24 * time.Hour)
+	long := changed(a, serviceKind, 10, files, func(p *wirepb.RecordPayload) { p.ExpiresMs = p.Seq + uint64(MaxServiceLifetime.Milliseconds()) })
+	short := func(signer identity) []byte {
+		return changed(signer, serviceKind, 12, rekeyed, func(p *wirepb.RecordPayload) { p.ExpiresMs = uint64(week.UnixMilli()) })
+	}
+	start("replaced-key-offered-again")
+	step(testNow, genesis, long)
+	step(testNow, short(a))
+	stays(week, 12, long)
+	start("replaced-key-held-from-another-owner")
+	step(testNow, genesis, ab, long, short(b))
+	stays(week, 12)
+	start("replaced-key-of-a-revoked-service")
+	step(testNow, genesis, ab, long, short(b), env(a, revokeKind, 13, rekeyed))
+	stays(week, 12)
 	start("latest-seq-wins-over-expiry")
 	step(testNow, genesis, changed(a, serviceKind, 10, files, func(p *wirepb.RecordPayload) { p.ExpiresMs += 3600000 }), env(a, serviceKind, 11, rekeyed))
 	start("rekeyed-by-another-owner")
@@ -89,15 +137,21 @@ func serviceMergeVectors(t *testing.T) mergeFile {
 	// b's record of the service outranks a's older one of its former Noise
 	// key; what a signs in b's place must outrank that too.
 	step(testNow, genesis, ab, env(a, serviceKind, 5000, files), env(b, serviceKind, 6000, rekeyed), filesNode)
-	grants, err := s.RemovalGrants(a.pub, b.pub, testNow)
-	if err != nil {
-		t.Fatal(err)
+	step(testNow, removal(t, s, a, b, testNow)...)
+	start("owner-remove-carries-a-revoked-service-over")
+	// b's record admits nothing, but a's older one would without it.
+	step(testNow, genesis, ab, long, short(b), env(a, revokeKind, 13, rekeyed))
+	step(testNow, removal(t, s, a, b, testNow)...)
+	stays(week, s.ServiceSeq(files.pub)-testSeq(0))
+	start("owner-remove-leaves-a-noise-key-with-its-holder")
+	// b gave the application chat the Noise key a gave files after it: what a
+	// signs in b's place keeps chat's former key out, and takes no key.
+	step(testNow, genesis, ab, env(a, serviceKind, 10, chat), filesNode, env(a, serviceKind, 30, files),
+		changed(b, serviceKind, 20, chat, func(p *wirepb.RecordPayload) { p.SubjectNoiseKey = files.noise[:] }))
+	step(testNow, removal(t, s, a, b, testNow)...)
+	if admits(s, files, testNow) != RoleService || admits(s, chat, testNow) != 0 {
+		t.Fatal("the removal changed who holds the Noise key")
 	}
-	carried, _, err := SignGrants(a.priv, network, append(grants, payload(removeKind, 0, b)), 0, testNow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	step(testNow, carried...)
 	start("member-of-an-application")
 	step(testNow, genesis, changed(a, memberKind, 10, phone, func(p *wirepb.RecordPayload) { p.App = "example.chat" }))
 	return f

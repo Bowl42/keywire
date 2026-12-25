@@ -2,8 +2,10 @@ package roster
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/ed25519"
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -57,10 +59,10 @@ func (s *State) RemovalGrants(signer, target [32]byte, now time.Time) ([]*wirepb
 	return s.lostGrants(active, target, now), nil
 }
 
-// lostGrants are copies of the admitted members, services and owners whose grants
-// would stop counting with only active as owners, but for target, with
-// no seq, or the one a service's must be above: whoever signs them gives
-// each its own.
+// lostGrants are copies of the admitted members and owners, and of the
+// services admitted or not (lostServices), whose grants would stop counting
+// with only active as owners, but for target, with no seq, or the one a
+// service's must be above: whoever signs them gives each its own.
 func (s *State) lostGrants(active map[[32]byte]bool, target [32]byte, now time.Time) []*wirepb.RecordPayload {
 	var grants []*wirepb.RecordPayload
 	for _, member := range s.Members(now) {
@@ -69,20 +71,7 @@ func (s *State) lostGrants(active map[[32]byte]bool, target [32]byte, now time.T
 			grants = append(grants, unsequenced(a.record.p))
 		}
 	}
-	for _, v := range s.Services(now) {
-		if v.Conflict || active[v.Signer] {
-			continue
-		}
-		// The copy must rank above what the owners left signed for the
-		// service, or a Noise key it replaced would be admitted again.
-		grant := unsequenced(s.admitted[v.NoiseKey].record.p)
-		for _, r := range s.records {
-			if r.p.Kind == wirepb.RecordKind_RECORD_KIND_SERVICE && active[r.signer] && [32]byte(r.p.SubjectSigningKey) == v.SigningKey {
-				grant.Seq = max(grant.Seq, r.p.Seq)
-			}
-		}
-		grants = append(grants, grant)
-	}
+	grants = append(grants, s.lostServices(active, target)...)
 	for _, owner := range s.owners {
 		if owner.SigningKey == target || active[owner.SigningKey] {
 			continue
@@ -94,6 +83,62 @@ func (s *State) lostGrants(active map[[32]byte]bool, target [32]byte, now time.T
 			}
 		}
 		grants = append(grants, unsequenced(best.p))
+	}
+	return grants
+}
+
+// lostServices are copies of the service records that count, each the
+// highest of its signing key, of the signers not in active. One that admits
+// nothing, its key revoked, itself expired or in conflict, is copied too:
+// without it a lower record of another owner would count again, and admit
+// the key or the application it replaced. No more of them are signed than
+// records are lost, so that they always fit.
+func (s *State) lostServices(active map[[32]byte]bool, target [32]byte) []*wirepb.RecordPayload {
+	highest := make(map[[32]byte]*record)
+	// above is the seq a copy must pass, by signing key and by Noise key:
+	// the highest of the records left of either. Those of every owner but
+	// target may be, as an owner that only target added is added again.
+	above := make(map[[32]byte]uint64)
+	for _, r := range s.records {
+		if r.p.Kind != wirepb.RecordKind_RECORD_KIND_SERVICE {
+			continue
+		}
+		signing := [32]byte(r.p.SubjectSigningKey)
+		if !s.graph.active[r.signer] || s.graph.ever[signing] {
+			continue
+		}
+		if higher(r, highest[signing], false) {
+			highest[signing] = r
+		}
+		if r.signer != target {
+			noise := [32]byte(r.p.SubjectNoiseKey)
+			above[signing] = max(above[signing], r.p.Seq)
+			above[noise] = max(above[noise], r.p.Seq)
+		}
+	}
+	// holders are the records that hold a Noise key several services have.
+	holders := make(map[[32]byte]*record)
+	for _, r := range highest {
+		noise := [32]byte(r.p.SubjectNoiseKey)
+		if higher(r, holders[noise], false) {
+			holders[noise] = r
+		}
+	}
+	lost := slices.Collect(maps.Values(highest))
+	lost = slices.DeleteFunc(lost, func(r *record) bool { return active[r.signer] })
+	slices.SortFunc(lost, func(a, b *record) int { return bytes.Compare(a.id[:], b.id[:]) })
+	grants := make([]*wirepb.RecordPayload, len(lost))
+	for i, r := range lost {
+		signing, noise := [32]byte(r.p.SubjectSigningKey), [32]byte(r.p.SubjectNoiseKey)
+		c := unsequenced(r.p)
+		c.Seq = max(above[signing], above[noise])
+		if holders[noise] != r {
+			// Another service holds the Noise key, and a copy, its seq a
+			// new one, would take it: this one keeps its signing key's
+			// place alone, with keys no device has, and admits nothing.
+			c.Seq, c.SubjectNoiseKey, c.NodeId, c.ExpiresMs = above[signing], bytes.Clone(r.id[:]), bytes.Clone(r.id[:NodeIDSize]), 1
+		}
+		grants[i] = c
 	}
 	return grants
 }
@@ -171,28 +216,42 @@ func (s *State) RetireGrants(signer [32]byte, now time.Time) ([]*wirepb.RecordPa
 	return grants, nil
 }
 
-// SignGrants signs the records of a removal or retirement in order, each
-// seq above the last (from lastSeq, the signer's highest) and at least
-// now, and returns them with the highest seq used. A record that carries
-// a seq already is signed above it. What the batch exists for (an
-// owner-remove, a genesis-retire, a revoke) must sign; a grant carried
-// over (a member, a service, an owner-add, the Network's name) that cannot
-// is left out, so that no record another key signed, however its seq or
-// expiry was chosen, holds the batch off: a member or service is renewed for at most the
-// lifetime its new seq allows, and a grant whose seq would pass 2^53-1
-// is dropped.
+// SignGrants signs the records of a removal or retirement, each seq above
+// the last (from lastSeq, the signer's highest) and at least now, and
+// returns them with the highest seq used. What the batch exists for (an
+// owner-remove, a genesis-retire, a revoke) is signed first, and must sign.
+// The grants carried over (a member, a service, an owner-add, the Network's
+// name) follow, last those that carry a seq already, the lowest first: each
+// is signed above it. One that cannot be is left out, as is one whose seq
+// would lead the clock by more than MaxSeqLead, but for what the signer used
+// itself. So no record another key signed, however its seq or expiry was
+// chosen, holds the batch off or spends the signer's seqs. A member or
+// service is renewed for at most the lifetime its new seq allows.
 func SignGrants(priv ed25519.PrivateKey, network [32]byte, grants []*wirepb.RecordPayload, lastSeq uint64, now time.Time, ds ...domain.Domain) ([][]byte, uint64, error) {
 	nowMs := uint64(max(0, now.UnixMilli()))
+	carried := func(p *wirepb.RecordPayload) bool {
+		switch p.Kind {
+		case wirepb.RecordKind_RECORD_KIND_MEMBER, wirepb.RecordKind_RECORD_KIND_SERVICE, wirepb.RecordKind_RECORD_KIND_OWNER_ADD, wirepb.RecordKind_RECORD_KIND_NETWORK:
+			return true
+		}
+		return false
+	}
+	grants = slices.Clone(grants)
+	slices.SortStableFunc(grants, func(a, b *wirepb.RecordPayload) int {
+		if ca, cb := carried(a), carried(b); ca != cb {
+			if cb {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.Seq, b.Seq)
+	})
 	records := make([][]byte, 0, len(grants))
 	for _, g := range grants {
 		p := proto.Clone(g).(*wirepb.RecordPayload)
-		carried := p.Kind == wirepb.RecordKind_RECORD_KIND_MEMBER || p.Kind == wirepb.RecordKind_RECORD_KIND_OWNER_ADD || p.Kind == wirepb.RecordKind_RECORD_KIND_NETWORK || p.Kind == wirepb.RecordKind_RECORD_KIND_SERVICE
-		seq := NextSeq(lastSeq, nowMs)
-		if p.Seq != 0 {
-			seq = max(seq, p.Seq+1)
-		}
-		if seq > MaxInteger {
-			if carried {
+		seq, ok := SeqAbove(lastSeq, p.Seq, nowMs)
+		if !ok {
+			if carried(p) {
 				continue
 			}
 			return nil, lastSeq, fail(CodeRange)
@@ -203,7 +262,7 @@ func SignGrants(priv ed25519.PrivateKey, network [32]byte, grants []*wirepb.Reco
 		}
 		env, err := Sign(priv, network, p, ds...)
 		if err != nil {
-			if carried {
+			if carried(p) {
 				continue
 			}
 			return nil, lastSeq, err

@@ -76,7 +76,8 @@ is `relay_id`.
   names no application, and a device it admits is never treated as one.
 - `expires_ms` is at most `seq` + **45 days**. Any owner may renew it. It
   outlasts a member's because a service is lost to every device when no
-  owner is there to renew it. With the 7 days a lapsed record is kept it
+  owner is there to renew it. A record is kept for 52 days from its `seq`,
+  lapsed or not, so that it goes only once every lower one has lapsed. That
   stays below the 60 days of a revoke: a longer life would let a revoked
   key back in from a Node that was away.
 - One Noise key holds one role. Where records give several, owner wins over
@@ -114,10 +115,10 @@ those of its service record.
 A service is admitted while its record is unexpired (with the roster's
 5-minute grace for connections, none for relays, tokens and statements),
 its key is not revoked and its signer is an active owner. Owner removal
-re-signs the services whose counting record the removed owner signed, as it
-does members, each with a `seq` above those the other owners signed for that
-service. An owner that replaces a Noise key because it was lost revokes the
-old one too.
+re-signs the services whose counting record the removed owner signed, those
+not admitted too, each with a `seq` above those the other owners signed for
+that service (roster.md, Signing new records). An owner that replaces a
+Noise key because it was lost revokes the old one too.
 
 ### 2.3 Relay registration and dialing
 
@@ -168,11 +169,25 @@ the Network, and invite more only as far as the owner's policy lets them in.
 | Bound | Now | Draft |
 |---|---|---|
 | Owners, ever | 32 | 32 |
-| Services | - | 1024 |
+| Services | 256 | 1024 |
+| Service records and the node records services sign | 1024 | 4096 |
 | Members | 256 | 1024 |
 | Revokes | 512 | 4096 |
 | Records | 2048 | 8192 |
 | Roster size | 3 MiB | 12 MiB |
+
+**Before feature bit 3 is stated by any device**, the bound of records must
+fit the bounds of what they are of. At the bound every new record is
+refused, a revoke and an owner's removal included. What services take is
+bounded apart, at half the records: 256 services with their node records and
+the records of three owners. That holds now, whatever one owner's key signs
+for services. What members take is not bounded apart: expired member records,
+kept 7 days, and those several owners signed count toward the records alone,
+so one stolen owner's key can still fill the roster with them and hold off a
+revoke, though not its own removal, which drops them. Bounding them could
+refuse a roster stored today, so it comes with the raised bounds. A test
+fills a roster to each bound with one owner's key and then removes that
+owner.
 
 A roster summary lists at most 32 signers, which stays: records signed by
 owners are summarised as now. Node records signed by services are

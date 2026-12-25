@@ -224,6 +224,22 @@ func (c *Conn) Admitted() (local, remote Role, ok bool) {
 	return local, remote, lok && rok
 }
 
+// AdmittedPeer is the peer as the roster has it now, where Peer is as it
+// connected: its role, name, Node and application may have changed since. It
+// is false where Admitted is, the peer then as it connected.
+func (c *Conn) AdmittedPeer() (Peer, bool) {
+	p := c.Peer()
+	if _, _, ok := c.Admitted(); !ok {
+		return p, false
+	}
+	now, ok := c.net.cfg.Roster.admitted(c.peer.Key)
+	if !ok {
+		return p, false
+	}
+	p.Role, p.Name, p.Node, p.App = now.Role, now.Name, now.Node, now.App
+	return p, true
+}
+
 // OpenExtensionStream opens a stream of an extension service on this
 // connection, which must be one of a Network's to an admitted device whose
 // extensions claim service, or to a guest admitted with a share, whose

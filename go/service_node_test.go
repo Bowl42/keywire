@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Bowl42/keywire/go/internal/roster"
 	"github.com/Bowl42/keywire/go/internal/wirepb"
 )
 
@@ -94,8 +95,99 @@ func TestGrantService(t *testing.T) {
 			t.Errorf("granted a service with %s", name)
 		}
 	}
+	// One the roster would not admit is refused, and leaves no record.
+	grantTest(t, r, testSigner, Grant{Kind: GrantRevoke, Noise: Key{5}})
+	before := r.Records()
+	for name, g := range map[string]Grant{
+		"a revoked key":          {Noise: Key{5}},
+		"an owner's key":         {Noise: Key{2}},
+		"an owner's signing key": {Noise: Key{6}, Signing: second.Public()},
+		"another's NodeID":       {Noise: Key{6}, Signing: [32]byte(NewSigner([32]byte{63}).Public()), Node: first[0].Node},
+		"a past expiry":          {Noise: Key{6}, Expires: time.Now().Add(-time.Hour)},
+	} {
+		g.Kind, g.Name, g.App = GrantService, "Files", "example.files"
+		if g.Signing == ([32]byte{}) {
+			g.Signing = signing
+		}
+		if g.Expires.IsZero() {
+			g.Expires = time.Now().Add(time.Hour)
+		}
+		if err := r.Grant(testSigner, g); err == nil || !strings.Contains(err.Error(), "would not be admitted") {
+			t.Errorf("a service with %s: %v", name, err)
+		}
+	}
+	if !reflect.DeepEqual(r.Records(), before) {
+		t.Fatal("a refused grant left a record")
+	}
 	if v := r.Services(); len(v) != 1 || v[0].App != "example.files" {
 		t.Fatalf("services are %+v", v)
+	}
+}
+
+// TestGrantOverHostileSeq: an owner does not spend its seqs to outrank a
+// record signed far ahead, which it is told of, and signs on.
+func TestGrantOverHostileSeq(t *testing.T) {
+	r, a, _ := genesisTestRoster(t)
+	b := NewSigner([32]byte{2})
+	grantTest(t, r, a, Grant{Kind: GrantOwnerAdd, Noise: Key{2}, Signing: b.Public(), Name: "Beta"})
+	signing, node := serviceTestSigner.Public(), NodeID{3}
+	service := &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_SERVICE, Seq: roster.MaxInteger - 1, SubjectNoiseKey: keyBytes(Key{3}), SubjectSigningKey: signing[:], NodeId: node[:],
+		Name: "Files", App: "example.files", ExpiresMs: roster.MaxInteger}
+	signRaw(t, r, b, service)
+	signRaw(t, r, b, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_NETWORK, Seq: roster.MaxInteger, Name: "Home"})
+	expires := rosterNow.Add(time.Hour)
+	for _, g := range []Grant{{Kind: GrantService, Noise: Key{4}, Signing: signing, Name: "Files", App: "example.files", Expires: expires}, {Kind: GrantNetwork, Name: "Ours"}} {
+		if err := r.Grant(a, g); err == nil || !strings.Contains(err.Error(), "too far ahead") {
+			t.Fatalf("grant of kind %d: %v", g.Kind, err)
+		}
+	}
+	grantTest(t, r, a, Grant{Kind: GrantMember, Noise: Key{6}, Name: "Phone", Expires: expires})
+	limit := uint64(rosterNow.Add(roster.MaxSeqLead).UnixMilli())
+	if m := r.Members(); len(m) != 1 || m[0].Seq > limit {
+		t.Fatalf("members %+v", m)
+	}
+	if err := r.RemoveOwner(a, b.Public()); err != nil {
+		t.Fatal(err)
+	}
+	grantTest(t, r, a, Grant{Kind: GrantNetwork, Name: "Ours"})
+	if name, _ := r.NetworkName(); name != "Ours" {
+		t.Fatalf("the Network is named %q", name)
+	}
+}
+
+// TestReplacedServiceKeyDials: the holder of a service's replaced key cannot
+// bring its old record back in a handshake once the later one has lapsed.
+func TestReplacedServiceKeyDials(t *testing.T) {
+	const day = 24 * time.Hour
+	start := time.Now().Add(-20 * day)
+	server, old := newDevice(t, testNetwork), newDevice(t, testNetwork)
+	at := func(r *Roster, now time.Time, key Key, life time.Duration) {
+		r.now = func() time.Time { return now }
+		grantTest(t, r, testSigner, Grant{Kind: GrantService, Signing: serviceTestSigner.Public(), Noise: key, Name: "Files", App: "example.files", Expires: now.Add(life)})
+		r.now = time.Now
+	}
+	at(old.net.cfg.Roster, start, old.kp.Public, 45*day)
+	records := old.net.cfg.Roster.Records()
+	for _, replaced := range []bool{false, true} {
+		server := server
+		if replaced {
+			server = newDevice(t, testNetwork)
+			at(server.net.cfg.Roster, start.Add(day), Key{7}, 7*day)
+		}
+		go func() { _, _ = server.net.acceptConn(testCtx(t)) }()
+		_, err := old.net.dial(testCtx(t), server.url, server.kp.Public)
+		if replaced == (err == nil) {
+			t.Fatalf("replaced %v: the old key's dial: %v", replaced, err)
+		}
+		if _, _, ok := server.net.cfg.Roster.Admit(old.kp.Public); ok == replaced {
+			t.Fatalf("replaced %v: the old key is admitted: %v", replaced, ok)
+		}
+		if _, err := server.net.cfg.Roster.Apply(records); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok := server.net.cfg.Roster.Admit(old.kp.Public); ok == replaced {
+			t.Fatalf("replaced %v: the old key is admitted by its record: %v", replaced, ok)
+		}
 	}
 }
 
@@ -297,6 +389,11 @@ func TestRelayServiceRegistration(t *testing.T) {
 	}
 	if relayRegister(t, r, rotatedCfg) != nil || registered() != owner.Public {
 		t.Fatal("a service displaced an owner")
+	}
+	former := networkRoster(t, testNetwork)
+	grantService(t, former, serviceTestSigner.Public(), owner.Public, node)
+	if relayRegister(t, r, Config{Network: testNetwork, Keypair: owner, Roster: former}) != nil {
+		t.Fatal("an owner's own key displaced it with a service's record")
 	}
 }
 

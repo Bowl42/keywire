@@ -10,14 +10,14 @@ import {
   maxOwners,
   maxRecords,
   maxRevokes,
+  maxServiceRecords,
   maxServices,
   memberGrace,
   minEnvelopeSize,
 } from "./limits.ts";
-import { fresh, tooOld } from "./order.ts";
+import { dropped, fresh } from "./order.ts";
 import { discover } from "./ownership.ts";
 import { retain } from "./retain.ts";
-import { lifetime } from "./scan.ts";
 import type { ApplyResult } from "./types.ts";
 
 export function merge(
@@ -89,11 +89,17 @@ export function merge(
     else services++;
   }
   const revokes = retained.filter((r) => r.p.kind === RecordKind.REVOKE).length;
+  const serviceRecords = retained.filter(
+    (r) =>
+      r.p.kind === RecordKind.SERVICE ||
+      (r.p.kind === RecordKind.NODE && !projection.graph.ever.has(r.signer)),
+  ).length;
   if (
     projection.graph.ever.size > maxOwners ||
     retained.length > maxRecords ||
     members > maxMembers ||
     services > maxServices ||
+    serviceRecords > maxServiceRecords ||
     revokes > maxRevokes
   ) {
     for (const [i, r] of inputs.entries()) {
@@ -137,5 +143,5 @@ function semantic(r: Record, network: Uint8Array, nowMs: number, domain?: string
         fail("genesis");
       break;
   }
-  if (lifetime(r.p.kind) !== 0 && tooOld(r.p.expiresMs, nowMs)) fail("expired");
+  if (dropped(r, nowMs)) fail("expired");
 }

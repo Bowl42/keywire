@@ -83,7 +83,7 @@ test("syncs what services sign only where both sides name services, and refuses 
   await expect(exchanged(true, false)).rejects.toThrow();
 });
 
-test("retries members whose signer arrives in a later chunk and persists once", async () => {
+test("takes members that arrive long before their signer and persists once", async () => {
   const [a, b] = await pair();
   const scenario = mergeVectors.scenarios.find((s) => s.name === "record-before-signer-owner-add")!;
   const [root, member, owner] = scenario.steps[0]!.apply.map(h);
@@ -95,7 +95,7 @@ test("retries members whose signer arrives in a later chunk and persists once", 
     Uint8Array.of(42),
   ];
   const target = Roster.open(network, [], now);
-  const apply = vi.spyOn(target, "apply");
+  const apply = vi.spyOn(target, "applyWhole");
   const saved = vi.fn();
   registerService(b, 1, (stream) => {
     void (async () => {
@@ -120,19 +120,9 @@ test("retries members whose signer arrives in a later chunk and persists once", 
   const handle = syncRoster(a, target, saved, { now: () => now });
   await handle.sync();
   expect(target.records()).toEqual(source.records());
-  expect(apply.mock.calls.slice(0, 6).map(([batch]) => batch.length)).toEqual([
-    maxBatch,
-    maxBatch,
-    3,
-    maxBatch,
-    maxBatch,
-    1,
-  ]);
-  for (const i of [0, 1]) {
-    expect(
-      apply.mock.results[i]!.value.results.every((r: { code: string }) => r.code === "not_owner"),
-    ).toBe(true);
-  }
+  expect(apply.mock.calls[0]![0]).toHaveLength(records.length);
+  expect(apply.mock.results[0]!.value).toMatchObject({ changed: true });
+  expect(apply.mock.results[0]!.value.error).toBeUndefined();
   expect(saved).toHaveBeenCalledOnce();
   expect(saved).toHaveBeenCalledWith(source.records());
   handle.close();

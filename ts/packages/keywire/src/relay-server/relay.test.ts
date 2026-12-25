@@ -303,6 +303,8 @@ test("a service registers as one: never in an owner's place, giving way to one, 
   expect(holder()).toMatchObject({ role: "owner", key: w.second.publicKey });
   expect(registered).toHaveBeenCalledOnce();
   expect(await enter(rotated, later)).toBe(false);
+  // Not even by the owner's own key, with a service's record of it.
+  expect(await enter(w.second, serviceAt(w, seed, w.second, w.secondNode))).toBe(false);
   expect(holder()?.role).toBe("owner");
 });
 

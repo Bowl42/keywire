@@ -254,6 +254,21 @@ func fresh(expires uint64, now time.Time, grace time.Duration) bool {
 	return cutoff < 0 || expires > uint64(cutoff)
 }
 
+// dropped reports whether retention lets r go: a member MemberRetention
+// after it expires, a service that long after the latest it could, going by
+// its seq. The highest record of a service, which alone counts, so stays
+// until every lower one has expired, and none takes its place, however soon
+// it expires itself.
+func dropped(r *record, now time.Time) bool {
+	switch r.p.Kind {
+	case wirepb.RecordKind_RECORD_KIND_MEMBER:
+		return tooOld(r.p.ExpiresMs, now)
+	case wirepb.RecordKind_RECORD_KIND_SERVICE:
+		return tooOld(r.p.Seq+uint64(MaxServiceLifetime.Milliseconds()), now)
+	}
+	return false
+}
+
 func tooOld(expires uint64, now time.Time) bool {
 	cutoff := now.Add(-MemberRetention).UnixMilli()
 	return cutoff > 0 && expires < uint64(cutoff)

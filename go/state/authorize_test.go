@@ -1027,6 +1027,67 @@ func TestPeerRoleIsTheCurrentAdmission(t *testing.T) {
 	}
 }
 
+// A peer whose application, name, Node or role the roster changes on an
+// existing connection: new requests and the check of an open stream see the
+// device as it is now, and so may refuse it.
+func TestPeerIsTheCurrentAdmission(t *testing.T) {
+	var mu sync.Mutex
+	seen := make(map[Kind]keywire.Peer)
+	st := openState(t, Options{Collections: []Collection{{Name: "s", Mode: Owned, Access: Members}}, Authorize: func(_ context.Context, r AuthRequest) error {
+		mu.Lock()
+		defer mu.Unlock()
+		seen[r.Kind] = r.Peer
+		if r.Kind == KindSubscribe && r.Peer.App == "example.gone" {
+			return errors.New("not this application's")
+		}
+		return nil
+	}})
+	var handled keywire.Peer
+	must(st.HandleQuery("who", queryFunc(func(_ context.Context, p keywire.Peer, _ []byte) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		handled = p
+		return []byte("ok"), nil
+	}), Members|Nodes))
+	p := newPair(t, st)
+	sub := subscribe(t, p.cl, "s", nil)
+	next(t, sub)
+	key := p.member.key.Public
+	expires := time.Now().Add(time.Hour)
+	member := keywire.Grant{Kind: keywire.GrantMember, Noise: key, Name: "Phone", App: "example.files", Expires: expires}
+	service := keywire.Grant{Kind: keywire.GrantService, Noise: key, Signing: keywire.NewSigner([32]byte{77}).Public(), Node: keywire.NodeID{77}, Name: "Files", App: "example.other", Expires: expires}
+	gone := service
+	gone.App = "example.gone"
+	for _, g := range []keywire.Grant{member, service, gone} {
+		if err := p.w.roster.Grant(testSigner, g); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.cl.Query(testCtx(t), "who", nil); err != nil {
+			t.Fatal(err)
+		}
+		role := keywire.RoleMember
+		if g.Kind == keywire.GrantService {
+			role = keywire.RoleService
+		}
+		is := func(p keywire.Peer) bool {
+			return p.Key == key && p.Role == role && p.App == g.App && p.Node == g.Node && p.Name == g.Name
+		}
+		mu.Lock()
+		if !is(seen[KindQuery]) || !is(handled) {
+			t.Fatalf("granted %+v, Authorize saw %+v and the handler %+v", g, seen[KindQuery], handled)
+		}
+		mu.Unlock()
+		waitFor(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return is(seen[KindSubscribe])
+		})
+	}
+	if err := nextErr(t, sub); failureCode(err) != "forbidden" {
+		t.Fatalf("the subscription after its application went: %v", err)
+	}
+}
+
 // This device demoted: its open owned subscription, log subscription and
 // channel all end forbidden, guests' included.
 func TestLocalDemotionEndsOwnedStreams(t *testing.T) {

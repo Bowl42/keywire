@@ -2,6 +2,7 @@ package keywire
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"time"
 
@@ -19,7 +20,9 @@ const (
 	GrantRevoke GrantKind = 2
 	// GrantOwnerAdd makes Noise, signing with Signing, an owner Node.
 	GrantOwnerAdd GrantKind = 3
-	// GrantOwnerRemove ends the owner signing with Signing.
+	// GrantOwnerRemove ends the owner signing with Signing, and with it all
+	// it granted: what an owner that stays had granted a service before
+	// counts again. Roster.RemoveOwner carries its grants over.
 	GrantOwnerRemove GrantKind = 4
 	// GrantNode is the signing owner's or service's own node record: its
 	// Name, Meta, Endpoints and Relays.
@@ -29,7 +32,10 @@ const (
 	// GrantService makes Noise, signing with Signing, a Node that serves
 	// App until Expires. It replaces whatever any owner granted Signing
 	// before: with another Noise, the key it had is admitted no more, but
-	// one that was lost should be revoked too.
+	// one that was lost should be revoked too. It fails, and signs nothing,
+	// if the roster would not admit Noise as that service: its key revoked
+	// or an owner's, Signing an owner's, present or past, Node another
+	// Node's, or Expires past.
 	GrantService GrantKind = 8
 )
 
@@ -115,18 +121,24 @@ func (r *Roster) newNode() NodeID {
 // sync tells the member (spec/roster.md, Revocation on a live connection).
 func (r *Roster) Grant(s Signer, g Grant) error {
 	r.mu.Lock()
-	seq := max(r.issued[s.Public()], r.state.SignerSeq(s.Public()))
+	last := max(r.issued[s.Public()], r.state.SignerSeq(s.Public()))
+	var other uint64
 	switch g.Kind {
 	case GrantNetwork:
 		// A rename must supersede the name learned from any other owner.
 		for _, d := range r.state.Digests() {
-			seq = max(seq, d.MaxSeq)
+			other = max(other, d.MaxSeq)
 		}
 	case GrantService:
 		// So must a service record those any other owner signed.
-		seq = max(seq, r.state.ServiceSeq(g.Signing))
+		other = r.state.ServiceSeq(g.Signing)
 	}
-	p := &wirepb.RecordPayload{Kind: wirepb.RecordKind(g.Kind), Seq: roster.NextSeq(seq, uint64(max(0, r.now().UnixMilli())))}
+	seq, ok := roster.SeqAbove(last, other, uint64(max(0, r.now().UnixMilli())))
+	if !ok && other > last {
+		r.mu.Unlock()
+		return errors.New("keywire: another owner signed the record to replace too far ahead of this device's clock: remove that owner, or grant under a new signing key")
+	}
+	p := &wirepb.RecordPayload{Kind: wirepb.RecordKind(g.Kind), Seq: seq}
 	switch g.Kind {
 	case GrantMember:
 		p.SubjectNoiseKey, p.Name, p.ExpiresMs, p.Meta, p.Temporary = g.Noise[:], g.Name, uint64(max(0, g.Expires.UnixMilli())), g.Meta, g.Temporary
@@ -158,6 +170,16 @@ func (r *Roster) Grant(s Signer, g Grant) error {
 	if err != nil {
 		r.mu.Unlock()
 		return err
+	}
+	if g.Kind == GrantService {
+		now, next := r.now(), *r.state
+		result, err := next.Apply([][]byte{env}, now)
+		if err == nil && result.Results[0].Accepted {
+			if n, ok := next.Node([32]byte(g.Noise), now); !ok || n.SigningKey != g.Signing || n.Rank.Seq != p.Seq {
+				r.mu.Unlock()
+				return errors.New("keywire: the service would not be admitted: its key is revoked or an owner's, its NodeID another Node's, or its expiry past")
+			}
+		}
 	}
 	result, err := r.apply([][]byte{env})
 	// Retention can discard a redundant tombstone without keeping its sequence.
