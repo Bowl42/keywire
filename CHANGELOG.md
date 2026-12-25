@@ -50,8 +50,10 @@
   - Updating does not bring back a revoke already dropped. A device's own
     roster gets it by sync from a device that still holds it; a guest roster
     gets it when such a device of the guest's Network pushes again. If none
-    holds it, an owner of that Network revokes the key again, once all of the
-    above are updated.
+    holds it, an owner of that Network revokes the key again at once, from an
+    updated device: that one keeps the new revoke, but one of an earlier
+    version may drop it. So check again once all of the above are updated,
+    and if the revoke is gone, revoke the key once more.
   - A device of an earlier version may keep another revoke of a key than one
     of this version. Every sync between the two then sends the records of
     those revokes' signers again, which changes neither roster.
