@@ -22,6 +22,25 @@ type memberVector struct {
 	Signer  string `json:"signer"`
 	// SigningKey is the member's statement key, absent for none.
 	SigningKey string `json:"signing_key,omitempty"`
+	App        string `json:"app,omitempty"`
+}
+
+type serviceVector struct {
+	Signing   string   `json:"signing"`
+	Noise     string   `json:"noise"`
+	NodeID    string   `json:"node_id"`
+	App       string   `json:"app"`
+	Name      string   `json:"name"`
+	Endpoints []string `json:"endpoints,omitempty"`
+	Expires   uint64   `json:"expires"`
+	Signer    string   `json:"signer"`
+	Conflict  bool     `json:"conflict"`
+}
+
+// serviceDigestVector is the digest of a service bucket that has records.
+type serviceDigestVector struct {
+	Bucket int    `json:"bucket"`
+	Digest string `json:"digest"`
 }
 
 type admittedVector struct {
@@ -55,6 +74,9 @@ type mergeExpect struct {
 	NotAdmitted []string         `json:"not_admitted"`
 	Retained    []string         `json:"retained"`
 	Digests     []digestVector   `json:"digests"`
+
+	Services       []serviceVector       `json:"services,omitempty"`
+	ServiceDigests []serviceDigestVector `json:"service_digests,omitempty"`
 }
 
 type mergeStep struct {
@@ -93,7 +115,7 @@ func snapshot(s *State, r Result, err error, now time.Time, queries [][32]byte) 
 		e.Owners = append(e.Owners, ownerVector{hx(o.SigningKey[:]), hx(o.NoiseKey[:]), hx(o.NodeID[:]), o.Name, endpoints, o.Conflict})
 	}
 	for _, m := range s.Members(now) {
-		v := memberVector{Noise: hx(m.NoiseKey[:]), Name: m.Name, Expires: m.ExpiresMs, Signer: hx(m.Signer[:])}
+		v := memberVector{Noise: hx(m.NoiseKey[:]), Name: m.Name, Expires: m.ExpiresMs, Signer: hx(m.Signer[:]), App: m.App}
 		if m.SigningKey != ([32]byte{}) {
 			v.SigningKey = hx(m.SigningKey[:])
 		}
@@ -113,6 +135,14 @@ func snapshot(s *State, r Result, err error, now time.Time, queries [][32]byte) 
 	}
 	for _, d := range s.Digests() {
 		e.Digests = append(e.Digests, digestVector{hx(d.Signer[:]), d.MaxSeq, hx(d.Digest[:])})
+	}
+	for _, v := range s.Services(now) {
+		e.Services = append(e.Services, serviceVector{hx(v.SigningKey[:]), hx(v.NoiseKey[:]), hx(v.NodeID[:]), v.App, v.Name, v.Endpoints, v.ExpiresMs, hx(v.Signer[:]), v.Conflict})
+	}
+	for i, d := range s.ServiceDigests() {
+		if d != ([32]byte{}) {
+			e.ServiceDigests = append(e.ServiceDigests, serviceDigestVector{i, hx(d[:])})
+		}
 	}
 	return e
 }
@@ -336,15 +366,15 @@ func mergeVectors(t *testing.T) mergeFile {
 	return f
 }
 
-func testMergeVectors(t *testing.T) {
+func testMergeVectors(t *testing.T, file string, least int) {
 	var f mergeFile
-	readVector(t, "merge", &f)
+	readVector(t, file, &f)
 	network := [32]byte(unhex(t, f.NetworkID))
 	queries := make([][32]byte, 0, len(f.Keys))
 	for _, k := range f.Keys {
 		queries = append(queries, [32]byte(unhex(t, k.Noise)))
 	}
-	if len(f.Scenarios) < 20 {
+	if len(f.Scenarios) < least {
 		t.Fatal("missing merge scenarios")
 	}
 	for _, scenario := range f.Scenarios {

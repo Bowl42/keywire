@@ -25,7 +25,15 @@ func (r *Roster) applySyncRecords(records [][]byte) error {
 	return err
 }
 
+// applyRosterSync merges the records of one transfer, at most as many as a
+// roster holds, together: an owner's removal comes with a copy of each grant
+// it carries over, and the copies may fit only as the removal drops the
+// grants themselves. If they pass a limit so, it takes those chunks that fit,
+// each part of roster.MergeOrder apart.
 func applyRosterSync(state *roster.State, records [][]byte, now time.Time) bool {
+	if result, err := state.ApplyWhole(records, now); err == nil {
+		return result.Changed
+	}
 	changed := false
 	apply := func(records [][]byte) [][]byte {
 		var rejected [][]byte
@@ -42,8 +50,13 @@ func applyRosterSync(state *roster.State, records [][]byte, now time.Time) bool 
 		}
 		return rejected
 	}
-	// Earlier chunks may precede their signer's owner-add in a later chunk.
-	rejected := apply(records)
-	apply(rejected)
+	parts := roster.MergeOrder(records)
+	// Earlier chunks may precede their signer's owner-add in a later chunk,
+	// and lack the room an owner-remove makes.
+	for range 2 {
+		for i := range parts {
+			parts[i] = apply(parts[i])
+		}
+	}
 	return changed
 }

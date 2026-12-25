@@ -47,7 +47,7 @@ func (r *Roster) removeOwner(s Signer, signing [32]byte) (bool, error) {
 		return false, err
 	}
 	next := *r.state
-	result, err := next.Apply(records, now)
+	result, err := next.ApplyWhole(records, now)
 	if err != nil {
 		return false, err
 	}

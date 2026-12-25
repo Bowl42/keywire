@@ -4,6 +4,7 @@ import credentialVectors from "../../../../../testdata/vectors/roster/credential
 import envelopeVectors from "../../../../../testdata/vectors/roster/envelopes.json";
 import mergeVectors from "../../../../../testdata/vectors/roster/merge.json";
 import networkVectors from "../../../../../testdata/vectors/roster/network_id.json";
+import serviceVectors from "../../../../../testdata/vectors/roster/services.json";
 import { networkID, parse } from "./envelope.ts";
 import type { RosterCode } from "./errors.ts";
 import { Roster } from "./state.ts";
@@ -55,6 +56,8 @@ describe("envelope vectors", () => {
           ...(r.p.nodeId.length && { node_id: hex(r.p.nodeId) }),
           ...(r.p.temporary && { temporary: true }),
           ...(r.p.pinnedOwnerAdds.length && { pinned_owner_adds: r.p.pinnedOwnerAdds.map(hex) }),
+          ...(r.p.app && { app: r.p.app }),
+          ...(r.p.relayIds.length && { relay_ids: r.p.relayIds.map(hex) }),
         };
       }
       expect(got).toEqual(c.expect);
@@ -83,6 +86,8 @@ describe("envelope vectors", () => {
       "endpoint",
       "key",
       "pin",
+      "app",
+      "relay_id",
       "genesis",
       "expired",
       "not_owner",
@@ -91,15 +96,42 @@ describe("envelope vectors", () => {
   });
 });
 
-function snapshot(s: Roster, r: ApplyResult, now: number, expected: object) {
+const roles = { member: 1, owner: 2, service: 4 };
+
+// nonzeroDigests are the service digests of the buckets that have records.
+function nonzeroDigests(s: Roster) {
+  const all = s.serviceDigests();
+  return Array.from({ length: all.length / 32 }, (_, bucket) => ({
+    bucket,
+    digest: hex(all.subarray(bucket * 32, (bucket + 1) * 32)),
+  })).filter((d) => d.digest !== "0".repeat(64));
+}
+
+type MergeFile = Pick<typeof mergeVectors, "network_id" | "keys">;
+
+function snapshot(file: MergeFile, s: Roster, r: ApplyResult, now: number, expected: object) {
   const admitted: { noise: string; role: number; name: string }[] = [];
   const notAdmitted: string[] = [];
-  for (const key of mergeVectors.keys) {
+  for (const key of file.keys) {
     const a = s.admitted(h(key.noise), now);
-    if (a) admitted.push({ noise: key.noise, role: a.role === "member" ? 1 : 2, name: a.name });
+    if (a) admitted.push({ noise: key.noise, role: roles[a.role], name: a.name });
     else notAdmitted.push(key.noise);
   }
+  const services = s.services(now).map((v) => ({
+    signing: hex(v.signingKey),
+    noise: hex(v.noiseKey),
+    node_id: hex(v.nodeId),
+    app: v.app,
+    name: v.name,
+    ...(v.endpoints.length && { endpoints: v.endpoints }),
+    expires: v.expiresMs,
+    signer: hex(v.signer),
+    conflict: v.conflict,
+  }));
+  const serviceDigests = nonzeroDigests(s);
   return {
+    ...(services.length && { services }),
+    ...(serviceDigests.length && { service_digests: serviceDigests }),
     ...(Object.hasOwn(expected, "network_name") && { network_name: s.networkName() ?? "" }),
     ...(s.retired() && { retired: true }),
     ...(s.orphaned() && { orphaned: true }),
@@ -124,29 +156,36 @@ function snapshot(s: Roster, r: ApplyResult, now: number, expected: object) {
       expires: m.expiresMs,
       signer: hex(m.signer),
       ...(m.signingKey && { signing_key: hex(m.signingKey) }),
+      ...(m.app && { app: m.app }),
     })),
     admitted,
     not_admitted: notAdmitted,
-    retained: s.records().map((env) => parse(env, h(mergeVectors.network_id)).id),
+    retained: s.records().map((env) => parse(env, h(file.network_id)).id),
     digests: s
       .digests()
       .map((d) => ({ signer: hex(d.signer), max_seq: d.maxSeq, digest: hex(d.digest) })),
   };
 }
 
-describe("merge vectors", () => {
-  test("cover at least eighteen scenarios", () =>
-    expect(mergeVectors.scenarios.length).toBeGreaterThanOrEqual(18));
-  for (const scenario of mergeVectors.scenarios) {
-    test(scenario.name, () => {
-      const s = Roster.open(h(mergeVectors.network_id), [], 0);
-      for (const [i, step] of scenario.steps.entries()) {
-        const result = s.apply(step.apply.map(h), step.now);
-        expect(snapshot(s, result, step.now, step.expect), `step ${i}`).toEqual(step.expect);
-      }
-    });
-  }
-});
+for (const [title, file, least] of [
+  ["merge vectors", mergeVectors, 18],
+  ["service vectors", serviceVectors, 20],
+] as const) {
+  describe(title, () => {
+    test("cover the scenarios", () => expect(file.scenarios.length).toBeGreaterThanOrEqual(least));
+    for (const scenario of file.scenarios) {
+      test(scenario.name, () => {
+        const s = Roster.open(h(file.network_id), [], 0);
+        for (const [i, step] of scenario.steps.entries()) {
+          const result = s.apply(step.apply.map(h), step.now);
+          expect(snapshot(file, s, result, step.now, step.expect), `step ${i}`).toEqual(
+            step.expect,
+          );
+        }
+      });
+    }
+  });
+}
 
 describe("credential vectors", () => {
   const s = Roster.open(

@@ -33,6 +33,8 @@ const (
 	CodeProof          Code = "proof"
 	CodeConflict       Code = "conflict"
 	CodeNotSigner      Code = "not_signer"
+	CodeApp            Code = "app"
+	CodeRelayID        Code = "relay_id"
 )
 
 type Error struct{ Code Code }

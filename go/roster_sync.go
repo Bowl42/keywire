@@ -15,6 +15,11 @@ type rosterSync struct {
 	timeout time.Duration
 	slots   chan struct{}
 	runner  syncRunner
+	// services says the connection has featureNamedServices: summaries carry
+	// the digests of the records services sign. Without it neither side
+	// sends those records or takes the digests, which an earlier version
+	// refuses with the whole exchange, revokes included.
+	services bool
 }
 
 func newRosterSync(r *Roster) *rosterSync {
@@ -49,7 +54,7 @@ func (s *rosterSync) runContext(ctx context.Context, st *mux.Stream, opener bool
 
 func (s *rosterSync) exchange(st *mux.Stream, opener bool) error {
 	if opener {
-		if err := writeRosterFrame(st, s.roster.summary()); err != nil {
+		if err := writeRosterFrame(st, s.roster.summary(s.services)); err != nil {
 			return err
 		}
 		if err := s.receive(st); err != nil {
@@ -60,11 +65,14 @@ func (s *rosterSync) exchange(st *mux.Stream, opener bool) error {
 	if err != nil {
 		return err
 	}
-	if err := writeRosterRecords(st, s.roster.differingRecords(summary)); err != nil {
+	if len(summary.ServiceDigests) != 0 && !s.services {
+		return errRosterSync
+	}
+	if err := writeRosterRecords(st, s.roster.differingRecords(summary, s.services)); err != nil {
 		return err
 	}
 	if !opener {
-		if err := writeRosterFrame(st, s.roster.summary()); err != nil {
+		if err := writeRosterFrame(st, s.roster.summary(s.services)); err != nil {
 			return err
 		}
 		if err := s.receive(st); err != nil {

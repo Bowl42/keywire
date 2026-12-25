@@ -23,5 +23,18 @@ export const memberGrace = 5 * 60 * 1000;
 export const memberRetention = 7 * 24 * 60 * 60 * 1000;
 export const maxMemberLifetime = 31 * 24 * 60 * 60 * 1000;
 export const revokeRetention = 60 * 24 * 60 * 60 * 1000;
+export const maxServices = 256;
+// maxServiceRecords bounds what services take of maxRecords: their records,
+// of every owner, and the node records they sign. The rest is left for what
+// takes a key away, and for owners and members.
+export const maxServiceRecords = 1024;
+// maxServiceLifetime and memberRetention together, for which a service
+// record is kept from its seq, stay below revokeRetention, so that no
+// record outlives the revoke of its key.
+export const maxServiceLifetime = 45 * 24 * 60 * 60 * 1000;
+export const maxApp = 64;
+export const relayIdSize = 32;
+// serviceBuckets is how many digests the records services sign have.
+export const serviceBuckets = 64;
 
 export const maxRelays = 2;

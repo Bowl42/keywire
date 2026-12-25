@@ -34,14 +34,15 @@ version(1) = 0x01 | signer(32) | signature(64) | payload(1..1439)
 A reader parses the payload itself rather than with a general protobuf
 decoder, and rejects any encoding but the canonical one:
 
-- Each tag is a minimal varint; field numbers 1 to 12 only; wire type 0
+- Each tag is a minimal varint; field numbers 1 to 14 only; wire type 0
   (varint) for fields 1, 2, 5, 11 and 2 (length-delimited) for the rest.
 - Fields appear in strictly ascending order. Only `endpoints` (7),
-  `relays` (9) and `pinned_owner_adds` (12) may repeat, consecutively.
+  `relays` (9), `pinned_owner_adds` (12) and `relay_ids` (14) may repeat,
+  consecutively.
 - Varints are minimal (no trailing `0x00` continuation), at most 10 bytes,
   and the tenth byte at most `0x01`.
 - No field carries its default: varint values and lengths are non-zero.
-- `kind` is 1 to 7; `temporary` is exactly 1; `seq` and `expires_ms` are at
+- `kind` is 1 to 8; `temporary` is exactly 1; `seq` and `expires_ms` are at
   most `2^53 - 1`.
 - `subject_noise_key` and `subject_signing_key` are 32 bytes; the noise key
   is not all zero; the signing key is a valid signing key (identity.md).
@@ -58,16 +59,21 @@ decoder, and rejects any encoding but the canonical one:
   Six covers a public name and a tunnel name with two LAN families, or a
   dual-stack LAN of two interfaces, without leaving a dialer many dead
   paths to race. 128 bytes fits a long tunnel or overlay host name with a
-  port and a path. The fullest node record under these bounds is 1481
+  port and a path. The fullest node record without `relay_ids` is 1481
   bytes, under the 1536-byte envelope, and 2048 records of 1536 bytes are
-  the 3 MiB roster bound.
+  the 3 MiB roster bound. Two relay ids add 68 bytes, so a node record that
+  has them cannot fill every other field: one that would pass 1536 bytes
+  is not signed.
 
   *Informative:* the fullest member record is `kind` 2, `seq` 9,
   `subject_noise_key` 34, `subject_signing_key` 34, `expires_ms` 9,
-  `name` 66, `meta` 259 (tag 1, length 2) and `temporary` 2: a payload of
-  415 bytes and an envelope of **512**; without a signing key, 381 and 478.
-  The signing key adds 34 bytes to a record that carries one and none to
-  one that does not, within every bound.
+  `name` 66, `meta` 259 (tag 1, length 2), `temporary` 2 and `app` 66: a
+  payload of 481 bytes and an envelope of **578**; without an app, 415 and
+  512.
+- `app` is 1 to **64** bytes, each one of `a-z`, `0-9`, `.`, `-`, `_` (the
+  grammar of the application identifier, identity.md).
+- `relay_ids`: at most **2** entries of 32 bytes, and if there are any, as
+  many as `relays`, whose entries they identify in the same order.
 - `node_id` is 16 bytes, not all zero.
 - `pinned_owner_adds`: **1 to 32** entries, each a record id of 32 bytes,
   in strictly ascending byte order (so none repeated). Each entry is
@@ -75,30 +81,37 @@ decoder, and rejects any encoding but the canonical one:
   length `key`, a 33rd, or one not above the one before it, `pin`. The
   fullest genesis-retire, `seq` at its bound and 32 entries, is a payload
   of 1133 bytes and an envelope of **1230**.
-- For a member, `expires_ms <= seq + 2678400000` (31 days).
+- For a member, `expires_ms <= seq + 2678400000` (31 days); for a service,
+  `expires_ms <= seq + 3888000000` (45 days).
 
 Fields each kind requires (R), allows (O) or forbids (-):
 
-| kind | seq | noise | signing | expires | name | endpoints | node_id | relays | meta | temporary | pinned |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 member | R | R | O | R | R | - | - | - | O | O | - |
-| 2 revoke | R | R | - | - | - | - | - | - | - | - | - |
-| 3 owner-add | R | R | R | - | R | - | R | - | - | - | - |
-| 4 owner-remove | R | - | R | - | - | - | - | - | - | - | - |
-| 5 node | R | - | - | - | R | O | - | O | O | - | - |
-| 6 network | R | - | - | - | R | - | - | - | - | - | - |
-| 7 genesis-retire | R | - | R | - | - | - | - | - | - | - | R |
+| kind | seq | noise | signing | expires | name | endpoints | node_id | relays | meta | temporary | pinned | app | relay_ids |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 member | R | R | O | R | R | - | - | - | O | O | - | O | - |
+| 2 revoke | R | R | - | - | - | - | - | - | - | - | - | - | - |
+| 3 owner-add | R | R | R | - | R | - | R | - | - | - | - | - | - |
+| 4 owner-remove | R | - | R | - | - | - | - | - | - | - | - | - | - |
+| 5 node | R | - | - | - | R | O | - | O | O | - | - | - | O |
+| 6 network | R | - | - | - | R | - | - | - | - | - | - | - | - |
+| 7 genesis-retire | R | - | R | - | - | - | - | - | - | - | R | - | - |
+| 8 service | R | R | R | R | R | - | R | - | O | - | - | R | - |
 
 Meaning: a **member** may connect until `expires_ms`, and if it carries
 `subject_signing_key`, sign statements with that key (Statements, below);
 a **revoke** bars a
 Noise key for good; an **owner-add** makes a signing key an owner, with
 its Noise key and NodeID; an **owner-remove** ends an owner's grants (its
-revocations keep counting); a **node** record is an owner's own name, direct
-`endpoints`, `relays` and `meta`; a **network** record names the Network;
+revocations keep counting); a **node** record is an owner's or a service's
+own name, direct `endpoints`, `relays` and `meta`; a **network** record
+names the Network;
 a **genesis-retire**, signed by an owner other than the genesis owner,
 ends the genesis owner's grants but for the owner-adds it pins
-(Retirement, below).
+(Retirement, below); a **service** makes a signing key, with its Noise key
+and NodeID, a Node that serves one application until `expires_ms`: it is
+reached as an owner is, but the only record it may sign is its own node
+record. `app` is the application the key belongs to as the **owner that
+signed the record decided**, never what the device claims.
 
 ## Rejection codes and check order
 
@@ -114,23 +127,25 @@ The vectors expect the first failing check's code, so the order matters:
 | 4 | signature invalid | `signature` |
 | 5 | payload scanned field by field, in byte order: truncated tag, varint or length | `trailing` |
 | | non-minimal or overlong varint | `varint` |
-| | field number not 1..12 | `field_unknown` |
+| | field number not 1..14 | `field_unknown` |
 | | wrong wire type | `wire_type` |
 | | repeated non-repeatable field | `field_duplicate` |
 | | field number lower than the previous | `field_order` |
 | | zero varint or empty bytes (fields other than 7, 9) | `default_encoded` |
-| | `kind` above 7 | `kind` |
+| | `kind` above 8 | `kind` |
 | | `temporary` not 1, `seq`/`expires_ms` above 2^53-1 | `range` |
 | | key or pinned record id length not 32 | `key` |
 | | more than 32 pinned record ids, or one not above the one before | `pin` |
 | | bad name / meta longer than 256 bytes / endpoint or relay (count or form) / node_id | `name` / `meta` / `endpoint` / `node_id` |
+| | bad app / relay id of another length, or a 3rd | `app` / `relay_id` |
 | 6 | a required field missing (checked by field number) | `field_missing` |
 | 7 | a forbidden field present | `field_forbidden` |
 | 8 | subject noise key all zero, or subject signing key invalid | `key` |
-| 9 | member `expires_ms` beyond `seq` + 31 days | `range` |
+| 9 | member `expires_ms` beyond `seq` + 31 days, or a service's beyond `seq` + 45 days | `range` |
+| | relay ids, but not as many as `relays` | `relay_id` |
 | 10 | self-signed owner-add whose signer's NetworkID is not this Network; owner-remove of the genesis key; genesis-retire whose subject's NetworkID is not this Network, or signed by its subject | `genesis` |
-| 11 | member whose `expires_ms` is more than 7 days past | `expired` |
-| 12 | signer never an owner (and record not already held) | `not_owner` |
+| 11 | member whose `expires_ms`, or service whose `seq` + 45 days, is more than 7 days past | `expired` |
+| 12 | signer never an owner (and record not already held), but for a service's own node record (Merge, below) | `not_owner` |
 | 13 | the merged state exceeds a limit | `limit` |
 
 A missing `kind` fails at step 6.
@@ -230,8 +245,8 @@ a genesis-retire does not restore on an earlier version.
 <!-- Source: go/internal/roster/admission.go, go/internal/roster/state.go -->
 
 - **Revoked keys**: subjects of revoke records signed by any *ever*-owner.
-- Only records signed by *active* owners count for owner-add, node and
-  member below, and once the genesis owner is retired, the genesis
+- Only records signed by *active* owners count for owner-add, member and
+  service below, and once the genesis owner is retired, the genesis
   owner-adds it pins (Retirement).
 - **Blocked keys**: the `subject_noise_key` of every owner-add signed by an
   ever-owner whose subject signing key is removed, the genesis key once
@@ -248,10 +263,26 @@ a genesis-retire does not restore on an earlier version.
   Noise key is not admitted. An admitted owner's Noise key is an owner even
   if a member record also names it; that member record then gives the key
   no member signing key.
+- **Services**: for each `subject_signing_key` that is not an ever-owner's,
+  its highest service record, by `seq`, then id, and not by expiry as a
+  member's: a service given another Noise key is admitted by that one
+  alone. If its Noise key is revoked, blocked or an owner's, or the record
+  has expired, the service is not admitted, and no lower record takes its
+  place, then or later (Retention). Of services with one
+  Noise key, the one with the highest record holds it. It is admitted
+  while `expires_ms > now - 300000`, and a member record naming its Noise
+  key counts for nothing. Its name, meta, endpoints, relays and relay ids
+  come from its own highest node record if any, else name and meta from
+  the service record.
+
+  A service whose NodeID an owner has, or another of these services, is in
+  **conflict** and not admitted; the owner is unaffected. A lapsed service
+  holds its NodeID until its record is dropped; one that is not admitted
+  for its Noise key holds none.
 - **Network name**: of the network records signed by active owners, the
   highest `seq`; on a tie the greater signer key (bytewise).
 
-Relays and guest admission check member expiry with no grace
+Relays and guest admission check member and service expiry with no grace
 (`expires_ms > now`).
 
 ## Retention
@@ -266,7 +297,7 @@ After each merge a device keeps only:
   | kind | key |
   |---|---|
   | member | (signer, subject noise key) |
-  | owner-add | (signer, subject signing key) |
+  | owner-add, service | (signer, subject signing key) |
   | node, network | signer |
   | revoke | subject noise key |
   | owner-remove | subject signing key |
@@ -275,11 +306,29 @@ After each merge a device keeps only:
   one stands for its pins, two for its having signed more than one,
   whichever others arrive;
 
-- not: member, node and network records signed by a removed owner (the
-  genesis owner once retired);
+- not: member, service, node and network records signed by a removed owner
+  (the genesis owner once retired);
 - not: members whose `expires_ms` is more than 7 days (604800000 ms) past;
+- not: services whose `seq` is more than 52 days (4492800000 ms: the 45 a
+  service may live and those 7) past, whenever they expired;
+- not: node records of a signer that is no ever-owner and that no retained
+  service record names;
 - not: revokes whose `seq` is at least 60 days (5184000000 ms) past, unless a
-  retained member or owner-add names the same Noise key.
+  retained member, service or owner-add names the same Noise key.
+
+*Why a service is kept by its `seq`:* the highest record of a service is the
+one that counts, not the last to expire as of a member. Dropped once it had
+expired itself, it would leave the place to a lower one that expires later,
+and the Noise key it replaced, or the application, would be back: from a
+record of another owner, or one its holder kept and brings in a handshake.
+Every lower record has expired within 45 days of the highest one's `seq`.
+
+*Why a service lives 45 days at most:* it is gone within 52 days of its
+`seq`, before the revoke of its key may be. Were it the longer lived, a
+Node away for that long could bring a revoked key back. This holds where
+clocks do: a record signed with a `seq` far ahead lives that much longer,
+and an owner away for more than 60 days, that knows of no revoke, can grant
+the key anew when it is back.
 
 A Node's guest rosters (guest.md), which hold only revokes, owner-adds,
 owner-removes and genesis-retires of another Network, are retained by exactly these
@@ -294,38 +343,101 @@ carries, so the counts and bounds above hold whatever keys members carry.
 
 <!-- Source: go/internal/roster/merge.go, go/internal/roster/limits.go -->
 
-Merging a batch of at most **512** envelopes (a stored roster: 2048):
+Merging a batch of at most **512** envelopes (a stored roster, one roster
+sync's records, or an owner's removal: 2048):
 
 1. An envelope identical to a held record (same id) is accepted with no
    change. Every other envelope is parsed and checked (steps 1-11 above).
 2. Ownership is computed over held plus newly parsed records. A new record
-   whose signer is not an ever-owner is rejected `not_owner`; the rest are
+   whose signer is not an ever-owner is rejected `not_owner`, but for a node
+   record whose signer is the subject signing key of a service record that
+   an ever-owner signed and that is held or in the batch, one refused
+   `expired` included (so that a stored roster still loads); the rest are
    accepted, even if retention then drops them. Records in one batch may
    arrive before the owner-add of their signer.
 3. Retention and admission are recomputed over the result.
 4. If the result has more than **32** ever-owners, **2048** records,
-   **256** admitted members or **512** revokes, the whole merge is undone
-   and each newly accepted input reports `limit`.
+   **1024** service records and node records of signers that are not
+   ever-owners together, or **512** revokes, or more than **256** members or
+   **256** services by the count below, the whole merge is undone and each
+   newly accepted input reports `limit`. The bound on what services take
+   leaves room for revokes and owner-removes, however many services one
+   owner's key signs.
 
 A merge reports, per input, whether it was accepted, its code, and whether
 it added a retained record; and whether the retained set changed.
+
+### Counting members and services
+
+<!-- Source: go/internal/roster/state.go (taken, crowds) -->
+
+What is counted is every member and service that is admitted or may come to
+be, not those admitted now. A record **counts** when an active owner signed
+it, `expires_ms > now - 300000`, and no revoke of an ever-owner names its
+Noise key. Then:
+
+- **Members** are the different `subject_noise_key`s of the member records
+  that count.
+- **Services** are the different `subject_signing_key`s of the service
+  records that count, but for those of ever-owners.
+
+So one that admission passes over takes room all the same: below a higher
+record that has expired, in conflict over a NodeID, or with a Noise key that
+a service, an owner or a removed owner has.
+
+A merge over either limit is refused only if it also makes that count
+greater than it was before, both taken at `now`. A stored roster is opened
+whatever the counts are: every other bound holds, its records at most 2048.
+
+*Why not those admitted:* one passed over may be admitted later with nobody
+signing it anew. Services in conflict with one that lapsed all come out as
+its record is dropped; those with the NodeID of an owner, as that owner is
+removed; those below an owner's expired records, as it is removed where they
+lead the clock too far for a copy to pass them; members with the Noise key
+of a lapsed service, as that is dropped. Had they not been counted when they
+were signed, the roster would pass the limit on its own, and from then on
+undo every merge, a revoke and a removal included. One owner's key could so
+make it unusable for good.
+
+*Why this count only shrinks:* no fewer are counted than admission admits,
+and, of what a roster goes through, time, revokes, owner-removes,
+genesis-retires and an owner's removal with the copies it signs never make
+the count greater. Records only expire. A revoke is kept as long as a record
+it bars is. An owner once is an ever-owner for good. Active owners grow in
+number by an owner-add alone; a removal signs those only for owners active
+before it, and its copies name the keys their originals named and expire no
+later. The keys of removed owners are counted although no member or service
+is admitted by one, since an owner added again with another Noise key frees
+the first. An owner-add that gives an owner its standing back, and with it
+what that owner signed, may pass the limit: then it is the owner-add that is
+refused.
+
+*Why the greater count too, and why a stored roster opens:* a roster may
+hold too many already, stored by a version that counted only those admitted,
+or by a clock ahead of this one. It still takes what takes a key away, and
+no member or service more, until it is within the limits again.
 
 ### Limits
 
 | Limit | Value |
 |---|---|
 | Envelope | 98 to 1536 bytes |
-| Records per merge | 512 (2048 when restoring storage) |
+| Records per merge | 512 (2048 when restoring storage, syncing or removing an owner) |
 | Owners (ever) | 32 |
 | Retained records | 2048 |
-| Admitted members | 256 |
+| Members, admitted or not yet (Counting members and services) | 256 |
+| Services, admitted or not yet | 256 |
+| Service records and the node records services sign | 1024 |
+| Lead of a seq over the clock, to outrank another owner's record | 8 days |
 | Retained revokes | 512 |
 | Credentials | 16 records |
 | Owner chain depth | 8 |
 | Pinned owner-adds per genesis-retire | 32 |
 | Member lifetime | 31 days from `seq` |
-| Member admission grace | 5 min |
+| Service lifetime | 45 days from `seq` |
+| Member and service admission grace | 5 min |
 | Expired member retention | 7 days |
+| Service retention, expired or not | 52 days from `seq` |
 | Unreferenced revoke retention | 60 days from `seq` |
 | Statement purpose | 1 to 64 bytes |
 | Statement data | 0 to 1024 bytes |
@@ -338,19 +450,57 @@ it added a retained record; and whether the retained set changed.
 
 - `seq = max(last_own_seq + 1, now_ms)`, where `last_own_seq` is the
   highest seq the signer has used or holds. For a network record, the
-  highest seq of *any* signer is used instead, so the newest name wins.
+  highest seq of the network records of every active owner is used too, so
+  the newest name wins; for a service record, that of the service records
+  active owners signed for its signing key. No other record matters: a
+  removed owner's owner-adds, owner-removes and revokes are kept, and one at
+  the greatest seq would hold off every new name for good.
+- An owner MUST NOT follow a seq another key signed that is **8 days** or
+  more ahead of its clock, unless its own is past it: it would spend the seqs
+  it has left, up to 2^53 - 1, after which it can sign no revoke. It refuses
+  to sign such a record instead; the way out is to remove the owner that
+  signed so far ahead. The bound is what is left of the 60 days a revoke is
+  kept after the 52 a service record is, so that a record signed at it still
+  goes before a revoke of its key signed now.
 - The payload is encoded canonically (deterministic protobuf satisfies the
   rules above) and must itself pass them.
-- *Informative:* when one owner removes another, it first re-signs, with
-  its own key, every admitted member and owner-add whose only chain runs
-  through the removed owner, then the owner-remove; all go in one merge.
+- *Informative:* when one owner removes another, it signs the owner-remove,
+  then re-signs, with its own key, the owner-add of every other owner whose
+  only chain runs through the removed owner, and then every admitted member
+  whose record the removed owner itself signed; all go in one merge. What an
+  owner added again so signed goes on counting as it is, and is not
+  re-signed: a copy beside each of its records could pass the limits.
   An owner cannot remove itself; once the genesis owner is retired, nor
   the last owner left. Each re-signed record takes the signer's next seq,
-  and a member its old `expires_ms` cut to that seq plus 31 days; a
-  re-signed record that cannot be signed so (its seq would pass
-  2^53 - 1) is left out rather than failing the removal, so no record
-  another key chose the seq or expiry of holds a removal off. (Go:
-  `SignGrants`.)
+  and a member its old `expires_ms` cut to that seq plus 31 days. Those that
+  must be above another owner's record (services, the Network's name) come
+  last, the lowest first. A re-signed record that cannot be signed so (its
+  seq would pass 2^53 - 1, or follow one 8 days ahead) is left out rather
+  than failing the removal, so no record another key chose the seq or expiry
+  of holds a removal off, or spends the signer's seqs. An owner-add follows
+  no other record's seq, so it is left out only where the signer itself has
+  used all but the last few seqs, and then every member and service after it
+  is too: that owner, with all it granted, is one no more until another owner
+  adds it. (Go: `SignGrants`.)
+- With an owner-remove or a genesis-retire, an owner MUST re-sign the
+  highest record of each service that the owner going signed itself, whether
+  or not it admits anything: also one whose key is revoked, that has expired
+  or is in conflict, but not one past its retention. The copy keeps its
+  fields, `expires_ms` cut to its seq plus 45 days, and its `seq` is above
+  that of every service record the owners left, those added again included,
+  signed for that signing key or that Noise key. Without it, a lower record
+  of another owner would count again, and let back in the Noise key it
+  replaced. Only a copy whose seq the rule above forbids is left out: the
+  record of the owner left that signed so far ahead then counts.
+- Where another service, by a higher record, holds the Noise key of the
+  record copied, the copy MUST NOT take that key from it: it names the
+  signing key alone, with the id of the record copied as its
+  `subject_noise_key`, the first 16 bytes of that as its `node_id`, and an
+  `expires_ms` of 1. No device has such a key, and it admits nothing; it only
+  keeps lower records of that signing key from counting. So a removal signs
+  no more service records than it drops, and always fits the bound on them.
+- *Informative:* a service in conflict with one the owner going added so
+  stays in conflict until one of the two is revoked or granted anew.
 - *Informative:* an owner retires the genesis owner once in a Network's
   life (Go: `Roster.RemoveOwner` of the genesis key): in one merge, it
   re-signs every admitted member and the Network's name that only the
@@ -392,7 +542,8 @@ its admitting record and the owner-adds linking that record's signer to the
 genesis owner, so that a fresh roster built from them alone admits it.
 
 1. The key must be admitted now; take its admitting record (its highest
-   member record, or for an owner its highest owner-add).
+   member record, for an owner its highest owner-add, or for a service its
+   highest service record).
 2. If it is the genesis owner's self-signed owner-add, stop.
 3. Find the shortest chain of owner-adds from the genesis signer to the
    record's signer over active owners (breadth first), once the genesis
@@ -484,10 +635,12 @@ and its signer **stands** in that roster at `now`:
   connections, whose two ends' clocks differ; a statement is checked
   against one clock, the verifier's, and a lapsed grant signs nothing.
 
+- as a **service**: as a member does, by its service record.
+
 A signing key stands for no one as a statement signer when it is the
-signing key of two or more admitted members (different Noise keys), or of
-an admitted member and also of any ever-owner, removed or not: a
-**conflict**, found over at most 256 members and 32 owners. A conflict
+signing key of two or more admitted members or services (different Noise
+keys), or of one of those and also of any ever-owner, removed or not: a
+**conflict**, found over the roster's records, at most 2048. A conflict
 touches nothing else: each Noise key is still admitted, and connects.
 Since pairing proves possession of a stated key (handshake.md), a conflict
 means two devices hold one key, or an application granted one out of band
@@ -643,7 +796,7 @@ key); `KeptDevice.signer()` opens it, and
   expected signer or code.
 - Records: in `roster/envelopes.json`, a member record with a signing key
   accepted, with a 31-byte or small-order key refused `key`, and the
-  fullest member record of 512 bytes; in `roster/merge.json`, the signing
+  fullest member record of 578 bytes; in `roster/merge.json`, the signing
   key taken from the highest member record only (a lower record's key not
   counting), and none for a Noise key admitted as an owner.
 - Conflicts: two admitted members with one key, and a member with an
@@ -683,19 +836,32 @@ length(4, big-endian) | protobuf message(length)
 
 with `length` at most **65536**; a longer length aborts the exchange.
 
-A **summary** (`RosterSummary`) lists, for each signer of a retained
-record, `SignerDigest{signer, max_seq, digest}`, where `max_seq` is the
-highest seq of that signer's retained records and `digest` is
+A **summary** (`RosterSummary`) lists, for each ever-owner that signed a
+retained record, `SignerDigest{signer, max_seq, digest}`, where `max_seq` is
+the highest seq of that signer's retained records and `digest` is
 `SHA-256(id_1 | id_2 | ...)` over the ids of the signer's retained records
 in ascending order. A reader refuses more than **32** signers.
+
+The retained records that services sign, their node records, are summarised
+apart, in `RosterSummary.service_digests`: **2048** bytes, 64 digests of 32
+bytes, the `i`th `SHA-256(id_1 | id_2 | ...)` over the ids, ascending, of
+such records whose signer's first byte is `i` modulo 64, or 32 zero bytes if
+there are none. With no such record at all the field is absent; a reader
+refuses one of another length, or all zero.
+
+A side sends `service_digests`, and the records services sign, only on a
+connection with feature bit 3 (compression.md, Features). On any other it
+refuses a summary with the field, aborting the exchange, and what owners
+sign, revokes included, is synced all the same.
 
 Records travel as `RosterRecords` batches: the sender puts at most **60**
 envelopes in a batch (fewer if the batch would exceed 65536 bytes) and sets
 `more` on every batch but the last; an empty transfer is one batch with no
 records and `more` unset. A reader refuses more than **2048** records in
 one transfer. The records sent are all retained records of every local
-signer whose `(signer, max_seq, digest)` does not appear exactly in the
-peer's summary.
+ever-owner whose `(signer, max_seq, digest)` does not appear exactly in the
+peer's summary and, with feature bit 3, those services signed whose digest
+of the 64 differs from the peer's, an absent field counting as all zero.
 
 | Step | Opener | Responder |
 |---|---|---|
@@ -705,17 +871,34 @@ peer's summary.
 | 4 | send differing records | read records |
 | 5 | close write side, then read: the peer MUST close too, with no further bytes | same |
 
-Received records are merged in batches of 512; inputs rejected in the first
-pass are merged once more (their signer's owner-add may have come in a later
-batch). The exchange is bounded by **10 s**; on any error or timeout a side
-resets the stream with code 0. A device runs at most **2** exchanges per
-connection; it resets further incoming sync streams with code 0.
+The records received are merged together: an owner's removal comes with a
+copy of each grant carried over, and they may fit only as the removal drops
+the grants themselves. If that passes a limit, they are merged in batches of
+512, each of one part only: the owner-adds first, then the owner-removes and
+genesis-retires, then the revokes, and last the rest, so that members,
+services, node records and names past a limit hold off no record that takes
+a key away. The inputs rejected in the first pass are merged once more in the
+same order (their signer's owner-add may have come in a later batch, or an
+owner-remove made room). Each batch is still taken whole or not at all, so
+these may be held off: revokes, where with those held they are more than
+512; and what an owner signed whose owner-add comes in one batch with more
+owner-adds than the 32 owners allow, or that gives standing back to more
+members or services than there is room for. The
+application is told of the roster once, after all of them. The exchange is
+bounded by **10 s**; on any error or timeout a side resets the stream with
+code 0. A device runs at most **2** exchanges per connection; it resets
+further incoming sync streams with code 0.
 
 *Informative:* between a device that reads genesis-retires and one that
 does not, the digests of the genesis signer and of each genesis-retire's
 signer never match, as each keeps records the other drops or refuses;
 every exchange sends those signers' records again, a bounded amount that
 changes nothing and so triggers no further exchange.
+
+*Informative:* a refused batch is not split to take what of it fits. Which of
+its records did would hang on their order, and the one that matters could
+still be left out: only room for it helps. It would also let a peer make a
+device merge, and verify, the same records thousands of times.
 
 When a device opens an exchange (informative but expected by peers):
 

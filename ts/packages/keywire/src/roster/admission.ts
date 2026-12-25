@@ -3,7 +3,7 @@ import { RecordKind } from "../gen/keywire/v1/roster_pb.ts";
 import type { Record } from "./envelope.ts";
 import { compare, higher } from "./order.ts";
 import { discover, type Ownership } from "./ownership.ts";
-import type { Owner, Role } from "./types.ts";
+import type { Owner, Role, Service } from "./types.ts";
 
 export interface Admission {
   role: Role;
@@ -16,6 +16,7 @@ export interface Projection {
   graph: Ownership;
   admitted: Map<string, Admission>;
   owners: Owner[];
+  services: Service[];
   networkName: string | undefined;
   network: Record | undefined;
 }
@@ -29,8 +30,15 @@ export function rebuild(records: Record[]): Projection {
   const adds = new Map<string, Record>();
   const nodes = new Map<string, Record>();
   const members = new Map<string, Record>();
+  const serving = new Map<string, Record>();
   let network: Record | undefined;
   for (const r of records) {
+    // A node record speaks for its signer alone, and counts once that is
+    // an active owner or an admitted service.
+    if (r.p.kind === RecordKind.NODE) {
+      if (higher(r, nodes.get(r.signer), false)) nodes.set(r.signer, r);
+      continue;
+    }
     if (r.p.kind === RecordKind.REVOKE && graph.ever.has(r.signer)) revoked.add(r.noise);
     if (
       r.p.kind === RecordKind.OWNER_ADD &&
@@ -47,8 +55,9 @@ export function rebuild(records: Record[]): Projection {
       case RecordKind.OWNER_ADD:
         if (higher(r, adds.get(r.signing), false)) adds.set(r.signing, r);
         break;
-      case RecordKind.NODE:
-        if (higher(r, nodes.get(r.signer), false)) nodes.set(r.signer, r);
+      case RecordKind.SERVICE:
+        if (!graph.ever.has(r.signing) && higher(r, serving.get(r.signing), false))
+          serving.set(r.signing, r);
         break;
       case RecordKind.MEMBER:
         if (higher(r, members.get(r.noise), true)) members.set(r.noise, r);
@@ -88,6 +97,8 @@ export function rebuild(records: Record[]): Projection {
     const id = bytesToHex(r.p.nodeId);
     named.set(id, (named.get(id) ?? 0) + 1);
   }
+  const taken = new Set([...revoked, ...blocked, ...ownerAdds.map((r) => r.noise)]);
+  const services = admitServices(serving, nodes, taken, named, admitted);
   for (const [i, owner] of owners.entries()) {
     const r = ownerAdds[i]!;
     owner.conflict = named.get(bytesToHex(owner.nodeId))! > 1;
@@ -100,5 +111,50 @@ export function rebuild(records: Record[]): Projection {
       admitted.set(r.noise, { role: "owner", name: owner.name, expires: 0, record: r });
     }
   }
-  return { graph, admitted, owners, networkName: network?.p.name, network };
+  return { graph, admitted, owners, services, networkName: network?.p.name, network };
+}
+
+// admitServices admits the services of records, the highest of each signing
+// key, but for a Noise key in taken (revoked, or an owner's) and a NodeID
+// owners has. It runs after the members, whose place a service takes.
+function admitServices(
+  records: Map<string, Record>,
+  nodes: Map<string, Record>,
+  taken: Set<string>,
+  owners: Map<string, number>,
+  admitted: Map<string, Admission>,
+): Service[] {
+  const holders = new Map<string, Record>();
+  for (const r of records.values()) {
+    if (!taken.has(r.noise) && higher(r, holders.get(r.noise), false)) holders.set(r.noise, r);
+  }
+  const named = new Map<string, number>();
+  for (const r of holders.values()) {
+    const id = bytesToHex(r.p.nodeId);
+    named.set(id, (named.get(id) ?? 0) + 1);
+  }
+  const services: Service[] = [];
+  for (const [noise, r] of [...holders].sort(([, a], [, b]) => compare(a.signing, b.signing))) {
+    const node = nodes.get(r.signing);
+    const id = bytesToHex(r.p.nodeId);
+    const name = node?.p.name ?? r.p.name;
+    const conflict = owners.has(id) || named.get(id)! > 1;
+    services.push({
+      signingKey: hexToBytes(r.signing),
+      noiseKey: hexToBytes(noise),
+      nodeId: r.p.nodeId,
+      app: r.p.app,
+      name,
+      meta: node?.p.meta ?? r.p.meta,
+      endpoints: node?.p.endpoints ?? [],
+      relays: node?.p.relays ?? [],
+      relayIds: node?.p.relayIds ?? [],
+      expiresMs: r.p.expiresMs,
+      signer: hexToBytes(r.signer),
+      conflict,
+    });
+    if (conflict) admitted.delete(noise);
+    else admitted.set(noise, { role: "service", name, expires: r.p.expiresMs, record: r });
+  }
+  return services;
 }

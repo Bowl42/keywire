@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file keywire/v1/roster.proto.
  */
 export const file_keywire_v1_roster: GenFile = /*@__PURE__*/
-  fileDesc("ChdrZXl3aXJlL3YxL3Jvc3Rlci5wcm90bxIKa2V5d2lyZS52MSKMAgoNUmVjb3JkUGF5bG9hZBIkCgRraW5kGAEgASgOMhYua2V5d2lyZS52MS5SZWNvcmRLaW5kEgsKA3NlcRgCIAEoBBIZChFzdWJqZWN0X25vaXNlX2tleRgDIAEoDBIbChNzdWJqZWN0X3NpZ25pbmdfa2V5GAQgASgMEhIKCmV4cGlyZXNfbXMYBSABKAQSDAoEbmFtZRgGIAEoCRIRCgllbmRwb2ludHMYByADKAkSDwoHbm9kZV9pZBgIIAEoDBIOCgZyZWxheXMYCSADKAkSDAoEbWV0YRgKIAEoDBIRCgl0ZW1wb3JhcnkYCyABKAgSGQoRcGlubmVkX293bmVyX2FkZHMYDCADKAwiWgoLQ3JlZGVudGlhbHMSDwoHcmVjb3JkcxgBIAMoDBIQCghmZWF0dXJlcxgCIAEoBBIQCghsb29wYmFjaxgDIAEoDBIWCg5sb29wYmFja19wcm9vZhgEIAEoDCJMCg5IYW5kc2hha2VSZXBseRIQCghmZWF0dXJlcxgBIAEoBBIQCghsb29wYmFjaxgCIAEoDBIWCg5sb29wYmFja19wcm9vZhgDIAEoDCrhAQoKUmVjb3JkS2luZBIbChdSRUNPUkRfS0lORF9VTlNQRUNJRklFRBAAEhYKElJFQ09SRF9LSU5EX01FTUJFUhABEhYKElJFQ09SRF9LSU5EX1JFVk9LRRACEhkKFVJFQ09SRF9LSU5EX09XTkVSX0FERBADEhwKGFJFQ09SRF9LSU5EX09XTkVSX1JFTU9WRRAEEhQKEFJFQ09SRF9LSU5EX05PREUQBRIXChNSRUNPUkRfS0lORF9ORVRXT1JLEAYSHgoaUkVDT1JEX0tJTkRfR0VORVNJU19SRVRJUkUQB0IyWjBnaXRodWIuY29tL29wZW52YW5kcmEva2V5d2lyZS9nby9pbnRlcm5hbC93aXJlcGJiBnByb3RvMw");
+  fileDesc("ChdrZXl3aXJlL3YxL3Jvc3Rlci5wcm90bxIKa2V5d2lyZS52MSKsAgoNUmVjb3JkUGF5bG9hZBIkCgRraW5kGAEgASgOMhYua2V5d2lyZS52MS5SZWNvcmRLaW5kEgsKA3NlcRgCIAEoBBIZChFzdWJqZWN0X25vaXNlX2tleRgDIAEoDBIbChNzdWJqZWN0X3NpZ25pbmdfa2V5GAQgASgMEhIKCmV4cGlyZXNfbXMYBSABKAQSDAoEbmFtZRgGIAEoCRIRCgllbmRwb2ludHMYByADKAkSDwoHbm9kZV9pZBgIIAEoDBIOCgZyZWxheXMYCSADKAkSDAoEbWV0YRgKIAEoDBIRCgl0ZW1wb3JhcnkYCyABKAgSGQoRcGlubmVkX293bmVyX2FkZHMYDCADKAwSCwoDYXBwGA0gASgJEhEKCXJlbGF5X2lkcxgOIAMoDCJaCgtDcmVkZW50aWFscxIPCgdyZWNvcmRzGAEgAygMEhAKCGZlYXR1cmVzGAIgASgEEhAKCGxvb3BiYWNrGAMgASgMEhYKDmxvb3BiYWNrX3Byb29mGAQgASgMIkwKDkhhbmRzaGFrZVJlcGx5EhAKCGZlYXR1cmVzGAEgASgEEhAKCGxvb3BiYWNrGAIgASgMEhYKDmxvb3BiYWNrX3Byb29mGAMgASgMKvoBCgpSZWNvcmRLaW5kEhsKF1JFQ09SRF9LSU5EX1VOU1BFQ0lGSUVEEAASFgoSUkVDT1JEX0tJTkRfTUVNQkVSEAESFgoSUkVDT1JEX0tJTkRfUkVWT0tFEAISGQoVUkVDT1JEX0tJTkRfT1dORVJfQUREEAMSHAoYUkVDT1JEX0tJTkRfT1dORVJfUkVNT1ZFEAQSFAoQUkVDT1JEX0tJTkRfTk9ERRAFEhcKE1JFQ09SRF9LSU5EX05FVFdPUksQBhIeChpSRUNPUkRfS0lORF9HRU5FU0lTX1JFVElSRRAHEhcKE1JFQ09SRF9LSU5EX1NFUlZJQ0UQCEIyWjBnaXRodWIuY29tL29wZW52YW5kcmEva2V5d2lyZS9nby9pbnRlcm5hbC93aXJlcGJiBnByb3RvMw");
 
 /**
  * Which fields a kind requires (R), allows (O) or forbids (-):
@@ -23,6 +23,10 @@ export const file_keywire_v1_roster: GenFile = /*@__PURE__*/
  *   node            R    -      -       -     R      O         -       O      O      -        -
  *   network         R    -      -       -     R      -         -       -      -      -        -
  *   genesis-retire  R    -      R       -     -      -         -       -      -      -        R
+ *   service         R    R      R       R     R      -         R       -      O      -        -
+ *
+ * Further, a service requires app and a member allows it; a node allows
+ * relay_ids. Every other kind forbids both.
  *
  * @generated from message keywire.v1.RecordPayload
  */
@@ -113,6 +117,22 @@ export type RecordPayload = Message<"keywire.v1.RecordPayload"> & {
    * @generated from field: repeated bytes pinned_owner_adds = 12;
    */
   pinnedOwnerAdds: Uint8Array[];
+
+  /**
+   * The application the key belongs to, as the owner that signed the record
+   * decided: 1 to 64 bytes of a-z, 0-9, '.', '-' and '_'.
+   *
+   * @generated from field: string app = 13;
+   */
+  app: string;
+
+  /**
+   * The relay ids of the entries of relays, 32 bytes each, in the same order
+   * and number.
+   *
+   * @generated from field: repeated bytes relay_ids = 14;
+   */
+  relayIds: Uint8Array[];
 };
 
 /**
@@ -261,6 +281,14 @@ export enum RecordKind {
    * @generated from enum value: RECORD_KIND_GENESIS_RETIRE = 7;
    */
   GENESIS_RETIRE = 7,
+
+  /**
+   * A Node serves one application until expires_ms: it is dialed and
+   * registers at Relays as an owner does, but signs no membership.
+   *
+   * @generated from enum value: RECORD_KIND_SERVICE = 8;
+   */
+  SERVICE = 8,
 }
 
 /**

@@ -28,33 +28,42 @@ export interface RelayGuest {
 
 export interface RelayPeer {
   key: Bytes;
-  role: "member" | "owner" | "guest";
+  role: "member" | "owner" | "service" | "guest";
   name: string;
-  // node is the Node an owner registers, in hex; "" for none.
+  // node is the Node an owner or a service registers, in hex; "" for none.
   node: string;
-  // claim is, for an owner that registers, the owner-add its records
-  // admitted it by, which decides who holds its Node's registration.
+  // claim is, for a Node that registers, the record its records admitted
+  // it by, which decides who holds its Node's registration.
   claim?: NodeClaim;
   guest?: RelayGuest;
 }
 
-// NodeClaim is the owner-add an owner's records admitted it by: its
-// signing key in hex, its seq, and its record id in hex.
+// NodeClaim is the owner-add or service record a Node's records admitted
+// it by: its signing key in hex, its seq, and its record id in hex.
 export interface NodeClaim {
   signing: string;
   seq: number;
   id: string;
+  // expiresMs ends a service's session; absent for an owner.
+  expiresMs?: number;
 }
 
-// displaces tells whether peer, an owner registering its Node, takes the
-// registration over from old, the owner holding it, as Go's displaces. The
-// same key does: a Node restarting, or a second process of it, which it
-// tells it was replaced. So does the same owner by a later owner-add, its
-// Noise key rotated: old's key is no longer the Node's. Any other key is
-// refused, the registration staying with old: another owner claiming the
-// same Node conflicts with it in any roster holding both, which admits
-// neither.
+// registers tells whether peer registers a Node, for the relay to forward
+// to.
+export function registers(peer: RelayPeer): boolean {
+  return (peer.role === "owner" || peer.role === "service") && peer.node !== "";
+}
+
+// displaces tells whether peer, a Node registering, takes the registration
+// over from old, the Node holding it, as Go's displaces. An owner displaces a
+// service and never the reverse, as in any roster holding both, whatever their
+// keys. The same key does: a Node restarting, or a second process of it, which
+// it tells it was replaced. So does the same Node by a later record, its Noise
+// key rotated: old's key is no longer the Node's. Any other key is refused,
+// the registration staying with old: two owners, or two services, claiming the
+// same Node conflict in a roster, which admits neither.
 export function displaces(peer: RelayPeer, old: RelayPeer): boolean {
+  if (peer.role !== old.role) return peer.role === "owner";
   if (equalBytes(peer.key, old.key)) return true;
   const a = peer.claim;
   const b = old.claim;
@@ -96,11 +105,11 @@ export function admit(
     if (member && member.expiresMs <= nowMs) refuse();
     return { key, role: "member", name: admitted.name, node: "" };
   }
-  const owner = roster.owners().find((o) => equalBytes(o.noiseKey, key) && !o.conflict);
-  const node = owner?.nodeId.some((b) => b !== 0) ? bytesToHex(owner.nodeId) : "";
-  const rank = roster.ownerRank(key);
-  if (node === "" || !rank) return { key, role: "owner", name: admitted.name, node };
-  return { key, role: "owner", name: admitted.name, node, claim: rank };
+  const { role, signing, nodeId, seq, id, expiresMs } = roster.node(key, nowMs) ?? refuse();
+  if (role === "service" && expiresMs <= nowMs) refuse();
+  const node = nodeId.some((b) => b !== 0) ? bytesToHex(nodeId) : "";
+  const claim = { signing, seq, id, ...(role === "service" && { expiresMs }) };
+  return { key, role, name: admitted.name, node, ...(node !== "" && { claim }) };
 }
 
 // pairer admits a device outside the Network only to pair with the one Node

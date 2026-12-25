@@ -59,7 +59,7 @@ func (r *Renewal) Renew(key keywire.Key) (bool, error) {
 		left := time.Duration(int64(m.ExpiresMs)-now.UnixMilli()) * time.Millisecond
 		every := orDefault(r.Every, DefaultRenewEvery, "Renewal.Every")
 		due := left < orDefault(r.RenewBefore, DefaultRenewBefore, "Renewal.RenewBefore")
-		grant := keywire.Grant{Kind: keywire.GrantMember, Noise: key, Name: m.Name, Meta: m.Meta, Signing: m.SigningKey, Expires: now.Add(orDefault(r.Lifetime, DefaultMemberLifetime, "Renewal.Lifetime"))}
+		grant := keywire.Grant{Kind: keywire.GrantMember, Noise: key, Name: m.Name, Meta: m.Meta, Signing: m.SigningKey, App: m.App, Expires: now.Add(orDefault(r.Lifetime, DefaultMemberLifetime, "Renewal.Lifetime"))}
 		if m.Temporary {
 			every = orDefault(r.TemporaryEvery, DefaultTemporaryEvery, "Renewal.TemporaryEvery")
 			due = left < keywire.TemporaryMember-every
@@ -86,7 +86,7 @@ func (r *Renewal) Keep(key keywire.Key) (bool, error) {
 	now := r.now()
 	for _, m := range r.Roster.Members() {
 		if m.Key == key && m.Temporary && m.ExpiresMs > uint64(now.UnixMilli()) {
-			return true, r.Roster.Grant(r.Signer, keywire.Grant{Kind: keywire.GrantMember, Noise: key, Name: m.Name, Meta: m.Meta, Signing: m.SigningKey, Expires: now.Add(orDefault(r.Lifetime, DefaultMemberLifetime, "Renewal.Lifetime"))})
+			return true, r.Roster.Grant(r.Signer, keywire.Grant{Kind: keywire.GrantMember, Noise: key, Name: m.Name, Meta: m.Meta, Signing: m.SigningKey, App: m.App, Expires: now.Add(orDefault(r.Lifetime, DefaultMemberLifetime, "Renewal.Lifetime"))})
 		}
 	}
 	return false, nil

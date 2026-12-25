@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -34,7 +35,7 @@ func readVarint(b []byte) (uint64, int, error) {
 }
 
 // lastField is the payload's highest field number.
-const lastField = 12
+const lastField = 14
 
 func scan(b []byte) (*wirepb.RecordPayload, error) {
 	p := new(wirepb.RecordPayload)
@@ -57,7 +58,7 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 		if wire != want {
 			return nil, fail(CodeWireType)
 		}
-		if field == previous && field != 7 && field != 9 && field != 12 {
+		if field == previous && field != 7 && field != 9 && field != 12 && field != 14 {
 			return nil, fail(CodeFieldDuplicate)
 		}
 		if field < previous {
@@ -76,7 +77,7 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 			}
 			switch field {
 			case 1:
-				if v > 7 {
+				if v > uint64(wirepb.RecordKind_RECORD_KIND_SERVICE) {
 					return nil, fail(CodeKind)
 				}
 				p.Kind = wirepb.RecordKind(v)
@@ -149,6 +150,16 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 				return nil, fail(CodeNodeID)
 			}
 			p.NodeId = value
+		case 13:
+			if !ValidApp(string(value)) {
+				return nil, fail(CodeApp)
+			}
+			p.App = string(value)
+		case 14:
+			if len(value) != RelayIDSize || len(p.RelayIds) == MaxRelays {
+				return nil, fail(CodeRelayID)
+			}
+			p.RelayIds = append(p.RelayIds, value)
 		}
 	}
 	required, allowed := presence(p.Kind)
@@ -168,10 +179,25 @@ func scan(b []byte) (*wirepb.RecordPayload, error) {
 	if len(p.SubjectSigningKey) != 0 && !validSigningKey([32]byte(p.SubjectSigningKey)) {
 		return nil, fail(CodeKey)
 	}
-	if p.Kind == wirepb.RecordKind_RECORD_KIND_MEMBER && p.ExpiresMs > p.Seq+uint64(MaxMemberLifetime.Milliseconds()) {
+	if life := lifetime(p.Kind); life != 0 && p.ExpiresMs > p.Seq+uint64(life.Milliseconds()) {
 		return nil, fail(CodeRange)
 	}
+	if len(p.RelayIds) != 0 && len(p.RelayIds) != len(p.Relays) {
+		return nil, fail(CodeRelayID)
+	}
 	return p, nil
+}
+
+// lifetime is how long a record of kind may admit its key, zero for a kind
+// that does not expire.
+func lifetime(kind wirepb.RecordKind) time.Duration {
+	switch kind {
+	case wirepb.RecordKind_RECORD_KIND_MEMBER:
+		return MaxMemberLifetime
+	case wirepb.RecordKind_RECORD_KIND_SERVICE:
+		return MaxServiceLifetime
+	}
+	return 0
 }
 
 func presence(kind wirepb.RecordKind) (required, allowed uint16) {
@@ -179,7 +205,10 @@ func presence(kind wirepb.RecordKind) (required, allowed uint16) {
 	switch kind {
 	case wirepb.RecordKind_RECORD_KIND_MEMBER:
 		required = common | 1<<3 | 1<<5 | 1<<6
-		return required, required | 1<<4 | 1<<10 | 1<<11
+		return required, required | 1<<4 | 1<<10 | 1<<11 | 1<<13
+	case wirepb.RecordKind_RECORD_KIND_SERVICE:
+		required = common | 1<<3 | 1<<4 | 1<<5 | 1<<6 | 1<<8 | 1<<13
+		return required, required | 1<<10
 	case wirepb.RecordKind_RECORD_KIND_REVOKE:
 		required = common | 1<<3
 	case wirepb.RecordKind_RECORD_KIND_OWNER_ADD:
@@ -187,7 +216,7 @@ func presence(kind wirepb.RecordKind) (required, allowed uint16) {
 	case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE:
 		required = common | 1<<4
 	case wirepb.RecordKind_RECORD_KIND_NODE:
-		return common | 1<<6, common | 1<<6 | 1<<7 | 1<<9 | 1<<10
+		return common | 1<<6, common | 1<<6 | 1<<7 | 1<<9 | 1<<10 | 1<<14
 	case wirepb.RecordKind_RECORD_KIND_NETWORK:
 		required = common | 1<<6
 	case wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:

@@ -36,3 +36,18 @@ func signPayload(priv ed25519.PrivateKey, network [32]byte, payload []byte, ds .
 }
 
 func NextSeq(lastOwnSeq, nowMs uint64) uint64 { return max(lastOwnSeq+1, nowMs) }
+
+// SeqAbove is the seq a signer gives a record that must outrank another's,
+// whose seq is other, 0 for none. It is false where that would spend the
+// signer's own seqs: past MaxInteger, or more than MaxSeqLead ahead of the
+// clock, unless the signer is that far already.
+func SeqAbove(lastOwnSeq, other, nowMs uint64) (uint64, bool) {
+	seq := NextSeq(lastOwnSeq, nowMs)
+	if other >= seq {
+		if other >= nowMs+uint64(MaxSeqLead.Milliseconds()) {
+			return 0, false
+		}
+		seq = other + 1
+	}
+	return seq, seq <= MaxInteger
+}

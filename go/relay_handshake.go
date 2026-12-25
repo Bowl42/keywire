@@ -99,15 +99,15 @@ func (r *Relay) handshake(ctx context.Context, path msgPath, url NetworkID) (*no
 			}
 		}
 	}
-	peer := Peer{Key: key, Role: Role(role), Name: name}
-	if peer.Role == RoleOwner {
-		for _, owner := range state.Owners() {
-			if owner.NoiseKey == [32]byte(key) && !owner.Conflict {
-				peer.Node = NodeID(owner.NodeID)
+	peer := Peer{Key: key, Role: Role(role), Name: name, App: state.App([32]byte(key), now)}
+	if node, ok := state.Node([32]byte(key), now); ok {
+		peer.Node = NodeID(node.NodeID)
+		peer.claim = &nodeClaim{signing: node.SigningKey, rank: node.Rank, records: hello.Records}
+		if role == roster.RoleService {
+			if node.ExpiresMs <= uint64(now.UnixMilli()) {
+				return nil, network, Peer{}, errHandshake
 			}
-		}
-		if signing, rank, ok := state.OwnerRank([32]byte(key)); ok && peer.Node != (NodeID{}) {
-			peer.claim = &nodeClaim{signing: signing, rank: rank, records: hello.Records}
+			peer.claim.expires = time.UnixMilli(int64(node.ExpiresMs))
 		}
 	}
 	return hs, network, peer, nil

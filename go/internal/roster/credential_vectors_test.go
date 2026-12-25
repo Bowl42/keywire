@@ -24,8 +24,10 @@ func credentialVectors(t *testing.T) credentialFile {
 	s, keys, network, adds := chain(t, 9)
 	phone, revoked, unknown := device("phone-1"), device("phone-revoked"), device("phone-unknown")
 	member := signed(t, keys[3], network, payload(memberKind, 20, phone))
-	applyOK(t, s, testNow, member, signed(t, keys[0], network, payload(memberKind, 21, revoked)), signed(t, keys[0], network, payload(revokeKind, 22, revoked)))
-	f := credentialFile{NetworkID: hx(network[:]), Now: testNow.UnixMilli(), Keys: namedKeys(append(keys, phone, revoked, unknown)...)}
+	files := device("files-1")
+	service := signed(t, keys[2], network, payload(serviceKind, 23, files))
+	applyOK(t, s, testNow, service, member, signed(t, keys[0], network, payload(memberKind, 21, revoked)), signed(t, keys[0], network, payload(revokeKind, 22, revoked)))
+	f := credentialFile{NetworkID: hx(network[:]), Now: testNow.UnixMilli(), Keys: namedKeys(append(keys, phone, revoked, unknown, files)...)}
 	for _, env := range s.Records() {
 		f.Roster = append(f.Roster, hx(env))
 	}
@@ -47,6 +49,7 @@ func credentialVectors(t *testing.T) credentialFile {
 		add(fmt.Sprintf("owner-depth-%d", depth), keys[depth].noise, envs...)
 	}
 	add("member-signed-by-depth-three-owner", phone.noise, member, adds[3], adds[2], adds[1], adds[0])
+	add("service-signed-by-depth-two-owner", files.noise, service, adds[2], adds[1], adds[0])
 	add("unknown", unknown.noise)
 	add("revoked-member", revoked.noise)
 	return f

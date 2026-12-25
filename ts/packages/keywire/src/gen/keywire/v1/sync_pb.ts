@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file keywire/v1/sync.proto.
  */
 export const file_keywire_v1_sync: GenFile = /*@__PURE__*/
-  fileDesc("ChVrZXl3aXJlL3YxL3N5bmMucHJvdG8SCmtleXdpcmUudjEiPwoMU2lnbmVyRGlnZXN0Eg4KBnNpZ25lchgBIAEoDBIPCgdtYXhfc2VxGAIgASgEEg4KBmRpZ2VzdBgDIAEoDCI6Cg1Sb3N0ZXJTdW1tYXJ5EikKB3NpZ25lcnMYASADKAsyGC5rZXl3aXJlLnYxLlNpZ25lckRpZ2VzdCIuCg1Sb3N0ZXJSZWNvcmRzEg8KB3JlY29yZHMYASADKAwSDAoEbW9yZRgCIAEoCEIyWjBnaXRodWIuY29tL29wZW52YW5kcmEva2V5d2lyZS9nby9pbnRlcm5hbC93aXJlcGJiBnByb3RvMw");
+  fileDesc("ChVrZXl3aXJlL3YxL3N5bmMucHJvdG8SCmtleXdpcmUudjEiPwoMU2lnbmVyRGlnZXN0Eg4KBnNpZ25lchgBIAEoDBIPCgdtYXhfc2VxGAIgASgEEg4KBmRpZ2VzdBgDIAEoDCJTCg1Sb3N0ZXJTdW1tYXJ5EikKB3NpZ25lcnMYASADKAsyGC5rZXl3aXJlLnYxLlNpZ25lckRpZ2VzdBIXCg9zZXJ2aWNlX2RpZ2VzdHMYAiABKAwiLgoNUm9zdGVyUmVjb3JkcxIPCgdyZWNvcmRzGAEgAygMEgwKBG1vcmUYAiABKAhCMlowZ2l0aHViLmNvbS9vcGVudmFuZHJhL2tleXdpcmUvZ28vaW50ZXJuYWwvd2lyZXBiYgZwcm90bzM");
 
 /**
  * @generated from message keywire.v1.SignerDigest
@@ -53,6 +53,16 @@ export type RosterSummary = Message<"keywire.v1.RosterSummary"> & {
    * @generated from field: repeated keywire.v1.SignerDigest signers = 1;
    */
   signers: SignerDigest[];
+
+  /**
+   * The digests of the records services sign, absent if there are none:
+   * 2048 bytes, a digest as SignerDigest's for each of 64 buckets, zero for
+   * an empty one, a record's bucket being its signer's first byte modulo
+   * 64. Only on a connection both of whose sides stated feature bit 3.
+   *
+   * @generated from field: bytes service_digests = 2;
+   */
+  serviceDigests: Uint8Array;
 };
 
 /**

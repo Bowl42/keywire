@@ -25,6 +25,11 @@ const (
 	// featureGenesisRetire is genesis-retire records: the device reads
 	// them, so a guest may push them in a revocation set (spec/guest.md).
 	featureGenesisRetire uint64 = 1 << 2
+	// featureNamedServices is named services: application streams name
+	// their application, and roster summaries may carry the digests of the
+	// records services sign (spec/drafts/network-services.md). No device
+	// states it yet: one that does refuses streams that name none.
+	featureNamedServices uint64 = 1 << 3
 )
 
 // features are those this device states.

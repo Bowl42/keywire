@@ -64,16 +64,25 @@ type Peer struct {
 	Role Role
 	// Name is the name the roster gives the peer, empty for a guest.
 	Name string
-	// Node is the Node an owner peer is, from the roster entry for its key;
-	// it is zero for members.
+	// Node is the Node an owner or service peer is, from the roster entry
+	// for its key; it is zero for members.
 	Node NodeID
+	// App is the application a member or service peer belongs to, as the
+	// owner that let it in decided; empty for none and for an owner. It is
+	// what the roster said as the peer connected: Conn.AdmittedPeer says it
+	// as of now.
+	App string
 	// Forwarded says the connection runs through another Node or a relay.
 	Forwarded bool
 	// Relayed says the connection runs through a relay.
 	Relayed bool
 	// Guest is set for RoleGuest alone.
 	Guest *GuestPeer
-	// claim is, at a relay, the owner-add an owner's records admitted it
-	// by, which decides who holds its Node's registration.
+	// claim is, at a relay, the record a Node's records admitted it by,
+	// which decides who holds its registration.
 	claim *nodeClaim
 }
+
+// isNode reports whether p is a Node, owner or service: one others dial,
+// whose paths are watched closely.
+func (p *Peer) isNode() bool { return p.Role == RoleOwner || p.Role == RoleService }

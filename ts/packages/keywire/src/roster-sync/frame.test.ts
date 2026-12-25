@@ -112,6 +112,19 @@ test("refuses a batch beyond 60 records or an empty one that says more follow", 
   }
 });
 
+test("refuses service digests that are not whole, or all zero", async () => {
+  const digests = (length: number, fill: number) => new Uint8Array(length).fill(fill);
+  for (const serviceDigests of [digests(2047, 1), digests(2049, 1), digests(2048, 0)]) {
+    const { writer, reader } = await frames();
+    await writer.write(RosterSummarySchema, create(RosterSummarySchema, { serviceDigests }));
+    await expect(readSummary(reader)).rejects.toThrow(/invalid roster summary/);
+  }
+  const { writer, reader } = await frames();
+  const serviceDigests = digests(2048, 1);
+  await writer.write(RosterSummarySchema, create(RosterSummarySchema, { serviceDigests }));
+  expect((await readSummary(reader)).serviceDigests).toEqual(serviceDigests);
+});
+
 test("refuses a summary unless it has one well-formed digest a signer, in order", async () => {
   const digest = (signer: number, maxSeq = 1n) => ({
     signer: new Uint8Array(32).fill(signer),

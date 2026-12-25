@@ -32,6 +32,8 @@ func validRelayList(urls []string) bool {
 	return len(urls) <= MaxRelays && len(slices.Compact(slices.Sorted(slices.Values(urls)))) == len(urls) && !slices.ContainsFunc(urls, func(u string) bool { return !ValidEndpoint(u) })
 }
 
+// ownerRelays are the relays to reach o at, those it hinted at among them.
+// A service, which gives no hints, is given as an Owner too.
 func (n *Network) ownerRelays(o Owner) []string {
 	urls := slices.Clone(o.Relays)
 	n.hints.mu.Lock()

@@ -3,7 +3,7 @@ import { resolveDomain } from "../domain.ts";
 import { RecordKind } from "../gen/keywire/v1/roster_pb.ts";
 import { type Projection, rebuild } from "./admission.ts";
 import { credentials, nameCredentials } from "./credentials.ts";
-import { digests } from "./digest.ts";
+import { digests, serviceBucket, serviceDigests } from "./digest.ts";
 import type { Record } from "./envelope.ts";
 import { fail } from "./errors.ts";
 import { maxBatch, maxRecords, maxRosterSize, memberGrace } from "./limits.ts";
@@ -19,7 +19,7 @@ import {
   StatementError,
   statementSigner,
 } from "./statement.ts";
-import type { ApplyResult, Member, Owner, Role, SignerDigest } from "./types.ts";
+import type { ApplyResult, Member, Owner, Role, Service, SignerDigest } from "./types.ts";
 
 // Owns its envelopes and returns copies. Admission caches are rebuilt on apply.
 // maxRosterWatchers bounds Roster.watch.
@@ -29,6 +29,8 @@ export class Roster {
   private held: Record[] = [];
   private projection: Projection = rebuild([]);
   readonly #watchers = new Set<{ f: () => void }>();
+  // While together runs, whether a change is still to be told of.
+  #untold: { changed: boolean } | undefined;
 
   private constructor(
     private readonly network: Uint8Array,
@@ -36,7 +38,10 @@ export class Roster {
   ) {}
 
   // Replays stored envelopes at nowMs in one merge bounded by storage limits.
-  // Members that expired while stored are dropped; any other rejection throws.
+  // Members and services past their retention are dropped; any other rejection
+  // throws. More members or services than apply takes are none: a clock set
+  // back since they were stored, or a version that counted them otherwise,
+  // would leave the device without its roster.
   static open(
     networkId: Uint8Array,
     envelopes: Uint8Array[],
@@ -51,7 +56,7 @@ export class Roster {
       if (size > maxRosterSize) fail("limit");
     }
     const roster = new Roster(networkId.slice(), resolveDomain(domain));
-    const { result, next } = merge([], roster.network, envelopes, nowMs, roster.domain);
+    const { result, next } = merge([], roster.network, envelopes, nowMs, roster.domain, true);
     if (result.error) fail(result.error);
     for (const input of result.results) {
       if (input.code && input.code !== "expired") fail(input.code);
@@ -62,22 +67,55 @@ export class Roster {
   }
 
   apply(envelopes: Uint8Array[], nowMs: number): ApplyResult {
-    if (envelopes.length > maxBatch) return { results: [], changed: false, error: "limit" };
+    return this.#merge(envelopes, nowMs, maxBatch);
+  }
+
+  // applyWhole is apply for as many envelopes as a roster holds: those of
+  // one roster sync, which may fit only all together (Go: State.ApplyWhole).
+  applyWhole(envelopes: Uint8Array[], nowMs: number): ApplyResult {
+    return this.#merge(envelopes, nowMs, maxRecords);
+  }
+
+  #merge(envelopes: Uint8Array[], nowMs: number, limit: number): ApplyResult {
+    if (envelopes.length > limit) return { results: [], changed: false, error: "limit" };
     const { result, next } = merge(this.held, this.network, envelopes, nowMs, this.domain);
     if (next) {
       this.held = next.records;
       this.projection = next.projection;
     }
-    if (result.changed) {
-      for (const w of [...this.#watchers]) {
-        try {
-          w.f();
-        } catch {
-          // A watcher's failure is its own: the others are still told.
-        }
+    if (result.changed) this.#changed();
+    return result;
+  }
+
+  #changed(): void {
+    if (this.#untold) {
+      this.#untold.changed = true;
+      return;
+    }
+    for (const w of [...this.#watchers]) {
+      try {
+        w.f();
+      } catch {
+        // A watcher's failure is its own: the others are still told.
       }
     }
-    return result;
+  }
+
+  // together runs f, which applies several times, and tells the watchers
+  // once after it if any changed the records, which it reports: none sees a
+  // roster with an owner removed and its grants not carried over yet. Within
+  // another together they are told after the outer one.
+  together(f: () => void): boolean {
+    const outer = this.#untold;
+    const untold = { changed: false };
+    this.#untold = untold;
+    try {
+      f();
+    } finally {
+      this.#untold = outer;
+      if (untold.changed) this.#changed();
+    }
+    return untold.changed;
   }
 
   // watch calls f after each apply that changes the retained records,
@@ -123,6 +161,26 @@ export class Roster {
     return this.projection.networkName;
   }
 
+  // services are the services that count at nowMs, by signing key, those in
+  // conflict included (Go: Roster.Services).
+  services(nowMs: number): Service[] {
+    return this.projection.services
+      .filter((v) => fresh(v.expiresMs, nowMs, memberGrace))
+      .map((v) => ({
+        ...v,
+        signingKey: v.signingKey.slice(),
+        noiseKey: v.noiseKey.slice(),
+        nodeId: v.nodeId.slice(),
+        meta: v.meta.slice(),
+        endpoints: v.endpoints.slice(),
+        relays: v.relays.slice(),
+        relayIds: v.relayIds.map((id) => id.slice()),
+        signer: v.signer.slice(),
+      }));
+  }
+
+  // owners are the active owners, and never a service: who calls it takes
+  // them for Nodes that may sign membership.
   owners(): Owner[] {
     return this.projection.owners.map((o) => ({
       ...o,
@@ -145,6 +203,7 @@ export class Roster {
         expiresMs: a.expires,
         signer: hexToBytes(a.record.signer),
         ...(a.record.signing && { signingKey: hexToBytes(a.record.signing) }),
+        ...(a.record.p.app && { app: a.record.p.app }),
       });
     }
     return members;
@@ -152,8 +211,17 @@ export class Roster {
 
   admitted(noiseKey: Uint8Array, nowMs: number): { role: Role; name: string } | undefined {
     const a = this.projection.admitted.get(bytesToHex(noiseKey));
-    if (!a || (a.role === "member" && !fresh(a.expires, nowMs, memberGrace))) return undefined;
+    if (!a || (a.role !== "owner" && !fresh(a.expires, nowMs, memberGrace))) return undefined;
     return { role: a.role, name: a.name };
+  }
+
+  // app is the application the record admitting noiseKey at nowMs names;
+  // undefined for none, for an owner and for a key not admitted (Go:
+  // Roster.App).
+  app(noiseKey: Uint8Array, nowMs: number): string | undefined {
+    const admitted = this.admitted(noiseKey, nowMs);
+    if (!admitted || admitted.role === "owner") return undefined;
+    return this.projection.admitted.get(bytesToHex(noiseKey))!.record.p.app || undefined;
   }
 
   // ownerRank is the signing key of the owner noiseKey is admitted as, and
@@ -167,6 +235,35 @@ export class Roster {
       signing: bytesToHex(a.record.p.subjectSigningKey),
       seq: a.record.p.seq,
       id: a.record.id,
+    };
+  }
+
+  // node is the Node noiseKey is admitted as at nowMs, owner or service:
+  // its signing key in hex, its nodeId, the rank of the record admitting
+  // it, and when that expires, 0 for an owner (Go: State.Node).
+  node(
+    noiseKey: Uint8Array,
+    nowMs: number,
+  ):
+    | {
+        role: "owner" | "service";
+        signing: string;
+        nodeId: Uint8Array;
+        seq: number;
+        id: string;
+        expiresMs: number;
+      }
+    | undefined {
+    const role = this.admitted(noiseKey, nowMs)?.role;
+    if (role !== "owner" && role !== "service") return undefined;
+    const a = this.projection.admitted.get(bytesToHex(noiseKey))!;
+    return {
+      role,
+      signing: bytesToHex(a.record.p.subjectSigningKey),
+      nodeId: a.record.p.nodeId.slice(),
+      seq: a.record.p.seq,
+      id: a.record.id,
+      expiresMs: a.expires,
     };
   }
 
@@ -223,7 +320,26 @@ export class Roster {
   }
 
   digests(): SignerDigest[] {
-    return digests(this.held);
+    return digests(this.held, this.projection.graph.ever);
+  }
+
+  // serviceDigests are the digests of the records services sign, 32 bytes
+  // for each of 64 buckets, zero for an empty one (Go: State.ServiceDigests).
+  serviceDigests(): Uint8Array<ArrayBuffer> {
+    return serviceDigests(this.held, this.projection.graph.ever);
+  }
+
+  // serviceRecords are the records services signed whose bucket differs
+  // from digests, another roster's serviceDigests.
+  serviceRecords(digests: Uint8Array): Uint8Array[] {
+    const own = this.serviceDigests();
+    const differs = (bucket: number) => {
+      for (let i = bucket * 32; i < (bucket + 1) * 32; i++) if (own[i] !== digests[i]) return true;
+      return false;
+    };
+    return this.held
+      .filter((r) => !this.projection.graph.ever.has(r.signer) && differs(serviceBucket(r.signer)))
+      .map((r) => r.envelope.slice());
   }
 }
 

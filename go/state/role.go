@@ -17,7 +17,8 @@ func allowed(d *collDecl, rs keywire.RoleState, g uint64) bool {
 	if d.Participants == Owners {
 		return rs.Role == keywire.RoleOwner && rs.OwnerSince != 0 && rs.OwnerSince <= g
 	}
-	return (rs.Role == keywire.RoleOwner || rs.Role == keywire.RoleMember) && rs.AdmittedSince != 0 && rs.AdmittedSince <= g
+	// A service takes part as a member does.
+	return rs.Role != keywire.RoleNone && rs.AdmittedSince != 0 && rs.AdmittedSince <= g
 }
 
 // openShared opens every closed shared collection the role allows, having

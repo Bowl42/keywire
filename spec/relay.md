@@ -60,29 +60,36 @@ does not pass; fields it does not declare are ignored.
 A `RelayHello` with more than **16** `records` is refused. Otherwise its
 shape decides:
 
-### Member or owner
+### Member, owner or service
 
 `records` only (no `guest`, `invite`, `invite_signature`, `pair_node` or
 `knock`). The records are the device's credentials (roster.md). All records MUST be accepted by
 an empty roster of the header's Network, which MUST admit the dialer's
-static key; a member's `expires_ms` must exceed now (no grace).
+static key; a member's or a service's `expires_ms` must exceed now (no
+grace).
 
-An admitted **owner** whose owner-add has a NodeID, not in conflict, is
-**registered** under (NetworkID, NodeID) for the session's lifetime. A
-newer registration of the same (NetworkID, NodeID) replaces the older
-session only if it is by:
+An admitted **owner** or **service** whose owner-add or service record has a
+NodeID, not in conflict, is **registered** under (NetworkID, NodeID) for the
+session's lifetime, which for a service ends at its record's `expires_ms` at
+the latest. A newer registration of the same (NetworkID, NodeID) replaces
+the older session only if it is by:
 
-- the same static key: the Node restarting, or a second process of it; or
-- the same owner (`subject_signing_key`) by a higher owner-add (by `seq`,
-  then record id, as roster.md orders them): its Noise key was rotated, and
-  the older session's key is no longer the Node's.
+- the same static key in the same role: the Node restarting, or a second
+  process of it;
+- the same role and signing key (`subject_signing_key`) by a higher
+  owner-add or service record (by `seq`, then record id, as roster.md orders
+  them): its Noise key was rotated, and the older session's key is no longer
+  the Node's; or
+- an owner, where the older session is a service's: an owner keeps its
+  NodeID against a service. A service never replaces an owner's session,
+  whatever its static key.
 
 The relay closes the replaced session with WebSocket close code **4001**
 (`replaced`), waiting at most **1 s** for the close to complete. Any other
-owner registering a NodeID already registered is refused after the
-handshake, and the registration stays: two owners claiming one NodeID are
-in conflict in any roster holding both, which admits neither, and the relay
-sees only the records each session presented.
+Node registering a NodeID already registered is refused after the
+handshake, and the registration stays: two owners, or two services, claiming
+one NodeID are in conflict in any roster holding both, which admits neither,
+and the relay sees only the records each session presented.
 
 *Informative:* a Node whose session was replaced backs off before dialing
 that relay again, from 30 s doubling to 5 min, so two processes with one
@@ -191,7 +198,8 @@ On its own relay session a Node:
 - accepts service 3 for at most **32** streams at a time, and services 4
   and 5 together for at most a number of its choosing, **4** by default (in
   Go, `Limits.RelayPairings`); it resets (code 0) beyond those, when it is
-  not an owner, or when it does not take that kind of pairing;
+  neither an owner nor, for service 3, a service, or when it does not take
+  that kind of pairing;
 - reads the first framed message and closes the stream unless its version
   is `0x01` and its pattern is allowed for the service (table above).
 
@@ -235,7 +243,7 @@ the resolver gave its WebSocket (none without a resolver), registration
 time, whether a relay restored it under hibernation (TypeScript
 `restored`), and a copy of the credentials it proved itself with. In Go the
 pointer is the session's handle; in TypeScript its `id`, 32 hex
-characters drawn per session. Member, guest and pairing sessions, and a
+characters drawn per session. Member, service, guest and pairing sessions, and a
 relay with no services, refuse service 6 as unserved (reset code 1) and
 keep nothing for it. A relay with no services keeps no registration at
 all.
@@ -274,6 +282,10 @@ relay:
   address and credentials with the saved session: the relay that restores
   it tells its services of it again, with the same `id`, and tells them of
   its end if it cannot go on with it;
+- drops what it kept of a session as that ends, does not restore one past
+  its lifetime or its peer's expiry, and settles two sessions restored for
+  one (NetworkID, NodeID) as registrations are (above), the later of one
+  key's being the one left: a replaced session does not come back;
 - otherwise behaves identically on the wire.
 
 Every relay closes a session after **24 h** at most, and a guest or pairing

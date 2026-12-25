@@ -88,6 +88,30 @@ test("admits a dialer by the credentials it brings", async () => {
   expect(roster.admitted(member.publicKey, now)?.role).toBe("member");
 });
 
+test("refuses a service's replaced key that brings its old record, once the later one lapsed", async () => {
+  const { node, member: old, genesis } = await setup();
+  const later = await generateKeypair();
+  const day = 24 * 60 * 60_000;
+  const service = (keypair: Keypair, seq: number, days: number) =>
+    record(network, signer, {
+      kind: RecordKind.SERVICE,
+      seq: BigInt(seq),
+      subjectSigningKey: ed25519.getPublicKey(bytes(9)),
+      subjectNoiseKey: keypair.publicKey,
+      nodeId: bytes(8, 16),
+      expiresMs: BigInt(seq + days * day),
+      name: "Files",
+      app: "example.files",
+    });
+  const first = service(old, now - 20 * day, 45);
+  const second = service(later, now - 19 * day, 7);
+  const roster = Roster.open(network, [genesis, second], now);
+  await expect(connect(old, node, roster, [genesis, first])).rejects.toThrow(/not admitted/);
+  expect(roster.services(now)).toEqual([]);
+  // It is that later record that keeps it out.
+  await connect(old, node, Roster.open(network, [genesis], now), [genesis, first]);
+});
+
 test("refuses a dialer the roster does not admit, and any key but the one expected", async () => {
   const { node, member, genesis, grant } = await setup();
   const roster = Roster.open(network, [genesis], now);

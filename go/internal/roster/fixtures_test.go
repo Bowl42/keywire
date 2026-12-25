@@ -23,6 +23,7 @@ const (
 	nodeKind    = wirepb.RecordKind_RECORD_KIND_NODE
 	networkKind = wirepb.RecordKind_RECORD_KIND_NETWORK
 	retireKind  = wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE
+	serviceKind = wirepb.RecordKind_RECORD_KIND_SERVICE
 )
 
 var testNow = time.UnixMilli(1800000000000)
@@ -72,6 +73,13 @@ func payload(kind wirepb.RecordKind, seq uint64, subject identity) *wirepb.Recor
 		p.SubjectNoiseKey = subject.noise[:]
 		p.Name = subject.name
 		p.ExpiresMs = uint64(testNow.Add(time.Hour).UnixMilli())
+	case serviceKind:
+		p.SubjectNoiseKey = subject.noise[:]
+		p.SubjectSigningKey = subject.pub[:]
+		p.Name = subject.name
+		p.NodeId = subject.node[:]
+		p.ExpiresMs = uint64(testNow.Add(time.Hour).UnixMilli())
+		p.App = "example.files"
 	case revokeKind:
 		p.SubjectNoiseKey = subject.noise[:]
 	case addKind:

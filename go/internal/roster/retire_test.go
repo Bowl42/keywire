@@ -510,9 +510,11 @@ func TestSignGrants(t *testing.T) {
 	if err != nil || len(envs) != 3 || last != testSeq(2) {
 		t.Fatalf("%d records to %d: %v", len(envs), last, err)
 	}
-	r, err := parse(envs[0], f.network)
-	if err != nil || r.p.Seq != testSeq(0) || r.p.ExpiresMs != r.p.Seq+lifetime {
-		t.Fatalf("member %v: %v", r.p, err)
+	for i, want := range []wirepb.RecordKind{revokeKind, retireKind, memberKind} {
+		r, err := parse(envs[i], f.network)
+		if err != nil || r.p.Kind != want || r.p.Seq != testSeq(uint64(i)) || want == memberKind && r.p.ExpiresMs != r.p.Seq+lifetime {
+			t.Fatalf("record %d is %v: %v", i, r.p, err)
+		}
 	}
 	if member.Seq != 0 || name.Seq != MaxInteger {
 		t.Fatal("grants changed")
@@ -521,6 +523,27 @@ func TestSignGrants(t *testing.T) {
 	name.Seq = testSeq(50)
 	if envs, last, err := SignGrants(f.b.priv, f.network, []*wirepb.RecordPayload{name}, 0, testNow); err != nil || len(envs) != 1 || last != testSeq(51) {
 		t.Fatalf("name to %d: %v", last, err)
+	}
+	// Another's seq is followed up to MaxSeqLead ahead, and no further, but
+	// where the signer's own is past it.
+	lead := testSeq(uint64(MaxSeqLead.Milliseconds()))
+	for _, tc := range []struct{ last, other, want uint64 }{{0, lead - 1, lead}, {0, lead, 0}, {lead + 5, lead + 3, lead + 6}, {lead + 5, lead + 6, 0}, {MaxInteger, 0, 0}} {
+		if seq, ok := SeqAbove(tc.last, tc.other, testSeq(0)); ok != (tc.want != 0) || ok && seq != tc.want {
+			t.Errorf("above %d and %d: %d, %v", tc.last, tc.other, seq, ok)
+		}
+	}
+	// Where the signer's seqs run out, the owners are added again first:
+	// what they signed was not copied, and counts only with them.
+	remove, again := payload(removeKind, 0, f.c), payload(addKind, 0, f.c)
+	remove.Seq, again.Seq = 0, 0
+	envs, _, err = SignGrants(f.b.priv, f.network, []*wirepb.RecordPayload{member, again, remove}, MaxInteger-2, testNow)
+	if err != nil || len(envs) != 2 {
+		t.Fatalf("%d records at the greatest seqs: %v", len(envs), err)
+	}
+	for i, want := range []wirepb.RecordKind{removeKind, addKind} {
+		if r, err := parse(envs[i], f.network); err != nil || r.p.Kind != want {
+			t.Fatalf("record %d at the greatest seqs: %v", i, err)
+		}
 	}
 	// What the batch exists for fails it.
 	if _, _, err := SignGrants(f.b.priv, f.network, []*wirepb.RecordPayload{retirement}, MaxInteger, testNow); codeOf(err) != CodeRange {

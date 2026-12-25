@@ -85,10 +85,15 @@ func (x *SignerDigest) GetDigest() []byte {
 
 // At most 32 signers.
 type RosterSummary struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Signers       []*SignerDigest        `protobuf:"bytes,1,rep,name=signers,proto3" json:"signers,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Signers []*SignerDigest        `protobuf:"bytes,1,rep,name=signers,proto3" json:"signers,omitempty"`
+	// The digests of the records services sign, absent if there are none:
+	// 2048 bytes, a digest as SignerDigest's for each of 64 buckets, zero for
+	// an empty one, a record's bucket being its signer's first byte modulo
+	// 64. Only on a connection both of whose sides stated feature bit 3.
+	ServiceDigests []byte `protobuf:"bytes,2,opt,name=service_digests,json=serviceDigests,proto3" json:"service_digests,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RosterSummary) Reset() {
@@ -124,6 +129,13 @@ func (*RosterSummary) Descriptor() ([]byte, []int) {
 func (x *RosterSummary) GetSigners() []*SignerDigest {
 	if x != nil {
 		return x.Signers
+	}
+	return nil
+}
+
+func (x *RosterSummary) GetServiceDigests() []byte {
+	if x != nil {
+		return x.ServiceDigests
 	}
 	return nil
 }
@@ -190,9 +202,10 @@ const file_keywire_v1_sync_proto_rawDesc = "" +
 	"\fSignerDigest\x12\x16\n" +
 	"\x06signer\x18\x01 \x01(\fR\x06signer\x12\x17\n" +
 	"\amax_seq\x18\x02 \x01(\x04R\x06maxSeq\x12\x16\n" +
-	"\x06digest\x18\x03 \x01(\fR\x06digest\"C\n" +
+	"\x06digest\x18\x03 \x01(\fR\x06digest\"l\n" +
 	"\rRosterSummary\x122\n" +
-	"\asigners\x18\x01 \x03(\v2\x18.keywire.v1.SignerDigestR\asigners\"=\n" +
+	"\asigners\x18\x01 \x03(\v2\x18.keywire.v1.SignerDigestR\asigners\x12'\n" +
+	"\x0fservice_digests\x18\x02 \x01(\fR\x0eserviceDigests\"=\n" +
 	"\rRosterRecords\x12\x18\n" +
 	"\arecords\x18\x01 \x03(\fR\arecords\x12\x12\n" +
 	"\x04more\x18\x02 \x01(\bR\x04moreB2Z0github.com/openvandra/keywire/go/internal/wirepbb\x06proto3"

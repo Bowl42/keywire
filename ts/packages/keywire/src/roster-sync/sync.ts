@@ -1,4 +1,4 @@
-import { type Conn, openServiceStream, registerService } from "../conn.ts";
+import { type Conn, FEATURE_NAMED_SERVICES, openServiceStream, registerService } from "../conn.ts";
 import { CODE_CANCEL } from "../mux/frame.ts";
 import { Signal } from "../mux/signal.ts";
 import type { Stream } from "../mux/stream.ts";
@@ -39,7 +39,8 @@ export function syncRoster(
     active.add(stream);
     const timer = setTimeout(() => stream.reset(CODE_CANCEL), opts.timeoutMs ?? 10_000);
     try {
-      await exchange(stream, roster, opener, onChange, opts.now ?? Date.now);
+      const services = (conn.features & FEATURE_NAMED_SERVICES) !== 0n;
+      await exchange(stream, roster, opener, onChange, opts.now ?? Date.now, services);
     } catch (err) {
       stream.reset(CODE_CANCEL);
       throw err;

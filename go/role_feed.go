@@ -26,7 +26,7 @@ type Attachment struct {
 
 // RoleState is a RoleFeed's view of this device's own role.
 type RoleState struct {
-	// Role is RoleOwner, RoleMember or RoleNone.
+	// Role is RoleOwner, RoleMember, RoleService or RoleNone.
 	Role Role
 	// Generation is 1 at attach and rises on every change of Role, at
 	// most MaxGeneration.
@@ -35,7 +35,7 @@ type RoleState struct {
 	// owner: 1 if it was one at attach, 0 if never.
 	OwnerSince uint64
 	// AdmittedSince is the generation at which it last became admitted,
-	// as an owner or a member: 1 if it was at attach, 0 if never.
+	// in any role: 1 if it was at attach, 0 if never.
 	AdmittedSince uint64
 	// Roster is 1 at attach and rises by one on every change to which
 	// devices the roster admits, or in what role or standing, so an
@@ -139,8 +139,9 @@ func (n *Network) selfRole() Role {
 }
 
 // admissions is a digest of whom the roster admits now, and in what role
-// and standing: owners by key and conflict, members by key, expiry and
-// whether temporary. Names, meta and endpoints are left out, so changes
+// and standing: owners by key and conflict, members by key, expiry,
+// whether temporary and application, services by key, Node, expiry,
+// conflict and application. Names, meta and endpoints are left out, so changes
 // that admit no one anew leave it.
 func (n *Network) admissions() [32]byte {
 	h := sha256.New()
@@ -154,6 +155,10 @@ func (n *Network) admissions() [32]byte {
 			h.Write([]byte{0})
 		}
 	}
+	app := func(s string) {
+		h.Write([]byte{byte(len(s))})
+		h.Write([]byte(s))
+	}
 	for _, m := range n.cfg.Roster.Members() {
 		h.Write([]byte{'m'})
 		h.Write(m.Key[:])
@@ -164,6 +169,20 @@ func (n *Network) admissions() [32]byte {
 		} else {
 			h.Write([]byte{0})
 		}
+		app(m.App)
+	}
+	for _, v := range n.cfg.Roster.Services() {
+		h.Write([]byte{'s'})
+		h.Write(v.NoiseKey[:])
+		h.Write(v.Node[:])
+		binary.BigEndian.PutUint64(b[:], v.ExpiresMs)
+		h.Write(b[:])
+		if v.Conflict {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+		app(v.App)
 	}
 	return [32]byte(h.Sum(nil))
 }

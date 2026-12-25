@@ -8,7 +8,16 @@ import { TEST_APP } from "../test-app.ts";
 import { Relay } from "./relay.ts";
 import { DISCOVERY_SERVICE, type RelayService, type RelaySession } from "./service.ts";
 import type { RelayPath, SavedRelaySession } from "./session.ts";
-import { type Cleanup, forward, nodeAt, now, openAt, world } from "./test-relay.ts";
+import {
+  bytes,
+  type Cleanup,
+  forward,
+  nodeAt,
+  now,
+  openAt,
+  serviceAt,
+  world,
+} from "./test-relay.ts";
 
 const cleanup: Cleanup = [];
 beforeEach(() => vi.spyOn(Date, "now").mockReturnValue(now));
@@ -210,6 +219,96 @@ test("a sweep ends a session silent past its timeout and forgets its Node", asyn
   relay.sweep();
   expect(relay.node(bytesToHex(w.network), bytesToHex(w.nodeId))).toBeUndefined();
   await expect(conn.closed).resolves.toBeInstanceOf(Error);
+});
+
+test("a service's session is restored as one, and swept once its record expires", async () => {
+  const w = await world();
+  const h = host(await generateKeypair());
+  const files = await generateKeypair();
+  const credentials = serviceAt(w, bytes(31), files, w.secondNode, {
+    expiresMs: BigInt(now + 10_000),
+  });
+  await nodeAt(h.relay(), w.network, files, credentials, cleanup, undefined, h.wrap);
+  await vi.waitFor(() => expect(h.sockets[0]!.saved).toBeDefined());
+  const relay = await h.wake();
+  const holder = () => relay.node(bytesToHex(w.network), bytesToHex(w.secondNode));
+  expect(holder()?.peer).toMatchObject({ role: "service", key: files.publicKey });
+  relay.sweep(now + 9_999);
+  expect(holder()).toBeDefined();
+  relay.sweep(now + 10_000);
+  expect(holder()).toBeUndefined();
+  expect(h.sockets[0]!.saved).toBeUndefined();
+});
+
+test("a session is not restored past its deadline", async () => {
+  const w = await world();
+  const h = host(await generateKeypair());
+  const files = await generateKeypair();
+  const credentials = serviceAt(w, bytes(31), files, w.secondNode, {
+    expiresMs: BigInt(now + 10_000),
+  });
+  const { conn } = await nodeAt(
+    h.relay(),
+    w.network,
+    files,
+    credentials,
+    cleanup,
+    undefined,
+    h.wrap,
+  );
+  await vi.waitFor(() => expect(h.sockets[0]!.saved).toBeDefined());
+  vi.spyOn(Date, "now").mockReturnValue(now + 10_000);
+  const relay = await h.wake();
+  expect(relay.node(bytesToHex(w.network), bytesToHex(w.secondNode))).toBeUndefined();
+  expect(h.sockets[0]!.saved).toBeUndefined();
+  await expect(conn.closed).resolves.toBeInstanceOf(Error);
+});
+
+// Each pair registers one Node, the second taking it over from the first:
+// what the host kept of the first must not bring it back.
+test.each([
+  "an owner over a service",
+  "a service's later key over its first",
+  "one key's later session",
+])("%s: the replaced session stays out", async (name) => {
+  const w = await world();
+  const h = host(await generateKeypair());
+  const first = await generateKeypair();
+  const later = await generateKeypair();
+  const seq = (n: number) => ({ seq: BigInt(now - 1_000 + n) });
+  const old = serviceAt(w, bytes(31), first, w.secondNode, seq(0));
+  const [second, credentials] =
+    name === "an owner over a service"
+      ? [w.second, w.secondCredentials]
+      : name === "one key's later session"
+        ? [first, old]
+        : [later, serviceAt(w, bytes(31), later, w.secondNode, seq(1))];
+  const before = h.relay();
+  await nodeAt(before, w.network, first, old, cleanup, undefined, h.wrap);
+  await vi.waitFor(() => expect(h.sockets[0]!.saved).toBeDefined());
+  const kept = h.sockets[0]!.saved!;
+  vi.spyOn(Date, "now").mockReturnValue(now + 1);
+  await nodeAt(before, w.network, second, credentials, cleanup, undefined, h.wrap);
+  await vi.waitFor(() => expect(h.sockets[1]!.saved).toBeDefined());
+  expect(h.sockets[0]!.saved).toBeUndefined();
+
+  // Even where the host still has the first, whichever is restored first
+  // and side by side, the second holds the Node.
+  const stored = h.sockets[1]!.saved!;
+  for (const order of [
+    [0, 1],
+    [1, 0],
+  ]) {
+    const relay = h.relay();
+    const restored = await Promise.all(
+      order.map((i) => relay.restore(h.sockets[i]!.handOff(), [kept, stored][i]!)),
+    );
+    const holder = relay.node(bytesToHex(w.network), bytesToHex(w.secondNode));
+    expect(holder?.peer.key).toEqual(second.publicKey);
+    expect(holder?.since).toBe(now + 1);
+    expect(restored[order.indexOf(1)]).toBe(true);
+    expect(h.sockets[0]!.saved).toBeUndefined();
+  }
 });
 
 // told records what a Relay's services hear.

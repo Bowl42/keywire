@@ -5,6 +5,7 @@ import {
   type RosterSummary,
   RosterSummarySchema,
 } from "../gen/keywire/v1/sync_pb.ts";
+import { SERVICE_DIGESTS_SIZE } from "../roster/digest.ts";
 import type { Roster } from "../roster/state.ts";
 import { frameLimit, type RosterFrames, recordLimit } from "./frame.ts";
 
@@ -16,9 +17,13 @@ function compareBytes(a: Uint8Array, b: Uint8Array): number {
   return a.length - b.length;
 }
 
-export function summary(roster: Roster): RosterSummary {
+// summary is what roster holds, by signer; services adds the digests of the
+// records services sign, for a peer that reads them.
+export function summary(roster: Roster, services = false): RosterSummary {
+  const digests = services ? roster.serviceDigests() : new Uint8Array(0);
   return create(RosterSummarySchema, {
     signers: roster.digests().map((d) => ({ ...d, maxSeq: BigInt(d.maxSeq) })),
+    ...(digests.some((b) => b !== 0) && { serviceDigests: digests }),
   });
 }
 
@@ -35,10 +40,24 @@ export async function readSummary(frames: RosterFrames): Promise<RosterSummary> 
     )
       throw new Error("keywire: invalid roster summary");
   });
+  // The digests of the records services sign are whole, and left out when
+  // there are none.
+  const services = message.serviceDigests;
+  if (
+    services.length !== 0 &&
+    (services.length !== SERVICE_DIGESTS_SIZE || services.every((b) => b === 0))
+  )
+    throw new Error("keywire: invalid roster summary");
   return message;
 }
 
-export function differingRecords(roster: Roster, remote: RosterSummary): Uint8Array[] {
+// differingRecords are the records whose digests are not in remote, those
+// services sign only with services.
+export function differingRecords(
+  roster: Roster,
+  remote: RosterSummary,
+  services = false,
+): Uint8Array[] {
   const signers = new Set<string>();
   for (const d of summary(roster).signers) {
     if (
@@ -51,7 +70,12 @@ export function differingRecords(roster: Roster, remote: RosterSummary): Uint8Ar
     )
       signers.add(bytesToHex(d.signer));
   }
-  return roster.records().filter((env) => signers.has(bytesToHex(env.subarray(1, 33))));
+  const records = roster.records().filter((env) => signers.has(bytesToHex(env.subarray(1, 33))));
+  if (!services) return records;
+  const digests = remote.serviceDigests.length
+    ? remote.serviceDigests
+    : new Uint8Array(SERVICE_DIGESTS_SIZE);
+  return [...records, ...roster.serviceRecords(digests)];
 }
 
 export async function readRecords(frames: RosterFrames): Promise<Uint8Array[]> {

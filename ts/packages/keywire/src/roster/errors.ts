@@ -20,6 +20,8 @@ export type RosterCode =
   | "key"
   | "node_id"
   | "pin"
+  | "app"
+  | "relay_id"
   | "genesis"
   | "not_owner"
   | "expired"

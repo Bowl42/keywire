@@ -12,7 +12,7 @@ import (
 
 func writeFuzzSeeds(t *testing.T) {
 	t.Helper()
-	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7} {
+	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
 		p := payloadKind(kind)
 		writeFuzzSeed(t, p.Kind.String(), encoded(p))
 	}
@@ -58,7 +58,7 @@ func retireSeeds() map[string][]byte {
 }
 
 func FuzzScan(f *testing.F) {
-	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7} {
+	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
 		f.Add(encoded(payloadKind(kind)))
 	}
 	f.Add([]byte{0x08, 0x81, 0x00})
@@ -81,7 +81,7 @@ func FuzzScan(f *testing.F) {
 func TestSign(t *testing.T) {
 	a := device("node-a")
 	network := NetworkID(a.pub)
-	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7} {
+	for _, kind := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
 		p := payloadKind(kind)
 		b := signed(t, a, network, p)
 		r, err := parse(b, network)
@@ -95,7 +95,7 @@ func TestSign(t *testing.T) {
 		t.Fatalf("empty name: %v", err)
 	}
 	p = payload(nodeKind, 1, a)
-	p.ProtoReflect().SetUnknown([]byte{0x68, 1})
+	p.ProtoReflect().SetUnknown([]byte{0x78, 1})
 	if _, err := Sign(a.priv, network, p); codeOf(err) != CodeFieldUnknown {
 		t.Fatalf("unknown field: %v", err)
 	}

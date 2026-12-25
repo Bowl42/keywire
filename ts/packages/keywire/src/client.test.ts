@@ -96,6 +96,7 @@ const owners = () =>
 const roster = {
   domain: "keywire",
   owners,
+  services: () => [],
   credentials: () => [],
   admitted: (key: Uint8Array) =>
     key.every((x, i) => x === member[i])
@@ -295,6 +296,42 @@ test("finds unreachable a key it is not connected to that the roster does not ad
   c.close();
 });
 
+test("reaches a service at its endpoints, unless in conflict, and does not keep it connected", async () => {
+  const key = new Uint8Array(32).fill(6);
+  const service = {
+    noiseKey: key,
+    nodeId: new Uint8Array(16).fill(6),
+    endpoints: ["ws://service.test"],
+    relays: [],
+    conflict: false,
+  };
+  const dialed: string[] = [];
+  const c = client(
+    async (url) => {
+      dialed.push(url);
+      return fakeConn(url === "ws://service.test" ? key : keyA);
+    },
+    1000,
+    undefined,
+    false,
+    undefined,
+    { roster: { ...roster, owners: () => [], services: () => [service] } as unknown as Roster },
+  );
+  expect(dialed).toEqual([]);
+  await c.ready(key);
+  expect(dialed).toEqual(["ws://service.test"]);
+  c.close();
+
+  const conflicted = client(async () => fakeConn(key), 1000, undefined, true, undefined, {
+    roster: {
+      ...roster,
+      services: () => [{ ...service, conflict: true }],
+    } as unknown as Roster,
+  });
+  await expect(conflicted.ready(key)).rejects.toMatchObject({ code: "conflicted-node" });
+  conflicted.close();
+});
+
 test("a failed attempt is not kept: the next one tries again", async () => {
   let listed = false;
   const c = new Client({
@@ -304,6 +341,7 @@ test("a failed attempt is not kept: the next one tries again", async () => {
     roster: {
       domain: "keywire",
       owners: () => (listed ? owners() : []),
+      services: () => [],
       credentials: () => [],
       admitted: (key: Uint8Array) => (listed ? roster.admitted(key, 0) : undefined),
     } as unknown as Roster,

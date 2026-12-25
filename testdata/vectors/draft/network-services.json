@@ -1,0 +1,547 @@
+{
+  "dialer": [
+    {
+      "name": "learns and stays",
+      "legacy_app": true,
+      "service_record": false,
+      "steps": [
+        {
+          "event": "start",
+          "then_dials": 1
+        },
+        {
+          "event": "completed_with_bit_3",
+          "then_dials": 17
+        },
+        {
+          "event": "timeout",
+          "then_dials": 17
+        },
+        {
+          "event": "closed",
+          "then_dials": 17
+        },
+        {
+          "event": "decrypt_failed",
+          "then_dials": 17
+        },
+        {
+          "event": "replayed_message_1_without_bit_3",
+          "then_dials": 17
+        }
+      ]
+    },
+    {
+      "name": "an older peer",
+      "legacy_app": true,
+      "service_record": false,
+      "steps": [
+        {
+          "event": "start",
+          "then_dials": 1
+        },
+        {
+          "event": "completed_without_bit_3",
+          "then_dials": 1
+        },
+        {
+          "event": "timeout",
+          "then_dials": 1
+        },
+        {
+          "event": "completed_with_bit_3",
+          "then_dials": 17
+        }
+      ]
+    },
+    {
+      "name": "a peer that went back",
+      "legacy_app": true,
+      "service_record": false,
+      "steps": [
+        {
+          "event": "start",
+          "then_dials": 1
+        },
+        {
+          "event": "completed_with_bit_3",
+          "then_dials": 17
+        },
+        {
+          "event": "completed_without_bit_3",
+          "then_dials": 1
+        }
+      ]
+    },
+    {
+      "name": "a service",
+      "legacy_app": true,
+      "service_record": true,
+      "steps": [
+        {
+          "event": "start",
+          "then_dials": 17
+        },
+        {
+          "event": "timeout",
+          "then_dials": 17
+        },
+        {
+          "event": "closed",
+          "then_dials": 17
+        }
+      ]
+    },
+    {
+      "name": "no legacy application",
+      "legacy_app": false,
+      "service_record": false,
+      "steps": [
+        {
+          "event": "start",
+          "then_dials": 17
+        },
+        {
+          "event": "timeout",
+          "then_dials": 17
+        },
+        {
+          "event": "completed_without_bit_3",
+          "then_dials": 17
+        }
+      ]
+    }
+  ],
+  "domains": [
+    {
+      "name": "default",
+      "domain": "keywire",
+      "genesis_pub": "115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc",
+      "network_id": "b6bcbfc02464c95136680c3b312a4768d3c4576c46f64416e0d2a7d31af3eab8",
+      "ok": true
+    },
+    {
+      "name": "a Network's own",
+      "domain": "example",
+      "genesis_pub": "115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc",
+      "network_id": "6010aa4d2c33fda02536d3841d6392ef658500d88ddc9cad5965e66e91a744f8",
+      "ok": true
+    },
+    {
+      "name": "a false domain",
+      "domain": "example",
+      "genesis_pub": "115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc",
+      "network_id": "b6bcbfc02464c95136680c3b312a4768d3c4576c46f64416e0d2a7d31af3eab8",
+      "ok": false
+    },
+    {
+      "name": "another key",
+      "domain": "keywire",
+      "genesis_pub": "765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e",
+      "network_id": "b6bcbfc02464c95136680c3b312a4768d3c4576c46f64416e0d2a7d31af3eab8",
+      "ok": false
+    },
+    {
+      "name": "a space in the domain",
+      "domain": "key wire",
+      "genesis_pub": "115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc",
+      "network_id": "483d8f3983d38b188ea10658c29bd3b97261dd1bb9f0712d2546c944383740fe",
+      "ok": false
+    }
+  ],
+  "keys": {
+    "owner": "115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc",
+    "relay_b": "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53",
+    "relay_c": "724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd",
+    "service": "765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e"
+  },
+  "network_id": "b6bcbfc02464c95136680c3b312a4768d3c4576c46f64416e0d2a7d31af3eab8",
+  "now": 1800000000000,
+  "prologues": [
+    {
+      "pattern": 17,
+      "prologue": "6b657977697265000111b6bcbfc02464c95136680c3b312a4768d3c4576c46f64416e0d2a7d31af3eab8"
+    },
+    {
+      "pattern": 18,
+      "prologue": "6b657977697265000112b6bcbfc02464c95136680c3b312a4768d3c4576c46f64416e0d2a7d31af3eab8"
+    },
+    {
+      "pattern": 19,
+      "prologue": "6b657977697265000113b6bcbfc02464c95136680c3b312a4768d3c4576c46f64416e0d2a7d31af3eab8"
+    },
+    {
+      "pattern": 21,
+      "prologue": "6b657977697265000115b6bcbfc02464c95136680c3b312a4768d3c4576c46f64416e0d2a7d31af3eab8"
+    },
+    {
+      "pattern": 6,
+      "prologue": "6b657977697265000106"
+    }
+  ],
+  "records": [
+    {
+      "name": "service",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc078c249417490dbf785ec703aad4821efc85e52cbe4159bc2a05498aa10b49a0c97b8462b910a10dcd4fe79269da3cf7f870e9093702f7d9ad96b1658a02810108081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880f8e980c034320566696c65734210750c6bc30b410afead2fc7f15b3ed77d6a0d6578616d706c652e66696c6573",
+      "app": "example.files"
+    },
+    {
+      "name": "service, application of 64 bytes",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc41534bc7de3ed453a41307c1eec3705b04131ffc7acf24c2ddabb449188e62785e0059a1b120d8d04ae2897bc9e48d3597dfc8829ee20a9884596f28bbec050108081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880d88aecb134320566696c65734210750c6bc30b410afead2fc7f15b3ed77d6a4061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "app": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "service past 45 days",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc061f0ac882cf49f2bb090ec9d3624d1e2e5cb054b170b2d2e423114efc10c9fc5c5d132226f40e5eb654e6c7afb636513a14fe93d3f753436d9f31d2c00b810708081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2881f8e980c034320566696c65734210750c6bc30b410afead2fc7f15b3ed77d6a0d6578616d706c652e66696c6573",
+      "code": "range"
+    },
+    {
+      "name": "service without an application",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc67dbc896f7fb1f5e228345f49b7ef63b827ec4191202179332189d432345b24fa5f5264e544b3beffbf9e4f15f37e8b5da29663d3ab3a82b3befc9dc89a1410408081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880d88aecb134320566696c65734210750c6bc30b410afead2fc7f15b3ed77d",
+      "code": "field_missing"
+    },
+    {
+      "name": "service, empty application",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fcf164a12d502d6dec1212f3d427695043696b3b22b24e1780fd1b22690f255cf7c84608f1da2901e685dc2b60f5b15e9136d655fd44b3f1c999cbadd353b9900408081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880d88aecb134320566696c65734210750c6bc30b410afead2fc7f15b3ed77d6a00",
+      "code": "default_encoded"
+    },
+    {
+      "name": "service, application of 65 bytes",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc70f21c55a4d57c8aa5d24c7672351d19fdb0ad97a6306c69a107bdaf22658b6dc64d29a8db968049dc8f8fa2a716272b0a0aefd9501a7fcc723389847734cf0608081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880d88aecb134320566696c65734210750c6bc30b410afead2fc7f15b3ed77d6a416161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "code": "app"
+    },
+    {
+      "name": "service, application in upper case",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc8a4c7a5ca464fd41279810b9d593c51a5a6d0e9294c5a69623e30b81957a6091e672e7f09ed28e746e42239da6c7c1d05779464f70f68ad503aaa97e3c294d0308081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880d88aecb134320566696c65734210750c6bc30b410afead2fc7f15b3ed77d6a074578616d706c65",
+      "code": "app"
+    },
+    {
+      "name": "service, application before its node",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc4de145e01356e39540144452c9119d8943088276f6f0a005c534f09e771e028be41663793248c7c689181d1eecda15a401d88f2a1151c3c340dad711985ce40f08081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880d88aecb134320566696c65736a0d6578616d706c652e66696c65734210750c6bc30b410afead2fc7f15b3ed77d",
+      "code": "field_order"
+    },
+    {
+      "name": "service carrying a relay id",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc18370ac983b30fb8bacba9b68726d47945573aedf10f740b547d566c18c98e6657555502d46a2b72967f62a52ce664dd37246a0abc057b06590cf25ad618290708081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880d88aecb134320566696c65734210750c6bc30b410afead2fc7f15b3ed77d6a0d6578616d706c652e66696c6573722036d35e012eb910a28f524d36775413b129117bd2fba75661f8ebbd886fba1583",
+      "code": "field_forbidden"
+    },
+    {
+      "name": "member with an application",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc0164b58772cac31cae1e0065c3016a3690df82baad0a285e0c3e093deb93f8ce8ba353a21d6528d5d220825a4d293fb46526bca9453c2ba9b49c790f5a9df80208011080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2880b0ec96bb34320570686f6e656a0c6578616d706c652e63686174",
+      "app": "example.chat"
+    },
+    {
+      "name": "member without one",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fc8185f9e0749c69a9278ff23560ebbc59e25dcb0782b2b9b0741aafd9bba107dafb768e8a8861d3043fa5c250c86df97d71e868b29babd7a936368fd775e26d0b08011080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2880b0ec96bb34320570686f6e65"
+    },
+    {
+      "name": "revoke with an application",
+      "bytes": "01115d7a970941a140c642e724e6facb38d487a487019a7e4d75b972528f5a32fcaf5235bab582d504befbc1cd1abe4dd046bef72653e66da8ee149a3583f61a8c7fb58d2318b93d97f626af950810e37fbb559c5de7a284d7195dff234930e40208021080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db6a0c6578616d706c652e63686174",
+      "code": "field_forbidden"
+    },
+    {
+      "name": "node record by a service",
+      "bytes": "01765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84eb81f89b7333529a49c30f9956491702bd0d5ff3f3598315a4ed1bdabc75f6acefc3bcb293c3ac0288dc5ae106566eaec6edb3ca8a04e93ccacbab76c384f8e0608051080a0f1c2b134320566696c65734a157773733a2f2f72656c61792e6578616d706c652f61722036d35e012eb910a28f524d36775413b129117bd2fba75661f8ebbd886fba1583"
+    },
+    {
+      "name": "node record, short relay id",
+      "bytes": "01765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e266547f07d1f6ec8200cbdc6639562e4037aee9804bcae52b1d85f256b0a69e22314eeca32c917116b440ca7428628d89bd627772dc7186902f5f599c4c0040708051080a0f1c2b134320566696c65734a157773733a2f2f72656c61792e6578616d706c652f61721f36d35e012eb910a28f524d36775413b129117bd2fba75661f8ebbd886fba15",
+      "code": "relay_id"
+    },
+    {
+      "name": "node record, more relay ids than relays",
+      "bytes": "01765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e3d317d0dc248c47c4e6f4586e7278e2f1b1f6da271bf8645e6d05ba410096b782b4f4d71e53bf02a4c26f038fb51f37e613bb577da633fae79d705c43a1cbe0808051080a0f1c2b134320566696c65734a157773733a2f2f72656c61792e6578616d706c652f61722036d35e012eb910a28f524d36775413b129117bd2fba75661f8ebbd886fba158372201bbef76691439d35f4c5763084d5ba8a9519f44351c9f0db4d3d4e31e87c3f64",
+      "code": "relay_id"
+    },
+    {
+      "name": "member record by a service",
+      "bytes": "01765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84ea4829044aebb4384b388075603ee876cb1cd9036e428d2263866e939b98d48b222cd5019990f60e8060f74fbd2effdc46842325bd7afbe8c60ff9e2cd96d4f0e08011080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2880b0ec96bb34320570686f6e656a0c6578616d706c652e63686174",
+      "code": "not_owner"
+    },
+    {
+      "name": "revoke by a service",
+      "bytes": "01765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e03ab945a84de8d9cfed2be1b461d48f00f8395254804007f33f413a09aeb29ad28e47cc5db0d9aedebb5bd99bbc04c0d2ff6d9bb71979e53f80ef3f8b0dbdb0508021080a0f1c2b1341a20539c530aab72850f6a39ea54b343a344ceac69eab7282e89c12b299456a8c322",
+      "code": "not_owner"
+    },
+    {
+      "name": "service record by a service",
+      "bytes": "01765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84ee5390ae314a4f8f22f50e0d6516342c122a238de38f9f153d2c46d5862078462b7f038b774095ee8a70e3d42f6fa536053f3d2fd3b7673afde2fc750b3f9140808081080a0f1c2b1341a207454fb4d60caf7ee03573a091d9198a8fe8e5997c3a1b242a9848dbb482dc2db2220765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2880d88aecb134320566696c65734210750c6bc30b410afead2fc7f15b3ed77d6a0d6578616d706c652e66696c6573",
+      "code": "not_owner"
+    },
+    {
+      "name": "owner-remove by a service",
+      "bytes": "01765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e3a601c4525b92bc9785721a0ca4acf1378a19212285b1d9c62058b4e728d0961fa8a85a366d72ec600f2caa1bab4fc55b54f14618be0b28e99a69f95d1b68e0308041080a0f1c2b1342220d869b05795b470ef2ea19f5583fdddd6c6e8e3ecd167a665006b81d77ecad04c",
+      "code": "not_owner"
+    }
+  ],
+  "relay_card": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffdb0fc0962dd3521f02fda1012ada8ce03648ac9a4211e41232bd741c0a474907f1b4cf0f6c928de6ed1a46958438e58c9580320c10d05510dd3c198c01a92720af6e3b5db749e474899bb2d224adfe7999610f42a9108dfde07908795c8f1d0ce000001a318933e80",
+  "relay_tunnels": [
+    {
+      "name": "a peer itself",
+      "now": 1800000000000,
+      "path": [
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": true
+    },
+    {
+      "name": "through a peer, any origin",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd5fa91c953a0f86f82db8159b8eaf5dd32daabce09a8ea8446a5a34850675cc6884077dfc99a3ac1b11f4b09299f9ea9b841a8f1a8bb36a87a21b28250933370b000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530100",
+      "now": 1800000000000,
+      "path": [
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": true
+    },
+    {
+      "name": "through a peer, a named origin",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd3361b95da07556bb433471dc496a584ae22ce2179d7be4ded1ca4b374ae4e41a4fa888979158f10920b7fb79430151ab4a6272292d1d1abef5c80db3bd725304000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e5301017cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+      "now": 1800000000000,
+      "path": [
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": true
+    },
+    {
+      "name": "an origin not named",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd3361b95da07556bb433471dc496a584ae22ce2179d7be4ded1ca4b374ae4e41a4fa888979158f10920b7fb79430151ab4a6272292d1d1abef5c80db3bd725304000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e5301017cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+      "now": 1800000000000,
+      "path": [
+        "e2359479ec3dd43267c8e0d3a63f9ba59471f0b5ed6615a5bd4ff2feda935ffa",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": false
+    },
+    {
+      "name": "without a permit",
+      "now": 1800000000000,
+      "path": [
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": false
+    },
+    {
+      "name": "one relay too many",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd5fa91c953a0f86f82db8159b8eaf5dd32daabce09a8ea8446a5a34850675cc6884077dfc99a3ac1b11f4b09299f9ea9b841a8f1a8bb36a87a21b28250933370b000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530100",
+      "now": 1800000000000,
+      "path": [
+        "e2359479ec3dd43267c8e0d3a63f9ba59471f0b5ed6615a5bd4ff2feda935ffa",
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": false
+    },
+    {
+      "name": "two relays allowed",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffde5f2ad7a4abe3497e9dc24cd3e4989b4cd0c686c8ca1996cdcabad93671ba8baa88285be03c61445d77eba660426dfa53424f574fa21e11beac5665f1a0cb50e000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530200",
+      "now": 1800000000000,
+      "path": [
+        "e2359479ec3dd43267c8e0d3a63f9ba59471f0b5ed6615a5bd4ff2feda935ffa",
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": true
+    },
+    {
+      "name": "expired",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd5fa91c953a0f86f82db8159b8eaf5dd32daabce09a8ea8446a5a34850675cc6884077dfc99a3ac1b11f4b09299f9ea9b841a8f1a8bb36a87a21b28250933370b000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530100",
+      "now": 1800003600000,
+      "path": [
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": false
+    },
+    {
+      "name": "over 24 hours ahead",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd3b000f12d1ff95475031bf26106deb1376a848e1f7769113ed8a7c35d5fef22465dab28342ef3033daa324905bed97c66c3dfd1b4044f63dfdd536ed02214c07000001a3185c5000000001a31d82ac01c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530100",
+      "now": 1800000000000,
+      "path": [
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": false
+    },
+    {
+      "name": "altered hops",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd5fa91c953a0f86f82db8159b8eaf5dd32daabce09a8ea8446a5a34850675cc6884077dfc99a3ac1b11f4b09299f9ea9b841a8f1a8bb36a87a21b28250933370b000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530300",
+      "now": 1800000000000,
+      "path": [
+        "e2359479ec3dd43267c8e0d3a63f9ba59471f0b5ed6615a5bd4ff2feda935ffa",
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": false
+    },
+    {
+      "name": "through a relay the permit does not name",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd5fa91c953a0f86f82db8159b8eaf5dd32daabce09a8ea8446a5a34850675cc6884077dfc99a3ac1b11f4b09299f9ea9b841a8f1a8bb36a87a21b28250933370b000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530100",
+      "now": 1800000000000,
+      "path": [
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "e2359479ec3dd43267c8e0d3a63f9ba59471f0b5ed6615a5bd4ff2feda935ffa"
+      ],
+      "ok": false
+    },
+    {
+      "name": "a loop through C",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffdb3c3af4594c3069eb8d8cc3c9536e5b6316246df85273c7170bd24e048c26f07b6059b6018fcec8dadd3b74fe874327e8a81bb874ce99f68306d7dbffd6f730e000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530300",
+      "now": 1800000000000,
+      "path": [
+        "724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": false
+    },
+    {
+      "name": "a relay twice",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffdb3c3af4594c3069eb8d8cc3c9536e5b6316246df85273c7170bd24e048c26f07b6059b6018fcec8dadd3b74fe874327e8a81bb874ce99f68306d7dbffd6f730e000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530300",
+      "now": 1800000000000,
+      "path": [
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53",
+        "7cc739f053ee3039164e161134f567d7cd2526133c7db235addbab10753b1316",
+        "c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e53"
+      ],
+      "ok": false
+    },
+    {
+      "name": "no path",
+      "permit": "01724f4299dea99181ea8549abd38a16155b03affc28e5c907e6b1e668b22d1ffd5fa91c953a0f86f82db8159b8eaf5dd32daabce09a8ea8446a5a34850675cc6884077dfc99a3ac1b11f4b09299f9ea9b841a8f1a8bb36a87a21b28250933370b000001a3185c5000000001a318933e80c17a8214a6be8c7fba793d8cc124973dc181d9aa75607fb8e45dea87fd676e530100",
+      "now": 1800000000000,
+      "path": [],
+      "ok": false
+    }
+  ],
+  "statements": [
+    {
+      "name": "accepted",
+      "bytes": "02765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2cd33420df8d667d34783ff858f0434e16189c0ca3a1608f27a02c0d9f480aa92984dceef608fa350c1ea6549b7627f7460ed9d82ab2072300afeb9f800e120e0c6578616d706c652e636861740b646f632e617070726f766573796e746865746963",
+      "expected_app": "example.chat",
+      "expected_purpose": "doc.approve"
+    },
+    {
+      "name": "verified for another application",
+      "bytes": "02765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2cd33420df8d667d34783ff858f0434e16189c0ca3a1608f27a02c0d9f480aa92984dceef608fa350c1ea6549b7627f7460ed9d82ab2072300afeb9f800e120e0c6578616d706c652e636861740b646f632e617070726f766573796e746865746963",
+      "expected_app": "example.mail",
+      "expected_purpose": "doc.approve",
+      "code": "app"
+    },
+    {
+      "name": "another application written in",
+      "bytes": "02765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2cd33420df8d667d34783ff858f0434e16189c0ca3a1608f27a02c0d9f480aa92984dceef608fa350c1ea6549b7627f7460ed9d82ab2072300afeb9f800e120e0c6578616d706c652e6d61696c0b646f632e617070726f766573796e746865746963",
+      "expected_app": "example.mail",
+      "expected_purpose": "doc.approve",
+      "code": "signature"
+    },
+    {
+      "name": "another purpose",
+      "bytes": "02765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2cd33420df8d667d34783ff858f0434e16189c0ca3a1608f27a02c0d9f480aa92984dceef608fa350c1ea6549b7627f7460ed9d82ab2072300afeb9f800e120e0c6578616d706c652e636861740b646f632e617070726f766573796e746865746963",
+      "expected_app": "example.chat",
+      "expected_purpose": "doc.reject",
+      "code": "purpose"
+    },
+    {
+      "name": "application and purpose split elsewhere",
+      "bytes": "02765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2cd33420df8d667d34783ff858f0434e16189c0ca3a1608f27a02c0d9f480aa92984dceef608fa350c1ea6549b7627f7460ed9d82ab2072300afeb9f800e120e0d6578616d706c652e63686174640a6f632e617070726f766573796e746865746963",
+      "expected_app": "example.chatd",
+      "expected_purpose": "oc.approve",
+      "code": "signature"
+    },
+    {
+      "name": "version 1",
+      "bytes": "01765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84eb6be099473839d5f12b5604821e80c9fe3c5b361a9e357618945a162c884be201757f78a6b4af43cd5e5f8119e636550876548dea9671a4501293469e273f9060b646f632e617070726f766573796e746865746963",
+      "expected_app": "example.chat",
+      "expected_purpose": "doc.approve",
+      "code": "version"
+    },
+    {
+      "name": "version 1 signature under version 2",
+      "bytes": "02765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84eb6be099473839d5f12b5604821e80c9fe3c5b361a9e357618945a162c884be201757f78a6b4af43cd5e5f8119e636550876548dea9671a4501293469e273f9060c6578616d706c652e636861740b646f632e617070726f766573796e746865746963",
+      "expected_app": "example.chat",
+      "expected_purpose": "doc.approve",
+      "code": "signature"
+    },
+    {
+      "name": "no application",
+      "bytes": "02765761210acbac39c03cb1933c899c654365c711b1a2c66af937b6e5ec7dc84e2cd33420df8d667d34783ff858f0434e16189c0ca3a1608f27a02c0d9f480aa92984dceef608fa350c1ea6549b7627f7460ed9d82ab2072300afeb9f800e120e000b646f632e617070726f7665",
+      "expected_app": "example.chat",
+      "expected_purpose": "doc.approve",
+      "code": "app"
+    }
+  ],
+  "stream_headers": [
+    {
+      "name": "plain",
+      "bytes": "0a000c6578616d706c652e63686174106869",
+      "ok": true,
+      "app": "example.chat",
+      "service": 16,
+      "data": "6869"
+    },
+    {
+      "name": "deflate stated",
+      "bytes": "0a010c6578616d706c652e6368617410",
+      "ok": true,
+      "app": "example.chat",
+      "service": 16
+    },
+    {
+      "name": "same service, another application",
+      "bytes": "0a000d6578616d706c652e66696c657310",
+      "ok": true,
+      "app": "example.files",
+      "service": 16
+    },
+    {
+      "name": "service 0 of an application",
+      "bytes": "0a00016100",
+      "ok": true,
+      "app": "a"
+    },
+    {
+      "name": "64 bytes",
+      "bytes": "0a00407a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7aff",
+      "ok": true,
+      "app": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "service": 255
+    },
+    {
+      "name": "65 bytes",
+      "bytes": "0a00417a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a01",
+      "ok": false
+    },
+    {
+      "name": "empty name",
+      "bytes": "0a000001",
+      "ok": false
+    },
+    {
+      "name": "upper case",
+      "bytes": "0a00074578616d706c6501",
+      "ok": false
+    },
+    {
+      "name": "NUL in the name",
+      "bytes": "0a000361006201",
+      "ok": false
+    },
+    {
+      "name": "no service",
+      "bytes": "0a000c6578616d706c652e63686174",
+      "ok": false
+    },
+    {
+      "name": "an unnamed extension",
+      "bytes": "10006869",
+      "ok": false
+    },
+    {
+      "name": "an unnamed application stream",
+      "bytes": "00006869",
+      "ok": false
+    }
+  ]
+}

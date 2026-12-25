@@ -315,6 +315,8 @@ func (s *State) serveObserved(c *keywire.Conn, st *keywire.Stream, report *serve
 			role = "owner"
 		case keywire.RoleMember:
 			role = "member"
+		case keywire.RoleService:
+			role = "service"
 		case keywire.RoleGuest:
 			role = "guest"
 		}
@@ -333,16 +335,16 @@ func (s *State) serveObserved(c *keywire.Conn, st *keywire.Stream, report *serve
 	if peer.Role == keywire.RoleGuest {
 		role = Guests
 	} else {
-		_, remote, ok := c.Admitted()
+		// Access, Authorize and handlers see the peer as the roster admits
+		// it now, its role and application, not as at the handshake.
+		now, ok := c.AdmittedPeer()
 		if !ok {
 			st.Reset(codeRefused)
 			return
 		}
-		// Access, Authorize and handlers see the role the roster admits
-		// the peer with now, not the one it had at the handshake.
-		peer.Role = remote
+		peer = now
 		role = Members
-		if remote == keywire.RoleOwner {
+		if peer.Role == keywire.RoleOwner {
 			role = Nodes
 		}
 	}
