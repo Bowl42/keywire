@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // Revision is where an entry last changed: the commit's epoch and index.

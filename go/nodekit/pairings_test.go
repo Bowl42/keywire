@@ -8,7 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 func TestPairingsAreBoundedAndAnsweredOnce(t *testing.T) {

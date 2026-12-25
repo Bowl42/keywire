@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"testing"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // terminalRollbackStore models a rollback failure wrapping the callback's

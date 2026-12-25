@@ -6,7 +6,7 @@ import (
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // A member whose kernel is ahead of its log's commit, as after a crash

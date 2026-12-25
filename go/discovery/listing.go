@@ -10,10 +10,10 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
-	"github.com/Bowl42/keywire/go/internal/discoverypb"
-	"github.com/Bowl42/keywire/go/internal/roster"
-	"github.com/Bowl42/keywire/go/internal/strictpb"
-	"github.com/Bowl42/keywire/go/internal/urls"
+	"github.com/openvandra/keywire/go/internal/discoverypb"
+	"github.com/openvandra/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/strictpb"
+	"github.com/openvandra/keywire/go/internal/urls"
 )
 
 const (

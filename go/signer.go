@@ -3,7 +3,7 @@ package keywire
 import (
 	"crypto/ed25519"
 
-	"github.com/Bowl42/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/roster"
 )
 
 // Signer is an owner's Ed25519 signing key, with which it signs roster

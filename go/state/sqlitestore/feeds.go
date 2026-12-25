@@ -7,8 +7,8 @@ import (
 	"errors"
 	"math"
 
-	"github.com/Bowl42/keywire/go/observe"
-	"github.com/Bowl42/keywire/go/state"
+	"github.com/openvandra/keywire/go/observe"
+	"github.com/openvandra/keywire/go/state"
 )
 
 var (

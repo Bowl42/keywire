@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // domainPeer exercises a non-default namespace beside the default peers.

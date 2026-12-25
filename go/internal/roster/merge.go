@@ -6,8 +6,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/domain"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/domain"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func (s *State) Apply(envs [][]byte, now time.Time) (Result, error) {

@@ -2,7 +2,7 @@ package locality
 
 import (
 	"errors"
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 	"net/netip"
 	"time"
 )

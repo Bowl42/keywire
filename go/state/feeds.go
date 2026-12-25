@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/statepb"
-	"github.com/Bowl42/keywire/go/internal/stateshared"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/internal/stateshared"
 )
 
 // Feed declares a feed (spec/state.md, 2.10): an append-only log this

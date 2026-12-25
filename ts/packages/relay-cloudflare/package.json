@@ -1,5 +1,5 @@
 {
-  "name": "@bowl42/keywire-relay-cloudflare",
+  "name": "@openvandra/keywire-relay-cloudflare",
   "version": "0.9.2",
   "type": "module",
   "sideEffects": false,
@@ -19,11 +19,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Bowl42/keywire.git",
+    "url": "git+https://github.com/openvandra/keywire.git",
     "directory": "ts/packages/relay-cloudflare"
   },
-  "homepage": "https://github.com/Bowl42/keywire/tree/main/ts/packages/relay-cloudflare#readme",
-  "bugs": "https://github.com/Bowl42/keywire/issues",
+  "homepage": "https://github.com/openvandra/keywire/tree/main/ts/packages/relay-cloudflare#readme",
+  "bugs": "https://github.com/openvandra/keywire/issues",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "deploy": "wrangler deploy",
@@ -33,10 +33,10 @@
     "perf": "PERF=1 vitest run perf --silent=false"
   },
   "peerDependencies": {
-    "@bowl42/keywire": "workspace:^"
+    "@openvandra/keywire": "workspace:^"
   },
   "devDependencies": {
-    "@bowl42/keywire": "workspace:*",
+    "@openvandra/keywire": "workspace:*",
     "@types/node": "^26.6.12",
     "typescript": "^7.0.2",
     "wrangler": "^4.173.0"

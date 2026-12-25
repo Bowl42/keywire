@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/noise"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // oneInvite is a list of the one invite secret, nil for none.

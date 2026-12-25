@@ -6,9 +6,9 @@ import (
 	"slices"
 	"sync"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/statepb"
-	"github.com/Bowl42/keywire/go/internal/stateshared"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/internal/stateshared"
 )
 
 // logRead reads a page of a log for peer.

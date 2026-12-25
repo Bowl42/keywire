@@ -9,8 +9,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/internal/statepb"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 type traceVector struct {

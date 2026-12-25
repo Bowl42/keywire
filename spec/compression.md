@@ -49,7 +49,7 @@ Where the features travel, by handshake (handshake.md, guest.md):
 - *Informative:* in Go, `Config.DisableCompression` has a device leave
   out bit 0, and `Config.PathRTT.Disabled` bit 1. In TypeScript a device
   states bit 0 only when the application registers the codec from the
-  separate entry point `@bowl42/keywire/compress` (the `compression`
+  separate entry point `@openvandra/keywire/compress` (the `compression`
   option); without it, its bundle carries no compression code. Both
   always state bit 2, so a device of this version always states features;
   one stating none is of an earlier version.
@@ -357,7 +357,7 @@ also makes traffic analysis of content more precise.
   bytes, and recording the positions inside a match of at most 8 bytes:
   in 64 KiB blocks of JSON, about twice as fast for 7 to 12% more output.
 - TypeScript, where WebAssembly runs, encodes and decodes with zlib-rs
-  built to WebAssembly (`@bowl42/keywire/compress` carries it inline, about 50
+  built to WebAssembly (`@openvandra/keywire/compress` carries it inline, about 50
   KiB of the entry's 82 KiB gzipped): level 2 for the fast path, level 4
   otherwise, about the ratios of keywire's encoder, two to four times as
   fast; its decoder about five times as fast as the JS one. It writes

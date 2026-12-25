@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // Tick is the kernel's period: the consensus plugin counts in it.

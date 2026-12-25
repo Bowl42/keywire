@@ -9,7 +9,7 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 func cloneMeta(m meta) (conf *pb.ConfState, nodes map[uint64]uint64, roles map[uint64]consensus.Role, confIndex uint64) {

@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/roster"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/roster"
 )
 
 // RosterFile keeps a roster's records in a file at path. The roster checks

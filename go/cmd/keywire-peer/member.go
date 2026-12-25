@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // memberGreeting is what the member writes on the stream it opens when

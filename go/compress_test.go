@@ -16,8 +16,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/Bowl42/keywire/go/internal/compress"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/compress"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // compressConns connects two devices over a socket on this host, either

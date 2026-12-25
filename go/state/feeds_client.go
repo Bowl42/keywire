@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"io"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/statepb"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/statepb"
 )
 
 // ErrFeedStalled is a feed subscription the Node cut off because it took

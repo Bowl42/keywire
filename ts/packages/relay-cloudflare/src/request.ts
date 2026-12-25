@@ -1,4 +1,4 @@
-import { relayUrlNetwork } from "@bowl42/keywire/relay-server";
+import { relayUrlNetwork } from "@openvandra/keywire/relay-server";
 
 // urlNetwork is the Network a dial names as the last element of its URL path,
 // in lowercase hex, or "" for none.

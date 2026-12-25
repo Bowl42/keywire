@@ -4,7 +4,7 @@ package keywire.v1;
 
 import "keywire/v1/guest.proto";
 
-option go_package = "github.com/Bowl42/keywire/go/internal/wirepb";
+option go_package = "github.com/openvandra/keywire/go/internal/wirepb";
 
 // A Relay forwards between devices that cannot reach each other directly. It
 // keeps no state but its live sessions and sees only ciphertext of the

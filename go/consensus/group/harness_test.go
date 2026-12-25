@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
-	"github.com/Bowl42/keywire/go/consensus/raft"
+	"github.com/openvandra/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus/raft"
 )
 
 // net is a Network of Nodes on one simulated clock that counts while a

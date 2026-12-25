@@ -14,11 +14,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Bowl42/keywire/go/dialpolicy"
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/urls"
-	"github.com/Bowl42/keywire/go/internal/wspath"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/urls"
+	"github.com/openvandra/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // Limits bound a Network's work. A zero field takes its default, which

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
-	"github.com/Bowl42/keywire/go/consensus/raft"
+	"github.com/openvandra/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus/raft"
 )
 
 // A Node run as a witness is a member only as one: it joins as nothing

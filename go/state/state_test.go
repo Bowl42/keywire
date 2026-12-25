@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 var liveCols = []Collection{{Name: "durable", Mode: Owned, Access: Members}, {Name: "live/", Prefix: true, Mode: Owned, Access: Members, Storage: Live}}

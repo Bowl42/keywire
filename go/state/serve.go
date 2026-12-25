@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/statepb"
-	"github.com/Bowl42/keywire/go/internal/statewire"
-	"github.com/Bowl42/keywire/go/observe"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/internal/statewire"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // Reset codes of a State's streams.

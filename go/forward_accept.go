@@ -5,8 +5,8 @@ import (
 	"encoding/hex"
 	"sync"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 func (n *Network) acceptForward(carrier *Conn, st *mux.Stream) {

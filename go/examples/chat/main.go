@@ -34,8 +34,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/nodekit"
+	"github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/nodekit"
 )
 
 // app is this example's application identifier; devices of other

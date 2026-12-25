@@ -11,8 +11,8 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 
-	"github.com/Bowl42/keywire/go/internal/discoverypb"
-	"github.com/Bowl42/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/discoverypb"
+	"github.com/openvandra/keywire/go/internal/roster"
 )
 
 func record(n int) []byte { return bytes.Repeat([]byte{7}, n) }

@@ -3,7 +3,7 @@ package keywire
 import (
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/roster"
 )
 
 func (r *Roster) applySyncRecords(records [][]byte) error {

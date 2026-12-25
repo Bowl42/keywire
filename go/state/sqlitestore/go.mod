@@ -1,9 +1,9 @@
-module github.com/Bowl42/keywire/go/state/sqlitestore
+module github.com/openvandra/keywire/go/state/sqlitestore
 
 go 1.27.5
 
 require (
-	github.com/Bowl42/keywire/go v0.9.2
+	github.com/openvandra/keywire/go v0.9.2
 	modernc.org/sqlite v1.64.0
 )
 
@@ -42,4 +42,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/Bowl42/keywire/go => ../..
+replace github.com/openvandra/keywire/go => ../..

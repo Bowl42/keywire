@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/stateshared"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/stateshared"
 )
 
 // QuerySource answers a query: a one-off read of something worked out

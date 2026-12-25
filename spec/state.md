@@ -7,7 +7,7 @@ go/internal/stateshared, ts/packages/keywire/src/state, proto/keywire/state/v1/s
 grouped in **collections**, append-only **logs** and **feeds**,
 **commands**, **queries**, **blobs** and **channels**. It is an **extension** (mux.md): optional,
 carried only by applications that import it (`go/state` in Go,
-`@bowl42/keywire/state` in TypeScript), on one extension service, **16** unless the
+`@openvandra/keywire/state` in TypeScript), on one extension service, **16** unless the
 application names another from 16 to 255.
 
 ## 1. Purpose and scope
@@ -1407,7 +1407,7 @@ every participant holds it whole. An unregistered query or channel is
 `Failure` of its code. A channel handler's context also ends once the
 peer ends its side.
 
-### 3.2 TypeScript (`@bowl42/keywire/state`)
+### 3.2 TypeScript (`@openvandra/keywire/state`)
 
 ```ts
 export const DEFAULT_SERVICE = 16;

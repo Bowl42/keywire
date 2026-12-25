@@ -6,7 +6,7 @@ import {
   DiscoveryService,
   MemoryDiscoveryDirectory,
   type SameNetwork,
-} from "@bowl42/keywire/relay-server/discovery";
+} from "@openvandra/keywire/relay-server/discovery";
 import { settings } from "./config.ts";
 import type { Env } from "./env.ts";
 import { type Kept, LeasedDirectory } from "./leased-directory.ts";

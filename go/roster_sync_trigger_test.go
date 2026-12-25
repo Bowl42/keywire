@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/mux"
 )
 
 func TestRosterSyncPeriodicOwners(t *testing.T) {

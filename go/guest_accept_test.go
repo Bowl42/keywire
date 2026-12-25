@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func redeemGuest(t *testing.T, c *Conn, wire *wirepb.Token, signature []byte, data []byte, nameRecords ...[]byte) wirepb.InviteStatus {

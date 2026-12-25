@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/statepb"
-	"github.com/Bowl42/keywire/go/internal/strictpb"
+	"github.com/openvandra/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/internal/strictpb"
 	"google.golang.org/protobuf/proto"
 )
 

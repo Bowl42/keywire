@@ -4,8 +4,8 @@ import (
 	"context"
 	"io"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func (r *Relay) forwardService(s *relaySession) func(*mux.Stream) {

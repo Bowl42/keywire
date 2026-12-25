@@ -1,8 +1,8 @@
 package keywire
 
 import (
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // What a relay forwards on a service: a member's connection, an invite

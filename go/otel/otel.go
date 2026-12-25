@@ -6,7 +6,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/observe"
 	api "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -15,7 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const scope = "github.com/Bowl42/keywire/go/otel"
+const scope = "github.com/openvandra/keywire/go/otel"
 
 // Bounds apply before allocation, including to callers outside keywire. The
 // fixed reporting points use fewer attributes; excess attributes/links drop.

@@ -8,8 +8,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Bowl42/keywire/go/internal/urls"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/urls"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // readVarint distinguishes truncated fields from non-canonical integers.

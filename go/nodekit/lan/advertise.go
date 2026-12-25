@@ -12,8 +12,8 @@ import (
 	"strings"
 	"sync"
 
-	keywire "github.com/Bowl42/keywire/go"
 	"github.com/hashicorp/mdns"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // MaxAddrs bounds the addresses an advertisement lists, keeping its TXT

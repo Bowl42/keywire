@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package keywire.state.v1;
 
-option go_package = "github.com/Bowl42/keywire/go/internal/statepb";
+option go_package = "github.com/openvandra/keywire/go/internal/statepb";
 
 // State runs on one extension service (16 unless the application names
 // another). Every stream carries one exchange; each message is a 4-byte

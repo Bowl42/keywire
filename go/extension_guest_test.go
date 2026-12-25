@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/mux"
 )
 
 // requireRefused fails unless st was reset by the peer with code 1.

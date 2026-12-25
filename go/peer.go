@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/compress"
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/internal/compress"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // Stream is a reliable, ordered, flow-controlled byte stream to one peer.

@@ -6,8 +6,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/Bowl42/keywire/go/observe"
-	"github.com/Bowl42/keywire/go/observe/observetest"
+	"github.com/openvandra/keywire/go/observe"
+	"github.com/openvandra/keywire/go/observe/observetest"
 )
 
 func eventAttr(e observe.Event, key string) observe.Value {

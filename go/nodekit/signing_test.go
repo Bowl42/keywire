@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // A member that joins with Signing states its key; its statements verify

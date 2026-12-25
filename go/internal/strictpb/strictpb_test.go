@@ -9,8 +9,8 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
-	_ "github.com/Bowl42/keywire/go/internal/statepb"
-	_ "github.com/Bowl42/keywire/go/internal/wirepb"
+	_ "github.com/openvandra/keywire/go/internal/statepb"
+	_ "github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 type vector struct{ Message, Hex, Why string }

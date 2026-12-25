@@ -7,7 +7,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/Bowl42/keywire/go"
+	"github.com/openvandra/keywire/go"
 )
 
 // echoShare is the one share the forward target admits guests with.

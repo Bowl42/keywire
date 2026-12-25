@@ -6,7 +6,7 @@ import (
 	"log"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // revocationPeer is a Node serving Network guests, for the guest

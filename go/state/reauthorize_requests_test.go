@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // These tests hold Reauthorize's guard over requests (spec/state.md,

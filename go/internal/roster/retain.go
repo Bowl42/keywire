@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 type retentionKey struct {

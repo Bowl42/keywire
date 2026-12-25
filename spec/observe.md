@@ -19,7 +19,7 @@ latency without synchronised clocks.
 
 ## 1. Observer
 
-The types live in `github.com/Bowl42/keywire/go/observe`, a package with
+The types live in `github.com/openvandra/keywire/go/observe`, a package with
 no dependency outside the standard library, which the core, `go/state`
 and `go/state/sqlitestore` share.
 
@@ -388,7 +388,7 @@ that connection's line.
 
 ## 7. OpenTelemetry adapter (`go/otel`)
 
-A Go module of its own, `github.com/Bowl42/keywire/go/otel`, the only one
+A Go module of its own, `github.com/openvandra/keywire/go/otel`, the only one
 importing OpenTelemetry: `go.opentelemetry.io/otel`, `otel/trace`,
 `otel/metric`, `otel/propagation`, the API only, no SDK or exporter.
 

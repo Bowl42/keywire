@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"slices"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // Revocations is the revocation set a Network guest pushes to the Node it

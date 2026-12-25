@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/domain"
+	"github.com/openvandra/keywire/go/internal/domain"
 )
 
 const statementVectorDir = "../../../testdata/vectors/statement"

@@ -2,10 +2,10 @@
 
 End-to-end encrypted transport between your own devices, for browsers and
 Node: pairing, Noise channels, direct paths and relays. It speaks the same
-protocol as the Go implementation, `github.com/Bowl42/keywire/go`.
+protocol as the Go implementation, `github.com/openvandra/keywire/go`.
 
 ```ts
-import { Client, generateKeypair, pair, Roster } from "@bowl42/keywire";
+import { Client, generateKeypair, pair, Roster } from "@openvandra/keywire";
 
 const keypair = await generateKeypair();
 // Pairing gives the roster: who is admitted, and where each Node is.
@@ -45,7 +45,7 @@ its Nodes serve. Its limits are yours; devices of a Network should share
 them:
 
 ```ts
-import { indexedDBStore, State } from "@bowl42/keywire/state";
+import { indexedDBStore, State } from "@openvandra/keywire/state";
 
 const state = await State.open({
   store: indexedDBStore("state"),
@@ -67,7 +67,7 @@ your own, with the roster it holds; runs a Client as that device, which
 keeps the roster in the store as it syncs; and tells of its standing:
 
 ```ts
-import { indexedDBDeviceStore, KeptDevice, pairDevice } from "@bowl42/keywire/nodekit";
+import { indexedDBDeviceStore, KeptDevice, pairDevice } from "@openvandra/keywire/nodekit";
 
 const store = indexedDBDeviceStore();
 const device =
@@ -86,7 +86,7 @@ device.watch(async ({ standing, lapsing }) => {
 Its Nodes renew the grant of a device in use; the Client keeps connected
 to them unless `passive`.
 
-See https://github.com/Bowl42/keywire for the protocol and examples.
+See https://github.com/openvandra/keywire for the protocol and examples.
 
 License: MIT
 
@@ -95,7 +95,7 @@ that does not use it carries none of it; a stream asks for compression
 when it is opened, and is compressed where both devices support it:
 
 ```ts
-import { deflate } from "@bowl42/keywire/compress";
+import { deflate } from "@openvandra/keywire/compress";
 
 const client = new Client({ ...options, compression: deflate });
 const stream = await client.openStream(remote, undefined, { compress: true });

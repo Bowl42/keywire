@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/compress"
+	"github.com/openvandra/keywire/go/internal/compress"
 )
 
 // compressedBench opens a stream over WebSocket on loopback, compressed

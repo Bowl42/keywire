@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 func TestLogSaysWhyConnectionsAndStreamsEnded(t *testing.T) {

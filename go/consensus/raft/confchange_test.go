@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 func TestChangeRejectsInvalidBatchBeforeProposal(t *testing.T) {

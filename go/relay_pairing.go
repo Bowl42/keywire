@@ -4,8 +4,8 @@ import (
 	"context"
 	"sync"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // acceptRelayPairing takes an invite pairing, or with knock a knock, from a

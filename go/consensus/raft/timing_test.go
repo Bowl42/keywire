@@ -3,7 +3,7 @@ package raft
 import (
 	"testing"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // A member reached only through a relay calls an election 6–10 s after

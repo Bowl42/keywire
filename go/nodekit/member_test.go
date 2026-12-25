@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // joinMember has a device join h as a member, answered yes.

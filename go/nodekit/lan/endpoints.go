@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // MaxEndpointAddrs bounds the addresses Endpoints takes, and the URLs it

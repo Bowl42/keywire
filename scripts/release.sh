@@ -12,8 +12,8 @@
 #
 # Then, from a clean worktree of the tag, scripts/pack.sh builds the zlib
 # WebAssembly module (checked against its committed digest) and the
-# TypeScript packages, and packs @bowl42/keywire and
-# @bowl42/keywire-relay-cloudflare into release/VERSION/. Nothing built is
+# TypeScript packages, and packs @openvandra/keywire and
+# @openvandra/keywire-relay-cloudflare into release/VERSION/. Nothing built is
 # committed.
 #
 # It pushes and publishes nothing; it prints the commands that do. Pushing
@@ -45,8 +45,8 @@ for (const file of files) {
   writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`);
 }
 JS
-(cd go/state/sqlitestore && go mod edit -require="github.com/Bowl42/keywire/go@$version")
-(cd go/otel && go mod edit -require="github.com/Bowl42/keywire/go@$version")
+(cd go/state/sqlitestore && go mod edit -require="github.com/openvandra/keywire/go@$version")
+(cd go/otel && go mod edit -require="github.com/openvandra/keywire/go@$version")
 git add ts/packages/keywire/package.json ts/packages/relay-cloudflare/package.json go/state/sqlitestore/go.mod go/otel/go.mod
 git commit -q -m "chore(release): $version
 
@@ -70,5 +70,5 @@ echo "the $version tag, pushed on its own (GitHub fires no push event for more t
 echo "runs the release workflow, which publishes both packages to npm; if it did not run:"
 echo "  gh workflow run release.yml -f tag=$version"
 echo "or by hand:"
-echo "  npm publish --access public $out/bowl42-keywire-$v.tgz"
-echo "  npm publish --access public $out/bowl42-keywire-relay-cloudflare-$v.tgz"
+echo "  npm publish --access public $out/openvandra-keywire-$v.tgz"
+echo "  npm publish --access public $out/openvandra-keywire-relay-cloudflare-$v.tgz"

@@ -3,7 +3,7 @@ package roster
 import (
 	"bytes"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 type ownership struct {

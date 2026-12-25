@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/statepb"
-	"github.com/Bowl42/keywire/go/internal/stateshared"
-	"github.com/Bowl42/keywire/go/internal/statewire"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/statepb"
+	"github.com/openvandra/keywire/go/internal/stateshared"
+	"github.com/openvandra/keywire/go/internal/statewire"
 )
 
 // fakeFeed is a role feed a test drives, with the semantics of

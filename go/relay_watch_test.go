@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/nodekit"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/nodekit"
 )
 
 // relayedNode is a Node registering at a relay served over HTTP.

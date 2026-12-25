@@ -4,7 +4,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/mux"
 )
 
 // DiscoveryService is the service on which a Node gives a relay its

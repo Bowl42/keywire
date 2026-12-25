@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/stateshared"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/stateshared"
 )
 
 var errFeedEnded = errors.New("keywire: the role feed ended")

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 func TestGuestRosterDir(t *testing.T) {
