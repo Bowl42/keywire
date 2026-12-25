@@ -283,6 +283,10 @@ func mergeVectors(t *testing.T) mergeFile {
 	step(testNow, genesis, ab, tieA)
 	step(testNow, tieB)
 	step(testNow, tieA, tieB)
+	start("revoke-tie-lower-id-first")
+	step(testNow, genesis, ab, tieB)
+	step(testNow, tieA)
+	step(testNow, tieB)
 	start("revoke-at-greatest-seq")
 	greatest := payload(revokeKind, 0, phone)
 	greatest.Seq = MaxInteger

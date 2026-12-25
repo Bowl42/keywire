@@ -34,15 +34,29 @@
   with expired member records for one, still takes no revoke.
 - Of several revokes of one key, a roster now keeps the latest: the one with
   the highest `seq`, and at the same `seq` the one with the greater record
-  id. It kept the one with the lowest record id. This holds for a device's
-  own roster and for a Node's guest rosters, in Go and TypeScript. Stored
-  rosters stay as they are.
-  - A device keeps by the new rule once it runs this version. Update the
-    Nodes that admit guests of other Networks and the devices that push
-    their Network's revocations to them.
+  id. This holds for a device's own roster, in Go and TypeScript, and for a
+  Node's guest rosters, which only Go has. Stored rosters stay as they are.
+  - A roster kept the one with the lowest record id, which could be an older
+    one. A revocation could then end early, with the older revoke, and the
+    revoked key be admitted again until its member record expired. Now a
+    revoke holds for its full 60 days, whatever other revokes the key has.
+  - Update every device that accepts connections, the owner devices that sync
+    the roster, the Nodes that admit guests of other Networks, and the
+    devices that push their Network's revocations to them. Until all of them
+    are updated, one of an earlier version may still admit a revoked key
+    again before its member record expires.
+  - Updating does not bring back a revoke that a device has already dropped.
+    It comes back by sync from a device that still holds it; if none does,
+    revoke the key again.
   - A device of an earlier version may keep another revoke of a key than one
     of this version. Every sync between the two then sends the records of
     those revokes' signers again, which changes neither roster.
+  - In a Network whose genesis owner is retired, with devices of 0.8.0 or
+    earlier, of 0.9.0 to 0.10.0 and of this version online together, those of
+    0.9.0 to 0.10.0 may take and drop a revoke over and over, syncing and
+    storing the roster each time, for up to about 38 days. Update the earlier
+    devices soon: it ends once either of the two earlier groups is updated
+    (roster.md).
 
 ## 0.10.0
 

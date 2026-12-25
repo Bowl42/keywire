@@ -911,10 +911,27 @@ revokes, the one of the lowest record id. Between it and a later one, the
 digests of the signers of two revokes of one key may never match while both
 revokes are held: every exchange sends those signers' records again, which
 likewise changes neither roster. Where the earlier device drops a revoke
-that the later one holds, the next exchange gives it back. Between several
-earlier devices whose clocks differ, one may take and drop a revoke in turn
-while a member record of its key reaches the end of its retention, for no
-longer than the clocks differ; the later devices hold theirs throughout.
+that the later one holds, the next exchange gives it back.
+
+*Informative:* among earlier devices, one may take and drop a revoke in turn,
+each time opening further exchanges and storing its roster. The later devices
+hold theirs throughout, and never admit the revoked key. It happens in two
+cases:
+
+- The clocks of the earlier devices differ, and a member record of the key,
+  or the older of its revokes, reaches the end of its retention. It lasts no
+  longer than the clocks differ.
+- The genesis owner is retired, and devices of three kinds are online
+  together: version 0.8.0 or earlier, which refuses genesis-retires; 0.9.0 to
+  0.10.0; and later. The first keeps a member record of the key signed by the
+  genesis owner, and with it an older revoke of the key past its 60 days. The
+  second drops that member record, takes the older revoke in place of the
+  latest for its lower record id, drops it as expired, and takes the latest
+  again from the third. It ends when the first drops the member record, at
+  the latest 38 days after the `seq` of the last such record it takes: a
+  lifetime of 31 days and a retention of 7. It ends at once when the devices
+  of either earlier kind are updated, which should be done soon. Any two of
+  the three kinds come to rest.
 
 When a device opens an exchange (informative but expected by peers):
 
