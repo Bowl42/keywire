@@ -52,7 +52,9 @@ func retain(records []*record, g ownership, now time.Time) []*record {
 			k.subject = [32]byte(r.p.SubjectSigningKey)
 		}
 		old := best[k]
-		lowest := kind == wirepb.RecordKind_RECORD_KIND_REVOKE || kind == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE
+		// Any owner-remove of a key does, as none is ever dropped by age. A
+		// revoke is, counted from its seq: the latest is kept.
+		lowest := kind == wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE
 		if old == nil || lowest && bytes.Compare(r.id[:], old.id[:]) < 0 || !lowest && higher(r, old, kind == wirepb.RecordKind_RECORD_KIND_MEMBER) {
 			best[k] = r
 		}

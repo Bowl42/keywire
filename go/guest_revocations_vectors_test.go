@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"slices"
 	"testing"
 	"time"
 
@@ -79,6 +80,13 @@ func (v *revocationVectorNet) member(by Signer, key Key, now time.Time) []byte {
 
 func (v *revocationVectorNet) revoke(by Signer, key Key) []byte {
 	return v.sign(by, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_REVOKE, SubjectNoiseKey: key[:]})
+}
+
+// olderRevoke is a revoke of key with a seq as low as there is, from 1 up,
+// whose record id is lower than than's.
+func (v *revocationVectorNet) olderRevoke(by Signer, key Key, than []byte) []byte {
+	v.t.Helper()
+	return lowerRevoke(v.t, by, v.id, v.domain, key, than)
 }
 
 func (v *revocationVectorNet) remove(by Signer, owner Signer) []byte {
@@ -224,6 +232,11 @@ func TestRevocationVectors(t *testing.T) {
 	addMerge("the genesis retiring itself", base, msg(retirement(n.genesis)), false, "genesis", true)
 	// Its removals still count, as every owner's do.
 	addMerge("the retired genesis removing the device's owner", [][]byte{genesis, addSecond, retire}, msg(n.remove(n.genesis, second)), true, "", false)
+	// The latest revoke of a key is kept: an older one of a lower record id,
+	// dropped at once by its age, does not take its place.
+	revokeDevice := n.revoke(n.genesis, device)
+	addMerge("an older revoke of the revoked device", append(slices.Clone(base), revokeDevice), msg(n.olderRevoke(second, device, revokeDevice)), true, "", false)
+	addMerge("an older revoke of the revoked device by a removed owner", append(slices.Clone(base), addThird, removeThird, revokeDevice), msg(n.olderRevoke(third, device, revokeDevice)), true, "", false)
 	for _, v := range vectors.Merges {
 		accepted, code, admitted := judgeRevocationVector(t, v)
 		if accepted != v.Accepted || code != v.Code || admitted != v.Admitted {

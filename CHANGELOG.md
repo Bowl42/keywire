@@ -32,6 +32,17 @@
   merged before the rest, so that members or services past the limit of 256
   no longer hold a revoke off. A roster already filled to its 2048 records,
   with expired member records for one, still takes no revoke.
+- Of several revokes of one key, a roster now keeps the latest: the one with
+  the highest `seq`, and at the same `seq` the one with the greater record
+  id. It kept the one with the lowest record id. This holds for a device's
+  own roster and for a Node's guest rosters, in Go and TypeScript. Stored
+  rosters stay as they are.
+  - A device keeps by the new rule once it runs this version. Update the
+    Nodes that admit guests of other Networks and the devices that push
+    their Network's revocations to them.
+  - A device of an earlier version may keep another revoke of a key than one
+    of this version. Every sync between the two then sends the records of
+    those revokes' signers again, which changes neither roster.
 
 ## 0.10.0
 

@@ -370,10 +370,11 @@ is ever merged into it: a guest's credentials and a statement's proof are
 merged into a **copy**, used once and dropped.
 
 - **Revokes are permanent.** No record undoes a revoke: it bars its Noise
-  key, and retention keeps the lowest revoke per key (roster.md,
-  Retention). A guest roster holds no member record, so the 60-day rule
-  drops an unreferenced revoke 60 days after its `seq`: the same rule as
-  `N`'s own roster, and no weaker than inside `N`. There too a revoke that
+  key, and retention keeps the highest revoke per key, so no other revoke
+  of the key shortens that (roster.md, Retention). A guest roster holds no
+  member record, so the 60-day rule drops an unreferenced revoke 60 days
+  after its `seq`: the same rule as `N`'s own roster, and no weaker than
+  inside `N`. There too a revoke that
   no retained member or owner-add names is dropped 60 days after its
   `seq`, and a member record for that key signed later admits the key
   there as well. By then every member record `N` signed before the revoke
@@ -669,7 +670,9 @@ pushes nothing.
   retired genesis owner: a set with a genesis-retire after the
   owner-removes, a genesis-retire taken before its pinned owner-add in
   one batch, one signed by the genesis key refused, and the retired
-  genesis owner's owner-remove still counting.
+  genesis owner's owner-remove still counting; and an older revoke of a
+  revoked key, also one signed by an owner since removed, which leaves the
+  key refused.
 - Go: a guest whose Network retired its genesis owner pushes the
   genesis-retire to a Node stating feature bit 2, and the set without it
   otherwise, which the Node takes whole.

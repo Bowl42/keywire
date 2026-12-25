@@ -291,8 +291,8 @@ Relays and guest admission check member and service expiry with no grace
 
 After each merge a device keeps only:
 
-- one record per key, the highest of each group except revoke and
-  owner-remove, which keep the **lowest** record id:
+- one record per key, the highest of each group except owner-remove, which
+  keeps the **lowest** record id:
 
   | kind | key |
   |---|---|
@@ -329,6 +329,12 @@ Node away for that long could bring a revoked key back. This holds where
 clocks do: a record signed with a `seq` far ahead lives that much longer,
 and an owner away for more than 60 days, that knows of no revoke, can grant
 the key anew when it is back.
+
+All revokes of a key bar it alike, but they are dropped by age, counted from
+`seq`: the one kept MUST be the highest. A revoke then never bars its key
+for less time because the device received another of that key, whatever
+that one's `seq`, record id or signer, and whichever came first. An
+owner-remove is never dropped, so any one of a key's does.
 
 A Node's guest rosters (guest.md), which hold only revokes, owner-adds,
 owner-removes and genesis-retires of another Network, are retained by exactly these
@@ -899,6 +905,16 @@ changes nothing and so triggers no further exchange.
 its records did would hang on their order, and the one that matters could
 still be left out: only room for it helps. It would also let a peer make a
 device merge, and verify, the same records thousands of times.
+
+*Informative:* a device of version 0.10.0 or earlier keeps, of a key's
+revokes, the one of the lowest record id. Between it and a later one, the
+digests of the signers of two revokes of one key may never match while both
+revokes are held: every exchange sends those signers' records again, which
+likewise changes neither roster. Where the earlier device drops a revoke
+that the later one holds, the next exchange gives it back. Between several
+earlier devices whose clocks differ, one may take and drop a revoke in turn
+while a member record of its key reaches the end of its retention, for no
+longer than the clocks differ; the later devices hold theirs throughout.
 
 When a device opens an exchange (informative but expected by peers):
 

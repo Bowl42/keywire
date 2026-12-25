@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	kw "github.com/Bowl42/keywire/go"
@@ -43,6 +44,9 @@ func main() {
 	roster, err := kw.OpenRoster(init.Network, kw.MemoryRosterStore(), time.Now)
 	must(err)
 	_, err = roster.Apply(init.Records)
+	must(err)
+	var changes atomic.Int64
+	_, err = roster.Watch(func() { changes.Add(1) })
 	must(err)
 	ext := kw.Extension{Service: 16, Guests: true, Serve: func(_ *kw.Conn, st *kw.Stream) { defer func() { _ = st.Close() }(); _, _ = io.Copy(st, st) }}
 	n, err := kw.New(kw.Config{App: "relay-interop", Network: init.Network, Keypair: init.Keypair, Signer: kw.NewSigner(init.Seed), Roster: roster, Relays: func() []string { return init.Relays }, Guests: guests{}, AnonymousGuestsOnly: true, Extensions: []kw.Extension{ext}, Passive: true})
@@ -85,6 +89,8 @@ func main() {
 				}
 				_ = c.Close()
 			}
+		case "apply":
+			_, result = roster.Apply(cmd.Records)
 		case "load":
 			_, result = nodekit.OpenRelays(nodekit.RelayFile(cmd.URL))
 		case "share":
@@ -96,7 +102,11 @@ func main() {
 		response := struct {
 			Error string
 			Token []byte
-		}{Token: token}
+			// Records are what the roster holds now, Changes how often it has
+			// changed since the peer was ready.
+			Records [][]byte
+			Changes int64
+		}{Token: token, Records: roster.Records(), Changes: changes.Load()}
 		if result != nil {
 			response.Error = result.Error()
 		}
