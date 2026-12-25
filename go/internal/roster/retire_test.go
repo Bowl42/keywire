@@ -532,6 +532,19 @@ func TestSignGrants(t *testing.T) {
 			t.Errorf("above %d and %d: %d, %v", tc.last, tc.other, seq, ok)
 		}
 	}
+	// Where the signer's seqs run out, the owners are added again first:
+	// what they signed was not copied, and counts only with them.
+	remove, again := payload(removeKind, 0, f.c), payload(addKind, 0, f.c)
+	remove.Seq, again.Seq = 0, 0
+	envs, _, err = SignGrants(f.b.priv, f.network, []*wirepb.RecordPayload{member, again, remove}, MaxInteger-2, testNow)
+	if err != nil || len(envs) != 2 {
+		t.Fatalf("%d records at the greatest seqs: %v", len(envs), err)
+	}
+	for i, want := range []wirepb.RecordKind{removeKind, addKind} {
+		if r, err := parse(envs[i], f.network); err != nil || r.p.Kind != want {
+			t.Fatalf("record %d at the greatest seqs: %v", i, err)
+		}
+	}
 	// What the batch exists for fails it.
 	if _, _, err := SignGrants(f.b.priv, f.network, []*wirepb.RecordPayload{retirement}, MaxInteger, testNow); codeOf(err) != CodeRange {
 		t.Fatalf("a genesis-retire past the greatest seq: %v", err)

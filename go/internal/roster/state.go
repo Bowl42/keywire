@@ -171,12 +171,12 @@ func (s *State) Node(noiseKey [32]byte, now time.Time) (Node, bool) {
 	return Node{SigningKey: [32]byte(p.SubjectSigningKey), NodeID: [NodeIDSize]byte(p.NodeId), Rank: Rank{Seq: p.Seq, ID: a.record.id}, ExpiresMs: a.expires}, true
 }
 
-// ServiceSeq is the highest seq of the held service records of signing, 0
-// for none: a new one counts only above it, whoever signed the others.
+// ServiceSeq is the highest seq of the service records of signing the active
+// owners signed, 0 for none: a new one counts only above it.
 func (s *State) ServiceSeq(signing [32]byte) uint64 {
 	var seq uint64
 	for _, r := range s.records {
-		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_SERVICE && [32]byte(r.p.SubjectSigningKey) == signing {
+		if r.p.Kind == wirepb.RecordKind_RECORD_KIND_SERVICE && s.graph.active[r.signer] && [32]byte(r.p.SubjectSigningKey) == signing {
 			seq = max(seq, r.p.Seq)
 		}
 	}

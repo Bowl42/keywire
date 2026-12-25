@@ -155,6 +155,27 @@ func TestGrantOverHostileSeq(t *testing.T) {
 	}
 }
 
+// TestGrantOverInactiveOwner: a service record far ahead of an owner whose
+// chain was cut, no longer active, does not hold off a grant.
+func TestGrantOverInactiveOwner(t *testing.T) {
+	r, a, _ := genesisTestRoster(t)
+	b, c := NewSigner([32]byte{2}), NewSigner([32]byte{3})
+	grantTest(t, r, a, Grant{Kind: GrantOwnerAdd, Noise: Key{2}, Signing: b.Public(), Name: "Beta"})
+	grantTest(t, r, b, Grant{Kind: GrantOwnerAdd, Noise: Key{3}, Signing: c.Public(), Name: "Gamma"})
+	signing, node := serviceTestSigner.Public(), NodeID{4}
+	signRaw(t, r, c, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_SERVICE, Seq: roster.MaxInteger - 1, SubjectNoiseKey: keyBytes(Key{4}), SubjectSigningKey: signing[:], NodeId: node[:],
+		Name: "Files", App: "example.files", ExpiresMs: roster.MaxInteger})
+	g := Grant{Kind: GrantService, Noise: Key{5}, Signing: signing, Name: "Files", App: "example.files", Expires: rosterNow.Add(time.Hour)}
+	if err := r.Grant(a, g); err == nil {
+		t.Fatal("granted over a record at the greatest seq")
+	}
+	grantTest(t, r, a, Grant{Kind: GrantOwnerRemove, Signing: b.Public()})
+	grantTest(t, r, a, g)
+	if role, _, ok := r.Admit(Key{5}); !ok || role != RoleService {
+		t.Fatal("the service is not admitted")
+	}
+}
+
 // TestReplacedServiceKeyDials: the holder of a service's replaced key cannot
 // bring its old record back in a handshake once the later one has lapsed.
 func TestReplacedServiceKeyDials(t *testing.T) {

@@ -145,6 +145,69 @@ func TestRosterSyncPastLimits(t *testing.T) {
 	}
 }
 
+// TestRosterSyncRevokesPastLimits: a revoke and an owner-remove that come
+// among records that pass a limit, of services or of owners, in one batch
+// with them, are taken all the same.
+func TestRosterSyncRevokesPastLimits(t *testing.T) {
+	seq := uint64(rosterNow.UnixMilli())
+	id := func(kind byte, i int) [32]byte { return [32]byte{kind, byte(i >> 8), byte(i), 1} }
+	service := func(i int) *wirepb.RecordPayload {
+		noise, signing, node := id(3, 0), NewSigner(id(4, i)).Public(), id(5, i)
+		return &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_SERVICE, SubjectNoiseKey: noise[:], SubjectSigningKey: signing[:], NodeId: node[:16], Name: "Files", App: "example.files", ExpiresMs: seq + 1000}
+	}
+	owner := func(i int) *wirepb.RecordPayload {
+		noise, signing, node := id(6, i), NewSigner(id(7, i)).Public(), id(8, i)
+		return &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_OWNER_ADD, SubjectNoiseKey: noise[:], SubjectSigningKey: signing[:], NodeId: node[:16], Name: "Node"}
+	}
+	for name, tc := range map[string]struct {
+		flood func(int) *wirepb.RecordPayload
+		held  int
+	}{
+		"services": {service, roster.MaxServiceRecords},
+		"owners":   {owner, 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, chain, member := syncApplyFixture(t, 2)
+			thief := NewSigner([32]byte{43})
+			sign := func(s Signer, p *wirepb.RecordPayload) []byte {
+				p.Seq = seq
+				env, err := roster.Sign(s.private, [32]byte(testNetwork), p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return env
+			}
+			target := openTestRoster(t, testNetwork, MemoryRosterStore())
+			full := slices.Clone(chain)
+			for i := range tc.held {
+				full = append(full, sign(thief, tc.flood(i)))
+			}
+			if err := target.applySyncRecords(full); err != nil {
+				t.Fatal(err)
+			}
+			if len(target.Records()) != len(full) {
+				t.Fatalf("%d records are held, want %d", len(target.Records()), len(full))
+			}
+			var records [][]byte
+			for i := range 20 {
+				records = append(records, sign(thief, tc.flood(tc.held+i)))
+			}
+			gone := NewSigner([32]byte{44}).Public()
+			remove := sign(testSigner, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE, SubjectSigningKey: gone[:]})
+			records = append(records, sign(testSigner, &wirepb.RecordPayload{Kind: wirepb.RecordKind_RECORD_KIND_REVOKE, SubjectNoiseKey: member[:]}), remove)
+			if err := target.applySyncRecords(records); err != nil {
+				t.Fatal(err)
+			}
+			if !target.state.Revoked([32]byte(member)) {
+				t.Error("the revoke was not taken")
+			}
+			if !slices.ContainsFunc(target.Records(), func(env []byte) bool { return bytes.Equal(env, remove) }) {
+				t.Error("the owner-remove was not taken")
+			}
+		})
+	}
+}
+
 func TestRosterSyncApplySaveFailure(t *testing.T) {
 	_, chain, _ := syncApplyFixture(t, 2)
 	records := make([][]byte, roster.MaxBatch)

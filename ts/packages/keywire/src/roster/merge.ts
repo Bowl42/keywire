@@ -5,6 +5,7 @@ import { type Projection, rebuild } from "./admission.ts";
 import { networkID, parse, type Record } from "./envelope.ts";
 import { fail, RosterError } from "./errors.ts";
 import {
+  envelopeHeaderSize,
   maxEnvelopeSize,
   maxMembers,
   maxOwners,
@@ -18,7 +19,37 @@ import {
 import { dropped, fresh } from "./order.ts";
 import { discover } from "./ownership.ts";
 import { retain } from "./retain.ts";
+import { scan } from "./scan.ts";
 import type { ApplyResult } from "./types.ts";
+
+// mergeOrder parts envs, which do not fit together, into those to merge one
+// after the other: owner-adds, then owner-removes and genesis-retires, then
+// revokes, and last the rest, what cannot be read included. So nothing else
+// that passes a limit holds off a record that takes a key away (Go:
+// MergeOrder).
+export function mergeOrder(envs: Uint8Array[]): Uint8Array[][] {
+  const parts: Uint8Array[][] = [[], [], [], []];
+  for (const env of envs) parts[mergePart(env)]!.push(env);
+  return parts;
+}
+
+function mergePart(env: Uint8Array): number {
+  if (env.length < minEnvelopeSize || env.length > maxEnvelopeSize) return 3;
+  try {
+    switch (scan(env.subarray(envelopeHeaderSize)).kind) {
+      case RecordKind.OWNER_ADD:
+        return 0;
+      case RecordKind.OWNER_REMOVE:
+      case RecordKind.GENESIS_RETIRE:
+        return 1;
+      case RecordKind.REVOKE:
+        return 2;
+    }
+  } catch (err) {
+    if (!(err instanceof RosterError)) throw err;
+  }
+  return 3;
+}
 
 export function merge(
   records: Record[],

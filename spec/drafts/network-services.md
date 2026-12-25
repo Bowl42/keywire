@@ -184,10 +184,24 @@ the records of three owners. That holds now, whatever one owner's key signs
 for services. What members take is not bounded apart: expired member records,
 kept 7 days, and those several owners signed count toward the records alone,
 so one stolen owner's key can still fill the roster with them and hold off a
-revoke, though not its own removal, which drops them. Bounding them could
-refuse a roster stored today, so it comes with the raised bounds. A test
-fills a roster to each bound with one owner's key and then removes that
-owner.
+revoke. Its own removal drops the members it signed itself, but does not
+always fit either:
+
+- *Records its removal keeps.* The key adds an owner, and that one's key
+  fills the roster with expired member records. The removal signs an
+  owner-remove and the owner-add of the owner added, and drops too little.
+  Removing that owner first makes the room.
+- *Records nothing drops.* An owner-remove never expires, is kept once its
+  signer is removed, and has no bound of its own. The key signs one for each
+  of some 2000 made-up signing keys, and from then on no revoke, removal or
+  retirement fits. There is no way round it: the Network is lost.
+
+Bounding members apart could refuse a roster stored today, so it comes with
+the raised bounds. So do a bound on owner-removes that name a key never an
+owner, and room kept for revokes and for removals of owners. They cannot
+just be dropped, as the owner-add they answer may come later. A test fills a
+roster to each bound with one owner's key, and in both of these ways, up to
+the last record, and then revokes a key and removes that owner.
 
 A roster summary lists at most 32 signers, which stays: records signed by
 owners are summarised as now. Node records signed by services are

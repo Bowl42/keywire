@@ -69,18 +69,56 @@ test("takes the batches that fit where all records together pass a limit", () =>
   expect(target.revoked(bytes(50))).toBe(true);
 });
 
-test("services leave room for revokes and an owner's removal", () => {
-  const service = (i: number) =>
-    record(network, seeds[1], {
-      kind: RecordKind.SERVICE,
-      subjectSigningKey: ed25519.getPublicKey(id(44, i)),
-      // One Noise key for them all: none but the highest is admitted.
-      subjectNoiseKey: bytes(45),
-      nodeId: id(43, i, 16),
-      expiresMs: BigInt(now + 60_000),
-      name: "Files",
-      app: "example.files",
+const service = (i: number) =>
+  record(network, seeds[1], {
+    kind: RecordKind.SERVICE,
+    subjectSigningKey: ed25519.getPublicKey(id(44, i)),
+    // One Noise key for them all: none but the highest is admitted.
+    subjectNoiseKey: bytes(45),
+    nodeId: id(43, i, 16),
+    expiresMs: BigInt(now + 60_000),
+    name: "Files",
+    app: "example.files",
+  });
+const added = (i: number) =>
+  record(network, seeds[1], {
+    kind: RecordKind.OWNER_ADD,
+    subjectSigningKey: ed25519.getPublicKey(id(47, i)),
+    subjectNoiseKey: id(48, i),
+    nodeId: id(49, i, 16),
+    name: "Node",
+  });
+
+test.each([
+  ["services", service, maxServiceRecords],
+  ["owners", added, 20],
+] as const)(
+  "takes a revoke and an owner-remove among %s past a limit",
+  (_, flood, held) => {
+    const full = Array.from({ length: held }, (_, i) => flood(i));
+    const target = Roster.open(network, [owner(0), owner(1), ...full], now);
+    const told = vi.fn(() => {
+      expect(target.revoked(bytes(46))).toBe(true);
     });
+    target.watch(told);
+    const revoke = record(network, seeds[0], {
+      kind: RecordKind.REVOKE,
+      subjectNoiseKey: bytes(46),
+    });
+    const removal = record(network, seeds[0], {
+      kind: RecordKind.OWNER_REMOVE,
+      subjectSigningKey: ed25519.getPublicKey(id(50, 0)),
+    });
+    const more = Array.from({ length: 20 }, (_, i) => flood(held + i));
+    expect(applyRecords(target, [...more, revoke, removal], now)).toBe(true);
+    expect(target.revoked(bytes(46))).toBe(true);
+    expect(target.records()).toContainEqual(removal);
+    expect(told).toHaveBeenCalledOnce();
+  },
+  60_000,
+);
+
+test("services leave room for revokes and an owner's removal", () => {
   const full = Array.from({ length: maxServiceRecords }, (_, i) => service(i));
   const target = Roster.open(network, [owner(0), owner(1), ...full], now);
   const [more] = target.apply([service(maxServiceRecords)], now).results;

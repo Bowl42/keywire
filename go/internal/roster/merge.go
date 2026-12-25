@@ -20,6 +20,31 @@ func (s *State) ApplyWhole(envs [][]byte, now time.Time) (Result, error) {
 	return s.apply(envs, now, MaxRecords, nil)
 }
 
+// MergeOrder parts envs, which do not fit together, into those to merge one
+// after the other: owner-adds, then owner-removes and genesis-retires, then
+// revokes, and last the rest, what cannot be read included. So nothing else
+// that passes a limit holds off a record that takes a key away.
+func MergeOrder(envs [][]byte) [4][][]byte {
+	var parts [4][][]byte
+	for _, env := range envs {
+		part := 3
+		if len(env) >= MinEnvelopeSize && len(env) <= MaxEnvelopeSize {
+			if p, err := scan(env[EnvelopeHeaderSize:]); err == nil {
+				switch p.Kind {
+				case wirepb.RecordKind_RECORD_KIND_OWNER_ADD:
+					part = 0
+				case wirepb.RecordKind_RECORD_KIND_OWNER_REMOVE, wirepb.RecordKind_RECORD_KIND_GENESIS_RETIRE:
+					part = 1
+				case wirepb.RecordKind_RECORD_KIND_REVOKE:
+					part = 2
+				}
+			}
+		}
+		parts[part] = append(parts[part], env)
+	}
+	return parts
+}
+
 // ApplyRevocations is Apply for a guest roster: a record of any kind but
 // revoke, owner-add, owner-remove and genesis-retire is rejected CodeKind.
 func (s *State) ApplyRevocations(envs [][]byte, now time.Time) (Result, error) {

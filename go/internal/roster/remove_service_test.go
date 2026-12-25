@@ -77,6 +77,20 @@ func TestRemovalOverHostileSeq(t *testing.T) {
 	}
 }
 
+// TestRemovalSkipsServicesPastRetention: a service record retention drops
+// with the next merge is not carried over by a removal.
+func TestRemovalSkipsServicesPastRetention(t *testing.T) {
+	s, a, network, _ := newGenesis(t)
+	b := device("node-b")
+	applyOK(t, s, testNow, signed(t, a, network, payload(addKind, 1, b)), signed(t, b, network, payload(serviceKind, 0, device("files-1"))))
+	kept := testNow.Add(MaxServiceLifetime + MemberRetention)
+	for at, want := range map[time.Time]int{kept: 1, kept.Add(time.Millisecond): 0} {
+		if grants, err := s.RemovalGrants(a.pub, b.pub, at); err != nil || len(grants) != want {
+			t.Errorf("%v after its seq %d grants, want %d: %v", at.Sub(testNow), len(grants), want, err)
+		}
+	}
+}
+
 // fullServices are service records of target, and of the owners before it,
 // with node records of the services: as many as a roster holds.
 func fullServices(t *testing.T, network [32]byte, owners ...identity) [][]byte {

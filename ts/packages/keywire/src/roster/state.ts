@@ -29,6 +29,8 @@ export class Roster {
   private held: Record[] = [];
   private projection: Projection = rebuild([]);
   readonly #watchers = new Set<{ f: () => void }>();
+  // While together runs, whether a change is still to be told of.
+  #untold: { changed: boolean } | undefined;
 
   private constructor(
     private readonly network: Uint8Array,
@@ -79,16 +81,37 @@ export class Roster {
       this.held = next.records;
       this.projection = next.projection;
     }
-    if (result.changed) {
-      for (const w of [...this.#watchers]) {
-        try {
-          w.f();
-        } catch {
-          // A watcher's failure is its own: the others are still told.
-        }
+    if (result.changed) this.#changed();
+    return result;
+  }
+
+  #changed(): void {
+    if (this.#untold) {
+      this.#untold.changed = true;
+      return;
+    }
+    for (const w of [...this.#watchers]) {
+      try {
+        w.f();
+      } catch {
+        // A watcher's failure is its own: the others are still told.
       }
     }
-    return result;
+  }
+
+  // together runs f, which applies several times, and tells the watchers
+  // once after it if any changed the records, which it reports: none sees a
+  // roster with an owner removed and its grants not carried over yet.
+  together(f: () => void): boolean {
+    const untold = { changed: false };
+    this.#untold = untold;
+    try {
+      f();
+    } finally {
+      this.#untold = undefined;
+      if (untold.changed) this.#changed();
+    }
+    return untold.changed;
   }
 
   // watch calls f after each apply that changes the retained records,

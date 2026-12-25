@@ -399,8 +399,11 @@ it added a retained record; and whether the retained set changed.
 
 - `seq = max(last_own_seq + 1, now_ms)`, where `last_own_seq` is the
   highest seq the signer has used or holds. For a network record, the
-  highest seq of *any* signer is used instead, so the newest name wins; for
-  a service record, that of any record of its signing key is used too.
+  highest seq of the network records of every active owner is used too, so
+  the newest name wins; for a service record, that of the service records
+  active owners signed for its signing key. No other record matters: a
+  removed owner's owner-adds, owner-removes and revokes are kept, and one at
+  the greatest seq would hold off every new name for good.
 - An owner MUST NOT follow a seq another key signed that is **8 days** or
   more ahead of its clock, unless its own is past it: it would spend the seqs
   it has left, up to 2^53 - 1, after which it can sign no revoke. It refuses
@@ -411,8 +414,11 @@ it added a retained record; and whether the retained set changed.
 - The payload is encoded canonically (deterministic protobuf satisfies the
   rules above) and must itself pass them.
 - *Informative:* when one owner removes another, it signs the owner-remove,
-  then re-signs, with its own key, every admitted member and owner-add whose
-  only chain runs through the removed owner; all go in one merge.
+  then re-signs, with its own key, the owner-add of every other owner whose
+  only chain runs through the removed owner, and then every admitted member
+  whose record the removed owner itself signed; all go in one merge. What an
+  owner added again so signed goes on counting as it is, and is not
+  re-signed: a copy beside each of its records could pass the limits.
   An owner cannot remove itself; once the genesis owner is retired, nor
   the last owner left. Each re-signed record takes the signer's next seq,
   and a member its old `expires_ms` cut to that seq plus 31 days. Those that
@@ -420,14 +426,19 @@ it added a retained record; and whether the retained set changed.
   last, the lowest first. A re-signed record that cannot be signed so (its
   seq would pass 2^53 - 1, or follow one 8 days ahead) is left out rather
   than failing the removal, so no record another key chose the seq or expiry
-  of holds a removal off, or spends the signer's seqs. (Go: `SignGrants`.)
+  of holds a removal off, or spends the signer's seqs. An owner-add follows
+  no other record's seq, so it is left out only where the signer itself has
+  used all but the last few seqs, and then every member and service after it
+  is too: that owner, with all it granted, is one no more until another owner
+  adds it. (Go: `SignGrants`.)
 - With an owner-remove or a genesis-retire, an owner MUST re-sign the
-  highest record of each service that the owner going signed, whether or not
-  it admits anything: also one whose key is revoked, that has expired or is
-  in conflict. The copy keeps its fields, `expires_ms` cut to its seq plus
-  45 days, and its `seq` is above that of every service record the owners
-  left signed for that signing key or that Noise key. Without it, a lower
-  record of another owner would count again, and let back in the Noise key it
+  highest record of each service that the owner going signed itself, whether
+  or not it admits anything: also one whose key is revoked, that has expired
+  or is in conflict, but not one past its retention. The copy keeps its
+  fields, `expires_ms` cut to its seq plus 45 days, and its `seq` is above
+  that of every service record the owners left, those added again included,
+  signed for that signing key or that Noise key. Without it, a lower record
+  of another owner would count again, and let back in the Noise key it
   replaced. Only a copy whose seq the rule above forbids is left out: the
   record of the owner left that signed so far ahead then counts.
 - Where another service, by a higher record, holds the Noise key of the
@@ -812,10 +823,15 @@ of the 64 differs from the peer's, an absent field counting as all zero.
 The records received are merged together: an owner's removal comes with a
 copy of each grant carried over, and they may fit only as the removal drops
 the grants themselves. If that passes a limit, they are merged in batches of
-512, and the inputs rejected in the first pass once more (their signer's
-owner-add may have come in a later batch). The exchange is bounded by
-**10 s**; on any error or timeout a side resets the stream with code 0. A device runs at most **2** exchanges per
-connection; it resets further incoming sync streams with code 0.
+512, each of one part only: the owner-adds first, then the owner-removes and
+genesis-retires, then the revokes, and last the rest, so that no other record
+past a limit holds off one that takes a key away. The inputs rejected in the
+first pass are merged once more in the same order (their signer's owner-add
+may have come in a later batch, or an owner-remove made room). The
+application is told of the roster once, after all of them. The exchange is
+bounded by **10 s**; on any error or timeout a side resets the stream with
+code 0. A device runs at most **2** exchanges per connection; it resets
+further incoming sync streams with code 0.
 
 *Informative:* between a device that reads genesis-retires and one that
 does not, the digests of the genesis signer and of each genesis-retire's

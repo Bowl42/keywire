@@ -125,12 +125,10 @@ func (r *Roster) Grant(s Signer, g Grant) error {
 	var other uint64
 	switch g.Kind {
 	case GrantNetwork:
-		// A rename must supersede the name learned from any other owner.
-		for _, d := range r.state.Digests() {
-			other = max(other, d.MaxSeq)
-		}
+		// A rename must supersede the name any other active owner signed.
+		other = r.state.NetworkSeq()
 	case GrantService:
-		// So must a service record those any other owner signed.
+		// So must a service record those of its signing key.
 		other = r.state.ServiceSeq(g.Signing)
 	}
 	seq, ok := roster.SeqAbove(last, other, uint64(max(0, r.now().UnixMilli())))
