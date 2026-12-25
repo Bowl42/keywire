@@ -38,7 +38,7 @@
   "devDependencies": {
     "@bowl42/keywire": "workspace:*",
     "@types/node": "^26.6.12",
-    "typescript": "^7.0.2",
-    "wrangler": "^4.173.0"
+    "typescript": "^7.1.2",
+    "wrangler": "^4.176.2"
   }
 }
