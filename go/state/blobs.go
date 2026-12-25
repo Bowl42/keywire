@@ -10,8 +10,8 @@ import (
 	"os"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/statepb"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/statepb"
 )
 
 // Blobs are streamed in chunks of Limits.ChunkSize, each verified

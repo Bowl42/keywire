@@ -4,10 +4,10 @@ import (
 	"crypto/ed25519"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/guest"
-	"github.com/Bowl42/keywire/go/internal/roster"
-	"github.com/Bowl42/keywire/go/internal/strictpb"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/guest"
+	"github.com/openvandra/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/strictpb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // TokenKind is the kind of token a Node signs for guests.

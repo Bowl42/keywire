@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/observe"
 	api "go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"

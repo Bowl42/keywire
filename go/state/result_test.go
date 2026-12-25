@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/statewire"
+	"github.com/openvandra/keywire/go/internal/statewire"
 )
 
 // resultNode registers make, which writes its payload and answers a

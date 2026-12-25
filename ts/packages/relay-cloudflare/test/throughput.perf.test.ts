@@ -1,7 +1,7 @@
 // Prints the throughput of one stream relayed through local workerd to a Go
 // Node; run with `pnpm perf`.
-import { type Bytes, importKeypair } from "@bowl42/keywire";
-import { dialRelay, dialViaRelay } from "@bowl42/keywire/dial";
+import { type Bytes, importKeypair } from "@openvandra/keywire";
+import { dialRelay, dialViaRelay } from "@openvandra/keywire/dial";
 import { expect, inject, test } from "vitest";
 
 // INTEROP_APP is the application keywire-peer runs as.

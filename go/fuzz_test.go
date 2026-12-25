@@ -8,7 +8,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // A pairing request readPairRequest takes is the one marshalPairRequest

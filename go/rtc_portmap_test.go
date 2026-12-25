@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/portmap"
+	"github.com/openvandra/keywire/go/internal/portmap"
 )
 
 const testSDP = "v=0\r\n" +

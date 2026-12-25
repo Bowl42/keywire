@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 type device struct {

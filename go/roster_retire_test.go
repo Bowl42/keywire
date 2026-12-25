@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/roster"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/roster"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // signRaw signs p as s with the seq and expiry given, as a key used

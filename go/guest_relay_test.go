@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func guestRelayConnect(t *testing.T, r *Relay, f *guestFixture, build func([]byte) *wirepb.RelayHello, configs ...Config) (*Conn, *relaySession, error) {

@@ -8,8 +8,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/Bowl42/keywire/go/internal/strictpb"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/strictpb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // AcceptInvite redeems invite, with the private half of its invite key, on a

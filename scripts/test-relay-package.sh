@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a Worker outside the workspace from the relay-cloudflare package,
-# as an application would: it links @bowl42/keywire and @bowl42/keywire-relay-cloudflare,
+# as an application would: it links @openvandra/keywire and @openvandra/keywire-relay-cloudflare,
 # re-exports the Worker and its Durable Objects, checks its types against
 # the Workers runtime's own and bundles it. Needs the TypeScript packages
 # built: make build.
@@ -11,14 +11,14 @@ pkg="$root/ts/packages"
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 
-mkdir -p "$dir/src" "$dir/node_modules/@bowl42"
-ln -s "$pkg/keywire" "$dir/node_modules/@bowl42/keywire"
-ln -s "$pkg/relay-cloudflare" "$dir/node_modules/@bowl42/keywire-relay-cloudflare"
+mkdir -p "$dir/src" "$dir/node_modules/@openvandra"
+ln -s "$pkg/keywire" "$dir/node_modules/@openvandra/keywire"
+ln -s "$pkg/relay-cloudflare" "$dir/node_modules/@openvandra/keywire-relay-cloudflare"
 
 cat >"$dir/src/index.ts" <<'TS'
-import relay, { type Env } from "@bowl42/keywire-relay-cloudflare";
+import relay, { type Env } from "@openvandra/keywire-relay-cloudflare";
 
-export { DiscoveryDirectoryObject, RelayNetwork } from "@bowl42/keywire-relay-cloudflare";
+export { DiscoveryDirectoryObject, RelayNetwork } from "@openvandra/keywire-relay-cloudflare";
 
 export default {
   fetch(req: Request, env: Env): Promise<Response> {

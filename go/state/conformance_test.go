@@ -3,8 +3,8 @@ package state_test
 import (
 	"testing"
 
-	. "github.com/Bowl42/keywire/go/state"
-	"github.com/Bowl42/keywire/go/state/storetest"
+	. "github.com/openvandra/keywire/go/state"
+	"github.com/openvandra/keywire/go/state/storetest"
 )
 
 func TestMemStore(t *testing.T) {

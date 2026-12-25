@@ -1,6 +1,6 @@
 package roster
 
-import "github.com/Bowl42/keywire/go/internal/wirepb"
+import "github.com/openvandra/keywire/go/internal/wirepb"
 
 func (s *State) Pristine(signing, noise [32]byte) bool {
 	if s.network != NetworkID(signing, s.domain) {

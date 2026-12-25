@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/Bowl42/keywire/go/dialpolicy"
-	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 // Pair pairs this device with the device with static key remote at the

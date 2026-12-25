@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/internal/stateshared"
-	"github.com/Bowl42/keywire/go/observe"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/internal/stateshared"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // errTxEnded is a Tx used after its update returned.

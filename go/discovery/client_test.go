@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 func TestClientAgainstARelay(t *testing.T) {

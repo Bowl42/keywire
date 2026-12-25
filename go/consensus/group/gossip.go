@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // Kernel messages between members: the plugin's own, and the kernel's

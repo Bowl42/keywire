@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // Greeting is what the server writes on the stream it opens.

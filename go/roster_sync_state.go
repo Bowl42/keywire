@@ -3,7 +3,7 @@ package keywire
 import (
 	"bytes"
 
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func (r *Roster) summary() *wirepb.RosterSummary {

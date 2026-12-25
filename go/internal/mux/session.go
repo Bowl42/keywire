@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // Records is an ordered, reliable record channel. Session calls WriteRecord

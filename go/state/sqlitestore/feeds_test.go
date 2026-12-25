@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/state"
+	"github.com/openvandra/keywire/go/state"
 )
 
 // A feed counts as a collection and each entry as a row of its data's

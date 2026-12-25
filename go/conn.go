@@ -9,12 +9,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/compress"
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/noise"
-	"github.com/Bowl42/keywire/go/internal/wspath"
-	"github.com/Bowl42/keywire/go/observe"
 	"github.com/coder/websocket"
+	"github.com/openvandra/keywire/go/internal/compress"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // ResetError reports a stream aborted by either side.

@@ -11,10 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
-	"github.com/Bowl42/keywire/go/observe"
 	"github.com/coder/websocket"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 var connectionIDs atomic.Uint64

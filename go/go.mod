@@ -1,4 +1,4 @@
-module github.com/Bowl42/keywire/go
+module github.com/openvandra/keywire/go
 
 go 1.27.5
 

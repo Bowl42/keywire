@@ -7,7 +7,7 @@ import (
 	"math"
 	"sync/atomic"
 
-	"github.com/Bowl42/keywire/go/state"
+	"github.com/openvandra/keywire/go/state"
 )
 
 // maxVersion is the highest version the store assigns.

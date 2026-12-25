@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/Bowl42/keywire/go/internal/guest"
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
-	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/internal/guest"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 // The errors callers act on. Errors that add context wrap one of these, so

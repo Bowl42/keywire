@@ -6,10 +6,10 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/noise"
-	"github.com/Bowl42/keywire/go/observe"
-	"github.com/Bowl42/keywire/go/observe/observetest"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/observe"
+	"github.com/openvandra/keywire/go/observe/observetest"
 )
 
 type observationHandshakePath []byte

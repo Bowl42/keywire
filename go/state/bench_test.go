@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // BenchmarkLogStream measures tailing a log: one small entry per append,

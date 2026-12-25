@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/noise"
 )
 
 // These tests hold the guarantee revocation gives (spec/roster.md,

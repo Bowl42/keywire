@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // ErrMajorityReachable refuses a recovery while the group can still elect.

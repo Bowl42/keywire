@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // statementService is the extension service at which the main Node

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // burstPrefix, as the first data of a stream to the echo Node, asks for a

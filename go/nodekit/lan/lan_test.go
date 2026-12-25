@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
 	"github.com/hashicorp/mdns"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 const testService = "_kwtest._tcp"

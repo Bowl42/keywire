@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/state"
+	"github.com/openvandra/keywire/go/state"
 )
 
 // noOpenStmts fails t if any Update left a statement it prepared open.

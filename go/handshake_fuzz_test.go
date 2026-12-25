@@ -9,8 +9,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/Bowl42/keywire/go/internal/noise"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 // fuzzPipe is a framed stream between two ends, closed when the test ends.

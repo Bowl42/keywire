@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // A configuration that lists a member twice, gives one no known role, or

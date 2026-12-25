@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 func TestFormRaftIDRetriesDirectorySyncAfterRename(t *testing.T) {

@@ -1,8 +1,8 @@
 import { request } from "node:http";
-import { type Bytes, dialGuestRelay, importKeypair, type Stream } from "@bowl42/keywire";
-import { dialRelay, dialViaRelay } from "@bowl42/keywire/dial";
-import { nearby, reach } from "@bowl42/keywire/discovery";
-import { SUBPROTOCOL } from "@bowl42/keywire/relay-server";
+import { type Bytes, dialGuestRelay, importKeypair, type Stream } from "@openvandra/keywire";
+import { dialRelay, dialViaRelay } from "@openvandra/keywire/dial";
+import { nearby, reach } from "@openvandra/keywire/discovery";
+import { SUBPROTOCOL } from "@openvandra/keywire/relay-server";
 import * as legacy from "keywire-legacy";
 import { dialRelay as legacyRelay, dialViaRelay as legacyVia } from "keywire-legacy/dial";
 import { afterAll, expect, inject, test } from "vitest";

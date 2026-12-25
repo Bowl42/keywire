@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 // A device dials the Relay at a URL naming its Network; the Relay refuses

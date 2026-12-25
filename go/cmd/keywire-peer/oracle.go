@@ -11,7 +11,7 @@ import (
 	"io"
 	"log"
 
-	"github.com/Bowl42/keywire/go/internal/compress"
+	"github.com/openvandra/keywire/go/internal/compress"
 )
 
 // maxOracleInput bounds each input the oracle reads.

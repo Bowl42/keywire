@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package keywire.discovery.v1;
 
-option go_package = "github.com/Bowl42/keywire/go/internal/discoverypb";
+option go_package = "github.com/openvandra/keywire/go/internal/discoverypb";
 
 // Discovery is an optional relay module (spec/discovery.md). A registered
 // owner session opens service 6 on its relay session and writes one framed

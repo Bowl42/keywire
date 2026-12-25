@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // echo answers with its args reversed, refusing "no", failing "fail",

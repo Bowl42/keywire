@@ -8,7 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/wspath"
+	"github.com/openvandra/keywire/go/internal/wspath"
 )
 
 // Backoff from a relay at which another process registered this Node.

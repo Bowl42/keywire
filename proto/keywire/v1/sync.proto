@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package keywire.v1;
 
-option go_package = "github.com/Bowl42/keywire/go/internal/wirepb";
+option go_package = "github.com/openvandra/keywire/go/internal/wirepb";
 
 // Roster sync runs on a stream of service 1. Each message is a 4-byte
 // big-endian length and the message, at most 64 KiB. The opener sends its

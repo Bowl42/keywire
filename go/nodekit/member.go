@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // Member is a device an owner's grant admits to a Network, which signs

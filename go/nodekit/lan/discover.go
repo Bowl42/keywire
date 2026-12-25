@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
 	"github.com/hashicorp/mdns"
+	keywire "github.com/openvandra/keywire/go"
 )
 
 // MaxFound bounds the Nodes one Discover reports.

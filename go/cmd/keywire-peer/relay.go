@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Bowl42/keywire/go"
+	"github.com/openvandra/keywire/go"
 )
 
 // startRelay serves a Relay on loopback for clients to reach the forward

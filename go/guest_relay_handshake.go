@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 
-	"github.com/Bowl42/keywire/go/internal/noise"
-	"github.com/Bowl42/keywire/go/internal/wirepb"
+	"github.com/openvandra/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/wirepb"
 )
 
 func dialGuestRelayHandshake(ctx context.Context, path msgPath, cfg Config, network NetworkID, token *wirepb.Token, private ed25519.PrivateKey) (*noise.Handshake, error) {

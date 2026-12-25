@@ -11,8 +11,8 @@ import (
 	"net/netip"
 	"time"
 
-	keywire "github.com/Bowl42/keywire/go"
-	"github.com/Bowl42/keywire/go/dialpolicy"
+	keywire "github.com/openvandra/keywire/go"
+	"github.com/openvandra/keywire/go/dialpolicy"
 )
 
 const purpose = "node.locality"

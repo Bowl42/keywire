@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bowl42/keywire/go/dialpolicy"
-	"github.com/Bowl42/keywire/go/internal/portmap"
+	"github.com/openvandra/keywire/go/dialpolicy"
+	"github.com/openvandra/keywire/go/internal/portmap"
 )
 
 const (

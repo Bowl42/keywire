@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/noise"
+	"github.com/openvandra/keywire/go/internal/noise"
 )
 
 // pairApproved pairs a fresh device that sends req with a Node whose

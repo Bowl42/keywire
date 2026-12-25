@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/mux"
 )
 
 // MaxRelays bounds a device's complete relay list. Signed records retain

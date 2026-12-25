@@ -1,6 +1,6 @@
 package keywire
 
-import "github.com/Bowl42/keywire/go/internal/domain"
+import "github.com/openvandra/keywire/go/internal/domain"
 
 // Domain is the signature namespace shared by network IDs, records, tokens
 // and invites. The zero value uses "keywire". It is independent of App.

@@ -1,6 +1,6 @@
 package group
 
-import "github.com/Bowl42/keywire/go/consensus"
+import "github.com/openvandra/keywire/go/consensus"
 
 // asWitness refuses a configuration giving this Node, run as a witness,
 // any role but Witness, or binding its raft id to another Node. One the

@@ -6,8 +6,8 @@ import (
 	"math"
 	"time"
 
-	"github.com/Bowl42/keywire/go/internal/stateshared"
-	"github.com/Bowl42/keywire/go/internal/statewire"
+	"github.com/openvandra/keywire/go/internal/stateshared"
+	"github.com/openvandra/keywire/go/internal/statewire"
 )
 
 // Limits bound a State, and what a Client takes. A zero field takes its

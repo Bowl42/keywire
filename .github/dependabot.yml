@@ -15,7 +15,7 @@ updates:
     schedule:
       interval: monthly
     ignore:
-      - dependency-name: github.com/Bowl42/keywire/go
+      - dependency-name: github.com/openvandra/keywire/go
     groups:
       go:
         patterns: ["*"]

@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
-	"github.com/Bowl42/keywire/go/internal/peers"
-	"github.com/Bowl42/keywire/go/observe"
+	"github.com/openvandra/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/peers"
+	"github.com/openvandra/keywire/go/observe"
 )
 
 // dialVia connects to the device with key target through via, a

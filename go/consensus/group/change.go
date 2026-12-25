@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Bowl42/keywire/go/consensus"
+	"github.com/openvandra/keywire/go/consensus"
 )
 
 // changeWait is how long a membership change may take, a new voter's

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 
-	"github.com/Bowl42/keywire/go/internal/mux"
+	"github.com/openvandra/keywire/go/internal/mux"
 )
 
 func writeRelayHint(w io.Writer, h relayHint) error {
