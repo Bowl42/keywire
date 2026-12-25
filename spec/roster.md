@@ -924,16 +924,16 @@ cases:
 - The genesis owner is retired, and a device of version 0.9.0 to 0.10.0 is
   connected with one of 0.8.0 or earlier, which refuses genesis-retires, and
   with another that holds the latest revoke: a later device, or an earlier one
-  not itself connected with the device of 0.8.0 or earlier. That device keeps
-  a member record of the key signed by the genesis owner, and with it an older
-  revoke of the key past its 60 days. The one of 0.9.0 to 0.10.0 drops that
-  member record, takes the older revoke in place of the latest for its lower
-  record id, drops it as expired, and takes the latest again from the other
-  device. It ends when the device of 0.8.0 or earlier drops the member record,
-  at the latest 38 days after the `seq` of the last such record it takes: a
-  lifetime of 31 days and a retention of 7. It ends at once when all devices
-  of 0.8.0 or earlier, or all of 0.9.0 to 0.10.0, are updated, which should be
-  done soon.
+  not itself connected with the device of 0.8.0 or earlier. The device of 0.8.0
+  or earlier keeps a member record of the key signed by the genesis owner, and
+  with it an older revoke of the key past its 60 days. The one of 0.9.0 to
+  0.10.0 drops that member record, takes the older revoke in place of the
+  latest for its lower record id, drops it as expired, and takes the latest
+  again from the other device. It ends when the device of 0.8.0 or earlier
+  drops the member record, at the latest 38 days after the `seq` of the last
+  such record it takes: a lifetime of 31 days and a retention of 7. It ends at
+  once when all devices of 0.8.0 or earlier, or all of 0.9.0 to 0.10.0, are
+  updated, which should be done soon.
 
 When a device opens an exchange (informative but expected by peers):
 

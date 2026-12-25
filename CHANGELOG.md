@@ -47,12 +47,11 @@
     record expires: by a device of an earlier version, or by an updated one,
     a Node that admits guests among them, that never got the latest revoke
     because an earlier version dropped it on the way.
-  - Updating does not bring back a revoke already dropped. A device's own
-    roster gets it by sync from a device that still holds it; a guest roster
-    gets it when such a device of the guest's Network pushes again. If none
-    holds it, an owner of that Network revokes the key again at once, from an
+  - Updating does not bring back a revoke already dropped, nor put the latest
+    back where an older one took its place. So for every key that must still
+    be kept out, an owner of its Network revokes it again at once, from an
     updated device, and once more when all of the above are updated, as one of
-    an earlier version may have dropped the new revoke.
+    an earlier version may have dropped the first.
   - A device of an earlier version may keep another revoke of a key than one
     of this version. Every sync between the two then sends the records of
     those revokes' signers again, which changes neither roster.
