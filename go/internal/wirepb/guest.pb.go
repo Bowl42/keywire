@@ -689,7 +689,7 @@ const file_keywire_v1_guest_proto_rawDesc = "" +
 	"\x19INVITE_STATUS_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16INVITE_STATUS_ACCEPTED\x10\x01\x12\x19\n" +
 	"\x15INVITE_STATUS_REFUSED\x10\x02\x12\x16\n" +
-	"\x12INVITE_STATUS_BUSY\x10\x03B.Z,github.com/Bowl42/keywire/go/internal/wirepbb\x06proto3"
+	"\x12INVITE_STATUS_BUSY\x10\x03B2Z0github.com/openvandra/keywire/go/internal/wirepbb\x06proto3"
 
 var (
 	file_keywire_v1_guest_proto_rawDescOnce sync.Once

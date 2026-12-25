@@ -215,7 +215,7 @@ const file_keywire_v1_relay_proto_rawDesc = "" +
 	"\x10invite_signature\x18\x04 \x01(\fR\x0finviteSignature\x12\x1b\n" +
 	"\tpair_node\x18\x05 \x01(\fR\bpairNode\x12\x14\n" +
 	"\x05knock\x18\x06 \x01(\bR\x05knock\"\x0e\n" +
-	"\fRelayWelcomeB.Z,github.com/Bowl42/keywire/go/internal/wirepbb\x06proto3"
+	"\fRelayWelcomeB2Z0github.com/openvandra/keywire/go/internal/wirepbb\x06proto3"
 
 var (
 	file_keywire_v1_relay_proto_rawDescOnce sync.Once

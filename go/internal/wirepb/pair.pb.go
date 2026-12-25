@@ -243,7 +243,7 @@ const file_keywire_v1_pair_proto_rawDesc = "" +
 	"\bPairKind\x12\x19\n" +
 	"\x15PAIR_KIND_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10PAIR_KIND_DEVICE\x10\x01\x12\x12\n" +
-	"\x0ePAIR_KIND_NODE\x10\x02B.Z,github.com/Bowl42/keywire/go/internal/wirepbb\x06proto3"
+	"\x0ePAIR_KIND_NODE\x10\x02B2Z0github.com/openvandra/keywire/go/internal/wirepbb\x06proto3"
 
 var (
 	file_keywire_v1_pair_proto_rawDescOnce sync.Once

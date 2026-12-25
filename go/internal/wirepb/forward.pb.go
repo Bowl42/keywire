@@ -102,7 +102,7 @@ const file_keywire_v1_forward_proto_rawDesc = "" +
 	"\x1bFORWARD_STATUS_NOT_ADMITTED\x10\x02\x12\x1e\n" +
 	"\x1aFORWARD_STATUS_UNREACHABLE\x10\x03\x12\x17\n" +
 	"\x13FORWARD_STATUS_BUSY\x10\x04\x12\x1a\n" +
-	"\x16FORWARD_STATUS_REFUSED\x10\x05B.Z,github.com/Bowl42/keywire/go/internal/wirepbb\x06proto3"
+	"\x16FORWARD_STATUS_REFUSED\x10\x05B2Z0github.com/openvandra/keywire/go/internal/wirepbb\x06proto3"
 
 var (
 	file_keywire_v1_forward_proto_rawDescOnce sync.Once
