@@ -43,6 +43,10 @@ What a peer may do inside an application is the application's decision.
 
 Existing owners stay owners and existing devices do not pair again.
 
+An implementation lists services apart from owners. Its call that lists
+owners MUST NOT return them, and a peer's role says which it is: programs
+written before this draft take whoever that call returns for their own.
+
 ### 2.1 Service record (roster kind 8)
 
 Signed by an active owner. Two fields join `RecordPayload`:
@@ -479,3 +483,8 @@ lock a device out of every older Node, so what is **written** waits:
 5. Whether to hide the NetworkID from the relays a tunnel crosses. The device
    knows the target's Noise key from its card, so a handshake inside a tunnel
    could encrypt it, at the cost of one more pattern.
+6. How a service asks an owner to admit and to renew the devices of its
+   application. Only owners sign member records, and those lapse within 31
+   days, so without such a request an application's devices drop out. An
+   owner should answer only for records whose `app` is the service's own.
+   This must be settled before a service is of use.
